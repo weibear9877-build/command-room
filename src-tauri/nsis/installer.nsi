@@ -774,6 +774,17 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" "HelpLink" "${HOMEPAGE}"
   !endif
 
+  ; Clean up legacy binaries and shortcuts left by older builds/product names
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\multi-agent-account-manager.exe" "${PRODUCTNAME}"
+  Delete "$INSTDIR\multi-agent-account-manager.exe"
+  Delete "$INSTDIR\MultiAgentAccountManager.exe"
+  Delete "$DESKTOP\multi-agent-account-manager.lnk"
+  Delete "$DESKTOP\MultiAgentAccountManager.lnk"
+  Delete "$SMPROGRAMS\multi-agent-account-manager.lnk"
+  Delete "$SMPROGRAMS\MultiAgentAccountManager.lnk"
+  Delete "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\multi-agent-account-manager.lnk"
+  Delete "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\MultiAgentAccountManager.lnk"
+
   ; Create start menu shortcut
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     Call CreateOrUpdateStartMenuShortcut
