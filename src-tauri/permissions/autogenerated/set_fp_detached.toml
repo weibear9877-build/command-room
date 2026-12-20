@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-fp-detached"
+description = "Enables the set_fp_detached command without any pre-configured scope."
+commands.allow = ["set_fp_detached"]
+
+[[permission]]
+identifier = "deny-set-fp-detached"
+description = "Denies the set_fp_detached command without any pre-configured scope."
+commands.deny = ["set_fp_detached"]

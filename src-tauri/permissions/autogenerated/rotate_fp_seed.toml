@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rotate-fp-seed"
+description = "Enables the rotate_fp_seed command without any pre-configured scope."
+commands.allow = ["rotate_fp_seed"]
+
+[[permission]]
+identifier = "deny-rotate-fp-seed"
+description = "Denies the rotate_fp_seed command without any pre-configured scope."
+commands.deny = ["rotate_fp_seed"]

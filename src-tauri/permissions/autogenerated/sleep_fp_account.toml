@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sleep-fp-account"
+description = "Enables the sleep_fp_account command without any pre-configured scope."
+commands.allow = ["sleep_fp_account"]
+
+[[permission]]
+identifier = "deny-sleep-fp-account"
+description = "Denies the sleep_fp_account command without any pre-configured scope."
+commands.deny = ["sleep_fp_account"]
