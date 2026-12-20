@@ -1880,13 +1880,20 @@ pub async fn google_drive_oauth_loopback(
   let auth_url = format!("https://accounts.google.com/o/oauth2/v2/auth?{query}");
 
   // 用 fingerprint-chromium 打开授权页（独立资料目录，不触碰电脑默认浏览器日常环境）。
-  let auth_url_for_open = auth_url.clone();
-  let open_res = tokio::task::spawn_blocking(move || {
-    crate::platform::open_external_browser(&auth_url_for_open)
-  })
-  .await
-  .map_err(|e| format!("拉起授权浏览器失败: {e}"))?;
-  open_res?;
+  #[cfg(desktop)]
+  {
+    let auth_url_for_open = auth_url.clone();
+    let open_res = tokio::task::spawn_blocking(move || {
+      crate::platform::open_external_browser(&auth_url_for_open)
+    })
+    .await
+    .map_err(|e| format!("拉起授权浏览器失败: {e}"))?;
+    open_res?;
+  }
+  #[cfg(mobile)]
+  {
+    crate::platform::mobile::open_external_url(app, &auth_url).await?;
+  }
 
   let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
   let code = loop {
