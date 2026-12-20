@@ -236,6 +236,7 @@ impl SessionManager {
       String,
       crate::protocol_dot::DotOAuthCredentials,
     > = std::collections::BTreeMap::new();
+    let mut fp_seeds: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
     let mut cookie_account_count = 0usize;
     let profiles_root = {
       let locked = self.inner.lock().await;
@@ -251,6 +252,9 @@ impl SessionManager {
       }
       if !acc.provider_id.is_custom() && acc.auth_state == AuthState::LoggedOut {
         continue;
+      }
+      if let Some(seed) = crate::fp_browser::read_seed_override(&profiles_root.join(&acc.uuid)) {
+        fp_seeds.insert(acc.uuid.clone(), seed);
       }
       let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
       let mut cookie_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
@@ -344,6 +348,7 @@ impl SessionManager {
       accounts,
       account_cookies,
       dot_oauth_credentials,
+      fp_seeds,
       group_chats,
       external_agents,
       cue_direct_chats,
@@ -1295,6 +1300,18 @@ impl SessionManager {
       }
 
       let app_data_dir = locked.app_data_dir.clone();
+      // 恢复各账号自定义指纹种子（.fp_seed_override）；下次拉起指纹浏览器即按新种子生效。
+      for (seed_uuid, seed) in &payload.fp_seeds {
+        if !locked.store.accounts.iter().any(|a| a.uuid == *seed_uuid) {
+          continue;
+        }
+        if let Err(err) = crate::fp_browser::write_seed_override(
+          &app_data_dir.join("profiles").join(seed_uuid),
+          *seed,
+        ) {
+          eprintln!("[sync-fp-seed-import] failed {seed_uuid}: {err}");
+        }
+      }
       for acc in &locked.store.accounts {
         if !accepted_cookie_ts.contains_key(&(acc.provider_id.clone(), acc.uuid.clone())) {
           continue;

@@ -1408,15 +1408,20 @@ impl SessionManager {
       tasks.push(tokio::spawn(async move {
         #[cfg(mobile)]
         let _permit = health_limit.acquire_owned().await;
-        let res = match platform::test_account_proxy(&target, &proxy).await {
+        let (test_res, exit_info) = tokio::join!(
+          platform::test_account_proxy(&target, &proxy),
+          platform::probe_proxy_exit_ip(&proxy)
+        );
+        let res = match test_res {
           Ok(r) => (r.ok, Some(r.latency_ms), r.message),
           Err(e) => (false, None, e),
         };
-        (proxy, res)
+        let exit_ip = exit_info.map(|(ip, _)| ip);
+        (proxy, (res.0, res.1, res.2, exit_ip))
       }));
     }
 
-    let mut result_map: HashMap<String, (bool, Option<u64>, String)> = HashMap::new();
+    let mut result_map: HashMap<String, (bool, Option<u64>, String, Option<String>)> = HashMap::new();
     for task in tasks {
       if let Ok((proxy, res)) = task.await {
         result_map.insert(proxy, res);
@@ -1455,11 +1460,11 @@ impl SessionManager {
                 node.map(|n| n.url.to_string()),
               )
             };
-            let (ok, latency_ms, message) = proxy_key
+            let (ok, latency_ms, message, exit_ip) = proxy_key
               .as_deref()
               .and_then(|k| result_map.get(k))
               .cloned()
-              .unwrap_or((false, None, "绑定的代理池或指定节点不可用".to_string()));
+              .unwrap_or((false, None, "绑定的代理池或指定节点不可用".to_string(), None));
             out.push(AccountProxyHealthResult {
               provider_id: acc.provider_id,
               uuid: acc.uuid,
@@ -1468,6 +1473,7 @@ impl SessionManager {
               latency_ms,
               message,
               route_label: matched_name.map(|name| format!("{} · {} (固定)", pool.name, name)),
+              exit_ip,
             });
             continue;
           }
@@ -1475,6 +1481,7 @@ impl SessionManager {
           let mut ok_count = 0usize;
           let mut total_nodes = pool.proxies.len();
           let mut first_err = None;
+          let mut pool_exit_ip: Option<String> = None;
           for p in &pool.proxies {
             let resolved_p = platform::resolve_proxy_url_template_with_session(
               p,
@@ -1484,9 +1491,12 @@ impl SessionManager {
               acc.proxy_session_nonce.as_deref(),
               true,
             );
-            if let Some((ok, ms, msg)) = result_map.get(&resolved_p) {
+            if let Some((ok, ms, msg, exit_ip)) = result_map.get(&resolved_p) {
               if *ok {
                 ok_count += 1;
+                if pool_exit_ip.is_none() {
+                  pool_exit_ip = exit_ip.clone();
+                }
                 if let Some(m) = ms {
                   best_ms = Some(best_ms.map_or(*m, |prev| prev.min(*m)));
                 }
@@ -1506,9 +1516,12 @@ impl SessionManager {
           for n in &sb_nodes {
             ordered_ids.push(n.node_id.clone());
             ordered_names.push(n.name.clone());
-            if let Some((ok, ms, msg)) = result_map.get(n.url.as_str()) {
+            if let Some((ok, ms, msg, exit_ip)) = result_map.get(n.url.as_str()) {
               if *ok {
                 ok_count += 1;
+                if pool_exit_ip.is_none() {
+                  pool_exit_ip = exit_ip.clone();
+                }
                 if let Some(m) = ms {
                   best_ms = Some(best_ms.map_or(*m, |prev| prev.min(*m)));
                 }
@@ -1570,16 +1583,17 @@ impl SessionManager {
             latency_ms: best_ms,
             message,
             route_label,
+            exit_ip: pool_exit_ip,
           });
           continue;
         }
       }
       if acc.proxy_pool_id.is_none() && acc.proxy_via_relay && relay_enabled {
         if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid) {
-          let (ok, latency_ms, message) = result_map
+          let (ok, latency_ms, message, exit_ip) = result_map
             .get(chained.as_str())
             .cloned()
-            .unwrap_or((false, None, "中转链式代理未检测到状态".to_string()));
+            .unwrap_or((false, None, "中转链式代理未检测到状态".to_string(), None));
           out.push(AccountProxyHealthResult {
             provider_id: acc.provider_id,
             uuid: acc.uuid,
@@ -1588,6 +1602,7 @@ impl SessionManager {
             latency_ms,
             message,
             route_label: Some("中转 → 落地代理".to_string()),
+            exit_ip,
           });
           continue;
         }
@@ -1601,10 +1616,10 @@ impl SessionManager {
           acc.proxy_session_nonce.as_deref(),
           true,
         );
-        let (ok, latency_ms, message) = result_map
+        let (ok, latency_ms, message, exit_ip) = result_map
           .get(&resolved_single)
           .cloned()
-          .unwrap_or((false, None, "未检测到代理状态".to_string()));
+          .unwrap_or((false, None, "未检测到代理状态".to_string(), None));
         out.push(AccountProxyHealthResult {
           provider_id: acc.provider_id,
           uuid: acc.uuid,
@@ -1613,6 +1628,7 @@ impl SessionManager {
           latency_ms,
           message,
           route_label: None,
+          exit_ip,
         });
       } else {
         out.push(AccountProxyHealthResult {
@@ -1623,6 +1639,7 @@ impl SessionManager {
           latency_ms: None,
           message: "未配置独立代理（使用系统网络）".to_string(),
           route_label: None,
+          exit_ip: None,
         });
       }
     }

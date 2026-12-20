@@ -1575,6 +1575,7 @@ impl SessionManager {
     let allow_blank_nav = Arc::clone(&allow_blank);
     let spec_for_nav = provider_spec.clone();
     let key_for_nav = key.clone();
+    let proxy_for_nav = proxy_url.cloned();
     let wv_label_for_nav = webview_label.to_string();
 
     let alive_popup = Arc::clone(&alive_flag);
@@ -1584,6 +1585,7 @@ impl SessionManager {
     let app_for_popup = app.clone();
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
+    let proxy_for_popup = proxy_url.cloned();
     let popup_counter = Arc::new(AtomicU64::new(1));
 
     let alive_load = Arc::clone(&alive_flag);
@@ -1776,6 +1778,7 @@ impl SessionManager {
             let _ = crate::platform::open_external_browser_for_account(
               url.as_str(),
               &key_for_nav.uuid,
+              proxy_for_nav.as_ref(),
             );
           }
           false
@@ -1806,6 +1809,7 @@ impl SessionManager {
           let _ = crate::platform::open_external_browser_for_account(
             unwrapped.as_str(),
             &key_for_popup.uuid,
+            proxy_for_popup.as_ref(),
           );
           return tauri::webview::NewWindowResponse::Deny;
         }
@@ -1830,6 +1834,7 @@ impl SessionManager {
               let _ = crate::platform::open_external_browser_for_account(
                 url.as_str(),
                 &key_for_popup.uuid,
+                proxy_for_popup.as_ref(),
               );
             }
             return tauri::webview::NewWindowResponse::Deny;
@@ -1856,6 +1861,7 @@ impl SessionManager {
       let mgr_popup_load = Arc::clone(&mgr_for_popup);
       let spec_popup_nav = spec_for_popup.clone();
       let key_popup_nav = key_for_popup.clone();
+      let proxy_for_popup_nav = proxy_for_popup.clone();
 
       let popup_title = Self::format_popup_title(&url);
 
@@ -1992,6 +1998,7 @@ impl SessionManager {
               let _ = crate::platform::open_external_browser_for_account(
                 target.as_str(),
                 &key_popup_nav.uuid,
+                proxy_for_popup_nav.as_ref(),
               );
               if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
                 #[cfg(target_os = "macos")]
@@ -2389,8 +2396,8 @@ impl SessionManager {
         if crate::fp_browser::should_show_fp_active_notice() {
           let mut locked = self.inner.lock().await;
           locked.notice = Some(format!(
-            "已启用内核级指纹浏览器 fingerprint-chromium（账号指纹种子 {}，独立资料目录与代理）",
-            crate::fp_browser::seed_for_uuid(&key.uuid)
+            "已启用内核级指纹浏览器 fingerprint-chromium（账号指纹种子 FP #{}，独立资料目录与代理）",
+            crate::fp_browser::resolve_seed(&key.uuid, &profile_dir)
           ));
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);

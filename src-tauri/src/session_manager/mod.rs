@@ -184,6 +184,9 @@ pub struct AccountProxyHealthResult {
   pub message: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub route_label: Option<String>,
+  /// 该账号代理实际解析出的出口 IP（用于多号同出口 IP 关联提醒）。
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit_ip: Option<String>,
 }
 
 #[cfg(desktop)]
