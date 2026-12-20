@@ -137,6 +137,7 @@
     "allow-test-cloud-sync",
     "allow-push-cloud-sync",
     "allow-pull-cloud-sync",
+    "allow-google-drive-oauth-authorize",
     "allow-self-hosted-sync-auth",
     "allow-self-hosted-sync-list-devices",
     "allow-self-hosted-sync-revoke-device",
@@ -173,6 +174,8 @@
     "allow-get-fp-account-state",
     "allow-rotate-fp-seed",
     "allow-set-fp-detached",
+    "allow-set-fp-split-layout",
+    "allow-ensure-fp-account-running",
     "allow-sleep-fp-account"
   ]
 }
