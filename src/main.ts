@@ -2844,6 +2844,7 @@ let desktopLayoutAnimTimer: number | null = null;
 let desktopBackendWidthRaf: number | null = null;
 let desktopStageResizeObserver: ResizeObserver | null = null;
 let observedDesktopStageEl: HTMLElement | null = null;
+let observedDesktopHoleEl: HTMLElement | null = null;
 let lastSyncedDesktopLayoutKey = "";
 
 function attachDesktopStageResizeObserver(): void {
@@ -2857,15 +2858,27 @@ function attachDesktopStageResizeObserver(): void {
   if (!stageEl) {
     desktopStageResizeObserver?.disconnect();
     observedDesktopStageEl = null;
+    observedDesktopHoleEl = null;
     return;
   }
-  if (observedDesktopStageEl === stageEl && desktopStageResizeObserver) return;
+  // 右侧舞台内专供账号网页的纯可视区域（#wx-stage-viewport 语义元素）：抽屉开合/顶栏变化时
+  // 仅它的尺寸会变（stage 尺寸不变），一并观察才能在开合抽屉时第一时间把新矩形同步给后端。
+  const holeEl = stageEl.querySelector<HTMLElement>(".wx-webview-mount-hole");
+  if (
+    observedDesktopStageEl === stageEl &&
+    observedDesktopHoleEl === holeEl &&
+    desktopStageResizeObserver
+  ) {
+    return;
+  }
   desktopStageResizeObserver?.disconnect();
   desktopStageResizeObserver = new ResizeObserver(() => {
     syncDesktopLeftPaneWidthToBackend(false);
   });
   desktopStageResizeObserver.observe(stageEl);
+  if (holeEl) desktopStageResizeObserver.observe(holeEl);
   observedDesktopStageEl = stageEl;
+  observedDesktopHoleEl = holeEl;
 }
 
 function saveDesktopSidebarLayout(): void {
@@ -2959,17 +2972,43 @@ function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
       document.querySelector<HTMLElement>(".wx-stage-header") ??
       document.querySelector<HTMLElement>(".glass-topbar");
     const stageRect = stageEl ? stageEl.getBoundingClientRect() : null;
+    // 优先测量 `#wx-stage-viewport` 语义元素（.wx-webview-mount-hole）：它是 .wx-stage 内部
+    // 专供账号网页的纯可视区域，已天然排除 stage 的 1px 边框/圆角、顶栏底色、右侧抽屉与底部圆角留白，
+    // 不含任何内边距或边框偏移；直接把它换算成物理像素矩形传给后端。
+    const holeEl =
+      stageEl?.querySelector<HTMLElement>(".wx-webview-mount-hole") ??
+      document.querySelector<HTMLElement>(".wx-webview-mount-hole");
+    const holeRect = holeEl ? holeEl.getBoundingClientRect() : null;
     const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
     const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
-    const rawWidth = stageRect ? stageRect.left + 1 : getDesktopLeftPaneWidth();
-    const rawTop = headerEl ? headerEl.getBoundingClientRect().bottom : 52;
-    const rawRightInset = stageRect && vw > 0 ? vw - stageRect.right + 1 : 15;
-    const rawBottomInset = stageRect && vh > 0 ? vh - stageRect.bottom + 1 : 15;
+    const measuredViewport = Boolean(
+      holeRect && holeRect.width > 1 && holeRect.height > 1 && vw > 0 && vh > 0
+    );
+    const rawWidth = measuredViewport
+      ? holeRect!.left
+      : stageRect
+        ? stageRect.left + 1
+        : getDesktopLeftPaneWidth();
+    const rawTop = measuredViewport
+      ? holeRect!.top
+      : headerEl
+        ? headerEl.getBoundingClientRect().bottom
+        : 52;
+    const rawRightInset = measuredViewport
+      ? vw - holeRect!.right
+      : stageRect && vw > 0
+        ? vw - stageRect.right + 1
+        : 15;
+    const rawBottomInset = measuredViewport
+      ? vh - holeRect!.bottom
+      : stageRect && vh > 0
+        ? vh - stageRect.bottom + 1
+        : 15;
     const width = Number.isFinite(rawWidth) ? Math.max(0, rawWidth) : getDesktopLeftPaneWidth();
     const topOffset = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 52;
     const rightInset = Number.isFinite(rawRightInset) ? Math.max(0, rawRightInset) : 15;
     const bottomInset = Number.isFinite(rawBottomInset) ? Math.max(0, rawBottomInset) : 15;
-    const key = `${width.toFixed(1)}|${topOffset.toFixed(1)}|${rightInset.toFixed(1)}|${bottomInset.toFixed(1)}|${vw.toFixed(1)}|${vh.toFixed(1)}`;
+    const key = `${measuredViewport ? "hole" : "stage"}|${width.toFixed(1)}|${topOffset.toFixed(1)}|${rightInset.toFixed(1)}|${bottomInset.toFixed(1)}|${vw.toFixed(1)}|${vh.toFixed(1)}`;
     if (lastSyncedDesktopLayoutKey === key) return;
     lastSyncedDesktopLayoutKey = key;
     void invoke<void>("set_desktop_left_pane_width", {
@@ -2979,6 +3018,7 @@ function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
       bottomInset,
       viewportWidth: vw > 0 ? vw : undefined,
       viewportHeight: vh > 0 ? vh : undefined,
+      measuredViewport,
     }).catch(() => {});
   };
   if (immediate) {
@@ -3642,6 +3682,9 @@ async function setDesktopDrawerOpen(open: boolean): Promise<void> {
   } catch {
   }
   rerenderPreservingScroll();
+  // 抽屉开合会改变右侧舞台中纯可视区域（.wx-webview-mount-hole）的宽度，立即把新矩形同步给后端。
+  lastSyncedDesktopLayoutKey = "";
+  syncDesktopLeftPaneWidthToBackend(true);
 }
 
 function saveCollapsedMobileGroups(): void {
@@ -6273,7 +6316,7 @@ function renderDesktopStageArea(
             ${
               isWindowsFp
                 ? `<button id="fp-rotate-btn" class="wx-hdr-btn" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
-            <button id="fp-window-toggle-btn" class="wx-hdr-btn" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠右侧栏")}">${tHtml("弹出大窗")}</button>
+            <button id="fp-window-toggle-btn" class="wx-hdr-btn" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠右侧栏")}">${tHtml("弹出大窗")}</button>
             <button id="fp-sleep-btn" class="wx-hdr-btn" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("休眠释放：立即结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠释放")}</button>`
                 : ""
             }
@@ -18714,10 +18757,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#fp-window-toggle-btn")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget as HTMLButtonElement | null;
     const uuid = btn?.dataset.fpUuid;
-    if (!uuid || !btn) return;
+    const providerId = btn?.dataset.providerId;
+    if (!uuid || !btn || btn.disabled) return;
     const nextDetached = !btn.classList.contains("active");
+    btn.disabled = true;
     try {
-      const detached = await invoke<boolean>("set_fp_detached", { uuid, detached: nextDetached });
+      const detached = await invoke<boolean>("set_fp_detached", {
+        uuid,
+        providerId,
+        detached: nextDetached,
+      });
       btn.classList.toggle("active", Boolean(detached));
       btn.textContent = detached ? t("收回贴靠") : t("弹出大窗");
       btn.title = detached
@@ -18725,6 +18774,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         : t("弹出为独立大窗口（恢复标准标题栏与边框）");
     } catch (err) {
       showInlineNotice(t("切换指纹窗口模式失败：{0}", String(err)));
+    } finally {
+      btn.disabled = false;
     }
   });
 
