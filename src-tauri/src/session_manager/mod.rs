@@ -3161,6 +3161,7 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn close_warm_entry(app: &AppHandle, entry: WarmDesktopEntry) {
+    crate::fp_browser::close_account(&entry.account_key.uuid);
     entry.alive_flag.store(false, Ordering::SeqCst);
     if entry.readiness.borrow().is_ok() {
       let _ = entry.readiness.send_replace(Err("该账号页面已关闭".to_string()));
@@ -3803,6 +3804,11 @@ impl SessionManager {
             let _ = wv.show();
           }
         }
+        crate::fp_browser::note_view_state(
+          &entry.account_key.uuid,
+          true,
+          Some((rect.0, rect.1, rect.2 as i32, rect.3 as i32)),
+        );
       } else if keep_group_offscreen_win {
         Self::resume_warm_entry_if_needed(app, entry, auto_approve);
         let offscreen_x = (phys_size.width.max(3000) + 1200) as i32;
@@ -3818,6 +3824,7 @@ impl SessionManager {
             let _ = wv.show();
           }
         }
+        crate::fp_browser::note_view_state(&entry.account_key.uuid, false, None);
       } else if !keep_visible {
         if locked.take_reset_extra_zoom(&entry.webview_label, base_zoom) {
           if let Some(wv) = app.get_webview(&entry.webview_label) {
@@ -3829,6 +3836,7 @@ impl SessionManager {
             let _ = wv.hide();
           }
         }
+        crate::fp_browser::note_view_state(&entry.account_key.uuid, false, None);
       }
     }
 
@@ -3841,6 +3849,7 @@ impl SessionManager {
 
     let has_active_committed = active_committed_label.is_some();
     if let Some(active_label) = active_committed_label {
+      let active_uuid = locked.active_slot.as_ref().map(|s| s.account_key.uuid.clone());
       let active_in_extra = locked
         .active_slot
         .as_ref()
@@ -3850,6 +3859,9 @@ impl SessionManager {
           if locked.modal_active || right_phys <= 1 || wv_height_phys <= 1 {
             if locked.should_hide_webview(&active_label) {
               let _ = acc_wv.hide();
+            }
+            if let Some(u) = active_uuid.as_deref() {
+              crate::fp_browser::note_view_state(u, false, None);
             }
             Self::set_right_webview_input_frozen(&acc_wv, locked.modal_active);
             if locked.modal_active && extra_rects.is_empty() {
@@ -3878,6 +3890,13 @@ impl SessionManager {
               #[cfg(target_os = "macos")]
               platform::apply_macos_webview_bottom_corners(&acc_wv, 19.0);
               let _ = acc_wv.show();
+            }
+            if let Some(u) = active_uuid.as_deref() {
+              crate::fp_browser::note_view_state(
+                u,
+                true,
+                Some((rect.0, rect.1, rect.2 as i32, rect.3 as i32)),
+              );
             }
             platform::raise_desktop_webview_to_front(&acc_wv);
             Self::set_right_webview_input_frozen(&acc_wv, false);
@@ -3932,6 +3951,11 @@ impl SessionManager {
             platform::apply_macos_webview_bottom_corners(&wv, 14.0);
             let _ = wv.show();
           }
+          crate::fp_browser::note_view_state(
+            &key.uuid,
+            true,
+            Some((rect.0, rect.1, rect.2 as i32, rect.3 as i32)),
+          );
           platform::raise_desktop_webview_to_front(&wv);
           Self::set_right_webview_input_frozen(&wv, false);
         }
@@ -3950,6 +3974,7 @@ impl SessionManager {
               let _ = wv.hide();
             }
           }
+          crate::fp_browser::note_view_state(&key.uuid, false, None);
         }
       }
       if extra_rects.is_empty() && (!has_active_committed || locked.modal_active) {

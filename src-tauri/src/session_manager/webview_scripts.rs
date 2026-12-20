@@ -5675,3 +5675,140 @@ pub(super) fn build_group_sync_latest_js(
     .replace("__MATCH_ORIGINAL__", if match_original { "true" } else { "false" })
 }
 
+#[cfg(desktop)]
+pub(super) fn build_fingerprint_spoof_init_js(account_uuid: &str) -> String {
+  let uuid_json = serde_json::to_string(account_uuid).unwrap_or_else(|_| "\"default\"".to_string());
+  format!(
+    r#"(() => {{
+  try {{
+    if (window.__maamFpSpoofInstalled) return;
+    window.__maamFpSpoofInstalled = true;
+    const SEED_STR = {uuid_json};
+
+    // 确定性哈希与 PRNG（同一账号每次打开指纹固定，不同账号完全不同）
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < SEED_STR.length; i++) {{
+      h ^= SEED_STR.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }}
+    const nextRand = () => {{
+      h = (Math.imul(h ^ (h >>> 15), 2246822519) + 3266489917) >>> 0;
+      return h / 4294967296;
+    }};
+    const pick = (arr) => arr[Math.floor(nextRand() * arr.length)];
+
+    const CORES = pick([4, 6, 8, 12, 16]);
+    const MEM = pick([4, 8, 16, 32]);
+    const RES = pick([
+      [1920, 1080, 1],
+      [2560, 1440, 1],
+      [1536, 864, 1.25],
+      [1680, 1050, 1],
+      [1440, 900, 1],
+      [1920, 1200, 1],
+    ]);
+    const GPUS = [
+      ["Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+      ["Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+      ["Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+      ["Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 XT Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+      ["Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 770 Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+      ["Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"],
+    ];
+    const [GPU_VENDOR, GPU_RENDERER] = pick(GPUS);
+
+    const defProp = (obj, prop, val) => {{
+      try {{
+        Object.defineProperty(obj, prop, {{ get: () => val, configurable: true }});
+      }} catch (_) {{}}
+    }};
+
+    // 1. Navigator 硬件参数
+    defProp(Navigator.prototype, "hardwareConcurrency", CORES);
+    defProp(Navigator.prototype, "deviceMemory", MEM);
+
+    // 2. 屏幕分辨率（避免破坏布局，仅对 Screen 原型属性生效）
+    defProp(Screen.prototype, "width", RES[0]);
+    defProp(Screen.prototype, "height", RES[1]);
+    defProp(Screen.prototype, "availWidth", RES[0]);
+    defProp(Screen.prototype, "availHeight", RES[1] - 40);
+    defProp(Screen.prototype, "colorDepth", 24);
+    defProp(Screen.prototype, "pixelDepth", 24);
+
+    // 3. WebGL Vendor & Renderer 伪装
+    const patchWebGL = (Proto) => {{
+      if (!Proto || !Proto.prototype || !Proto.prototype.getParameter) return;
+      const orig = Proto.prototype.getParameter;
+      Proto.prototype.getParameter = function(param) {{
+        if (param === 37445) return GPU_VENDOR;
+        if (param === 37446) return GPU_RENDERER;
+        return orig.apply(this, arguments);
+      }};
+    }};
+    patchWebGL(window.WebGLRenderingContext);
+    patchWebGL(window.WebGL2RenderingContext);
+
+    // 4. Canvas 2D 确定性微噪点
+    const noiseR = Math.floor(nextRand() * 5) - 2;
+    const noiseG = Math.floor(nextRand() * 5) - 2;
+    const noiseB = Math.floor(nextRand() * 5) - 2;
+    const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+    const addCanvasNoise = (ctx, w, h) => {{
+      try {{
+        if (w <= 0 || h <= 0 || w * h > 2000000) return;
+        const img = origGetImageData.call(ctx, 0, 0, w, h);
+        const d = img.data;
+        const step = Math.max(4, Math.floor(d.length / 64));
+        for (let i = 0; i < d.length; i += step) {{
+          d[i] = Math.min(255, Math.max(0, d[i] + noiseR));
+          if (i + 1 < d.length) d[i + 1] = Math.min(255, Math.max(0, d[i + 1] + noiseG));
+          if (i + 2 < d.length) d[i + 2] = Math.min(255, Math.max(0, d[i + 2] + noiseB));
+        }}
+        ctx.putImageData(img, 0, 0);
+      }} catch (_) {{}}
+    }};
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    HTMLCanvasElement.prototype.toDataURL = function() {{
+      try {{
+        const ctx = this.getContext("2d");
+        if (ctx) addCanvasNoise(ctx, this.width, this.height);
+      }} catch (_) {{}}
+      return origToDataURL.apply(this, arguments);
+    }};
+    const origToBlob = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function() {{
+      try {{
+        const ctx = this.getContext("2d");
+        if (ctx) addCanvasNoise(ctx, this.width, this.height);
+      }} catch (_) {{}}
+      return origToBlob.apply(this, arguments);
+    }};
+
+    // 5. AudioContext 确定性微噪点
+    const audioOffset = (nextRand() - 0.5) * 1e-6;
+    if (window.AudioBuffer && AudioBuffer.prototype.getChannelData) {{
+      const origChannel = AudioBuffer.prototype.getChannelData;
+      AudioBuffer.prototype.getChannelData = function() {{
+        const arr = origChannel.apply(this, arguments);
+        if (arr && arr.length > 0 && !arr.__maamNoised) {{
+          arr.__maamNoised = true;
+          for (let i = 0; i < arr.length; i += 100) {{
+            arr[i] += audioOffset;
+          }}
+        }}
+        return arr;
+      }};
+    }}
+
+    // 6. ClientRects 亚像素微调
+    const rectDelta = (nextRand() - 0.5) * 0.0002;
+    const origRect = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function() {{
+      const r = origRect.apply(this, arguments);
+      return new DOMRect(r.x + rectDelta, r.y + rectDelta, r.width, r.height);
+    }};
+  }} catch (_) {{}}
+}})();"#,
+    uuid_json = uuid_json
+  )
+}

@@ -1054,7 +1054,7 @@ impl SessionManager {
                 if let Some(main_win) = app.get_window("main") {
                   let _ = main_win.set_title(&title);
                 }
-                let need_watcher = !watcher_running;
+                let need_watcher = !watcher_running && !crate::fp_browser::is_external(&key.uuid);
                 if let Some(entry) = locked.warm_pool.get_mut(&key) {
                   entry.last_used_ms = now_ms();
                   if need_watcher {
@@ -1656,6 +1656,7 @@ impl SessionManager {
     .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
     .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
     .initialization_script(desktop_bridge_js.to_string())
+    .initialization_script(&build_fingerprint_spoof_init_js(&key_for_load.uuid))
     .initialization_script(external_links_script);
 
     if key_for_load.provider_id.is_hark() {
@@ -1857,6 +1858,7 @@ impl SessionManager {
       .disable_drag_drop_handler()
       .window_features(features)
       .initialization_script(&popup_auto_approve_js)
+      .initialization_script(&build_fingerprint_spoof_init_js(&key_for_popup.uuid))
       .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
         "__MAAM_AUTO_APPROVE_WATCHER__",
         WEBVIEW_AUTO_APPROVE_WATCHER_JS,
@@ -2341,6 +2343,65 @@ impl SessionManager {
         return Ok(());
       }
     }
+    #[cfg(windows)]
+    {
+      if let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) {
+        let cookies = platform::read_windows_cookie_specs(webview, Vec::new())
+          .await
+          .unwrap_or_default();
+        crate::fp_browser::launch_account_page(
+          app,
+          &key.uuid,
+          &profile_dir,
+          proxy_url.as_ref(),
+          entry_url.as_str(),
+          &cookies,
+          &chrome,
+        )
+        .await?;
+        if crate::fp_browser::should_show_fp_active_notice() {
+          let mut locked = self.inner.lock().await;
+          locked.notice = Some(format!(
+            "已启用内核级指纹浏览器 fingerprint-chromium（账号指纹种子 {}，独立资料目录与代理）",
+            crate::fp_browser::seed_for_uuid(&key.uuid)
+          ));
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+        }
+        let expected_gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mgr = Arc::clone(self);
+        let app_c = app.clone();
+        let key_c = key.clone();
+        let entry_url_early = entry_url.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr
+            .wait_paint_and_finalize_desktop(
+              &app_c,
+              key_c,
+              view_instance_id,
+              entry_url_early,
+              expected_gen,
+              false,
+            )
+            .await;
+        });
+        return Ok(());
+      }
+      if crate::fp_browser::should_show_webview_fallback_notice() {
+        let mut locked = self.inner.lock().await;
+        if Self::is_view_instance_valid(&locked, key, view_instance_id) {
+          locked.notice = Some(
+            "未检测到 fingerprint-chromium：已使用按账号 UUID 隔离指纹的 WebView2 模式（已注入独立指纹，绝不裸跑共用指纹）；把 fingerprint-chromium 的 chrome.exe 放到程序目录 fingerprint-chromium\\chrome.exe 即可启用内核级指纹"
+              .to_string(),
+          );
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+        }
+      }
+    }
+
     webview.navigate(entry_url.clone()).map_err(|err| format!("导航到服务入口失败: {err}"))?;
 
     {
@@ -2659,7 +2720,7 @@ impl SessionManager {
       let _ = wv.set_zoom(effective_zoom);
     }
 
-    if !already_ready || reset_paint_state {
+    if (!already_ready || reset_paint_state) && !crate::fp_browser::is_external(&key.uuid) {
       if reset_paint_state {
         if let Some(wv) = app.get_webview(&wv_label) {
           let _ = wv.eval("window.__maamReadySince = 0; window.__maamReadyFrames = 0;");
@@ -2811,7 +2872,7 @@ impl SessionManager {
           entry.staged_painted = true;
         }
         entry.last_url = Some(loaded_url);
-        if !entry.watcher_running {
+        if !entry.watcher_running && !crate::fp_browser::is_external(&key.uuid) {
           entry.watcher_running = true;
           need_watcher = true;
         }
