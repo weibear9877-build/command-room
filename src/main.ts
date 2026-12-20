@@ -4278,6 +4278,15 @@ async function openSpecialThanksModal(force = false): Promise<void> {
 
 let fpKernelInstalled: boolean | null = null;
 let fpKernelBusy = false;
+let fpKernelProgressHideTimer: number | undefined;
+
+type FpKernelProgressPayload = {
+  stage: string;
+  downloaded?: number;
+  total?: number;
+  percent?: number;
+  message?: string;
+};
 
 function updateFpKernelButton(): void {
   const btn = document.querySelector<HTMLButtonElement>("#fp-kernel-btn");
@@ -4285,6 +4294,117 @@ function updateFpKernelButton(): void {
   btn.classList.toggle("kernel-installed", fpKernelInstalled === true);
   btn.classList.toggle("kernel-missing", fpKernelInstalled === false);
   btn.disabled = fpKernelBusy;
+}
+
+function formatFpProgressMb(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 10) return `${Math.round(mb)}MB`;
+  return `${mb.toFixed(1)}MB`;
+}
+
+function fpKernelProgressLabel(evt: FpKernelProgressPayload): string {
+  if (evt.stage === "extracting") return t("正在解压指纹内核…");
+  if (evt.stage === "done") return t("指纹内核安装完成");
+  if (evt.stage === "error") return evt.message || t("指纹内核安装失败");
+  if (evt.stage === "resolving" || evt.stage === "fetching") {
+    return t("正在获取指纹内核最新版本…");
+  }
+  const total = Number(evt.total) || 0;
+  const downloaded = Number(evt.downloaded) || 0;
+  const percent = Number.isFinite(evt.percent)
+    ? Math.max(0, Math.min(100, Math.round(Number(evt.percent))))
+    : total > 0
+      ? Math.max(0, Math.min(100, Math.round((downloaded / total) * 100)))
+      : 0;
+  if (total > 0) {
+    return t(
+      "正在下载指纹内核 {0}% ({1} / {2})",
+      percent,
+      formatFpProgressMb(downloaded),
+      formatFpProgressMb(total)
+    );
+  }
+  return t("正在下载指纹内核 {0}% ({1})", percent, formatFpProgressMb(downloaded));
+}
+
+function ensureFpKernelProgressEl(): HTMLElement {
+  let el = document.querySelector<HTMLElement>("#fp-kernel-progress");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "fp-kernel-progress";
+    el.className = "fp-kernel-progress";
+    el.setAttribute("role", "status");
+    el.innerHTML = `<div class="fp-kernel-progress-text"></div><div class="fp-kernel-progress-track"><div class="fp-kernel-progress-fill"></div></div>`;
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+function hideFpKernelProgress(): void {
+  if (fpKernelProgressHideTimer) {
+    window.clearTimeout(fpKernelProgressHideTimer);
+    fpKernelProgressHideTimer = undefined;
+  }
+  document.querySelector<HTMLElement>("#fp-kernel-progress")?.remove();
+}
+
+function scheduleHideFpKernelProgress(delayMs: number): void {
+  if (fpKernelProgressHideTimer) window.clearTimeout(fpKernelProgressHideTimer);
+  fpKernelProgressHideTimer = window.setTimeout(() => {
+    fpKernelProgressHideTimer = undefined;
+    document.querySelector<HTMLElement>("#fp-kernel-progress")?.remove();
+  }, delayMs);
+}
+
+function applyFpKernelProgress(evt: FpKernelProgressPayload): void {
+  if (fpKernelProgressHideTimer) {
+    window.clearTimeout(fpKernelProgressHideTimer);
+    fpKernelProgressHideTimer = undefined;
+  }
+  if (evt.stage === "done") {
+    fpKernelInstalled = true;
+    fpKernelBusy = false;
+    updateFpKernelButton();
+    const el = ensureFpKernelProgressEl();
+    const textEl = el.querySelector<HTMLElement>(".fp-kernel-progress-text");
+    const fillEl = el.querySelector<HTMLElement>(".fp-kernel-progress-fill");
+    const label = t("指纹内核安装完成");
+    if (textEl) textEl.textContent = label;
+    if (fillEl) {
+      fillEl.classList.remove("indeterminate");
+      fillEl.style.width = "100%";
+    }
+    scheduleHideFpKernelProgress(2200);
+    return;
+  }
+  if (evt.stage === "error") {
+    fpKernelBusy = false;
+    updateFpKernelButton();
+    hideFpKernelProgress();
+    if (evt.message) showInlineNotice(t("安装指纹内核失败：{0}", String(evt.message)));
+    return;
+  }
+  const el = ensureFpKernelProgressEl();
+  el.classList.remove("is-error");
+  const textEl = el.querySelector<HTMLElement>(".fp-kernel-progress-text");
+  const fillEl = el.querySelector<HTMLElement>(".fp-kernel-progress-fill");
+  const label = fpKernelProgressLabel(evt);
+  el.title = label;
+  if (textEl) textEl.textContent = label;
+  const btn = document.querySelector<HTMLButtonElement>("#fp-kernel-btn");
+  if (btn) btn.title = label;
+  const total = Number(evt.total) || 0;
+  const downloaded = Number(evt.downloaded) || 0;
+  const percent = Number.isFinite(evt.percent)
+    ? Math.max(0, Math.min(100, Math.round(Number(evt.percent))))
+    : total > 0
+      ? Math.max(0, Math.min(100, Math.round((downloaded / total) * 100)))
+      : 0;
+  if (fillEl) {
+    const indeterminate = evt.stage !== "extracting" && total <= 0;
+    fillEl.classList.toggle("indeterminate", indeterminate);
+    fillEl.style.width = indeterminate ? "" : `${percent}%`;
+  }
 }
 
 function renderAppLogoSvg(className: string): string {
@@ -18385,6 +18505,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         fpKernelInstalled = Boolean(out?.installed);
         showInlineNotice(t("指纹内核安装完成：{0}", out?.path || out?.dir || ""));
       } catch (err) {
+        hideFpKernelProgress();
         showInlineNotice(t("安装指纹内核失败：{0}", String(err)));
       } finally {
         fpKernelBusy = false;
@@ -27933,6 +28054,13 @@ async function bootstrap(): Promise<void> {
       }),
       3000,
       "listen:update-progress"
+    ),
+    withBootTimeout(
+      listen<FpKernelProgressPayload>("fp-kernel-progress", (event) => {
+        applyFpKernelProgress(event.payload);
+      }),
+      3000,
+      "listen:fp-kernel-progress"
     ),
   ]);
 
