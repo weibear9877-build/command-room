@@ -25,7 +25,8 @@ export type CloudSyncProvider =
   | "http"
   | "cloudflare"
   | "github_gist"
-  | "self_hosted";
+  | "self_hosted"
+  | "google_drive";
 
 export interface SelfHostedSyncStatus {
   connected: boolean;
@@ -144,6 +145,9 @@ export interface WebDavConfig {
   syncEventsCursor?: number;
   syncRealtimeEnabled?: boolean;
   syncPassphrase?: string;
+  gdriveClientId?: string;
+  gdriveClientSecret?: string;
+  gdriveRefreshToken?: string;
   lastSyncAtMs?: number;
   lastRemoteExportedAtMs?: number;
   lastSyncStatus?: string;

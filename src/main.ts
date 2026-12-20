@@ -649,7 +649,7 @@ type ModalMode =
       lanPullPassDraft: string;
       lanPullBusy?: boolean;
       lanScanBusy?: boolean;
-      cloudMode: "official" | "self_hosted" | "webdav";
+      cloudMode: "official" | "self_hosted" | "webdav" | "google_drive";
       cloudProvider: CloudSyncProvider;
       cloudDraftsByProvider?: Partial<
         Record<
@@ -674,6 +674,10 @@ type ModalMode =
       cloudAuthTokenDraft: string;
       cloudGistIdDraft: string;
       cloudSlotIdDraft: string;
+      gdriveClientIdDraft: string;
+      gdriveClientSecretDraft: string;
+      gdriveRefreshTokenDraft: string;
+      gdriveOAuthBusy?: boolean;
       webdavSyncPassDraft: string;
       webdavAutoEnabled: boolean;
       webdavAutoPullStartup: boolean;
@@ -2527,6 +2531,7 @@ function shouldShowOfficialSyncPanel(state: ManagerSnapshot): boolean {
   const w = state.settings.webdav;
   if (!w || !w.url?.trim()) return true;
   if (w.provider === "self_hosted" && sameSyncOrigin(w.url, acct.serverUrl)) return true;
+  if (w.provider === "google_drive" && w.gdriveRefreshToken?.trim()) return false;
   const hasOtherCreds = Boolean(w.authToken?.trim() || w.password?.trim() || w.autoSyncEnabled);
   return !hasOtherCreds;
 }
@@ -2847,6 +2852,178 @@ let observedDesktopStageEl: HTMLElement | null = null;
 let observedDesktopHoleEl: HTMLElement | null = null;
 let lastSyncedDesktopLayoutKey = "";
 
+// ---------- 右侧舞台「单窗 / 2 分屏 / 4 宫格」多开分屏 ----------
+const FP_SPLIT_LAYOUT_KEY = "maam_fp_split_layout_v1";
+type FpSplitMode = 1 | 2 | 4;
+let fpSplitMode: FpSplitMode = 1;
+// 长度 = fpSplitMode，每个元素为 "providerId:uuid" 或空字符串
+let fpSplitSlots: string[] = [];
+let fpSplitActiveSlot = 0;
+let lastSyncedFpSplitKey = "";
+let fpSplitSyncRaf: number | null = null;
+let fpSplitBootstrapped = false;
+
+function loadFpSplitLayout(): void {
+  try {
+    const raw = localStorage.getItem(FP_SPLIT_LAYOUT_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { mode?: number; slots?: unknown; active?: number };
+    const mode: FpSplitMode = parsed.mode === 2 ? 2 : parsed.mode === 4 ? 4 : 1;
+    fpSplitMode = mode;
+    const slots = Array.isArray(parsed.slots)
+      ? parsed.slots.filter((x): x is string => typeof x === "string")
+      : [];
+    fpSplitSlots = Array.from({ length: mode }, (_, i) => slots[i] || "");
+    fpSplitActiveSlot =
+      typeof parsed.active === "number" && parsed.active >= 0 && parsed.active < mode
+        ? parsed.active
+        : 0;
+  } catch {
+    fpSplitMode = 1;
+    fpSplitSlots = [];
+    fpSplitActiveSlot = 0;
+  }
+}
+
+function saveFpSplitLayout(): void {
+  try {
+    localStorage.setItem(
+      FP_SPLIT_LAYOUT_KEY,
+      JSON.stringify({ mode: fpSplitMode, slots: fpSplitSlots, active: fpSplitActiveSlot })
+    );
+  } catch {
+  }
+}
+
+function parseFpSplitSlotKey(key: string): { providerId: string; uuid: string } | null {
+  const idx = key.indexOf(":");
+  if (idx <= 0) return null;
+  const providerId = key.slice(0, idx).trim();
+  const uuid = key.slice(idx + 1).trim();
+  if (!providerId || !uuid) return null;
+  return { providerId, uuid };
+}
+
+function fpSplitAccountKey(acc: { providerId: string; uuid: string }): string {
+  return `${acc.providerId}:${acc.uuid}`;
+}
+
+loadFpSplitLayout();
+
+function syncFpSplitLayoutToBackend(immediate = false): void {
+  if (!snapshot || snapshot.platform !== "windows") return;
+  const push = () => {
+    fpSplitSyncRaf = null;
+    if (!snapshot || snapshot.platform !== "windows") return;
+    const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
+    const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+    if (fpSplitMode === 1) {
+      const key = `single|${vw.toFixed(1)}|${vh.toFixed(1)}`;
+      if (lastSyncedFpSplitKey === key) return;
+      lastSyncedFpSplitKey = key;
+      void invoke("set_fp_split_layout", {
+        mode: 1,
+        viewW: vw,
+        viewH: vh,
+        slots: [],
+      }).catch(() => {});
+      return;
+    }
+    const gridEl = document.querySelector<HTMLElement>(".wx-split-grid");
+    const suppressed = modal.kind !== "none" || !gridEl;
+    if (suppressed) {
+      const key = `suppressed|${fpSplitMode}|${vw.toFixed(1)}|${vh.toFixed(1)}`;
+      if (lastSyncedFpSplitKey === key) return;
+      lastSyncedFpSplitKey = key;
+      void invoke("set_fp_split_layout", {
+        mode: fpSplitMode,
+        viewW: vw,
+        viewH: vh,
+        slots: [],
+      }).catch(() => {});
+      return;
+    }
+    const holes = document.querySelectorAll<HTMLElement>("[data-fp-slot-hole]");
+    const slots: Array<{
+      uuid: string;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }> = [];
+    const rectParts: string[] = [];
+    holes.forEach((el) => {
+      const idx = Number(el.dataset.fpSlotHole);
+      const parsed = parseFpSplitSlotKey(fpSplitSlots[idx] || "");
+      if (!parsed) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 1 && r.height > 1) {
+        slots.push({ uuid: parsed.uuid, x: r.left, y: r.top, width: r.width, height: r.height });
+        rectParts.push(
+          `${parsed.uuid}:${r.left.toFixed(1)},${r.top.toFixed(1)},${r.width.toFixed(1)},${r.height.toFixed(1)}`
+        );
+      }
+    });
+    const key = `split|${fpSplitMode}|${vw.toFixed(1)}|${vh.toFixed(1)}|${rectParts.join(";")}`;
+    if (lastSyncedFpSplitKey === key) return;
+    lastSyncedFpSplitKey = key;
+    void invoke("set_fp_split_layout", {
+      mode: fpSplitMode,
+      viewW: vw,
+      viewH: vh,
+      slots,
+    }).catch(() => {});
+  };
+  if (immediate) {
+    if (fpSplitSyncRaf !== null) {
+      cancelAnimationFrame(fpSplitSyncRaf);
+      fpSplitSyncRaf = null;
+    }
+    push();
+    return;
+  }
+  if (fpSplitSyncRaf === null) {
+    fpSplitSyncRaf = requestAnimationFrame(push);
+  }
+}
+
+async function ensureFpSplitSlotRunning(slotKey: string): Promise<void> {
+  const parsed = parseFpSplitSlotKey(slotKey);
+  if (!parsed || !snapshot || snapshot.platform !== "windows") return;
+  try {
+    await invoke<boolean>("ensure_fp_account_running", {
+      providerId: parsed.providerId,
+      uuid: parsed.uuid,
+    });
+  } catch (err) {
+    showInlineNotice(String(err));
+  }
+}
+
+async function activateFpSplitAccount(providerId: string, uuid: string): Promise<void> {
+  const key = `${providerId}:${uuid}`;
+  const existingIdx = fpSplitSlots.indexOf(key);
+  if (existingIdx >= 0) {
+    fpSplitActiveSlot = existingIdx;
+    saveFpSplitLayout();
+    render();
+    return;
+  }
+  let target = fpSplitSlots.findIndex((s) => !s);
+  if (target < 0) {
+    target = Math.max(0, Math.min(fpSplitActiveSlot, fpSplitSlots.length - 1));
+  }
+  if (target < 0) return;
+  fpSplitSlots[target] = key;
+  const nextEmpty = fpSplitSlots.findIndex((s) => !s);
+  fpSplitActiveSlot = nextEmpty >= 0 ? nextEmpty : target;
+  lastSyncedFpSplitKey = "";
+  saveFpSplitLayout();
+  render();
+  await ensureFpSplitSlotRunning(key);
+  syncFpSplitLayoutToBackend(true);
+}
+
 function attachDesktopStageResizeObserver(): void {
   if (typeof ResizeObserver === "undefined" || !snapshot || isMobilePlatform(snapshot.platform)) {
     return;
@@ -2874,6 +3051,7 @@ function attachDesktopStageResizeObserver(): void {
   desktopStageResizeObserver?.disconnect();
   desktopStageResizeObserver = new ResizeObserver(() => {
     syncDesktopLeftPaneWidthToBackend(false);
+    syncFpSplitLayoutToBackend(false);
   });
   desktopStageResizeObserver.observe(stageEl);
   if (holeEl) desktopStageResizeObserver.observe(holeEl);
@@ -4374,15 +4552,16 @@ type FpAccountStatePayload = {
   detached: boolean;
   running: boolean;
 };
-let fpAccountUiSeq = 0;
+const fpAccountUiSeqByUuid = new Map<string, number>();
 
 async function refreshFpAccountUi(uuid: string): Promise<void> {
   const clean = (uuid || "").trim();
   if (!clean) return;
-  const seq = ++fpAccountUiSeq;
+  const seq = (fpAccountUiSeqByUuid.get(clean) ?? 0) + 1;
+  fpAccountUiSeqByUuid.set(clean, seq);
   try {
     const st = await invoke<FpAccountStatePayload>("get_fp_account_state", { uuid: clean });
-    if (seq !== fpAccountUiSeq) return;
+    if (fpAccountUiSeqByUuid.get(clean) !== seq) return;
     document.querySelectorAll<HTMLElement>("[data-fp-seed-uuid]").forEach((el) => {
       if (el.dataset.fpSeedUuid !== clean) return;
       el.textContent = `FP #${st.seed}`;
@@ -4551,8 +4730,12 @@ function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.svg" alt="${tHtml("指挥室")}" />`;
 }
 
-function normalizeCloudProviderUi(provider?: CloudSyncProvider | null): "self_hosted" | "webdav" {
-  return provider === "webdav" ? "webdav" : "self_hosted";
+function normalizeCloudProviderUi(
+  provider?: CloudSyncProvider | null
+): "self_hosted" | "webdav" | "google_drive" {
+  if (provider === "webdav") return "webdav";
+  if (provider === "google_drive") return "google_drive";
+  return "self_hosted";
 }
 
 function loadSavedIncludeProxy(fallback: boolean): boolean {
@@ -4624,6 +4807,15 @@ function getCloudSyncIndicator(state: ManagerSnapshot): {
       badgeText: t("WebDAV 已启用"),
       subtitle: host || t("WebDAV 自动同步"),
       tooltip: t("WebDAV 自动同步 · {0}", host || "-"),
+    };
+  }
+  if (w.provider === "google_drive" && w.autoSyncEnabled) {
+    return {
+      dotClass: "online",
+      badgeClass: "online",
+      badgeText: t("Google Drive 已启用"),
+      subtitle: t("Google Drive 自动同步"),
+      tooltip: t("Google Drive 自动同步 · CommandRoom_Backups"),
     };
   }
   return null;
@@ -6226,6 +6418,63 @@ function renderDesktopLeftStageSplitBtn(): string {
   return "";
 }
 
+function renderFpSplitModeSegHtml(): string {
+  return `
+    <div class="wx-split-mode-seg" role="group" aria-label="${tHtml("多开分屏布局")}">
+      <button class="wx-split-mode-opt ${fpSplitMode === 1 ? "active" : ""}" data-fp-split-mode="1" type="button" title="${tHtml("单窗")}">${tHtml("单窗")}</button>
+      <button class="wx-split-mode-opt ${fpSplitMode === 2 ? "active" : ""}" data-fp-split-mode="2" type="button" title="${tHtml("2 分屏")}">${tHtml("2 分屏")}</button>
+      <button class="wx-split-mode-opt ${fpSplitMode === 4 ? "active" : ""}" data-fp-split-mode="4" type="button" title="${tHtml("4 宫格")}">${tHtml("4 宫格")}</button>
+    </div>
+  `;
+}
+
+function renderFpSplitStageGrid(state: ManagerSnapshot): string {
+  const count = fpSplitMode > 1 ? fpSplitMode : 2;
+  const cells: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const slotKey = fpSplitSlots[i] || "";
+    const parsed = parseFpSplitSlotKey(slotKey);
+    const acc = parsed
+      ? state.accounts.find(
+          (a) => a.providerId === parsed.providerId && a.uuid === parsed.uuid
+        )
+      : undefined;
+    const prov = acc ? state.providers.find((p) => p.id === acc.providerId) : undefined;
+    const active = i === fpSplitActiveSlot;
+    let meta = "";
+    if (acc) {
+      const poolSummary = resolveAccountPoolSummary(state, acc);
+      const routeLabel = poolSummary
+        ? poolSummary.pinnedNodeName
+          ? t("代理池: {0} · {1}", poolSummary.poolName, poolSummary.pinnedNodeName)
+          : t("代理池: {0}", poolSummary.poolName)
+        : acc.proxyUrl
+          ? t("独立代理")
+          : t("直连");
+      meta = `<span class="wx-split-cell-route">${escapeHtml(routeLabel)}</span> · <span class="wx-split-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}">FP #…</span>`;
+    }
+    cells.push(`
+      <div class="wx-split-cell ${active ? "active" : ""} ${acc ? "has-account" : "empty"}" data-fp-slot-index="${i}" data-fp-slot-select="${i}">
+        <div class="wx-split-cell-bar">
+          <span class="wx-split-cell-index">${i + 1}</span>
+          <span class="wx-split-cell-name">${acc ? escapeHtml(localizeAccountAlias(acc.alias)) : tHtml("空位 · 点左侧账号填入")}</span>
+          ${acc && prov ? `<span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>` : ""}
+          ${acc ? `<span class="wx-split-cell-meta">${meta}</span>` : ""}
+          ${active ? `<span class="wx-split-cell-active-tag">${tHtml("当前格")}</span>` : ""}
+          ${
+            acc
+              ? `<button class="wx-split-cell-btn" data-fp-slot-sleep="${i}" type="button" title="${tHtml("休眠释放：结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠")}</button>
+                 <button class="wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("从该格移除（不结束进程）")}">×</button>`
+              : ""
+          }
+        </div>
+        <div class="wx-split-hole" data-fp-slot-hole="${i}"></div>
+      </div>
+    `);
+  }
+  return `<div class="wx-split-grid mode-${count}">${cells.join("")}</div>`;
+}
+
 function renderDesktopStageArea(
   state: ManagerSnapshot,
   provider: ProviderInfo,
@@ -6308,6 +6557,7 @@ function renderDesktopStageArea(
             ${isWindowsFp ? `<span id="fp-seed-pill" class="wx-stage-fp-pill" data-fp-seed-uuid="${escapeHtml(activeAcc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>` : ""}
           </div>
           <div class="wx-stage-actions">
+            ${isWindowsFp ? renderFpSplitModeSegHtml() : ""}
             ${
               presence.state === "offline"
                 ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-remove-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
@@ -6327,7 +6577,7 @@ function renderDesktopStageArea(
           </div>
         </header>
         <div class="wx-stage-split">
-          <div class="wx-webview-mount-hole"></div>
+          ${isWindowsFp && fpSplitMode > 1 ? renderFpSplitStageGrid(state) : `<div class="wx-webview-mount-hole"></div>`}
           ${drawerOpen ? renderDesktopDetailDrawer(state, provider, false) : ""}
         </div>
       </main>
@@ -8713,6 +8963,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="cloud-provider-tabs">
               <button class="cloud-provider-tab ${syncModal.cloudMode === "official" ? "active" : ""}" data-cloud-mode="official" type="button" ${busyAny ? "disabled" : ""}>${tHtml("官方云同步")}</button>
               <button class="cloud-provider-tab ${syncModal.cloudMode === "webdav" ? "active" : ""}" data-cloud-mode="webdav" type="button" ${busyAny ? "disabled" : ""}>WebDAV</button>
+              <button class="cloud-provider-tab ${syncModal.cloudMode === "google_drive" ? "active" : ""}" data-cloud-mode="google_drive" type="button" ${busyAny ? "disabled" : ""}>Google Drive</button>
               <button class="cloud-provider-tab ${syncModal.cloudMode === "self_hosted" ? "active" : ""}" data-cloud-mode="self_hosted" type="button" ${busyAny ? "disabled" : ""}>${tHtml("自建同步服务")}</button>
             </div>
         `
@@ -8720,6 +8971,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="cloud-provider-tabs">
               <button class="cloud-provider-tab ${syncModal.cloudMode === "self_hosted" ? "active" : ""}" data-cloud-mode="self_hosted" type="button" ${busyAny ? "disabled" : ""}>${tHtml("自建同步服务")}</button>
               <button class="cloud-provider-tab ${syncModal.cloudMode === "webdav" ? "active" : ""}" data-cloud-mode="webdav" type="button" ${busyAny ? "disabled" : ""}>WebDAV</button>
+              <button class="cloud-provider-tab ${syncModal.cloudMode === "google_drive" ? "active" : ""}" data-cloud-mode="google_drive" type="button" ${busyAny ? "disabled" : ""}>Google Drive</button>
             </div>
         `;
               if (syncModal.cloudMode === "official" && officialAcct) {
@@ -8798,6 +9050,84 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
           </div>
           ${linkedToOfficial ? qrDetailsHtml(tHtml("跨设备一键绑定（二维码 / 配置串）"), false) : ""}
+        `;
+              }
+              if (syncModal.cloudMode === "google_drive") {
+                const gdriveAuthorized = Boolean(
+                  (state.settings.webdav?.provider === "google_drive" &&
+                    state.settings.webdav?.gdriveRefreshToken?.trim()) ||
+                    syncModal.gdriveRefreshTokenDraft.trim()
+                );
+                return `
+          <div class="sync-section">
+            ${providerTabsHtml}
+            <div class="sync-section-title">${tHtml("Google Drive（谷歌云盘）备份")}</div>
+            <div class="modal-hint">${tHtml("使用你自己的 Google OAuth 桌面应用 Client ID / Client Secret；授权后通过 Google Drive REST API v3 将本机 AES-256-GCM 加密整包（含账号、Cookie、指纹种子 fpSeeds、代理与配置）上传到 CommandRoom_Backups/command-room-sync.maam。")}</div>
+            <input id="sync-gdrive-client-id" class="modal-input" maxlength="256" placeholder="${tHtml("Google OAuth Client ID（如 123456-abc.apps.googleusercontent.com）")}" value="${escapeHtml(syncModal.gdriveClientIdDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            <input id="sync-gdrive-client-secret" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("Google OAuth Client Secret（桌面应用客户端）")}" value="${escapeHtml(syncModal.gdriveClientSecretDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+            <div class="sync-ops-row">
+              <button id="sync-gdrive-auth-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${syncModal.gdriveOAuthBusy ? t("等待浏览器授权...") : t("授权登录 Google Drive")}</button>
+              <span class="self-hosted-badge ${gdriveAuthorized ? "online" : "offline"}">${gdriveAuthorized ? tHtml("已授权（Refresh Token 已保存）") : tHtml("未授权")}</span>
+            </div>
+            <div class="modal-hint">${tHtml("点击「授权登录 Google Drive」会用指纹浏览器打开 Google 授权页（本机 127.0.0.1 回调 + PKCE），登录并同意后自动保存 Refresh Token（access_type=offline）。")}</div>
+            ${syncModal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(syncModal.webdavHint))}</div>` : ""}
+          </div>
+          <div class="sync-section">
+            <div class="sync-section-title">${tHtml("端到端加密上传与恢复")}</div>
+            <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置/输入端到端加密口令（至少 4 位，两端需一致）")}" value="${escapeHtml(syncModal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+            <div class="sync-ops-row">
+              <button id="sync-webdav-test-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${syncModal.webdavTestBusy ? t("测试中...") : t("测试连接")}</button>
+              <button id="sync-webdav-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${syncModal.webdavPushBusy ? t("加密上传中...") : t("加密上传到 Google Drive")}</button>
+              <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${syncModal.webdavPullBusy ? t("拉取解密中...") : t("从 Google Drive 拉取并恢复")}</button>
+            </div>
+          </div>
+          <div class="sync-section webdav-auto-box">
+            <div class="sync-section-title">${tHtml("Google Drive 定时自动同步")}</div>
+            <label class="sync-relay-toggle">
+              <input id="sync-webdav-auto-enabled" type="checkbox" ${syncModal.webdavAutoEnabled ? "checked" : ""} ${busyAny ? "disabled" : ""} />
+              <span>${tHtml("开启后台定时自动推送变更")}</span>
+            </label>
+            <label class="sync-relay-toggle">
+              <input id="sync-webdav-auto-pull" type="checkbox" ${syncModal.webdavAutoPullStartup ? "checked" : ""} ${busyAny ? "disabled" : ""} />
+              <span>${tHtml("应用启动时自动从 Google Drive 拉取并合并")}</span>
+            </label>
+            <label class="sync-relay-toggle">
+              <input id="sync-cloud-auto-push-auth" type="checkbox" ${syncModal.cloudAutoPushOnAuth ? "checked" : ""} ${busyAny ? "disabled" : ""} />
+              <span>${tHtml("账号登录 / 导入 Cookie 后即时自动推送最新登录态")}</span>
+            </label>
+            <label class="sync-relay-toggle">
+              <input id="sync-cloud-auto-pull-resume" type="checkbox" ${syncModal.cloudAutoPullOnResume ? "checked" : ""} ${busyAny ? "disabled" : ""} />
+              <span>${tHtml("切回前台或切到失效账号时自动拉取云端最新登录态恢复")}</span>
+            </label>
+            <label class="sync-relay-toggle">
+              <input id="sync-webdav-auto-proxy" type="checkbox" ${syncModal.webdavAutoIncludeProxy ? "checked" : ""} ${busyAny ? "disabled" : ""} />
+              <span>${tHtml("自动同步中包含代理与代理池配置")}</span>
+            </label>
+            <label class="sync-relay-toggle">
+              <input id="sync-webdav-auto-full" type="checkbox" ${syncModal.webdavAutoIncludeFullConfig ? "checked" : ""} ${busyAny ? "disabled" : ""} />
+              <span>${tHtml("自动同步中包含全量配置（内置大脑 / MCP / 网关 / IM / 应用设置）")}</span>
+            </label>
+            <div class="sync-inline-row">
+              <label class="modal-desc" for="sync-webdav-auto-interval">${tHtml("定时同步间隔（分钟）")}</label>
+              <select id="sync-webdav-auto-interval" class="modal-input webdav-interval-select" ${busyAny ? "disabled" : ""}>
+                ${(() => {
+                  const intervalMins = syncModal.webdavAutoIntervalMins;
+                  return [5, 15, 30, 60]
+                    .map(
+                      (m) =>
+                        `<option value="${m}" ${intervalMins === m ? "selected" : ""}>${tHtml("每 {0} 分钟", m)}</option>`
+                    )
+                    .join("");
+                })()}
+              </select>
+              <button id="sync-webdav-auto-save-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${syncModal.webdavAutoSaving ? t("保存中...") : t("保存自动同步设置")}</button>
+            </div>
+            ${
+              state.settings.webdav?.lastSyncStatus
+                ? `<div class="modal-hint">${tHtml("最近同步：{0}{1}", escapeHtml(tBackend(state.settings.webdav.lastSyncStatus)), state.settings.webdav.lastSyncAtMs ? ` (${escapeHtml(formatLocalDateTime(state.settings.webdav.lastSyncAtMs))})` : "")}</div>`
+                : ""
+            }
+          </div>
         `;
               }
               if (syncModal.cloudMode === "self_hosted") {
@@ -16724,12 +17054,27 @@ function render(): void {
     `;
     applyDesktopSidebarDom(false);
     syncDesktopLeftPaneWidthToBackend(false);
+    syncFpSplitLayoutToBackend(false);
   }
 
   bindEvents(snapshot, provider);
-  const fpSeedEl = document.querySelector<HTMLElement>("[data-fp-seed-uuid]");
-  if (fpSeedEl?.dataset.fpSeedUuid) {
-    void refreshFpAccountUi(fpSeedEl.dataset.fpSeedUuid);
+  const fpSeedUuids = new Set<string>();
+  document.querySelectorAll<HTMLElement>("[data-fp-seed-uuid]").forEach((el) => {
+    if (el.dataset.fpSeedUuid) fpSeedUuids.add(el.dataset.fpSeedUuid);
+  });
+  fpSeedUuids.forEach((uuid) => {
+    void refreshFpAccountUi(uuid);
+  });
+  // 启动后首次发现分屏布局：自动拉起不在活跃主账号的其他格账号并同步格子矩形
+  if (!fpSplitBootstrapped && snapshot.platform === "windows" && fpSplitMode > 1) {
+    fpSplitBootstrapped = true;
+    for (const key of fpSplitSlots) {
+      if (key) void ensureFpSplitSlotRunning(key);
+    }
+    window.setTimeout(() => {
+      lastSyncedFpSplitKey = "";
+      syncFpSplitLayoutToBackend(true);
+    }, 400);
   }
   if (!isMobilePlatform(snapshot.platform)) {
     if (!isLiquidPerfMode()) ensureGooFilter();
@@ -17427,11 +17772,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const savedIncludeProxy = loadSavedIncludeProxy(Boolean(w?.autoIncludeProxy));
     const savedIncludeFullConfig = loadSavedIncludeFullConfig(Boolean(w?.autoIncludeFullConfig));
     const effectiveIncludeFullConfig = opts?.includeFullConfig ?? savedIncludeFullConfig;
-    const initialCloudMode: "official" | "self_hosted" | "webdav" = shouldShowOfficialSyncPanel(state)
+    const initialCloudMode: "official" | "self_hosted" | "webdav" | "google_drive" = shouldShowOfficialSyncPanel(state)
       ? "official"
       : normalizeCloudProviderUi(w?.provider);
     const initialCloudProvider: CloudSyncProvider =
-      initialCloudMode === "webdav" ? "webdav" : "self_hosted";
+      initialCloudMode === "webdav"
+        ? "webdav"
+        : initialCloudMode === "google_drive"
+          ? "google_drive"
+          : "self_hosted";
     const preferCloudTab = Boolean(
       (w?.provider === "self_hosted" && (w.url?.trim() || w.authToken?.trim())) ||
         w?.autoSyncEnabled
@@ -17465,6 +17814,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cloudAuthTokenDraft: state.settings.webdav?.authToken ?? "",
       cloudGistIdDraft: state.settings.webdav?.gistId ?? "",
       cloudSlotIdDraft: state.settings.webdav?.slotId || "default",
+      gdriveClientIdDraft: state.settings.webdav?.gdriveClientId ?? "",
+      gdriveClientSecretDraft: state.settings.webdav?.gdriveClientSecret ?? "",
+      gdriveRefreshTokenDraft: state.settings.webdav?.gdriveRefreshToken ?? "",
       webdavSyncPassDraft: state.settings.webdav?.syncPassphrase ?? "",
       webdavAutoEnabled: Boolean(state.settings.webdav?.autoSyncEnabled),
       webdavAutoPullStartup: state.settings.webdav?.autoPullOnStartup ?? true,
@@ -17507,6 +17859,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
+    // 右侧多开分屏模式：点击左侧网页账号不再切主账号，而是填入当前激活格（或空位格）
+    const splitTargetAcc = state.accounts.find(
+      (a) => a.providerId === targetPid && a.uuid === uuid
+    );
+    if (
+      state.platform === "windows" &&
+      !isMobilePlatform(state.platform) &&
+      fpSplitMode > 1 &&
+      viewMode !== "groups" &&
+      splitTargetAcc &&
+      !usesNativeDirectStage(splitTargetAcc)
+    ) {
+      await activateFpSplitAccount(targetPid, uuid);
+      return;
+    }
     clearUnreadForTarget(unreadKeyForAccount(targetPid, uuid));
     touchChatActivity(
       targetPid === "api" || targetPid === "cli"
@@ -18731,6 +19098,93 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (stale && !updateState.checking && !updateState.installing) {
       await runCheckForUpdates(false);
     }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-split-mode]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const raw = Number(btn.dataset.fpSplitMode);
+      const nextMode: FpSplitMode = raw === 2 ? 2 : raw === 4 ? 4 : 1;
+      if (fpSplitMode === nextMode) return;
+      fpSplitMode = nextMode;
+      if (nextMode > 1) {
+        const prev = fpSplitSlots.filter(Boolean);
+        fpSplitSlots = Array.from({ length: nextMode }, (_, i) => prev[i] || "");
+        const activeAcc = state.activeAccount
+          ? state.accounts.find(
+              (a) =>
+                a.providerId === state.activeAccount!.providerId &&
+                a.uuid === state.activeAccount!.uuid
+            )
+          : undefined;
+        if (activeAcc && !usesNativeDirectStage(activeAcc)) {
+          const key = fpSplitAccountKey(activeAcc);
+          if (!fpSplitSlots.includes(key)) {
+            const target = fpSplitSlots.findIndex((s) => !s);
+            if (target >= 0) fpSplitSlots[target] = key;
+          }
+        }
+        fpSplitActiveSlot = Math.max(0, Math.min(fpSplitActiveSlot, nextMode - 1));
+      } else {
+        fpSplitSlots = [];
+        fpSplitActiveSlot = 0;
+      }
+      lastSyncedFpSplitKey = "";
+      saveFpSplitLayout();
+      render();
+      if (nextMode > 1) {
+        for (const key of fpSplitSlots) {
+          if (key) await ensureFpSplitSlotRunning(key);
+        }
+      }
+      syncFpSplitLayoutToBackend(true);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-fp-slot-select]").forEach((cell) => {
+    cell.addEventListener("click", (ev) => {
+      if ((ev.target as HTMLElement | null)?.closest("[data-fp-slot-clear], [data-fp-slot-sleep]")) return;
+      const idx = Number(cell.dataset.fpSlotSelect);
+      if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
+      if (fpSplitActiveSlot === idx) return;
+      fpSplitActiveSlot = idx;
+      saveFpSplitLayout();
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-clear]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const idx = Number(btn.dataset.fpSlotClear);
+      if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
+      fpSplitSlots[idx] = "";
+      lastSyncedFpSplitKey = "";
+      saveFpSplitLayout();
+      render();
+      syncFpSplitLayoutToBackend(true);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-sleep]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const idx = Number(btn.dataset.fpSlotSleep);
+      if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
+      const parsed = parseFpSplitSlotKey(fpSplitSlots[idx] || "");
+      fpSplitSlots[idx] = "";
+      lastSyncedFpSplitKey = "";
+      saveFpSplitLayout();
+      render();
+      if (parsed) {
+        try {
+          await invoke<boolean>("sleep_fp_account", { uuid: parsed.uuid });
+          showInlineNotice(t("已休眠释放该格账号的指纹浏览器内存，资料与 Cookie 已保留"));
+        } catch (err) {
+          showInlineNotice(String(err));
+        }
+      }
+      syncFpSplitLayoutToBackend(true);
+    });
   });
 
   document.querySelector("#fp-rotate-btn")?.addEventListener("click", async (ev) => {
@@ -21087,6 +21541,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         gistId: "",
         slotId: cur.cloudSlotIdDraft.trim() || "default",
         syncRealtimeEnabled: cur.selfHostedRealtimeEnabled,
+        gdriveClientId: "",
+        gdriveClientSecret: "",
+        gdriveRefreshToken: "",
       };
     }
     return {
@@ -21094,12 +21551,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       url: cur.webdavUrlDraft.trim(),
       username: cur.webdavUserDraft.trim(),
       password: cur.webdavPassDraft,
-      filename: cur.webdavFilenameDraft.trim() || null,
+      filename:
+        cur.cloudProvider === "google_drive"
+          ? "command-room-sync.maam"
+          : cur.webdavFilenameDraft.trim() || null,
       authHeaderName: cur.cloudAuthHeaderDraft.trim(),
       authToken: cur.cloudAuthTokenDraft.trim(),
       gistId: cur.cloudGistIdDraft.trim(),
       slotId: cur.cloudSlotIdDraft.trim() || "default",
       syncRealtimeEnabled: cur.selfHostedRealtimeEnabled,
+      gdriveClientId: cur.gdriveClientIdDraft.trim(),
+      gdriveClientSecret: cur.gdriveClientSecretDraft.trim(),
+      gdriveRefreshToken: cur.gdriveRefreshTokenDraft.trim(),
     };
   };
 
@@ -21110,12 +21573,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const w = snap.settings.webdav;
     if (!w) return;
     const savedUiProvider = normalizeCloudProviderUi(w.provider);
-    const nextMode: "official" | "self_hosted" | "webdav" =
+    const nextMode: "official" | "self_hosted" | "webdav" | "google_drive" =
       savedUiProvider === "webdav"
         ? "webdav"
-        : shouldShowOfficialSyncPanel(snap)
-          ? "official"
-          : "self_hosted";
+        : savedUiProvider === "google_drive"
+          ? "google_drive"
+          : shouldShowOfficialSyncPanel(snap)
+            ? "official"
+            : "self_hosted";
     const officialAcct =
       nextMode === "official" && snap.cloudAccount?.loggedIn ? snap.cloudAccount : null;
     cur.cloudMode = nextMode;
@@ -21129,6 +21594,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.cloudAuthTokenDraft = w.authToken ?? "";
     cur.cloudGistIdDraft = w.gistId ?? "";
     cur.cloudSlotIdDraft = w.slotId || "default";
+    cur.gdriveClientIdDraft = w.gdriveClientId ?? "";
+    cur.gdriveClientSecretDraft = w.gdriveClientSecret ?? "";
+    cur.gdriveRefreshTokenDraft = w.gdriveRefreshToken ?? "";
     cur.webdavSyncPassDraft = w.syncPassphrase ?? "";
     cur.webdavAutoEnabled = Boolean(w.autoSyncEnabled);
     cur.webdavAutoPullStartup = w.autoPullOnStartup ?? true;
@@ -21148,8 +21616,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       if (modal.kind !== "sync") return;
       const raw = btn.dataset.cloudMode;
-      const nextMode: "official" | "self_hosted" | "webdav" =
-        raw === "official" || raw === "webdav" || raw === "self_hosted" ? raw : "webdav";
+      const nextMode: "official" | "self_hosted" | "webdav" | "google_drive" =
+        raw === "official" || raw === "webdav" || raw === "self_hosted" || raw === "google_drive"
+          ? raw
+          : "webdav";
       if (nextMode === modal.cloudMode) return;
       modal.cloudDraftsByProvider ??= {};
       modal.cloudDraftsByProvider[modal.cloudMode] = {
@@ -21164,7 +21634,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       };
       const savedProvider = state.settings.webdav?.provider ?? "webdav";
       const targetProvider: CloudSyncProvider =
-        nextMode === "webdav" ? "webdav" : "self_hosted";
+        nextMode === "webdav"
+          ? "webdav"
+          : nextMode === "google_drive"
+            ? "google_drive"
+            : "self_hosted";
       const restored =
         modal.cloudDraftsByProvider[nextMode] ??
         (nextMode === "official" && state.cloudAccount?.loggedIn
@@ -21270,6 +21744,48 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "sync") return;
     modal.cloudSlotIdDraft = (ev.currentTarget as HTMLInputElement).value;
     modal.error = undefined;
+  });
+
+  document.querySelector<HTMLInputElement>("#sync-gdrive-client-id")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.gdriveClientIdDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.error = undefined;
+  });
+
+  document.querySelector<HTMLInputElement>("#sync-gdrive-client-secret")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.gdriveClientSecretDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.error = undefined;
+  });
+
+  document.querySelector("#sync-gdrive-auth-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.gdriveOAuthBusy) return;
+    cur.gdriveOAuthBusy = true;
+    cur.error = undefined;
+    cur.webdavHint = undefined;
+    render();
+    try {
+      const res = await invoke<{ refreshToken: string; email?: string | null; message: string }>(
+        "google_drive_oauth_authorize",
+        {
+          clientId: cur.gdriveClientIdDraft.trim(),
+          clientSecret: cur.gdriveClientSecretDraft.trim(),
+        }
+      );
+      if (modal === cur) {
+        cur.gdriveRefreshTokenDraft = res.refreshToken;
+        cur.cloudProvider = "google_drive";
+        cur.webdavHint = res.message;
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.gdriveOAuthBusy = false;
+        render();
+      }
+    }
   });
 
   document.querySelector<HTMLInputElement>("#sync-webdav-sync-pass")?.addEventListener("input", (ev) => {
@@ -21629,7 +22145,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.webdavHint = undefined;
     render();
     try {
-      const isSelfHosted = cur.cloudMode !== "webdav";
+      const isSelfHosted = cur.cloudMode === "self_hosted" || cur.cloudMode === "official";
       snapshot = await invoke<ManagerSnapshot>("update_cloud_sync_config", {
         config: buildCloudRequestConfig(cur),
         syncPassphrase: cur.webdavSyncPassDraft,
@@ -28335,6 +28851,16 @@ async function bootstrap(): Promise<void> {
       }),
       3000,
       "listen:fp-kernel-progress"
+    ),
+    withBootTimeout(
+      listen<{ uuid: string; providerId?: string }>("fp-detached-reset", (event) => {
+        const uuid = event.payload?.uuid;
+        if (!uuid) return;
+        void refreshFpAccountUi(uuid);
+        showInlineNotice(t("已关闭弹出大窗，自动收回贴靠到右侧栏"));
+      }),
+      3000,
+      "listen:fp-detached-reset"
     ),
   ]);
 

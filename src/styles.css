@@ -15616,3 +15616,165 @@ body.wx-split-dragging {
   white-space: nowrap;
   cursor: help;
 }
+
+/* ---------- 右侧舞台「单窗 / 2 分屏 / 4 宫格」多开分屏 ---------- */
+.wx-split-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid var(--wx-border);
+  background: var(--wx-card-bg);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.wx-split-mode-opt {
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--wx-text-sub);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.wx-split-mode-opt + .wx-split-mode-opt {
+  border-left: 1px solid var(--wx-border);
+}
+.wx-split-mode-opt:hover {
+  color: var(--wx-accent);
+}
+.wx-split-mode-opt.active {
+  color: var(--wx-accent);
+  background: rgba(7, 193, 96, 0.12);
+  font-weight: 600;
+}
+.wx-split-grid {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  box-sizing: border-box;
+  background: var(--wx-stage-bg);
+}
+.wx-split-grid.mode-2 {
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr;
+}
+.wx-split-grid.mode-4 {
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+}
+.wx-split-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--wx-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--wx-card-bg);
+}
+.wx-split-cell.active {
+  border-color: var(--wx-accent);
+  box-shadow: 0 0 0 1px var(--wx-accent);
+}
+.wx-split-cell-bar {
+  flex: 0 0 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  background: var(--wx-header-bg);
+  border-bottom: 1px solid var(--wx-border);
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  cursor: pointer;
+  user-select: none;
+}
+.wx-split-cell-index {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: var(--wx-input-bg);
+  color: var(--wx-text-sub);
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.wx-split-cell-name {
+  font-weight: 600;
+  color: var(--wx-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.wx-split-cell.empty .wx-split-cell-name {
+  color: var(--wx-text-sub);
+  font-weight: 500;
+}
+.wx-split-cell-meta {
+  color: var(--wx-text-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.wx-split-cell-route {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  display: inline-block;
+}
+.wx-split-fp-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--wx-input-bg);
+  color: var(--wx-text-sub);
+  white-space: nowrap;
+}
+.wx-split-cell-active-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(7, 193, 96, 0.16);
+  color: var(--wx-accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wx-split-cell-btn {
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--wx-border);
+  border-radius: 4px;
+  background: var(--wx-card-bg);
+  color: var(--wx-text-sub);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.wx-split-cell-btn:hover {
+  color: var(--wx-accent);
+  border-color: var(--wx-accent);
+}
+.wx-split-cell-btn.danger:hover {
+  color: #e5484d;
+  border-color: #e5484d;
+}
+.wx-split-hole {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+}
