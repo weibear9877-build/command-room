@@ -331,6 +331,8 @@ type AccountProxyHealthResult = {
   latencyMs: number | null;
   message: string;
   routeLabel?: string;
+  exitIp?: string;
+  exitLocation?: string;
 };
 
 const proxyHealthMap = new Map<string, AccountProxyHealthResult>();
@@ -361,6 +363,28 @@ function resolveAccountPoolSummary(
     poolName: pool.name,
     pinnedNodeName: resolvePoolNodeDisplayName(pool, acc.proxyPoolNodeId),
   };
+}
+
+function findDuplicateExitIp(
+  state: ManagerSnapshot,
+  acc: AccountRecord
+): { ip: string; peers: string[] } | null {
+  if (acc.authState === "logged_out") return null;
+  const selfKey = proxyHealthKey(acc.providerId, acc.uuid);
+  const selfHealth = proxyHealthMap.get(selfKey);
+  const ip = selfHealth?.exitIp?.trim();
+  if (!ip) return null;
+  const peers: string[] = [];
+  for (const [key, item] of proxyHealthMap) {
+    if (key === selfKey) continue;
+    if (!item.exitIp || item.exitIp.trim() !== ip) continue;
+    const peer = state.accounts.find(
+      (a) => a.providerId === item.providerId && a.uuid === item.uuid
+    );
+    if (!peer || peer.authState === "logged_out") continue;
+    peers.push(localizeAccountAlias(peer.alias));
+  }
+  return peers.length > 0 ? { ip, peers } : null;
 }
 
 function resolveProxyPoolTestProviderId(
@@ -4280,6 +4304,42 @@ let fpKernelInstalled: boolean | null = null;
 let fpKernelBusy = false;
 let fpKernelProgressHideTimer: number | undefined;
 
+type FpAccountStatePayload = {
+  uuid: string;
+  seed: number;
+  customSeed: boolean;
+  detached: boolean;
+  running: boolean;
+};
+let fpAccountUiSeq = 0;
+
+async function refreshFpAccountUi(uuid: string): Promise<void> {
+  const clean = (uuid || "").trim();
+  if (!clean) return;
+  const seq = ++fpAccountUiSeq;
+  try {
+    const st = await invoke<FpAccountStatePayload>("get_fp_account_state", { uuid: clean });
+    if (seq !== fpAccountUiSeq) return;
+    document.querySelectorAll<HTMLElement>("[data-fp-seed-uuid]").forEach((el) => {
+      if (el.dataset.fpSeedUuid !== clean) return;
+      el.textContent = `FP #${st.seed}`;
+      el.classList.toggle("custom", Boolean(st.customSeed));
+      el.title = st.customSeed
+        ? t("当前指纹种子（自定义）：FP #{0}", st.seed)
+        : t("当前指纹种子（由账号 UUID 生成）：FP #{0}", st.seed);
+    });
+    const toggleBtn = document.querySelector<HTMLButtonElement>("#fp-window-toggle-btn");
+    if (toggleBtn && toggleBtn.dataset.fpUuid === clean) {
+      toggleBtn.textContent = st.detached ? t("收回贴靠") : t("弹出大窗");
+      toggleBtn.classList.toggle("active", Boolean(st.detached));
+      toggleBtn.title = st.detached
+        ? t("把指纹浏览器收回贴靠到右侧栏")
+        : t("弹出为独立大窗口（恢复标准标题栏与边框）");
+    }
+  } catch {
+  }
+}
+
 type FpKernelProgressPayload = {
   stage: string;
   downloaded?: number;
@@ -5957,6 +6017,7 @@ function renderDesktopDetailDrawer(
   const cookieExp = formatCookieExpiry(acc);
   const poolSummary = resolveAccountPoolSummary(state, acc);
   const drawerHealth = proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
+  const drawerDupExit = findDuplicateExitIp(state, acc);
   const drawerProxyText = poolSummary
     ? drawerHealth?.routeLabel
       ? drawerHealth.routeLabel
@@ -6002,7 +6063,15 @@ function renderDesktopDetailDrawer(
         <div class="wx-drawer-section-title">${tHtml("网络与环境隔离")}</div>
         <div class="wx-drawer-card">
           <div class="wx-drawer-kv"><span>${tHtml("代理路由")}</span><strong title="${escapeHtml(drawerProxyText)}">${escapeHtml(drawerProxyText)}</strong></div>
+          ${
+            drawerDupExit
+              ? `<div class="wx-drawer-kv"><span>${tHtml("出口 IP")}</span><strong class="text-warn">⚠ ${escapeHtml(drawerDupExit.ip)} · ${tHtml("与另一账号同出口 IP")}</strong></div>`
+              : drawerHealth?.exitIp
+                ? `<div class="wx-drawer-kv"><span>${tHtml("出口 IP")}</span><strong>${escapeHtml(drawerHealth.exitIp)}</strong></div>`
+                : ""
+          }
           <div class="wx-drawer-kv"><span>${tHtml("伪装时区")}</span><strong title="${escapeHtml(acc.timezone || t("跟随系统"))}">${escapeHtml(acc.timezone || t("跟随系统"))}</strong></div>
+          ${state.platform === "windows" ? `<div class="wx-drawer-kv"><span>${tHtml("指纹种子")}</span><strong id="fp-seed-drawer" data-fp-seed-uuid="${escapeHtml(acc.uuid)}">FP #…</strong></div>` : ""}
         </div>
 
         <div class="wx-drawer-section-title">${tHtml("快捷操作")}</div>
@@ -6128,6 +6197,8 @@ function renderDesktopStageArea(
       activeAcc.providerId === "xiaodou" ||
       ((activeAcc.providerId === "hark" || activeAcc.providerId === "muse") &&
         (activeAcc.authState === "authenticated" || Boolean(activeAcc.lightweightChat)));
+    const isWindowsFp = state.platform === "windows";
+    const activeDupExit = findDuplicateExitIp(state, activeAcc);
     const modeHtml = supportsLightweight
       ? `
         <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换")}">
@@ -6153,11 +6224,20 @@ function renderDesktopStageArea(
                   : ""
             }
             ${routeLabel ? `<span class="wx-stage-route-pill">${escapeHtml(routeLabel)}</span>` : ""}
+            ${activeDupExit ? `<span class="wx-stage-dup-pill" title="${escapeHtml(t("与账号 {0} 解析到相同出口 IP：{1}", activeDupExit.peers.join("、"), activeDupExit.ip))}">⚠ ${tHtml("与另一账号同出口 IP")}</span>` : ""}
+            ${isWindowsFp ? `<span id="fp-seed-pill" class="wx-stage-fp-pill" data-fp-seed-uuid="${escapeHtml(activeAcc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>` : ""}
           </div>
           <div class="wx-stage-actions">
             ${
               presence.state === "offline"
                 ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-remove-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
+                : ""
+            }
+            ${
+              isWindowsFp
+                ? `<button id="fp-rotate-btn" class="wx-hdr-btn" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
+            <button id="fp-window-toggle-btn" class="wx-hdr-btn" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠右侧栏")}">${tHtml("弹出大窗")}</button>
+            <button id="fp-sleep-btn" class="wx-hdr-btn" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("休眠释放：立即结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠释放")}</button>`
                 : ""
             }
             <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>
@@ -8252,7 +8332,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/ldjx7/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/weibear9877-build/command-room/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
             <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
           </div>
         </div>
@@ -8837,7 +8917,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           : `
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("导出加密备份（.maam）")}</div>
-            <div class="modal-hint">${tHtml("AES-256-GCM 端到端加密包含所有账号、时区、群聊与 Cookie 登录态（代理配置按上方开关决定）。")}</div>
+            <div class="modal-hint">${tHtml("AES-256-GCM 端到端加密包含所有账号、时区、群聊、Cookie 登录态与自定义指纹种子（代理配置按上方开关决定）。")}</div>
             <div class="sync-inline-row">
               <input id="sync-file-export-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置加密口令（至少 4 位）")}" value="${escapeHtml(modal.fileExportPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-file-export-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.fileExportBusy ? t("导出中...") : t("导出备份")}</button>
@@ -9065,6 +9145,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
           `;
         })()}
+      </div>
+      <div class="appearance-section">
+        <div class="appearance-row-head">
+          <div>
+            <div class="appearance-title">${tHtml("一键整包备份导出 / 导入恢复")}</div>
+            <div class="appearance-sub">${tHtml("打包全部账号信息、Cookie 登录态、代理配置、代理池与自定义指纹种子，加密为 .maam 备份文件；换电脑或重装后一键导入恢复。")}</div>
+          </div>
+        </div>
+        <div class="preset-chips">
+          <button id="settings-full-backup-export-btn" class="btn mini-test-btn" type="button">${tHtml("导出全量备份")}</button>
+          <button id="settings-full-backup-import-btn" class="btn mini-test-btn" type="button">${tHtml("导入备份恢复")}</button>
+        </div>
       </div>
       ${!isMobile ? `
       <label class="setting-row" for="modal-tray-checkbox">
@@ -12221,6 +12313,10 @@ function renderAccountRowHtml(
     } else {
       const label = boundPool ? health.message : t("代理异常 · {0} ({1})", health.message, acc.proxyUrl);
       proxyBadgeHtml = `<span class="proxy-status-icon is-err" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
+    }
+    const dupExit = findDuplicateExitIp(state, acc);
+    if (dupExit) {
+      proxyBadgeHtml += `<span class="proxy-dup-badge" title="${escapeHtml(t("与 {0} 解析到相同出口 IP：{1}", dupExit.peers.join("、"), dupExit.ip))}">⚠ ${tHtml("同出口 IP")}</span>`;
     }
   }
   const shortTimezone = acc.timezone ? (acc.timezone.split("/").pop() ?? acc.timezone) : "";
@@ -16551,6 +16647,10 @@ function render(): void {
   }
 
   bindEvents(snapshot, provider);
+  const fpSeedEl = document.querySelector<HTMLElement>("[data-fp-seed-uuid]");
+  if (fpSeedEl?.dataset.fpSeedUuid) {
+    void refreshFpAccountUi(fpSeedEl.dataset.fpSeedUuid);
+  }
   if (!isMobilePlatform(snapshot.platform)) {
     if (!isLiquidPerfMode()) ensureGooFilter();
     attachLiquidLens(
@@ -17232,7 +17332,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   };
 
-  const openSyncModal = async () => {
+  const openSyncModal = async (opts?: {
+    tab?: "lan" | "webdav" | "file";
+    includeFullConfig?: boolean;
+  }) => {
     if (modal.kind !== "none") return;
     trackFeature("modal.sync");
     let savedRelay = "";
@@ -17243,6 +17346,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const w = state.settings.webdav;
     const savedIncludeProxy = loadSavedIncludeProxy(Boolean(w?.autoIncludeProxy));
     const savedIncludeFullConfig = loadSavedIncludeFullConfig(Boolean(w?.autoIncludeFullConfig));
+    const effectiveIncludeFullConfig = opts?.includeFullConfig ?? savedIncludeFullConfig;
     const initialCloudMode: "official" | "self_hosted" | "webdav" = shouldShowOfficialSyncPanel(state)
       ? "official"
       : normalizeCloudProviderUi(w?.provider);
@@ -17254,9 +17358,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     );
     await setModal({
       kind: "sync",
-      tab: preferCloudTab ? "webdav" : "lan",
-      includeProxy: savedIncludeFullConfig ? true : savedIncludeProxy,
-      includeFullConfig: savedIncludeFullConfig,
+      tab: opts?.tab ?? (preferCloudTab ? "webdav" : "lan"),
+      includeProxy: effectiveIncludeFullConfig ? true : savedIncludeProxy,
+      includeFullConfig: effectiveIncludeFullConfig,
       selectedAccountKeys: state.accounts.map((a) => `${a.providerId}:${a.uuid}`),
       accountPickerExpanded: false,
       relayEnabled: false,
@@ -18530,6 +18634,71 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (stale && !updateState.checking && !updateState.installing) {
       await runCheckForUpdates(false);
     }
+  });
+
+  document.querySelector("#fp-rotate-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement | null;
+    const uuid = btn?.dataset.fpUuid;
+    const pid = btn?.dataset.providerId;
+    if (!uuid || !pid || !btn || btn.disabled) return;
+    const confirmed = window.confirm(
+      t("确定要换新指纹吗？将关闭该账号运行中的指纹浏览器、清理缓存并用新的随机指纹重启（资料与 Cookie 会保留）。")
+    );
+    if (!confirmed) return;
+    btn.disabled = true;
+    try {
+      const newSeed = await invoke<number>("rotate_fp_seed", { providerId: pid, uuid });
+      showInlineNotice(t("已换新指纹：FP #{0}，正在用新指纹重启指纹浏览器", newSeed));
+      await refreshFpAccountUi(uuid);
+    } catch (err) {
+      showInlineNotice(String(err));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.querySelector("#fp-window-toggle-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement | null;
+    const uuid = btn?.dataset.fpUuid;
+    if (!uuid || !btn) return;
+    const nextDetached = !btn.classList.contains("active");
+    try {
+      const detached = await invoke<boolean>("set_fp_detached", { uuid, detached: nextDetached });
+      btn.classList.toggle("active", Boolean(detached));
+      btn.textContent = detached ? t("收回贴靠") : t("弹出大窗");
+      btn.title = detached
+        ? t("把指纹浏览器收回贴靠到右侧栏")
+        : t("弹出为独立大窗口（恢复标准标题栏与边框）");
+    } catch (err) {
+      showInlineNotice(t("切换指纹窗口模式失败：{0}", String(err)));
+    }
+  });
+
+  document.querySelector("#fp-sleep-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement | null;
+    const uuid = btn?.dataset.fpUuid;
+    if (!uuid) return;
+    try {
+      const wasRunning = await invoke<boolean>("sleep_fp_account", { uuid });
+      showInlineNotice(
+        wasRunning
+          ? t("已休眠释放该账号指纹浏览器内存，资料与 Cookie 已保留；切回该账号时会自动重新拉起")
+          : t("该账号指纹浏览器当前未运行")
+      );
+      await refreshFpAccountUi(uuid);
+    } catch (err) {
+      showInlineNotice(t("休眠释放失败：{0}", String(err)));
+    }
+  });
+
+  document.querySelector("#settings-full-backup-export-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "none" });
+    await openSyncModal({ tab: "file", includeFullConfig: true });
+  });
+
+  document.querySelector("#settings-full-backup-import-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "none" });
+    await openSyncModal({ tab: "file", includeFullConfig: true });
   });
 
   document.querySelector("#update-community-btn")?.addEventListener("click", () => {

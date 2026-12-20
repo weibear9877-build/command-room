@@ -15523,3 +15523,46 @@ body.wx-split-dragging {
   0% { transform: translateX(-100%); }
   100% { transform: translateX(250%); }
 }
+
+/* --- 指纹种子号 / 同出口 IP 提醒 / 指纹窗口按钮 --- */
+.wx-stage-fp-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.14);
+  color: #6366f1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.wx-stage-fp-pill.custom {
+  background: rgba(217, 119, 6, 0.16);
+  color: #d97706;
+}
+
+.wx-stage-dup-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.14);
+  color: #dc2626;
+  font-weight: 700;
+  white-space: nowrap;
+  border: 1px solid rgba(220, 38, 38, 0.35);
+}
+
+.proxy-dup-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.14);
+  color: #dc2626;
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  white-space: nowrap;
+  cursor: help;
+}
