@@ -1303,6 +1303,7 @@ async fn set_desktop_left_pane_width(
   bottom_inset: Option<f64>,
   viewport_width: Option<f64>,
   viewport_height: Option<f64>,
+  measured_viewport: Option<bool>,
 ) -> Result<(), String> {
   mgr
     .set_desktop_left_pane_width(
@@ -1313,6 +1314,7 @@ async fn set_desktop_left_pane_width(
       bottom_inset,
       viewport_width,
       viewport_height,
+      measured_viewport,
     )
     .await
 }
@@ -3409,8 +3411,40 @@ async fn rotate_fp_seed(
 }
 
 #[tauri::command]
-async fn set_fp_detached(uuid: String, detached: bool) -> Result<bool, String> {
-  fp_browser::set_detached(uuid.trim(), detached)
+async fn set_fp_detached(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  provider_id: Option<String>,
+  detached: bool,
+) -> Result<bool, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换指纹窗口模式".to_string());
+  }
+  let clean = uuid.trim().to_string();
+  if clean.is_empty() {
+    return Err("缺少账号 UUID".to_string());
+  }
+  if fp_browser::is_running(&clean) {
+    return fp_browser::set_detached(&clean, detached);
+  }
+  // 该账号当前没有运行中的 chrome.exe（例如用户已关闭弹出的大窗）：
+  // 不再报错，记录目标模式并自动重新拉起该账号的 fingerprint-chromium，
+  // 拉起后按目标模式（detached / 贴靠）显示。
+  let provider = provider_id
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| "缺少服务标识，无法自动拉起指纹浏览器".to_string())?;
+  fp_browser::set_detached(&clean, detached)?;
+  let mgr_arc = mgr.inner().clone();
+  match mgr_arc.reload_account(&app, &provider, &clean).await {
+    Ok(_) => Ok(detached),
+    Err(err) => {
+      fp_browser::clear_pending_detached(&clean);
+      Err(format!("自动拉起指纹浏览器失败：{err}"))
+    }
+  }
 }
 
 #[tauri::command]
