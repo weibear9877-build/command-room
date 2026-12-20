@@ -3348,6 +3348,16 @@ async fn get_special_thanks(force: Option<bool>) -> Result<updater::SpecialThank
 }
 
 #[tauri::command]
+async fn check_fp_kernel_status() -> Result<fp_browser::FpKernelStatus, String> {
+  Ok(fp_browser::check_kernel_status())
+}
+
+#[tauri::command]
+async fn install_fp_kernel() -> Result<fp_browser::FpKernelStatus, String> {
+  fp_browser::install_kernel().await
+}
+
+#[tauri::command]
 async fn window_control(
   app: AppHandle,
   webview: tauri::Webview,
@@ -4024,6 +4034,8 @@ pub fn run() {
       build_diagnostic_preview,
       export_diagnostic_bundle,
       submit_diagnostic_report,
+      check_fp_kernel_status,
+      install_fp_kernel,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

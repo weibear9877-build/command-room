@@ -14,6 +14,18 @@
 //!
 //! 说明：非 Windows 平台只提供空实现，保证其他端可以正常编译。
 
+/// 指纹内核（fingerprint-chromium）状态，供前端按钮展示与提示。
+#[derive(Clone, serde::Serialize)]
+pub struct FpKernelStatus {
+  pub installed: bool,
+  /// 已找到的 chrome.exe 完整路径（未安装时为 None）。
+  pub path: Option<String>,
+  /// 内核所在目录或建议安装目录。
+  pub dir: Option<String>,
+  /// 当前平台是否支持内核级指纹浏览器（仅 Windows 桌面端）。
+  pub supported: bool,
+}
+
 #[cfg(not(windows))]
 mod stub {
   use std::path::{Path, PathBuf};
@@ -36,6 +48,17 @@ mod stub {
   }
   pub fn should_show_webview_fallback_notice() -> bool {
     false
+  }
+  pub fn check_kernel_status() -> crate::fp_browser::FpKernelStatus {
+    crate::fp_browser::FpKernelStatus {
+      installed: false,
+      path: None,
+      dir: None,
+      supported: false,
+    }
+  }
+  pub async fn install_kernel() -> Result<crate::fp_browser::FpKernelStatus, String> {
+    Err("仅 Windows 支持安装 fingerprint-chromium 指纹内核".to_string())
   }
 }
 
@@ -308,6 +331,216 @@ mod imp {
 
   pub fn should_show_webview_fallback_notice() -> bool {
     !FALLBACK_NOTICE_SHOWN.swap(true, Ordering::SeqCst)
+  }
+
+  // ---------- 指纹内核检测 / 一键下载安装 ----------
+
+  fn kernel_install_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+      if !local.trim().is_empty() {
+        return PathBuf::from(local).join("fingerprint-chromium");
+      }
+    }
+    std::env::current_exe()
+      .ok()
+      .and_then(|p| p.parent().map(|d| d.join("fingerprint-chromium")))
+      .unwrap_or_else(|| PathBuf::from("fingerprint-chromium"))
+  }
+
+  pub fn check_kernel_status() -> crate::fp_browser::FpKernelStatus {
+    let found = resolve_chrome(Path::new(""));
+    let dir = found
+      .as_ref()
+      .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+      .or_else(|| Some(kernel_install_dir().to_string_lossy().to_string()));
+    crate::fp_browser::FpKernelStatus {
+      installed: found.is_some(),
+      path: found.map(|p| p.to_string_lossy().to_string()),
+      dir,
+      supported: true,
+    }
+  }
+
+  fn find_chrome_exe_recursive(dir: &Path, depth: usize) -> Option<PathBuf> {
+    if depth > 4 || !dir.is_dir() {
+      return None;
+    }
+    let direct = dir.join("chrome.exe");
+    if direct.is_file() {
+      return Some(direct);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+      let path = entry.path();
+      if path.is_dir() {
+        subdirs.push(path);
+      }
+    }
+    for sub in subdirs {
+      if let Some(found) = find_chrome_exe_recursive(&sub, depth + 1) {
+        return Some(found);
+      }
+    }
+    None
+  }
+
+  fn move_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)?.flatten() {
+      let from = entry.path();
+      let Some(name) = from.file_name() else { continue };
+      let to = dst.join(name);
+      if to.exists() {
+        if to.is_dir() {
+          let _ = std::fs::remove_dir_all(&to);
+        } else {
+          let _ = std::fs::remove_file(&to);
+        }
+      }
+      std::fs::rename(&from, &to)?;
+    }
+    Ok(())
+  }
+
+  /// 一键下载安装 fingerprint-chromium（Windows x64）：
+  /// 从 GitHub latest release 找到 Windows x64 的 zip 资产 → 下载 → 解压到
+  /// `%LOCALAPPDATA%\fingerprint-chromium\`（与 `resolve_chrome` 查找路径一致）→ 校验 chrome.exe。
+  pub async fn install_kernel() -> Result<crate::fp_browser::FpKernelStatus, String> {
+    let existing = check_kernel_status();
+    if existing.installed {
+      return Ok(existing);
+    }
+    let client = reqwest::Client::builder()
+      .timeout(Duration::from_secs(900))
+      .build()
+      .map_err(|e| format!("创建下载客户端失败: {e}"))?;
+    let api_url = "https://api.github.com/repos/adryfish/fingerprint-chromium/releases/latest";
+    let resp = client
+      .get(api_url)
+      .header("User-Agent", "Diehao-Fingerprint-Kernel-Installer/1.0")
+      .header("Accept", "application/vnd.github+json")
+      .send()
+      .await
+      .map_err(|e| format!("获取 fingerprint-chromium 最新版本失败: {e}"))?;
+    if !resp.status().is_success() {
+      return Err(format!(
+        "获取 fingerprint-chromium 最新版本失败: HTTP {}",
+        resp.status().as_u16()
+      ));
+    }
+    let info: serde_json::Value = resp
+      .json()
+      .await
+      .map_err(|e| format!("解析 fingerprint-chromium 版本信息失败: {e}"))?;
+    let assets = info
+      .get("assets")
+      .and_then(|v| v.as_array())
+      .cloned()
+      .unwrap_or_default();
+    let mut best: Option<(u8, String, String)> = None;
+    for asset in &assets {
+      let name = asset
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      let lower = name.to_ascii_lowercase();
+      if !lower.ends_with(".zip") {
+        continue;
+      }
+      let url = asset
+        .get("browser_download_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      if url.is_empty() {
+        continue;
+      }
+      let is_win = lower.contains("win");
+      let is_x64 = lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64");
+      let score: u8 = if is_win && is_x64 {
+        3
+      } else if is_win && !lower.contains("arm") && !lower.contains("ia32") && !lower.contains("x86") {
+        2
+      } else if is_win {
+        1
+      } else {
+        0
+      };
+      if score == 0 {
+        continue;
+      }
+      if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+        best = Some((score, name, url));
+      }
+    }
+    let Some((_, asset_name, download_url)) = best else {
+      return Err("未在 fingerprint-chromium 最新发布中找到 Windows x64 zip 资产".to_string());
+    };
+    let bytes = client
+      .get(&download_url)
+      .header("User-Agent", "Diehao-Fingerprint-Kernel-Installer/1.0")
+      .send()
+      .await
+      .map_err(|e| format!("下载 {asset_name} 失败: {e}"))?
+      .bytes()
+      .await
+      .map_err(|e| format!("读取 {asset_name} 下载内容失败: {e}"))?;
+    let target_dir = kernel_install_dir();
+    if let Some(parent) = target_dir.parent() {
+      std::fs::create_dir_all(parent)
+        .map_err(|e| format!("创建内核安装目录失败: {e}"))?;
+    }
+    let tmp_dir = target_dir.with_file_name(format!(
+      "fingerprint-chromium-download-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+    let extract_result = (|| -> Result<(), String> {
+      let reader = std::io::Cursor::new(bytes.as_ref());
+      let mut archive = zip::ZipArchive::new(reader)
+        .map_err(|e| format!("解析内核压缩包失败: {e}"))?;
+      archive
+        .extract(&tmp_dir)
+        .map_err(|e| format!("解压内核压缩包失败: {e}"))?;
+      Ok(())
+    })();
+    let finalize = (|| -> Result<(), String> {
+      extract_result?;
+      let some_chrome = find_chrome_exe_recursive(&tmp_dir, 0)
+        .ok_or_else(|| "解压完成但未找到 chrome.exe".to_string())?;
+      let src_root = some_chrome
+        .parent()
+        .ok_or_else(|| "无法定位 chrome.exe 所在目录".to_string())?
+        .to_path_buf();
+      std::fs::create_dir_all(&target_dir).map_err(|e| format!("创建内核目录失败: {e}"))?;
+      if src_root != tmp_dir {
+        move_dir_contents(&src_root, &target_dir)
+          .map_err(|e| format!("移动内核文件失败: {e}"))?;
+      } else {
+        move_dir_contents(&tmp_dir, &target_dir)
+          .map_err(|e| format!("移动内核文件失败: {e}"))?;
+      }
+      if !target_dir.join("chrome.exe").is_file() {
+        return Err("安装完成后未在目标目录找到 chrome.exe".to_string());
+      }
+      Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    finalize?;
+    let status = check_kernel_status();
+    if status.installed {
+      Ok(status)
+    } else {
+      Ok(crate::fp_browser::FpKernelStatus {
+        installed: true,
+        path: Some(target_dir.join("chrome.exe").to_string_lossy().to_string()),
+        dir: Some(target_dir.to_string_lossy().to_string()),
+        supported: true,
+      })
+    }
   }
 
   fn free_port() -> Option<u16> {
