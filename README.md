@@ -1,4 +1,4 @@
-# 叠号（Multi-Agent Account Manager）
+# 指挥室（Multi-Agent Account Manager）
 
 **简体中文** | [English](README.en.md)
 
@@ -16,17 +16,17 @@
 ## 加入交流群
 
 <p>
-  <img src="public/community-qr-2.jpg" alt="叠号 QQ 交流 2群二维码" width="180" />
-  <img src="public/community-wechat-qr-2.jpg" alt="叠号微信交流 2群二维码" width="180" />
-  <img src="public/community-qr.jpg" alt="叠号 QQ 交流 1群二维码" width="180" />
-  <img src="public/community-wechat-qr.jpg" alt="叠号微信交流 1群二维码" width="180" />
+  <img src="public/community-qr-2.jpg" alt="指挥室 QQ 交流 2群二维码" width="180" />
+  <img src="public/community-wechat-qr-2.jpg" alt="指挥室微信交流 2群二维码" width="180" />
+  <img src="public/community-qr.jpg" alt="指挥室 QQ 交流 1群二维码" width="180" />
+  <img src="public/community-wechat-qr.jpg" alt="指挥室微信交流 1群二维码" width="180" />
 </p>
 
 > 问题反馈 · 许愿新 AI 平台适配 · 交流多账号与智能体玩法｜QQ 2群 **`1130656944`** · QQ 1群 **`1134249277`** · 微信扫码入群 · [Telegram](https://t.me/+MvesIGdQFGxiODk9) · [X (`@ldjx_7`)](https://x.com/ldjx_7)
 
 ## Token 赞助
 
-如果「叠号」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕（开源免费、纯属自愿，感谢每一份支持！）
+如果「指挥室」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕（开源免费、纯属自愿，感谢每一份支持！）
 
 <p>
   <img src="public/sponsor-wechat.jpg" alt="微信支付二维码" width="180" />
@@ -36,7 +36,7 @@
 
 ---
 
-基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）AI 助手多账号隔离、多智能体群聊编排与本地/远程桌面操控工作台，安装后应用名称为 **叠号**。
+基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）AI 助手多账号隔离、多智能体群聊编排与本地/远程桌面操控工作台，安装后应用名称为 **指挥室**。
 
 ## 支持服务与核心特性
 
@@ -59,7 +59,7 @@
   - 桌面端提供 **10 项原生电脑操控工具**（UI 树识别、截屏识图、键鼠操控、剪贴板、应用启动、文件读写、Shell 命令、浏览器控制与本机文件回传），**Muse / Hark / Cue / 内置大脑均可直接调用**（无需强制配置大脑）。
   - 内置 **三级安全审批策略**（键鼠自动+高危审批 / 每步确认 / 仅黑名单拦截）、前台应用黑名单、单次最大轮次上限与急停快捷键 **`Cmd/Ctrl+Shift+Esc`**；配合自建实时同步可开启 **端到端加密跨设备远程控电脑**（手机远程指挥电脑执行任务并回传文件）。
 - **双向 MCP 桥接（Local MCP Server + 外部 MCP 工具）**：
-  - **本地 MCP Server（对外开放）**：桌面端可在 `127.0.0.1` 启动带 Bearer Token 鉴权的 HTTP JSON-RPC 2.0 MCP 服务（`/mcp`），一键复制配置供 **Claude Code / Codex** 等外部工具调用叠号桌面能力（遵循安全审批策略）。
+  - **本地 MCP Server（对外开放）**：桌面端可在 `127.0.0.1` 启动带 Bearer Token 鉴权的 HTTP JSON-RPC 2.0 MCP 服务（`/mcp`），一键复制配置供 **Claude Code / Codex** 等外部工具调用指挥室桌面能力（遵循安全审批策略）。
   - **外部 MCP Client（对内接入）**：支持 **Stdio** 与 **HTTP（含 SSE / Bearer Token）** 两种传输协议接入外部 MCP Server（内置 Playwright 浏览器、桌面文件系统、HTTP MCP 预设），支持一键测试连接与工具发现，供内置大脑自动调用。
 - **原生级多账号隔离**：macOS 与 iOS（iOS 17+）使用独立 UUID `WKWebsiteDataStore`，Windows 使用独立 WebView2 `UserDataFolder`，Android 使用独立 WebView `MULTI_PROFILE`。
 - **原生轻量单聊 & 协议直连通道（全端）**：
@@ -69,10 +69,10 @@
   - **小豆 / ChatGPT Dot**：全协议原生直连通道（Dot 支持 `localhost:1455` 官方 OAuth 回调与 `/backend-api/wham/usage` 实时限额同步），无需驻留对应网页即可收发与参与群聊。
   - **轻量单聊卡片（Hark / Muse 一键切换）**：支持在账号行 ⚡ 图标或「账号设置」中开启原生轻量单聊（直接对话、自动审批与交互授权卡片、Markdown 链接外链跳转、导出对话与全文搜索），也支持在设置中一键将 Muse / Hark 全部切至轻量模式，释放右侧/后台 WebView 内存；遇到复杂网页操作可一键切回网页端。
 - **Chrome / Edge 浏览器伴侣扩展（桌面端）**：
-  - 内置 Chromium 浏览器扩展（`v0.2.7`），在浏览器侧边栏直接调用叠号多账号问答与读取当前网页内容，也可下达自动化任务自动点击/输入/翻页/保存笔记（密码框、付款、删除等高危操作前强制人工确认，并支持网页人工接管浮层）。
-  - 桌面端 **设置 → 扩展与通道** 提供 **「一键准备扩展目录」** 引导拖拽安装，且扩展版本随叠号客户端在空闲时自动热更新重载，支持中英文随侧栏/浏览器切换。
+  - 内置 Chromium 浏览器扩展（`v0.2.7`），在浏览器侧边栏直接调用指挥室多账号问答与读取当前网页内容，也可下达自动化任务自动点击/输入/翻页/保存笔记（密码框、付款、删除等高危操作前强制人工确认，并支持网页人工接管浮层）。
+  - 桌面端 **设置 → 扩展与通道** 提供 **「一键准备扩展目录」** 引导拖拽安装，且扩展版本随指挥室客户端在空闲时自动热更新重载，支持中英文随侧栏/浏览器切换。
 - **外部消息通道（微信 iLink / QQ 机器人，桌面端）**：
-  - 支持通过 **微信扫码绑定（iLink）** 或 **QQ 机器人（AppID / AppSecret）** 接入外部聊天软件，直接在微信/QQ 中向叠号指定单聊账号或群聊发消息并接收回复。
+  - 支持通过 **微信扫码绑定（iLink）** 或 **QQ 机器人（AppID / AppSecret）** 接入外部聊天软件，直接在微信/QQ 中向指挥室指定单聊账号或群聊发消息并接收回复。
   - 支持发送者白名单防误触、一键加入白名单，以及 **智能汇总 / 全部成员回复** 两种回推模式。
 - **全局笔记本与 AI 读写（全端）**：
   - 内置跨端同步的 **Markdown 全局笔记本**，支持新建、置顶、标签分类、Markdown 预览、导出 `.md`、引用插入单聊/群聊上下文，以及一键收藏 AI 回复。
@@ -184,7 +184,7 @@
 
 1. 当需要让家宽/静态住宅落地 IP 经由高速中转线路访问，且本机不想开启系统全局代理时，在 **「路由器代理池」** 顶部勾选 **「全局前置线路代理（二级中转，免开本机系统代理）」**。
 2. 选择一个中转代理池（或特定池内节点）或直接手填前置节点地址（如 `http://127.0.0.1:7890` / `socks5://...`），按需勾选 **「绕过系统 TUN 直连节点」** 后点击 **「保存前置线路」**。
-3. 打开对应账号的 **「账号设置」**，勾选 **「经全局前置线路中转（二级链式代理：前置线路 → 落地 IP）」**，叠号会在本地自动建立链式隧道完成「前置线路 → 落地 IP」双层访问。
+3. 打开对应账号的 **「账号设置」**，勾选 **「经全局前置线路中转（二级链式代理：前置线路 → 落地 IP）」**，指挥室会在本地自动建立链式隧道完成「前置线路 → 落地 IP」双层访问。
 
 <p align="center">
   <img src="docs/screenshots/desktop-v05-proxy-pool.png" alt="路由器代理池与全局前置线路二级中转设置（订阅与节点隐私已打码）" width="84%" />
@@ -229,9 +229,9 @@
    <p align="center">
      <img src="docs/screenshots/clash-verge-groups.jpg" alt="Clash Verge 为每个账号策略组选择不同节点" width="76%" />
    </p>
-3. **在叠号中绑定端口并测试**：打开叠号对应账号的 **「账号设置」**，在 **「独立代理（HTTP / HTTPS / SOCKS5）」** 中填入对应本地代理地址（如 `http://127.0.0.1:17891` ～ `http://127.0.0.1:17895`），点击 **「测速查IP」** 验证出口 IP 即可；也可在下方搭配 **「自定义时区」**。
+3. **在指挥室中绑定端口并测试**：打开指挥室对应账号的 **「账号设置」**，在 **「独立代理（HTTP / HTTPS / SOCKS5）」** 中填入对应本地代理地址（如 `http://127.0.0.1:17891` ～ `http://127.0.0.1:17895`），点击 **「测速查IP」** 验证出口 IP 即可；也可在下方搭配 **「自定义时区」**。
 
-> **移动端说明**：iOS 与 Android 均已内置原生 **sing-box 引擎**，可直接使用「订阅节点」代理池与单账号 `HTTP / HTTPS / SOCKS5` 独立代理（Android WebView 通过 `ProxyController` 按当前账号切换隔离代理，附件下载同步走账号代理）；若仅使用 Shadowrocket 等单入口系统代理，推荐直接使用叠号内置订阅代理池。
+> **移动端说明**：iOS 与 Android 均已内置原生 **sing-box 引擎**，可直接使用「订阅节点」代理池与单账号 `HTTP / HTTPS / SOCKS5` 独立代理（Android WebView 通过 `ProxyController` 按当前账号切换隔离代理，附件下载同步走账号代理）；若仅使用 Shadowrocket 等单入口系统代理，推荐直接使用指挥室内置订阅代理池。
 
 <p align="center">
   <img src="docs/screenshots/proxy-muse1.jpg" alt="Muse1 独立代理配置" width="240" />
@@ -270,13 +270,13 @@
 2. 点击 **「一键准备扩展目录」**（自动定位并选中 `browser-extension` 文件夹，也可从 GitHub Release 下载 `account-manager-browser-extension.zip` 解压）。
 3. 点击 **「复制 chrome://extensions」** 在 Chrome / Edge 打开扩展页并开启右上角 **开发者模式**，直接把选中的 `browser-extension` 文件夹拖入扩展页面（或点击「加载未打包的扩展程序」选择该文件夹）。
 4. 点开扩展图标打开侧边栏，填入桌面端显示的 **本地端口** 与 **配对密钥** 并保存连接即可：
-   - **侧栏问答**：选中任意可用叠号账号直接提问，可选附带当前网页内容/截图，并将结果存入全局笔记本。
-   - **网页自动化**：输入操作目标后由选定账号自动分步操作当前标签页；涉及密码输入、付款、删除等高危操作会先弹出人工确认，扩展随叠号版本升级后在空闲时自动热更新重载。
+   - **侧栏问答**：选中任意可用指挥室账号直接提问，可选附带当前网页内容/截图，并将结果存入全局笔记本。
+   - **网页自动化**：输入操作目标后由选定账号自动分步操作当前标签页；涉及密码输入、付款、删除等高危操作会先弹出人工确认，扩展随指挥室版本升级后在空闲时自动热更新重载。
 
 ### 9. 外部消息通道与全局笔记本
 
 1. **外部消息通道（桌面端 设置 → 扩展与通道）**：
-   - **微信 iLink**：点击 **「+ 添加微信 iLink」**，勾选绑定目标（某个单聊账号或群聊）与回复模式（智能汇总 / 全部成员回复），使用微信扫码完成绑定后即可通过微信直接向叠号发送指令。
+   - **微信 iLink**：点击 **「+ 添加微信 iLink」**，勾选绑定目标（某个单聊账号或群聊）与回复模式（智能汇总 / 全部成员回复），使用微信扫码完成绑定后即可通过微信直接向指挥室发送指令。
    - **QQ 机器人**：点击 **「+ 添加 QQ 机器人」**，填入 QQ 开放平台 `AppID` 与 `AppSecret`（按需勾选沙箱模式）并配置发送者白名单后保存启用。
 2. **全局笔记本（左侧栏「笔记本」）**：
    - 支持新建、置顶、标签筛选、Markdown 实时预览与导出 `.md`，聊天中的任意 AI 回复可一键 **「存到笔记本」**，也可从输入框引用笔记发给单聊或写入群聊共享上下文。
@@ -288,7 +288,7 @@
    - 支持 **Magpie 本地 / OpenAI / OpenRouter / Gemini 兼容 / DeepSeek / Ollama 本地** 快捷预设或任意 OpenAI 兼容接口，支持自动拉取模型列表与开启 **视觉识图（Vision）**。
    - 移动端配置仅作用于本机，不会覆盖桌面端已配置的大脑；在手机端消息列表可直接点击在线的 **`💻` 电脑 Agent** 发起远程控制。
 2. **本地电脑操控（内置大脑 → 电脑控制）**：
-   - 勾选 **「允许叠号中的 AI 助手控制当前电脑」** 后，不仅内置大脑可用，**Muse / Hark / Cue 等协议与网页 AI 助手也可直接调用桌面工具**（无需强制配置内置大脑）。
+   - 勾选 **「允许指挥室中的 AI 助手控制当前电脑」** 后，不仅内置大脑可用，**Muse / Hark / Cue 等协议与网页 AI 助手也可直接调用桌面工具**（无需强制配置内置大脑）。
    - 内置 10 项桌面能力：`desktop_ui_tree`（UI 树）、`desktop_screenshot`（截屏）、`desktop_mouse`（鼠标）、`desktop_keyboard`（键盘）、`desktop_clipboard`（剪贴板）、`desktop_open`（启动应用）、`desktop_file`（文件读写）、`desktop_shell`（终端命令）、`desktop_browser`（浏览器控制）、`desktop_send_file`（回传本机文件到会话）。
    - **安全防护与审批**：支持 **「键鼠自动 · Shell/写文件审批（推荐）」**、**「每步操作前都确认」**、**「全部自动执行（仅黑名单拦截）」** 三种模式，可配置前台应用安全黑名单与单次最大轮次（`0` 为不限）；macOS 内置屏幕录制与辅助功能权限检测，执行过程中随时按 **`Cmd/Ctrl+Shift+Esc`** 一键急停。
 3. **跨设备端到端加密远程控电脑**：
@@ -299,7 +299,7 @@
 在桌面端 **内置大脑 → MCP 工具** 标签页统一管理：
 
 1. **本地 MCP Server（对外开放给 Claude Code / Codex）**：
-   - 勾选 **「开启本地 HTTP MCP 服务」**（仅监听 `127.0.0.1`，协议为 MCP JSON-RPC 2.0 `2024-11-05`，支持自定义端口与 Bearer Token 鉴权及密钥重置），点击 **「复制 Claude / Codex 配置」** 即可接入外部编码代理调用叠号桌面控制工具。
+   - 勾选 **「开启本地 HTTP MCP 服务」**（仅监听 `127.0.0.1`，协议为 MCP JSON-RPC 2.0 `2024-11-05`，支持自定义端口与 Bearer Token 鉴权及密钥重置），点击 **「复制 Claude / Codex 配置」** 即可接入外部编码代理调用指挥室桌面控制工具。
    - 工具调用严格遵循桌面控制开关与安全审批策略（如「每次询问」模式仅允许只读工具，高危 Shell/写文件需开启完全自动模式）。
 2. **外部 MCP Client（对内接入供内置大脑调用）**：
    - 支持 **Stdio**（本地命令行进程，如 `npx @playwright/mcp@latest`）与 **HTTP（支持 JSON / SSE 与可选 Bearer Token）** 两种接入方式，内置 **Playwright 浏览器 / 桌面文件 / HTTP MCP** 快捷预设。
@@ -373,19 +373,19 @@
 
 ### macOS 安装注意事项
 
-1. **拖入应用程序目录**：打开 `account-manager-macos-universal.dmg` 后，请务必将 `叠号.app` 拖入 `/Applications`（应用程序）文件夹再启动。切勿直接在 DMG 挂载镜像中运行，否则无法写入替换，应用内自动更新将改为打开解压目录提示手动替换。
-2. **提示「“叠号”已损坏，无法打开」或「无法验证开发者」**：
+1. **拖入应用程序目录**：打开 `account-manager-macos-universal.dmg` 后，请务必将 `指挥室.app` 拖入 `/Applications`（应用程序）文件夹再启动。切勿直接在 DMG 挂载镜像中运行，否则无法写入替换，应用内自动更新将改为打开解压目录提示手动替换。
+2. **提示「“指挥室”已损坏，无法打开」或「无法验证开发者」**：
    - 因未购买 Apple 付费开发者证书签名与公证（Notarization），macOS Gatekeeper 会对浏览器下载的应用附加隔离属性 `com.apple.quarantine`，从而触发「已损坏」拦截提示。
    - **解决方法一（推荐，终端移除隔离属性）**：
 
      ```bash
-     xattr -rd com.apple.quarantine /Applications/叠号.app
+     xattr -rd com.apple.quarantine /Applications/指挥室.app
      ```
 
      若提示权限不足，可使用：
 
      ```bash
-     sudo xattr -rd com.apple.quarantine /Applications/叠号.app
+     sudo xattr -rd com.apple.quarantine /Applications/指挥室.app
      ```
 
    - **解决方法二（系统设置放行）**：先点击一次「取消」，随后打开「系统设置 → 隐私与安全性」，在页面底部找到被拦截提示并点击「仍要打开」。
@@ -457,6 +457,6 @@ cd sync-server-cf && npx wrangler deploy
 ## 参考与致谢
 
 - [qybaihe/botark](https://github.com/qybaihe/botark)：参考了其原生协议直连工作台思路，用于完善 Muse（Noise + Protobuf）、Hark 原生会话收发及富媒体协议回传能力。
-- [Resinat/Resin](https://github.com/Resinat/Resin)：参考了其代理池网关的粘性路由（Sticky Session）与 `{account}` 会话分流设计，用于构建叠号内置路由器代理池与故障自动转移机制。
+- [Resinat/Resin](https://github.com/Resinat/Resin)：参考了其代理池网关的粘性路由（Sticky Session）与 `{account}` 会话分流设计，用于构建指挥室内置路由器代理池与故障自动转移机制。
 - 本项目已加入并致谢 [LINUX DO](https://linux.do/) 开源社区，基于 [Apache-2.0](LICENSE) 协议开源。
-- **社区版与官方发行版说明**：本开源仓库包含全部核心功能并可完全独立构建（社区版）；官方 Releases 安装包沿用同一应用名称「叠号」，除全部开源功能外可能额外集成闭源 Pro 扩展模块。
+- **社区版与官方发行版说明**：本开源仓库包含全部核心功能并可完全独立构建（社区版）；官方 Releases 安装包沿用同一应用名称「指挥室」，除全部开源功能外可能额外集成闭源 Pro 扩展模块。
