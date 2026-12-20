@@ -6,7 +6,7 @@
 //!      - `--user-data-dir=<账号资料目录>/fp-chromium`（独立配置目录）
 //!      - `--fingerprint=<由账号 UUID 确定的整数种子>`（同一账号固定、不同账号不同）
 //!      - `--proxy-server=<账号代理>`（经内置代理桥接，带鉴权的代理也能用）
-//!    然后把它去边框、设 owner 为主窗口，按叠号右侧栏 WebView2 的
+//!    然后把它去边框、设 owner 为主窗口，按指挥室右侧栏 WebView2 的
 //!    屏幕位置/可见性实时贴靠覆盖（主窗口拖动、缩放、切号、弹窗遮挡都会跟随）。
 //! 2. 若本机没有放置 `fingerprint-chromium`，调用方（webview_lifecycle.rs）
 //!    回退到「按账号 UUID 注入独立指纹的 WebView2」模式（`build_fingerprint_spoof_init_js`），
@@ -136,7 +136,7 @@ mod imp {
     main_hwnd: isize,
     accounts: HashMap<String, AccountInstance>,
     poller_started: bool,
-    /// 叠号当前的“自动审批”开关，启动新页面与运行中页面都以此为准。
+    /// 指挥室当前的“自动审批”开关，启动新页面与运行中页面都以此为准。
     auto_approve_enabled: bool,
   }
 
@@ -163,7 +163,7 @@ mod imp {
 
   /// 查找本机 `fingerprint-chromium` 的 chrome.exe：
   /// 1. 环境变量 `DIEHAO_FP_CHROMIUM`（可直接指向 chrome.exe）
-  /// 2. 叠号程序目录：`fingerprint-chromium\chrome.exe`、`chrome.exe`
+  /// 2. 指挥室程序目录：`fingerprint-chromium\chrome.exe`、`chrome.exe`
   /// 3. 账号数据目录：`<app_data>\fingerprint-chromium\chrome.exe`、`<app_data>\chrome.exe`
   /// 4. `%LOCALAPPDATA%\fingerprint-chromium\chrome.exe`
   /// 5. `C:\Program Files\fingerprint-chromium\chrome.exe`、`C:\fingerprint-chromium\chrome.exe`
@@ -227,7 +227,7 @@ mod imp {
     }
   }
 
-  /// 叠号界面切换“自动审批”开关时，把新状态推送到所有运行中的指纹浏览器页面：
+  /// 指挥室界面切换“自动审批”开关时，把新状态推送到所有运行中的指纹浏览器页面：
   /// 1) 立即 Runtime.evaluate 更新 window.__maamAutoApprove 并触发一次扫描；
   /// 2) 重新注册 Page.addScriptToEvaluateOnNewDocument 的初始化脚本，
   ///    保证之后新加载/跳转的文档也使用新的开关值。

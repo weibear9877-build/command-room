@@ -931,14 +931,14 @@ pub async fn fetch_lan_sync_bundle(
   .await
   .map_err(|_| {
     if cfg!(target_os = "android") {
-      "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗，并在系统设置中授予叠号“本地网络”权限".to_string()
+      "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗，并在系统设置中授予指挥室“本地网络”权限".to_string()
     } else {
       "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗".to_string()
     }
   })?
   .map_err(|e| {
     if cfg!(target_os = "android") && e.kind() == std::io::ErrorKind::PermissionDenied {
-      format!("无法连接到 {ip}:{port}：{e}（请在系统设置中授予叠号“本地网络”权限）")
+      format!("无法连接到 {ip}:{port}：{e}（请在系统设置中授予指挥室“本地网络”权限）")
     } else {
       format!("无法连接到 {ip}:{port}：{e}")
     }
