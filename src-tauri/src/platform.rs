@@ -163,7 +163,7 @@ pub fn open_external_browser(url: &str) -> Result<(), String> {
   {
     // 优先用 fingerprint-chromium 在独立资料目录 + 独立指纹种子下拉起独立窗口，
     // 不调用电脑默认浏览器，避免泄露日常浏览器环境；仅在未安装内核时才退回系统浏览器。
-    match crate::fp_browser::open_url_with_kernel(clean, None, None) {
+    match crate::fp_browser::open_url_with_kernel(clean, None, None, None) {
       Ok(true) => return Ok(()),
       Ok(false) => {}
       Err(_) => {}
@@ -205,12 +205,15 @@ pub fn open_external_browser(url: &str) -> Result<(), String> {
   open::that_detached(clean).map_err(|e| format!("打开系统浏览器失败: {e}"))
 }
 
-/// 优先用该账号的独立指纹种子与独立资料目录拉起 fingerprint-chromium 打开外部链接；
-/// 未安装指纹内核（或启动失败）时退回系统默认浏览器。
+/// 优先用该账号的独立指纹种子、独立资料目录（account-<uuid>）与绑定代理拉起 fingerprint-chromium
+/// 打开外部链接（协议登录授权等）；未安装内核（或启动失败）时退回系统默认浏览器。
+/// - `profile_dir` 为该账号的资料目录（`<app_data>/profiles/<uuid>`），用于读取 `.fp_seed_override`
+///   自定义指纹种子，确保同一账号每次授权都是同一个指纹种子 + 同一个资料目录 + 同一个代理。
 #[cfg(desktop)]
 pub fn open_external_browser_for_account(
   url: &str,
   account_uuid: &str,
+  profile_dir: Option<&std::path::Path>,
   proxy_url: Option<&url::Url>,
 ) -> Result<(), String> {
   let clean = url.trim();
@@ -219,14 +222,17 @@ pub fn open_external_browser_for_account(
   }
   #[cfg(windows)]
   {
-    if let Ok(true) =
-      crate::fp_browser::open_url_with_kernel(clean, Some(account_uuid), proxy_url)
-    {
+    if let Ok(true) = crate::fp_browser::open_url_with_kernel(
+      clean,
+      Some(account_uuid),
+      profile_dir,
+      proxy_url,
+    ) {
       return Ok(());
     }
   }
   #[cfg(not(windows))]
-  let _ = (account_uuid, proxy_url);
+  let _ = (account_uuid, profile_dir, proxy_url);
   open_external_browser(clean)
 }
 

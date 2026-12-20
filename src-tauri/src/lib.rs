@@ -44,7 +44,8 @@ use storage::{
 };
 use sync_bundle::{
   CloudSyncConfigQrResult, CloudSyncPushResult, CloudSyncRequestConfig, CloudSyncTestResult,
-  ExportSyncBundleResponse, LanSyncShareInfo, WebDavPushResult, WebDavTestResult,
+  ExportSyncBundleResponse, GoogleDriveAuthResult, LanSyncShareInfo, WebDavPushResult,
+  WebDavTestResult,
 };
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2564,6 +2565,22 @@ async fn test_cloud_sync(
 }
 
 #[tauri::command]
+async fn google_drive_oauth_authorize(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  client_id: String,
+  client_secret: String,
+) -> Result<GoogleDriveAuthResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以授权登录 Google Drive".to_string());
+  }
+  mgr
+    .google_drive_oauth_authorize(&app, client_id, client_secret)
+    .await
+}
+
+#[tauri::command]
 async fn push_cloud_sync(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3447,6 +3464,72 @@ async fn set_fp_detached(
   }
 }
 
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpSplitSlotArg {
+  #[serde(default)]
+  pub uuid: String,
+  #[serde(default)]
+  pub x: Option<f64>,
+  #[serde(default)]
+  pub y: Option<f64>,
+  #[serde(default)]
+  pub width: Option<f64>,
+  #[serde(default)]
+  pub height: Option<f64>,
+}
+
+/// 右侧舞台「单窗 / 2 分屏 / 4 宫格」布局：前端把每个可见格子的 `.wx-split-hole`
+/// getBoundingClientRect() 物理（CSS）矩形与视口宽高同步给后端，由 fp_browser 轮询线程
+/// 换算为主窗口客户区物理像素，让多个 fingerprint-chromium 实例各自裁剪贴靠到自己的格子里。
+#[tauri::command]
+async fn set_fp_split_layout(
+  webview: tauri::Webview,
+  mode: u32,
+  view_w: f64,
+  view_h: f64,
+  slots: Vec<FpSplitSlotArg>,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换分屏布局".to_string());
+  }
+  let converted = slots
+    .into_iter()
+    .filter(|s| !s.uuid.trim().is_empty())
+    .map(|s| {
+      let rect = match (s.x, s.y, s.width, s.height) {
+        (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
+        _ => None,
+      };
+      (s.uuid.trim().to_string(), rect)
+    })
+    .collect();
+  fp_browser::set_split_layout(mode, view_w, view_h, converted);
+  Ok(())
+}
+
+/// 分屏多开：确保指定账号的 fingerprint-chromium 正在运行（不改变当前主账号的 active slot）。
+#[tauri::command]
+async fn ensure_fp_account_running(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<bool, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以拉起分屏指纹浏览器".to_string());
+  }
+  let clean = uuid.trim().to_string();
+  if clean.is_empty() {
+    return Err("缺少账号 UUID".to_string());
+  }
+  let mgr_arc = mgr.inner().clone();
+  mgr_arc
+    .ensure_fp_account_running(&app, provider_id.trim(), &clean)
+    .await
+}
+
 #[tauri::command]
 async fn sleep_fp_account(uuid: String) -> Result<bool, String> {
   fp_browser::sleep_account(uuid.trim())
@@ -4106,6 +4189,7 @@ pub fn run() {
       test_cloud_sync,
       push_cloud_sync,
       pull_cloud_sync,
+      google_drive_oauth_authorize,
       self_hosted_sync_auth,
       self_hosted_sync_list_devices,
       self_hosted_sync_revoke_device,
@@ -4134,6 +4218,8 @@ pub fn run() {
       get_fp_account_state,
       rotate_fp_seed,
       set_fp_detached,
+      set_fp_split_layout,
+      ensure_fp_account_running,
       sleep_fp_account,
     ])
     .build(tauri::generate_context!())

@@ -107,9 +107,17 @@ mod stub {
   pub fn close_account(_uuid: &str) {}
   pub fn close_all() {}
   pub async fn flush_cookie_sync(_uuid: &str) {}
+  pub fn set_split_layout(
+    _mode: u32,
+    _view_w: f64,
+    _view_h: f64,
+    _slots: Vec<(String, Option<(f64, f64, f64, f64)>)>,
+  ) {
+  }
   pub fn open_url_with_kernel(
     _url: &str,
     _account_uuid: Option<&str>,
+    _profile_dir: Option<&std::path::Path>,
     _proxy_url: Option<&url::Url>,
   ) -> Result<bool, String> {
     Ok(false)
@@ -190,6 +198,8 @@ mod imp {
     fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn SetWindowRgn(hwnd: Hwnd, hrgn: Hrgn, b_redraw: Bool) -> i32;
+    fn IsWindow(hwnd: Hwnd) -> Bool;
+    fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
   }
 
   type Hrgn = *mut c_void;
@@ -198,6 +208,28 @@ mod imp {
   struct Point {
     x: i32,
     y: i32,
+  }
+
+  #[repr(C)]
+  struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+  }
+
+  // ---------- Win32 原始 FFI（comctl32：主窗口子类化，拖动/缩放时同步毫秒级跟随） ----------
+  type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
+
+  #[link(name = "comctl32")]
+  extern "system" {
+    fn SetWindowSubclass(
+      hwnd: Hwnd,
+      pfn_subclass: SubclassProc,
+      u_id_subclass: usize,
+      dw_ref_data: usize,
+    ) -> Bool;
+    fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
   }
 
   // ---------- Win32 原始 FFI（gdi32：贴靠时物理裁剪窗口区域的矩形 Region） ----------
@@ -350,6 +382,12 @@ mod imp {
   const SWP_NOACTIVATE: u32 = 0x0010;
   const SWP_FRAMECHANGED: u32 = 0x0020;
   const SWP_SHOWWINDOW: u32 = 0x0040;
+  const WM_SIZE: u32 = 0x0005;
+  const WM_MOVE: u32 = 0x0003;
+  const WM_MOVING: u32 = 0x0216;
+  const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+  const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+  const WM_EXITSIZEMOVE: u32 = 0x0232;
 
   #[derive(Clone, Copy, Default)]
   struct ViewState {
@@ -389,6 +427,17 @@ mod imp {
     last_applied_rect: Option<(i32, i32, i32, i32)>,
     /// 是否处于「弹出独立大窗」状态：为 true 时暂停贴靠控制并恢复标准窗口边框/标题栏。
     detached: bool,
+    /// 拉起时使用的代理 URL 字符串（弹出大窗被关闭后自动收回贴靠重拉起时复用）。
+    proxy_url: Option<String>,
+    /// 拉起时的入口 URL（弹出大窗被关闭后自动收回贴靠重拉起时复用）。
+    entry_url: String,
+  }
+
+  /// 右侧多开分屏中的一个格子（CSS 像素矩形，相对于前端视口左上角）。
+  #[derive(Clone)]
+  struct SplitSlot {
+    uuid: String,
+    rect: (f64, f64, f64, f64),
   }
 
   struct SharedState {
@@ -402,6 +451,12 @@ mod imp {
     auto_approve_enabled: bool,
     /// 主窗口句柄的 AppHandle（用于后台 Cookie 回写与休眠日志）。
     app: Option<AppHandle>,
+    /// 右侧舞台布局模式：1 = 单窗，2 = 两分屏，4 = 四宫格。
+    split_mode: u32,
+    /// 前端 CSS 视口宽高（用于把 CSS 像素矩形等比例换算为主窗口客户区物理像素）。
+    split_view: (f64, f64),
+    /// 当前分屏中每个可见格子的账号 uuid 与其 CSS 像素矩形。
+    split_slots: Vec<SplitSlot>,
   }
 
   /// 贴靠轮询间隔（约 30fps，拖动/缩放更跟手）。
@@ -424,6 +479,9 @@ mod imp {
         poller_started: false,
         auto_approve_enabled: false,
         app: None,
+        split_mode: 1,
+        split_view: (0.0, 0.0),
+        split_slots: Vec::new(),
       })
     })
   }
@@ -525,6 +583,44 @@ mod imp {
 
   pub fn is_external(uuid: &str) -> bool {
     lock_state().accounts.contains_key(uuid)
+  }
+
+  /// 更新右侧多开分屏布局：mode = 1 单窗 / 2 二分屏 / 4 四宫格；
+  /// view_w/view_h 为前端 CSS 视口宽高；slots 为每个可见格子的 (uuid, 相对视口左上角的 CSS 像素矩形)，
+  /// 轮询线程会按主窗口客户区实际物理尺寸等比例换算后，让每个账号的 fingerprint-chromium 实例
+  /// 各自用 SetWindowRgn 裁剪并贴靠在自己的格子里。传 mode=1 即退出分屏（非主账号窗口自动隐藏）。
+  pub fn set_split_layout(
+    mode: u32,
+    view_w: f64,
+    view_h: f64,
+    slots: Vec<(String, Option<(f64, f64, f64, f64)>)>,
+  ) {
+    let mut st = lock_state();
+    st.split_mode = match mode {
+      2 => 2,
+      4 => 4,
+      _ => 1,
+    };
+    st.split_view = (
+      if view_w.is_finite() && view_w > 1.0 { view_w } else { 0.0 },
+      if view_h.is_finite() && view_h > 1.0 { view_h } else { 0.0 },
+    );
+    st.split_slots = slots
+      .into_iter()
+      .filter_map(|(uuid, rect)| {
+        let (x, y, w, h) = rect?;
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+          return None;
+        }
+        if w <= 1.0 || h <= 1.0 {
+          return None;
+        }
+        Some(SplitSlot {
+          uuid,
+          rect: (x, y, w, h),
+        })
+      })
+      .collect();
   }
 
   pub fn note_view_state(uuid: &str, visible: bool, rect: Option<(i32, i32, i32, i32)>) {
@@ -631,6 +727,9 @@ mod imp {
       let _ = inst.child.kill();
       let _ = inst.child.wait();
     }
+    if let Ok(mut t) = dock_targets().lock() {
+      t.clear();
+    }
   }
 
   /// 用 fingerprint-chromium 在独立资料目录中打开外部链接（独立指纹种子，
@@ -639,6 +738,7 @@ mod imp {
   pub fn open_url_with_kernel(
     url: &str,
     account_uuid: Option<&str>,
+    profile_dir: Option<&Path>,
     proxy_url: Option<&url::Url>,
   ) -> Result<bool, String> {
     let clean = url.trim();
@@ -649,24 +749,30 @@ mod imp {
       return Ok(false);
     };
     let root = external_kernel_profile_root();
-    let (seed, profile_dir) = match account_uuid.map(|u| u.trim()).filter(|u| !u.is_empty()) {
+    // 按账号固定：资料目录使用 account-<uuid>（与指纹种子无关，不随换种子漂移）；
+    // 指纹种子优先读该账号资料目录里保存的 .fp_seed_override（resolve_seed），
+    // 因此同一 Cue 账号每次点授权登录都是同一个「指纹种子 + 资料目录 + 代理」。
+    let (seed, external_dir) = match account_uuid.map(|u| u.trim()).filter(|u| !u.is_empty()) {
       Some(uuid) => {
-        let seed = seed_for_uuid(uuid);
-        (seed, root.join(format!("account-{seed}")))
+        let seed = match profile_dir {
+          Some(pd) => resolve_seed(uuid, pd),
+          None => seed_for_uuid(uuid),
+        };
+        (seed, root.join(format!("account-{uuid}")))
       }
       None => {
         let seed = seed_for_uuid("command-room-external-browser");
         (seed, root.join("default"))
       }
     };
-    std::fs::create_dir_all(&profile_dir)
+    std::fs::create_dir_all(&external_dir)
       .map_err(|e| format!("创建外部指纹浏览器资料目录失败: {e}"))?;
     let mut cmd = Command::new(&chrome);
     // 工作目录固定到 chrome.exe 所在目录：保证能找到同目录的 DLL 与 crashpad handler。
     if let Some(parent) = chrome.parent() {
       cmd.current_dir(parent);
     }
-    cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
+    cmd.arg(format!("--user-data-dir={}", external_dir.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
     cmd.arg("--no-first-run");
@@ -1358,12 +1464,12 @@ mod imp {
 
   /// 贴靠裁剪参数（逻辑像素按主窗口 DPI 换算为物理像素）：
   /// - clip_top：物理裁掉 Chromium `--app` 顶部自绘的 `- □ ×` 标题条（34 逻辑像素，约 32~34px）；
-  /// - inset：窗口左/右/下各外扩的像素数（2 逻辑像素），连同外扩像素一起裁掉，
-  ///   把 `--app` 窗口自带的 1~2px 浅灰描边也裁出可见区域之外，网页内容四边严丝合缝。
+  /// - inset：窗口左/右/下各外扩的像素数（6 逻辑像素），连同外扩像素一起裁掉，
+  ///   把 `--app` 窗口自带的浅灰描边完全裁出可见区域之外，网页内容四边严丝合缝。
   fn dock_clip_metrics(dpi: u32) -> (i32, i32) {
     let scale = (dpi.max(96) as f64) / 96.0;
     let clip_top = (34.0 * scale).round() as i32;
-    let inset = (2.0 * scale).round().max(1.0) as i32;
+    let inset = (6.0 * scale).round().max(1.0) as i32;
     (clip_top, inset)
   }
 
@@ -1389,6 +1495,105 @@ mod imp {
     unsafe {
       let _ = SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
     }
+  }
+
+  // ---------- 主窗口拖动 0 延迟跟随 ----------
+
+  /// 主窗口客户区内某个贴靠中 chrome.exe 的缓存矩形（相对于主窗口客户区左上角的物理像素）。
+  /// 由 33ms 轮询线程不断更新；主窗口子类化过程函数在每个窗口消息同步读取，不重锁共享状态锁。
+  #[derive(Clone, Copy)]
+  struct DockTarget {
+    hwnd: isize,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    clip_top: i32,
+    inset: i32,
+  }
+
+  static DOCK_TARGETS: OnceLock<Mutex<Vec<DockTarget>>> = OnceLock::new();
+  static MAIN_SUBCLASS_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+  fn dock_targets() -> &'static Mutex<Vec<DockTarget>> {
+    DOCK_TARGETS.get_or_init(|| Mutex::new(Vec::new()))
+  }
+
+  /// 用缓存的贴靠矩形立刻同步所有贴靠中的 chrome.exe 窗口位置。
+  /// 在主窗口收到 WM_MOVE/WM_MOVING/WM_WINDOWPOSCHANGING/WM_WINDOWPOSCHANGED/WM_SIZE/
+  /// WM_EXITSIZEMOVE 的同一条消息里同步调用 SetWindowPos，拖动/缩放时零延迟跟手，
+  /// 不等待 33ms 轮询，也不阻塞主线程（只做 try_lock + 快速 SetWindowPos）。
+  fn sync_docked_targets_now(main: Hwnd) {
+    let Ok(targets) = dock_targets().try_lock() else {
+      return;
+    };
+    if targets.is_empty() {
+      return;
+    }
+    unsafe {
+      let mut pt = Point { x: 0, y: 0 };
+      if ClientToScreen(main, &mut pt) == 0 {
+        return;
+      }
+      for t in targets.iter() {
+        if t.hwnd == 0 || IsWindow(t.hwnd as Hwnd) == 0 {
+          continue;
+        }
+        let x = pt.x + t.rx - t.inset;
+        let y = pt.y + t.ry - t.clip_top;
+        let w = t.rw + t.inset * 2;
+        let h = t.rh + t.clip_top + t.inset;
+        SetWindowPos(
+          t.hwnd as Hwnd,
+          std::ptr::null_mut(),
+          x,
+          y,
+          w,
+          h,
+          SWP_NOACTIVATE,
+        );
+      }
+    }
+  }
+
+  unsafe extern "system" fn fp_main_subclass_proc(
+    hwnd: Hwnd,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    _u_id_subclass: usize,
+    _dw_ref_data: usize,
+  ) -> isize {
+    if matches!(
+      msg,
+      WM_MOVE
+        | WM_MOVING
+        | WM_WINDOWPOSCHANGING
+        | WM_WINDOWPOSCHANGED
+        | WM_SIZE
+        | WM_EXITSIZEMOVE
+    ) {
+      sync_docked_targets_now(hwnd);
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+  }
+
+  /// 在主窗口线程内安装窗口子类化（只装一次），拖动/缩放/尺寸变化时同步毫秒级跟随。
+  fn install_main_subclass(main_hwnd: isize) {
+    if main_hwnd == 0 {
+      return;
+    }
+    if MAIN_SUBCLASS_HWND.load(Ordering::SeqCst) == main_hwnd {
+      return;
+    }
+    unsafe {
+      if IsWindow(main_hwnd as Hwnd) == 0 {
+        return;
+      }
+      SetWindowSubclass(main_hwnd as Hwnd, fp_main_subclass_proc, 0x4650_444B, 0);
+    }
+    MAIN_SUBCLASS_HWND.store(main_hwnd, Ordering::SeqCst);
   }
 
   /// 非 detached 贴靠状态下把外部 chrome.exe 主窗口设为「主窗口拥有的顶层窗口」：
@@ -1645,16 +1850,71 @@ mod imp {
         std::thread::sleep(Duration::from_millis(FP_POLL_INTERVAL_MS));
         let mut to_check: Vec<(String, u16, String, PathBuf, Option<String>, String)> = Vec::new();
         let mut sleeping: Vec<String> = Vec::new();
+        let mut to_dock_targets: Vec<DockTarget> = Vec::new();
+        let mut relaunch_detached: Vec<(String, String, PathBuf, Option<String>, String)> =
+          Vec::new();
         let app_opt: Option<AppHandle>;
         {
           let mut st = lock_state();
           app_opt = st.app.clone();
           if st.accounts.is_empty() {
+            drop(st);
+            if let Ok(mut t) = dock_targets().lock() {
+              t.clear();
+            }
             continue;
           }
           let main = st.main_hwnd;
           let main_ok = main != 0
             && unsafe { IsWindowVisible(main as Hwnd) != 0 && IsIconic(main as Hwnd) == 0 };
+          // 多开分屏：把每个格子相对视口的 CSS 像素矩形按主窗口客户区实际物理尺寸等比例换算，
+          // 让每个非 detached 的账号实例都能精确贴靠在自己的格子里（切回单窗时 split_rects=None，
+          // 只显示主账号的单窗矩形，其余实例自动隐藏）。
+          let split_mode = st.split_mode;
+          let split_view = st.split_view;
+          let split_slots = st.split_slots.clone();
+          let split_rects: Option<HashMap<String, (i32, i32, i32, i32)>> =
+            if split_mode > 1 && split_view.0 > 1.0 && split_view.1 > 1.0 && main != 0 {
+              let (cw, ch) = unsafe {
+                let mut rc = Rect {
+                  left: 0,
+                  top: 0,
+                  right: 0,
+                  bottom: 0,
+                };
+                if GetClientRect(main as Hwnd, &mut rc) != 0 {
+                  (rc.right - rc.left, rc.bottom - rc.top)
+                } else {
+                  (0, 0)
+                }
+              };
+              if cw > 1 && ch > 1 {
+                let mut map: HashMap<String, (i32, i32, i32, i32)> = HashMap::new();
+                for slot in &split_slots {
+                  let (sx, sy, sw, sh) = slot.rect;
+                  let px = ((sx / split_view.0) * cw as f64).round() as i32;
+                  let py = ((sy / split_view.1) * ch as f64).round() as i32;
+                  let pw = ((sw / split_view.0) * cw as f64).round() as i32;
+                  let ph = ((sh / split_view.1) * ch as f64).round() as i32;
+                  if pw > 1
+                    && ph > 1
+                    && px >= 0
+                    && py >= 0
+                    && px < cw
+                    && py < ch
+                  {
+                    let clamped_w = pw.min(cw - px).max(1);
+                    let clamped_h = ph.min(ch - py).max(1);
+                    map.insert(slot.uuid.clone(), (px, py, clamped_w, clamped_h));
+                  }
+                }
+                Some(map)
+              } else {
+                None
+              }
+            } else {
+              None
+            };
           let now = Instant::now();
           let mut exited: Vec<String> = Vec::new();
           for (uuid, inst) in st.accounts.iter_mut() {
@@ -1662,8 +1922,20 @@ mod imp {
               exited.push(uuid.clone());
               continue;
             }
+            // 当前生效的贴靠矩形：分屏模式取分屏格矩形，否则取单窗 note_view_state 的可见矩形。
+            let effective_rect: Option<(i32, i32, i32, i32)> = match &split_rects {
+              Some(map) => map.get(uuid).copied(),
+              None => {
+                if inst.view.visible {
+                  inst.view.rect
+                } else {
+                  None
+                }
+              }
+            };
+            let visible_now = effective_rect.is_some() && main_ok;
             if !inst.detached {
-              if inst.view.visible {
+              if visible_now {
                 inst.last_visible_at = now;
               } else if inst.last_visible_at.elapsed() >= Duration::from_secs(FP_IDLE_SLEEP_SECS) {
                 // 后台不可见过久：自动休眠，结束 chrome.exe 释放内存（资料目录与 Cookie 保留）。
@@ -1716,9 +1988,9 @@ mod imp {
               }
               continue;
             }
-            let should_show = inst.view.visible && main_ok;
+            let should_show = effective_rect.is_some() && main_ok;
             if should_show {
-              if let Some((rx, ry, rw, rh)) = inst.view.rect {
+              if let Some((rx, ry, rw, rh)) = effective_rect {
                 if rw > 1 && rh > 1 {
                   // 每帧核对 owned top-level 贴靠状态：确保 chrome.exe 主窗口是 WS_POPUP（无 WS_CHILD、无标题栏）、
                   // WS_EX_TOOLWINDOW（不进任务栏），以 GWLP_HWNDPARENT=主窗口 作为 owned window（保留独立输入队列/IME，
@@ -1734,9 +2006,9 @@ mod imp {
                   let (ox, oy, dpi) = main_client_origin_and_dpi(main as Hwnd);
                   let (clip_top, inset) = dock_clip_metrics(dpi);
                   // 屏幕物理坐标：外扩 inset（左/右/下）并整体上移 clip_top，让窗口把 --app 顶部
-                  // `- □ ×` 标题条与四边 1~2px 浅灰描边都画在可见区域之外；再用 SetWindowRgn
+                  // `- □ ×` 标题条与四周描边都画在可见区域之外；再用 SetWindowRgn
                   // 精确裁剪到 (inset, clip_top) ~ (rw+inset, rh+clip_top)，使可见网页内容恰好等于
-                  // 主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（即右侧栏 #wx-stage-viewport 纯可视矩形）。
+                  // 主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（单窗或分屏格的纯可视矩形）。
                   let target = (
                     ox + rx - inset,
                     oy + ry - clip_top,
@@ -1753,12 +2025,21 @@ mod imp {
                   } else {
                     false
                   };
+                  // 位置/尺寸未变且已显示：把缓存矩形交给主窗口子类化零延迟跟随使用后跳过 Win32 重绘。
                   if inst.shown
                     && inst.last_applied_rect == Some(target)
                     && !redocked
                     && !region_changed
                   {
-                    // 位置/尺寸/显示状态/裁剪区域完全未变：零 Win32 重绘开销。
+                    to_dock_targets.push(DockTarget {
+                      hwnd: inst.hwnd,
+                      rx,
+                      ry,
+                      rw,
+                      rh,
+                      clip_top,
+                      inset,
+                    });
                     continue;
                   }
                   // 保留 SWP_NOACTIVATE：平时更新位置/尺寸时绝不抢走输入焦点（打字时主窗/chrome 焦点不受干扰）。
@@ -1784,6 +2065,15 @@ mod imp {
                     }
                     inst.shown = true;
                   }
+                  to_dock_targets.push(DockTarget {
+                    hwnd: inst.hwnd,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    clip_top,
+                    inset,
+                  });
                   continue;
                 }
               }
@@ -1796,10 +2086,24 @@ mod imp {
               inst.last_applied_rect = None;
             }
           }
+          if let Ok(mut t) = dock_targets().lock() {
+            *t = to_dock_targets;
+          }
           for uuid in exited {
             if let Some(mut inst) = st.accounts.remove(&uuid) {
               let _ = inst.child.kill();
               let _ = inst.child.wait();
+              // detached=true 的账号被用户手动点大窗 × 关闭导致进程退出：自动收回贴靠并重新拉起。
+              // （休眠释放 / close_all / close_account 都会先把实例从 accounts 移除，不会走到这里。）
+              if inst.detached {
+                relaunch_detached.push((
+                  uuid.clone(),
+                  inst.provider_id.clone(),
+                  inst.profile_dir.clone(),
+                  inst.proxy_url.clone(),
+                  inst.entry_url.clone(),
+                ));
+              }
             }
           }
           for uuid in sleeping {
@@ -1817,6 +2121,57 @@ mod imp {
                 &format!("后台账号浏览器已休眠（{uuid}，空闲超过 {FP_IDLE_SLEEP_SECS} 秒）"),
               );
             }
+          }
+        }
+        // 弹出大窗被用户关闭：自动收回贴靠（detached 复位为 false）并重新拉起该账号 fingerprint-chromium，
+        // 同时通知前端顶栏按钮恢复为「弹出大窗」。
+        if let Some(app) = app_opt.clone() {
+          for (uuid, provider_id, profile_dir, proxy_url, entry_url) in relaunch_detached {
+            let app_c = app.clone();
+            tauri::async_runtime::spawn(async move {
+              let Some(chrome) = resolve_chrome(&profile_dir) else {
+                return;
+              };
+              let Ok(url) = url::Url::parse(&entry_url) else {
+                return;
+              };
+              let proxy = proxy_url.as_deref().and_then(|s| url::Url::parse(s).ok());
+              {
+                let mut st = lock_state();
+                st.pending_detached.insert(uuid.clone(), false);
+              }
+              let auto = lock_state().auto_approve_enabled;
+              if launch_account_page(
+                &app_c,
+                &uuid,
+                &provider_id,
+                &profile_dir,
+                proxy.as_ref(),
+                url.as_str(),
+                &[],
+                &chrome,
+                auto,
+              )
+              .await
+              .is_ok()
+              {
+                crate::observability::log_event(
+                  "INFO",
+                  "fp",
+                  &format!("弹出大窗被关闭，已自动收回贴靠并重新拉起指纹浏览器（{uuid}）"),
+                );
+                let _ = app_c.emit(
+                  "fp-detached-reset",
+                  serde_json::json!({ "uuid": uuid, "providerId": provider_id }),
+                );
+                if let Some(mgr) =
+                  app_c.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+                {
+                  let mgr = mgr.inner().clone();
+                  mgr.recompute_desktop_bounds(&app_c).await;
+                }
+              }
+            });
           }
         }
         // 每 ~10 秒检测一次指纹浏览器 Cookie 变化，有变化时回写到账号导入存储（协议聊天登录态）。
@@ -2526,10 +2881,19 @@ mod imp {
           cookie_sync_inflight: false,
           last_applied_rect: None,
           detached: want_detached,
+          proxy_url: proxy_url.map(|p| p.to_string()),
+          entry_url: entry_url.to_string(),
         },
       );
     }
     ensure_poller();
+    // 在主窗口线程内安装窗口子类化：拖动/缩放主窗口时同步毫秒级刷新所有贴靠中的
+    // chrome.exe 窗口坐标（0 延迟跟手），同时保留 33ms 轮询作为兜底。
+    if main_hwnd != 0 {
+      let _ = app.run_on_main_thread(move || {
+        install_main_subclass(main_hwnd);
+      });
+    }
 
     let entry_owned = entry_url.to_string();
     let profile_owned = fp_profile.clone();
