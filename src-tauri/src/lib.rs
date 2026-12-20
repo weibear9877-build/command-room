@@ -30,106 +30,6 @@ mod storage;
 mod sync_bundle;
 mod updater;
 
-/// Windows Job Object：主进程创建带 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 的 Job，
-/// 并把 fp_browser 拉起的 fingerprint-chromium 子进程挂入其中。
-/// 这样即使主程序崩溃或被任务管理器强杀，系统在关闭 Job 句柄时会自动结束全部外部 chrome.exe，
-/// 不会残留后台浏览器进程；同时不把主进程自身放进 Job，避免影响应用内更新安装器。
-#[cfg(windows)]
-mod windows_job {
-  use std::ffi::c_void;
-  use std::sync::OnceLock;
-
-  type Handle = *mut c_void;
-
-  #[repr(C)]
-  #[derive(Clone, Copy, Default)]
-  struct BasicLimitInfo {
-    per_process_user_time_limit: i64,
-    per_job_user_time_limit: i64,
-    limit_flags: u32,
-    minimum_working_set_size: usize,
-    maximum_working_set_size: usize,
-    active_process_limit: u32,
-    affinity: usize,
-    priority_class: u32,
-    scheduling_class: u32,
-  }
-
-  #[repr(C)]
-  #[derive(Clone, Copy, Default)]
-  struct IoCounters {
-    read_operation_count: u64,
-    write_operation_count: u64,
-    other_operation_count: u64,
-    read_transfer_count: u64,
-    write_transfer_count: u64,
-    other_transfer_count: u64,
-  }
-
-  #[repr(C)]
-  #[derive(Clone, Copy, Default)]
-  struct ExtendedLimitInfo {
-    basic_limit_information: BasicLimitInfo,
-    io_info: IoCounters,
-    process_memory_limit: usize,
-    job_memory_limit: usize,
-    peak_process_memory_used: usize,
-    peak_job_memory_used: usize,
-  }
-
-  const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-  const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
-
-  #[link(name = "kernel32")]
-  extern "system" {
-    fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
-    fn SetInformationJobObject(job: Handle, info_class: i32, info: *const c_void, len: u32) -> i32;
-    fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-  }
-
-  static JOB_HANDLE: OnceLock<isize> = OnceLock::new();
-
-  fn job_handle() -> Handle {
-    let raw = *JOB_HANDLE.get_or_init(|| unsafe {
-      let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-      if job.is_null() {
-        return 0;
-      }
-      let mut info = ExtendedLimitInfo::default();
-      info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-      let ok = SetInformationJobObject(
-        job,
-        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-        &info as *const _ as *const c_void,
-        std::mem::size_of::<ExtendedLimitInfo>() as u32,
-      );
-      if ok == 0 {
-        return 0;
-      }
-      // 故意不关闭句柄：进程结束（包括异常崩溃）时由系统关闭，触发 KILL_ON_JOB_CLOSE。
-      job as isize
-    });
-    raw as Handle
-  }
-
-  pub fn ensure_job() {
-    let _ = job_handle();
-  }
-
-  pub fn assign_child_handle(child: *mut c_void) {
-    if child.is_null() {
-      return;
-    }
-    let job = job_handle();
-    if job.is_null() {
-      return;
-    }
-    unsafe {
-      let _ = AssignProcessToJobObject(job, child as Handle);
-    }
-  }
-}
-
 use platform::ProxyTestResult;
 use session_manager::{
   CachedMediaPayload, ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager,
@@ -3457,6 +3357,67 @@ async fn install_fp_kernel(app: AppHandle) -> Result<fp_browser::FpKernelStatus,
   fp_browser::install_kernel(&app).await
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpAccountStateInfo {
+  pub uuid: String,
+  pub seed: u32,
+  pub custom_seed: bool,
+  pub detached: bool,
+  pub running: bool,
+}
+
+#[tauri::command]
+async fn get_fp_account_state(
+  mgr: State<'_, Arc<SessionManager>>,
+  uuid: String,
+) -> Result<FpAccountStateInfo, String> {
+  let clean = uuid.trim().to_string();
+  if clean.is_empty() {
+    return Err("缺少账号 UUID".to_string());
+  }
+  let profile_dir = mgr.app_data_dir().await.join("profiles").join(&clean);
+  Ok(FpAccountStateInfo {
+    uuid: clean.clone(),
+    seed: fp_browser::resolve_seed(&clean, &profile_dir),
+    custom_seed: fp_browser::read_seed_override(&profile_dir).is_some(),
+    detached: fp_browser::is_detached(&clean),
+    running: fp_browser::is_running(&clean),
+  })
+}
+
+#[tauri::command]
+async fn rotate_fp_seed(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  provider_id: String,
+  uuid: String,
+) -> Result<u32, String> {
+  let clean = uuid.trim().to_string();
+  if clean.is_empty() {
+    return Err("缺少账号 UUID".to_string());
+  }
+  let profile_dir = mgr.app_data_dir().await.join("profiles").join(&clean);
+  let new_seed = fp_browser::rotate_seed(&clean, &profile_dir)?;
+  let mgr_arc = mgr.inner().clone();
+  match mgr_arc.reload_account(&app, &provider_id, &clean).await {
+    Ok(_) => Ok(new_seed),
+    Err(err) => Err(format!(
+      "新指纹 FP #{new_seed} 已保存，但重启指纹浏览器失败：{err}"
+    )),
+  }
+}
+
+#[tauri::command]
+async fn set_fp_detached(uuid: String, detached: bool) -> Result<bool, String> {
+  fp_browser::set_detached(uuid.trim(), detached)
+}
+
+#[tauri::command]
+async fn sleep_fp_account(uuid: String) -> Result<bool, String> {
+  fp_browser::sleep_account(uuid.trim())
+}
+
 #[tauri::command]
 async fn window_control(
   app: AppHandle,
@@ -3591,11 +3552,6 @@ fn try_forward_cue_callback_from_cli() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  #[cfg(windows)]
-  {
-    // 预先创建 KILL_ON_JOB_CLOSE Job，后续 fp_browser 启动的 chrome.exe 都会挂入其中。
-    crate::windows_job::ensure_job();
-  }
   let _ = rustls::crypto::ring::default_provider().install_default();
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
@@ -4141,6 +4097,10 @@ pub fn run() {
       submit_diagnostic_report,
       check_fp_kernel_status,
       install_fp_kernel,
+      get_fp_account_state,
+      rotate_fp_seed,
+      set_fp_detached,
+      sleep_fp_account,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

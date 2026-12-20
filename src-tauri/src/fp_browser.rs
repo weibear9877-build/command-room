@@ -26,6 +26,33 @@ pub struct FpKernelStatus {
   pub supported: bool,
 }
 
+/// 自定义指纹种子覆盖文件路径：`<profiles>/<uuid>/fp-chromium/.fp_seed_override`。
+pub fn fp_seed_override_path(profile_dir: &std::path::Path) -> std::path::PathBuf {
+  profile_dir.join("fp-chromium").join(".fp_seed_override")
+}
+
+/// 读取该账号保存的自定义指纹种子（未自定义时返回 None，仍由 UUID 决定性生成）。
+pub fn read_seed_override(profile_dir: &std::path::Path) -> Option<u32> {
+  let raw = std::fs::read_to_string(fp_seed_override_path(profile_dir)).ok()?;
+  let seed = raw.trim().parse::<u32>().ok()?;
+  if (10_000..1_000_000_000).contains(&seed) {
+    Some(seed)
+  } else {
+    None
+  }
+}
+
+/// 持久化保存自定义指纹种子。
+pub fn write_seed_override(profile_dir: &std::path::Path, seed: u32) -> Result<(), String> {
+  let path = fp_seed_override_path(profile_dir);
+  if let Some(parent) = path.parent() {
+    std::fs::create_dir_all(parent)
+      .map_err(|e| format!("创建指纹资料目录失败: {e}"))?;
+  }
+  std::fs::write(&path, format!("{seed}\n"))
+    .map_err(|e| format!("保存自定义指纹种子失败: {e}"))
+}
+
 #[cfg(not(windows))]
 mod stub {
   use std::path::{Path, PathBuf};
@@ -35,6 +62,24 @@ mod stub {
   }
   pub fn seed_for_uuid(_uuid: &str) -> u32 {
     0
+  }
+  pub fn resolve_seed(uuid: &str, profile_dir: &Path) -> u32 {
+    crate::fp_browser::read_seed_override(profile_dir).unwrap_or_else(|| seed_for_uuid(uuid))
+  }
+  pub fn is_detached(_uuid: &str) -> bool {
+    false
+  }
+  pub fn is_running(_uuid: &str) -> bool {
+    false
+  }
+  pub fn set_detached(_uuid: &str, _detached: bool) -> Result<bool, String> {
+    Err("仅 Windows 支持指纹浏览器窗口模式切换".to_string())
+  }
+  pub fn sleep_account(_uuid: &str) -> Result<bool, String> {
+    Ok(false)
+  }
+  pub fn rotate_seed(_uuid: &str, _profile_dir: &Path) -> Result<u32, String> {
+    Err("仅 Windows 支持换新指纹".to_string())
   }
   pub fn is_external(_uuid: &str) -> bool {
     false
@@ -47,6 +92,7 @@ mod stub {
   pub fn open_url_with_kernel(
     _url: &str,
     _account_uuid: Option<&str>,
+    _proxy_url: Option<&url::Url>,
   ) -> Result<bool, String> {
     Ok(false)
   }
@@ -124,6 +170,8 @@ mod imp {
     fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
     fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
     fn ClientToScreen(hwnd: Hwnd, pt: *mut Point) -> Bool;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
   }
 
   const GWL_STYLE: i32 = -16;
@@ -134,7 +182,10 @@ mod imp {
   const WS_MAXIMIZEBOX: isize = 0x0001_0000;
   const WS_SYSMENU: isize = 0x0008_0000;
   const SW_HIDE: i32 = 0;
+  const SW_SHOWNORMAL: i32 = 1;
   const SW_SHOWNOACTIVATE: i32 = 4;
+  const SM_CXSCREEN: i32 = 0;
+  const SM_CYSCREEN: i32 = 1;
   const SWP_NOSIZE: u32 = 0x0001;
   const SWP_NOMOVE: u32 = 0x0002;
   const SWP_NOZORDER: u32 = 0x0004;
@@ -174,6 +225,8 @@ mod imp {
     cookie_sync_inflight: bool,
     /// 上一次 SetWindowPos 实际应用的屏幕物理矩形；未变化时跳过 Win32 调用。
     last_applied_rect: Option<(i32, i32, i32, i32)>,
+    /// 是否处于「弹出独立大窗」状态：为 true 时暂停贴靠控制并恢复标准窗口边框/标题栏。
+    detached: bool,
   }
 
   struct SharedState {
@@ -270,12 +323,50 @@ mod imp {
     10_000 + (h % 999_989_999)
   }
 
+  /// 该账号当前生效的指纹种子：优先使用 `.fp_seed_override` 保存的自定义种子，
+  /// 否则仍由账号 UUID 决定性生成。
+  pub fn resolve_seed(uuid: &str, profile_dir: &Path) -> u32 {
+    crate::fp_browser::read_seed_override(profile_dir).unwrap_or_else(|| seed_for_uuid(uuid))
+  }
+
+  pub fn is_detached(uuid: &str) -> bool {
+    lock_state()
+      .accounts
+      .get(uuid)
+      .is_some_and(|inst| inst.detached)
+  }
+
+  pub fn is_running(uuid: &str) -> bool {
+    let mut st = lock_state();
+    let exited = match st.accounts.get_mut(uuid) {
+      Some(inst) => matches!(inst.child.try_wait(), Ok(Some(_))),
+      None => return false,
+    };
+    if exited {
+      st.accounts.remove(uuid);
+      false
+    } else {
+      true
+    }
+  }
+
   pub fn is_external(uuid: &str) -> bool {
     lock_state().accounts.contains_key(uuid)
   }
 
   pub fn note_view_state(uuid: &str, visible: bool, rect: Option<(i32, i32, i32, i32)>) {
     let mut st = lock_state();
+    // 切号时（另一个账号变为可见）自动把处于「弹出大窗」的旧账号收回贴靠。
+    if visible {
+      for (other_uuid, other) in st.accounts.iter_mut() {
+        if other_uuid != uuid && other.detached {
+          other.detached = false;
+          other.framed = false;
+          other.owner_set = false;
+          other.last_applied_rect = None;
+        }
+      }
+    }
     if let Some(inst) = st.accounts.get_mut(uuid) {
       // 坐标系说明（高 DPI 适配核查结论）：
       // rect 来自 session_manager::apply_desktop_layout_locked，其中 left_phys / top_phys /
@@ -369,7 +460,11 @@ mod imp {
   /// 用 fingerprint-chromium 在独立资料目录中打开外部链接（独立指纹种子，
   /// 不触碰电脑默认浏览器的日常环境）。未安装指纹内核时返回 Ok(false)，
   /// 由调用方回退到系统默认浏览器。
-  pub fn open_url_with_kernel(url: &str, account_uuid: Option<&str>) -> Result<bool, String> {
+  pub fn open_url_with_kernel(
+    url: &str,
+    account_uuid: Option<&str>,
+    proxy_url: Option<&url::Url>,
+  ) -> Result<bool, String> {
     let clean = url.trim();
     if clean.is_empty() {
       return Ok(false);
@@ -401,6 +496,14 @@ mod imp {
     cmd.arg("--disable-blink-features=AutomationControlled");
     cmd.arg("--new-window");
     cmd.arg("--window-size=1280,860");
+    if let Some(proxy) = proxy_url {
+      let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)
+        .unwrap_or_else(|_| proxy.clone());
+      let formatted = crate::platform::format_account_proxy(&effective);
+      if !formatted.is_empty() {
+        cmd.arg(format!("--proxy-server={formatted}"));
+      }
+    }
     cmd.arg(clean);
     // 独立窗口，不纳入主窗口贴靠/休眠管理，也不加入主进程 Job（主程序退出后仍可继续浏览）。
     cmd
@@ -944,6 +1047,144 @@ mod imp {
     }
   }
 
+  /// 恢复 Chrome 标准窗口边框与标题栏（用于「弹出独立大窗」）。
+  fn restore_chrome_frame(hwnd: Hwnd) {
+    unsafe {
+      let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+      let framed = style | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+      if framed != style {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, framed);
+        SetWindowPos(
+          hwnd,
+          std::ptr::null_mut(),
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+      }
+    }
+  }
+
+  /// 切换「弹出独立大窗 / 收回贴靠」：
+  /// - 弹出：解除贴靠控制（清除 owner、恢复标准标题栏/边框），居中显示为 1280x860 左右的独立大窗；
+  /// - 收回：清除 detached 标记，下一次轮询会重新去边框、挂 owner 并按右侧栏矩形贴靠。
+  pub fn set_detached(uuid: &str, detached: bool) -> Result<bool, String> {
+    let mut st = lock_state();
+    let Some(inst) = st.accounts.get_mut(uuid) else {
+      return Err("该账号的指纹浏览器当前未运行".to_string());
+    };
+    if inst.detached == detached {
+      return Ok(detached);
+    }
+    if detached && inst.hwnd == 0 {
+      return Err("指纹浏览器窗口尚未就绪，请稍后再试".to_string());
+    }
+    inst.detached = detached;
+    if inst.hwnd != 0 {
+      let hwnd = inst.hwnd as Hwnd;
+      if detached {
+        unsafe {
+          restore_chrome_frame(hwnd);
+          SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+          let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
+          let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
+          let w = 1320.min(sw - 80).max(800);
+          let h = 880.min(sh - 100).max(560);
+          let x = ((sw - w) / 2).max(0);
+          let y = ((sh - h) / 2).max(0);
+          SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+          );
+          ShowWindow(hwnd, SW_SHOWNORMAL);
+          SetForegroundWindow(hwnd);
+        }
+        inst.framed = true;
+        inst.owner_set = false;
+        inst.shown = true;
+        inst.last_applied_rect = None;
+      } else {
+        inst.framed = false;
+        inst.owner_set = false;
+        inst.last_applied_rect = None;
+      }
+    }
+    Ok(detached)
+  }
+
+  /// 「休眠释放」：立即结束该账号当前 chrome.exe 释放内存，保留资料目录与 Cookie；
+  /// 切回该账号时 webview_lifecycle::ensure_external_fp_running 会自动重新拉起。
+  pub fn sleep_account(uuid: &str) -> Result<bool, String> {
+    let mut st = lock_state();
+    let Some(mut inst) = st.accounts.remove(uuid) else {
+      return Ok(false);
+    };
+    if inst.hwnd != 0 && inst.shown {
+      unsafe {
+        ShowWindow(inst.hwnd as Hwnd, SW_HIDE);
+      }
+    }
+    let _ = inst.child.kill();
+    let _ = inst.child.wait();
+    crate::observability::log_event(
+      "INFO",
+      "fp",
+      &format!("手动休眠账号指纹浏览器（{uuid}），已结束 chrome.exe 释放内存"),
+    );
+    Ok(true)
+  }
+
+  /// 「换新指纹」：关闭该账号运行中的 chrome.exe，清理缓存（保留 Cookie/登录资料），
+  /// 生成并持久化新的随机指纹种子（`.fp_seed_override`），返回新种子。
+  /// 调用方随后触发该账号页面重新加载即可用新指纹重启。
+  pub fn rotate_seed(uuid: &str, profile_dir: &Path) -> Result<u32, String> {
+    use rand::Rng;
+    let old_seed = resolve_seed(uuid, profile_dir);
+    close_account(uuid);
+    let fp_profile = profile_dir.join("fp-chromium");
+    for rel in [
+      "Default/Cache",
+      "Default/Code Cache",
+      "Default/GPUCache",
+      "Default/Service Worker/CacheStorage",
+      "Default/Service Worker/ScriptCache",
+      "ShaderCache",
+      "GrShaderCache",
+      "GraphiteDawnCache",
+    ] {
+      let path = fp_profile.join(rel);
+      if path.is_dir() {
+        let _ = std::fs::remove_dir_all(&path);
+      }
+    }
+    let mut rng = rand::thread_rng();
+    let mut new_seed = old_seed;
+    for _ in 0..8 {
+      let candidate: u32 = rng.gen_range(10_000..1_000_000_000);
+      if candidate != old_seed {
+        new_seed = candidate;
+        break;
+      }
+    }
+    if new_seed == old_seed {
+      new_seed = old_seed.wrapping_add(7919) % 999_989_999 + 10_000;
+    }
+    crate::fp_browser::write_seed_override(profile_dir, new_seed)?;
+    crate::observability::log_event(
+      "INFO",
+      "fp",
+      &format!("已换新指纹（{uuid}）：FP #{old_seed} → FP #{new_seed}，已清理缓存"),
+    );
+    Ok(new_seed)
+  }
+
   fn ensure_poller() {
     let mut st = lock_state();
     if st.poller_started {
@@ -981,12 +1222,14 @@ mod imp {
               exited.push(uuid.clone());
               continue;
             }
-            if inst.view.visible {
-              inst.last_visible_at = now;
-            } else if inst.last_visible_at.elapsed() >= Duration::from_secs(FP_IDLE_SLEEP_SECS) {
-              // 后台不可见过久：自动休眠，结束 chrome.exe 释放内存（资料目录与 Cookie 保留）。
-              sleeping.push(uuid.clone());
-              continue;
+            if !inst.detached {
+              if inst.view.visible {
+                inst.last_visible_at = now;
+              } else if inst.last_visible_at.elapsed() >= Duration::from_secs(FP_IDLE_SLEEP_SECS) {
+                // 后台不可见过久：自动休眠，结束 chrome.exe 释放内存（资料目录与 Cookie 保留）。
+                sleeping.push(uuid.clone());
+                continue;
+              }
             }
             if !inst.cookie_sync_inflight
               && inst.last_cookie_check_at.elapsed()
@@ -1002,6 +1245,10 @@ mod imp {
                 inst.target_id.clone(),
                 inst.cookie_fingerprint.clone(),
               ));
+            }
+            if inst.detached {
+              // 弹出独立大窗：暂停贴靠控制（不移动、不隐藏、也不参与自动休眠）。
+              continue;
             }
             if inst.hwnd == 0 {
               let found = find_chrome_window(inst.pid);
@@ -1648,7 +1895,7 @@ mod imp {
     std::fs::create_dir_all(&fp_profile)
       .map_err(|e| format!("创建 fingerprint-chromium 独立资料目录失败: {e}"))?;
     let port = free_port().ok_or_else(|| "无法分配本地调试端口".to_string())?;
-    let seed = seed_for_uuid(uuid);
+    let seed = resolve_seed(uuid, profile_dir);
 
     // 同一账号如已有旧的指纹浏览器进程，先结束再以最新资料重启
     close_account(uuid);
@@ -1682,10 +1929,7 @@ mod imp {
     let pid = child.id();
     // 把 chrome.exe 挂到主进程创建的 Job Object（KILL_ON_JOB_CLOSE）：
     // 哪怕主程序崩溃/被任务管理器强杀，系统也会自动结束外部 chrome.exe，避免残留。
-    {
-      use std::os::windows::io::AsRawHandle;
-      crate::windows_job::assign_child_handle(child.as_raw_handle());
-    }
+    crate::platform::assign_child_to_kill_on_close_job(&child);
 
     let main_hwnd = app
       .get_window("main")
@@ -1736,6 +1980,7 @@ mod imp {
           cookie_fingerprint: initial_cookie_fp,
           cookie_sync_inflight: false,
           last_applied_rect: None,
+          detached: false,
         },
       );
     }

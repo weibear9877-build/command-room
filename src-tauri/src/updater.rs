@@ -7,11 +7,18 @@ use tauri::Emitter;
 use url::Url;
 
 const LATEST_MANIFEST_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest.json";
+  "https://github.com/weibear9877-build/command-room/releases/latest/download/latest.json";
 const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
+  "https://api.github.com/repos/weibear9877-build/command-room/releases/latest";
 const RELEASES_PAGE_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases";
+  "https://github.com/weibear9877-build/command-room/releases";
+
+/// 私有定制版「指挥室」开关：禁用指向原版仓库的自动更新拉取/安装，
+/// 并停用对原版 community.json、thanks.json 的远端请求，
+/// 防止原版更新覆盖指纹改造或回连原版统计。
+const PRIVATE_BUILD_DISABLE_UPSTREAM: bool = true;
+const PRIVATE_BUILD_UPDATE_DISABLED_MESSAGE: &str =
+  "当前为私有定制版「指挥室」，已禁用原版自动更新以防覆盖指纹功能";
 const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   Some(v) => v,
   None => "",
@@ -397,8 +404,22 @@ fn manifest_to_update_result(
 
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
   let current_version = app.package_info().version.to_string();
+  if PRIVATE_BUILD_DISABLE_UPSTREAM {
+    return Ok(UpdateCheckResult {
+      current_version: current_version.clone(),
+      latest_version: current_version,
+      has_update: false,
+      release_notes: PRIVATE_BUILD_UPDATE_DISABLED_MESSAGE.to_string(),
+      pub_date: None,
+      download_url: None,
+      sha256: None,
+      filename: None,
+      size: None,
+      release_page_url: String::new(),
+    });
+  }
   let platform_key = crate::platform::current_platform_name();
-  let user_agent = format!("multi-agent-account-manager/{current_version}");
+  let user_agent = format!("command-room/{current_version}");
 
   if let Some(srv_url) = server_releases_url() {
     if let Ok((200..=299, body)) =
@@ -896,10 +917,13 @@ pub async fn download_and_install_update(
   app: &AppHandle,
   req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
+  if PRIVATE_BUILD_DISABLE_UPSTREAM {
+    return Err(PRIVATE_BUILD_UPDATE_DISABLED_MESSAGE.to_string());
+  }
   let validated_url = validate_download_url(&req.download_url)?;
   let _guard = UpdateLockGuard::try_acquire()?;
   let current_version = app.package_info().version.to_string();
-  let user_agent = format!("multi-agent-account-manager/{current_version}");
+  let user_agent = format!("command-room/{current_version}");
   let fallback_name = default_filename_for_platform(&req.version, validated_url.as_str());
   let filename = sanitize_filename(req.filename.as_deref(), &fallback_name);
 
@@ -1002,9 +1026,9 @@ pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), Str
 }
 
 const COMMUNITY_QR_JSON_URL: &str =
-  "https://raw.githubusercontent.com/ldjx7/multi-agent-account-manager/main/community.json";
+  "https://raw.githubusercontent.com/weibear9877-build/command-room/main/community.json";
 const COMMUNITY_DISCUSSIONS_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/discussions";
+  "https://github.com/weibear9877-build/command-room/discussions";
 const COMMUNITY_TELEGRAM_URL: &str = "https://t.me/+MvesIGdQFGxiODk9";
 const MAX_QR_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 static COMMUNITY_QR_CACHE: tokio::sync::OnceCell<
@@ -1121,6 +1145,9 @@ async fn fetch_qr_image_data_url(
 }
 
 async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
+  if PRIVATE_BUILD_DISABLE_UPSTREAM {
+    return Err("私有定制版「指挥室」已停用原版远端 community.json 请求".to_string());
+  }
   let config_url = std::env::var("MAAM_COMMUNITY_QR_URL")
     .ok()
     .map(|v| v.trim().to_string())
@@ -1131,7 +1158,7 @@ async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
     return Err("仅支持 HTTPS 远程配置".to_string());
   }
 
-  let client = build_http_client(&format!("multi-agent-account-manager/{}", env!("CARGO_PKG_VERSION")), 5)?;
+  let client = build_http_client(&format!("command-room/{}", env!("CARGO_PKG_VERSION")), 5)?;
   let resp = client
     .get(parsed)
     .send()
@@ -1214,7 +1241,7 @@ pub async fn fetch_community_qr(force: bool) -> Result<CommunityQrInfo, String> 
 }
 
 const SPECIAL_THANKS_JSON_URL: &str =
-  "https://raw.githubusercontent.com/ldjx7/multi-agent-account-manager/main/thanks.json";
+  "https://raw.githubusercontent.com/weibear9877-build/command-room/main/thanks.json";
 const MAX_THANKS_AVATAR_BYTES: usize = 512 * 1024;
 static SPECIAL_THANKS_CACHE: tokio::sync::OnceCell<
   tokio::sync::Mutex<Option<(std::time::Instant, SpecialThanksInfo)>>,
@@ -1453,6 +1480,9 @@ fn parse_remote_thanks_config(val: serde_json::Value) -> Result<RemoteThanksConf
 }
 
 async fn load_remote_special_thanks() -> Result<SpecialThanksInfo, String> {
+  if PRIVATE_BUILD_DISABLE_UPSTREAM {
+    return Err("私有定制版「指挥室」已停用原版远端 thanks.json 请求".to_string());
+  }
   let override_url = std::env::var("MAAM_SPECIAL_THANKS_URL")
     .ok()
     .map(|v| v.trim().to_string())
@@ -1469,7 +1499,7 @@ async fn load_remote_special_thanks() -> Result<SpecialThanksInfo, String> {
   }
 
   let client = build_http_client(
-    &format!("multi-agent-account-manager/{}", env!("CARGO_PKG_VERSION")),
+    &format!("command-room/{}", env!("CARGO_PKG_VERSION")),
     6,
   )?;
 
