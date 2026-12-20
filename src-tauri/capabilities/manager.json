@@ -169,6 +169,10 @@
     "allow-pick-local-attachment-files",
     "allow-stop-group-relay",
     "allow-check-fp-kernel-status",
-    "allow-install-fp-kernel"
+    "allow-install-fp-kernel",
+    "allow-get-fp-account-state",
+    "allow-rotate-fp-seed",
+    "allow-set-fp-detached",
+    "allow-sleep-fp-account"
   ]
 }
