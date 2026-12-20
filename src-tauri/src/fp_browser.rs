@@ -28,6 +28,7 @@ mod stub {
     false
   }
   pub fn note_view_state(_uuid: &str, _visible: bool, _rect: Option<(i32, i32, i32, i32)>) {}
+  pub fn update_auto_approve(_enabled: bool) {}
   pub fn close_account(_uuid: &str) {}
   pub fn close_all() {}
   pub fn should_show_fp_active_notice() -> bool {
@@ -51,6 +52,7 @@ pub async fn launch_account_page(
   _entry_url: &str,
   _cookies: &[crate::platform::ImportedCookieSpec],
   _chrome: &std::path::Path,
+  _auto_approve: bool,
 ) -> Result<(), String> {
   Err("仅 Windows 支持外调 fingerprint-chromium".to_string())
 }
@@ -123,12 +125,19 @@ mod imp {
     framed: bool,
     shown: bool,
     view: ViewState,
+    /// 该账号指纹浏览器的 CDP 调试端口（用于同步自动审批开关）。
+    cdp_port: u16,
+    /// 主页面 targetId 与已注册的自动审批新文档脚本 identifier。
+    target_id: Option<String>,
+    script_id: Option<String>,
   }
 
   struct SharedState {
     main_hwnd: isize,
     accounts: HashMap<String, AccountInstance>,
     poller_started: bool,
+    /// 叠号当前的“自动审批”开关，启动新页面与运行中页面都以此为准。
+    auto_approve_enabled: bool,
   }
 
   static STATE: OnceLock<Mutex<SharedState>> = OnceLock::new();
@@ -141,6 +150,7 @@ mod imp {
         main_hwnd: 0,
         accounts: HashMap::new(),
         poller_started: false,
+        auto_approve_enabled: false,
       })
     })
   }
@@ -215,6 +225,60 @@ mod imp {
     if let Some(inst) = st.accounts.get_mut(uuid) {
       inst.view = ViewState { visible, rect };
     }
+  }
+
+  /// 叠号界面切换“自动审批”开关时，把新状态推送到所有运行中的指纹浏览器页面：
+  /// 1) 立即 Runtime.evaluate 更新 window.__maamAutoApprove 并触发一次扫描；
+  /// 2) 重新注册 Page.addScriptToEvaluateOnNewDocument 的初始化脚本，
+  ///    保证之后新加载/跳转的文档也使用新的开关值。
+  pub fn update_auto_approve(enabled: bool) {
+    let snapshot: Vec<(String, u16, Option<String>, Option<String>)> = {
+      let mut st = lock_state();
+      st.auto_approve_enabled = enabled;
+      st
+        .accounts
+        .iter()
+        .map(|(u, i)| (u.clone(), i.cdp_port, i.target_id.clone(), i.script_id.clone()))
+        .collect()
+    };
+    if snapshot.is_empty() {
+      return;
+    }
+    tauri::async_runtime::spawn(async move {
+      let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(1200))
+        .build()
+      else {
+        return;
+      };
+      for (uuid, port, target_id, old_id) in snapshot {
+        if let Some((new_target, new_script)) = cdp_apply_auto_approve(
+          &client,
+          port,
+          target_id.as_deref(),
+          old_id.as_deref(),
+          enabled,
+        )
+        .await
+        {
+          let mut st = lock_state();
+          if let Some(inst) = st.accounts.get_mut(&uuid) {
+            inst.target_id = Some(new_target);
+            if let Some(sid) = new_script {
+              inst.script_id = Some(sid);
+            }
+          }
+        }
+      }
+    });
+  }
+
+  fn auto_approve_sync_js(enabled: bool) -> String {
+    format!(
+      "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+      if enabled { "true" } else { "false" }
+    )
   }
 
   pub fn close_account(uuid: &str) {
@@ -481,12 +545,94 @@ mod imp {
     }
   }
 
+  async fn cdp_pick_page(
+    client: &reqwest::Client,
+    port: u16,
+    preferred_target: Option<&str>,
+  ) -> Option<(String, String)> {
+    let list_url = format!("http://127.0.0.1:{port}/json/list");
+    let resp = client.get(&list_url).send().await.ok()?;
+    let val = resp.json::<serde_json::Value>().await.ok()?;
+    let arr = val.as_array()?;
+    let mut chosen: Option<(String, String)> = None;
+    for item in arr {
+      if item.get("type").and_then(|v| v.as_str()) != Some("page") {
+        continue;
+      }
+      let id = item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      let Some(ws) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+        continue;
+      };
+      if preferred_target == Some(id.as_str()) {
+        return Some((id, ws.to_string()));
+      }
+      if chosen.is_none() {
+        chosen = Some((id, ws.to_string()));
+      }
+    }
+    chosen
+  }
+
+  /// 对运行中的指纹浏览器页面更新自动审批开关：替换新文档注入脚本并立即生效。
+  async fn cdp_apply_auto_approve(
+    client: &reqwest::Client,
+    port: u16,
+    preferred_target: Option<&str>,
+    old_script_id: Option<&str>,
+    enabled: bool,
+  ) -> Option<(String, Option<String>)> {
+    let (target_id, ws_url) = cdp_pick_page(client, port, preferred_target).await?;
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
+      .await
+      .ok()?;
+    let _ = cdp_call(&mut ws, 1, "Page.enable", serde_json::json!({})).await;
+    if let Some(old) = old_script_id {
+      let _ = cdp_call(
+        &mut ws,
+        2,
+        "Page.removeScriptToEvaluateOnNewDocument",
+        serde_json::json!({ "identifier": old }),
+      )
+      .await;
+    }
+    let init_js = crate::session_manager::build_fp_auto_approve_init_script(enabled);
+    let script_id = match cdp_call(
+      &mut ws,
+      3,
+      "Page.addScriptToEvaluateOnNewDocument",
+      serde_json::json!({ "source": init_js }),
+    )
+    .await
+    {
+      Ok(res) => res
+        .get("identifier")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string()),
+      Err(_) => None,
+    };
+    let sync_js = auto_approve_sync_js(enabled);
+    let _ = cdp_call(
+      &mut ws,
+      4,
+      "Runtime.evaluate",
+      serde_json::json!({ "expression": sync_js, "returnByValue": false }),
+    )
+    .await;
+    let _ = ws.close(None).await;
+    Some((target_id, script_id))
+  }
+
   async fn cdp_bootstrap(
     port: u16,
     entry_url: &str,
     cookie_values: Vec<serde_json::Value>,
     profile_dir: &Path,
     marker_value: Option<String>,
+    uuid: &str,
   ) {
     let Ok(client) = reqwest::Client::builder()
       .no_proxy()
@@ -497,6 +643,7 @@ mod imp {
     };
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let mut ws_url: Option<String> = None;
+    let mut page_target_id: Option<String> = None;
     for _ in 0..80 {
       if let Ok(resp) = client.get(&list_url).send().await {
         if let Ok(val) = resp.json::<serde_json::Value>().await {
@@ -505,6 +652,10 @@ mod imp {
               if item.get("type").and_then(|v| v.as_str()) == Some("page") {
                 if let Some(u) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
                   ws_url = Some(u.to_string());
+                  page_target_id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                   break;
                 }
               }
@@ -520,9 +671,11 @@ mod imp {
     let Some(ws_url) = ws_url else {
       return;
     };
+    let target_id_for_ws = page_target_id;
     let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url.as_str()).await else {
       return;
     };
+    let target_id: Option<String> = target_id_for_ws.clone();
     let _ = cdp_call(&mut ws, 1, "Network.enable", serde_json::json!({})).await;
     let mut injected = cookie_values.is_empty();
     if !cookie_values.is_empty() {
@@ -567,9 +720,40 @@ mod imp {
       }
     }
     let _ = cdp_call(&mut ws, 3, "Page.enable", serde_json::json!({})).await;
-    let _ = cdp_call(
+    // 自动审批：读取当前开关（以最近一次为用户准），注入每个新文档，并让当前首屏立即生效。
+    let auto_approve_now = lock_state().auto_approve_enabled;
+    let init_js = crate::session_manager::build_fp_auto_approve_init_script(auto_approve_now);
+    let script_id = match cdp_call(
       &mut ws,
       4,
+      "Page.addScriptToEvaluateOnNewDocument",
+      serde_json::json!({ "source": init_js.clone() }),
+    )
+    .await
+    {
+      Ok(res) => res
+        .get("identifier")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string()),
+      Err(_) => None,
+    };
+    let _ = cdp_call(
+      &mut ws,
+      5,
+      "Runtime.evaluate",
+      serde_json::json!({ "expression": init_js, "returnByValue": false }),
+    )
+    .await;
+    if let Some(sid) = script_id.clone() {
+      let mut st = lock_state();
+      if let Some(inst) = st.accounts.get_mut(uuid) {
+        inst.target_id = target_id.clone();
+        inst.script_id = Some(sid);
+      }
+    }
+    let _ = cdp_call(
+      &mut ws,
+      6,
       "Page.navigate",
       serde_json::json!({ "url": entry_url }),
     )
@@ -593,6 +777,7 @@ mod imp {
     entry_url: &str,
     cookies: &[ImportedCookieSpec],
     chrome: &Path,
+    auto_approve: bool,
   ) -> Result<(), String> {
     let fp_profile = profile_dir.join("fp-chromium");
     std::fs::create_dir_all(&fp_profile)
@@ -656,6 +841,7 @@ mod imp {
       if main_hwnd != 0 {
         st.main_hwnd = main_hwnd;
       }
+      st.auto_approve_enabled = auto_approve;
       st.accounts.insert(
         uuid.to_string(),
         AccountInstance {
@@ -666,6 +852,9 @@ mod imp {
           framed: false,
           shown: false,
           view: ViewState::default(),
+          cdp_port: port,
+          target_id: None,
+          script_id: None,
         },
       );
     }
@@ -673,8 +862,17 @@ mod imp {
 
     let entry_owned = entry_url.to_string();
     let profile_owned = fp_profile.clone();
+    let uuid_owned = uuid.to_string();
     tauri::async_runtime::spawn(async move {
-      cdp_bootstrap(port, &entry_owned, inject_values, &profile_owned, marker_value).await;
+      cdp_bootstrap(
+        port,
+        &entry_owned,
+        inject_values,
+        &profile_owned,
+        marker_value,
+        &uuid_owned,
+      )
+      .await;
     });
 
     Ok(())
