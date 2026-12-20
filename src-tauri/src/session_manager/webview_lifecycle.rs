@@ -1106,6 +1106,19 @@ impl SessionManager {
           need_identity_watcher,
           probe_notify,
         } => {
+          #[cfg(windows)]
+          {
+            // 后台账号浏览器可能因 5 分钟休眠（或意外退出）已不在运行：
+            // 切回该账号时自动重新拉起 fingerprint-chromium（资料目录与 Cookie 完好保留）。
+            let mgr_fp = Arc::clone(self);
+            let app_fp = app.clone();
+            let key_fp = key.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr_fp
+                .ensure_external_fp_running(&app_fp, &key_fp, view_instance_id)
+                .await;
+            });
+          }
           if need_identity_watcher {
             self.spawn_desktop_identity_watcher(app.clone(), key, view_instance_id, probe_notify);
           } else {
@@ -1760,7 +1773,10 @@ impl SessionManager {
             return true;
           }
           if Self::is_probable_download_url(url) {
-            let _ = open::that_detached(url.as_str());
+            let _ = crate::platform::open_external_browser_for_account(
+              url.as_str(),
+              &key_for_nav.uuid,
+            );
           }
           false
         }
@@ -1787,7 +1803,10 @@ impl SessionManager {
           NavigationDecision::Deny
         ) && !Self::has_explicit_download_hint(&unwrapped)
         {
-          let _ = open::that_detached(unwrapped.as_str());
+          let _ = crate::platform::open_external_browser_for_account(
+            unwrapped.as_str(),
+            &key_for_popup.uuid,
+          );
           return tauri::webview::NewWindowResponse::Deny;
         }
       }
@@ -1808,7 +1827,10 @@ impl SessionManager {
         NavigationDecision::Deny => {
           if !Self::has_explicit_download_hint(&url) {
             if matches!(url.scheme(), "https" | "http") {
-              let _ = open::that_detached(url.as_str());
+              let _ = crate::platform::open_external_browser_for_account(
+                url.as_str(),
+                &key_for_popup.uuid,
+              );
             }
             return tauri::webview::NewWindowResponse::Deny;
           }
@@ -1967,7 +1989,10 @@ impl SessionManager {
               return true;
             }
             if matches!(target.scheme(), "https" | "http") {
-              let _ = open::that_detached(target.as_str());
+              let _ = crate::platform::open_external_browser_for_account(
+                target.as_str(),
+                &key_popup_nav.uuid,
+              );
               if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
                 #[cfg(target_os = "macos")]
                 platform::detach_macos_popup_navigation_delegate(&pw);
@@ -2352,6 +2377,7 @@ impl SessionManager {
         crate::fp_browser::launch_account_page(
           app,
           &key.uuid,
+          key.provider_id.as_str(),
           &profile_dir,
           proxy_url.as_ref(),
           entry_url.as_str(),
@@ -2492,6 +2518,79 @@ impl SessionManager {
       });
     }
     Ok(())
+  }
+
+  /// 后台账号浏览器休眠（或意外退出）后，切回该账号时重新拉起 fingerprint-chromium。
+  #[cfg(windows)]
+  pub(super) async fn ensure_external_fp_running(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+    view_instance_id: u64,
+  ) {
+    if crate::fp_browser::is_external(&key.uuid) {
+      return;
+    }
+    let (profile_dir, entry_url, proxy_url, webview_label, auto_approve) = {
+      let locked = self.inner.lock().await;
+      if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
+        return;
+      }
+      let Some(spec) = resolve_provider(&key.provider_id) else {
+        return;
+      };
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      else {
+        return;
+      };
+      let proxy = Self::resolve_account_effective_proxy(&locked.store, acc)
+        .ok()
+        .flatten();
+      let webview_label = locked.warm_pool.get(key).map(|e| e.webview_label.clone());
+      (
+        locked.app_data_dir.join("profiles").join(&key.uuid),
+        spec.info.entry_url.clone(),
+        proxy,
+        webview_label,
+        self.auto_approve.load(Ordering::SeqCst),
+      )
+    };
+    let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) else {
+      return;
+    };
+    let cookies = match webview_label
+      .as_deref()
+      .and_then(|label| app.get_webview(label))
+    {
+      Some(wv) => platform::read_windows_cookie_specs(&wv, Vec::new())
+        .await
+        .unwrap_or_default(),
+      None => Vec::new(),
+    };
+    let Ok(url) = Url::parse(&entry_url) else {
+      return;
+    };
+    if crate::fp_browser::launch_account_page(
+      app,
+      &key.uuid,
+      key.provider_id.as_str(),
+      &profile_dir,
+      proxy_url.as_ref(),
+      url.as_str(),
+      &cookies,
+      &chrome,
+      auto_approve,
+    )
+    .await
+    .is_ok()
+    {
+      // 重新拉起后立即重算一次桌面布局，把新实例的可见区域/矩形同步给 fp_browser。
+      self.recompute_desktop_bounds(app).await;
+    }
   }
 
   #[cfg(desktop)]
@@ -4257,6 +4356,7 @@ impl SessionManager {
         tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
       )
       .focused(false)
+      .initialization_script(&build_fingerprint_spoof_init_js(&key.uuid))
       .on_navigation(|nav_url| {
         if nav_url.as_str() == "about:blank" {
           return true;

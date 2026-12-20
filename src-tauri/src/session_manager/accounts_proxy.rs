@@ -2314,6 +2314,159 @@ impl SessionManager {
     }
   }
 
+  /// 将指纹浏览器（fingerprint-chromium）通过 CDP 读到的最新 Cookie 回写到该账号的
+  /// 导入 Cookie 存储（Windows WebView2 隔离资料目录 + 协议 Cookie 缓存），
+  /// 并刷新认证状态与通知；这样用户在指纹浏览器里完成新登录后直接点「协议聊天」即可用最新登录态。
+  /// 返回 Ok(true) 表示已成功写入非空 Cookie。
+  #[cfg(windows)]
+  pub(crate) async fn sync_cookies_to_account(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    incoming: Vec<platform::ImportedCookieSpec>,
+  ) -> Result<bool, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: uuid.clone(),
+    };
+    let spec = resolve_provider(&provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
+    if !spec.info.enabled {
+      return Err("该服务尚未开放应用内嵌".to_string());
+    }
+    let cookie_hosts = spec.cookie_hosts();
+    let mut filtered: Vec<platform::ImportedCookieSpec> = Vec::new();
+    for cookie in incoming {
+      let host = cookie
+        .domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+      if cookie.name.trim().is_empty() || cookie.value.is_empty() || host.is_empty() {
+        continue;
+      }
+      if !cookie_hosts.is_empty()
+        && !cookie_hosts
+          .iter()
+          .any(|allowed| crate::providers::host_matches(&host, allowed))
+      {
+        continue;
+      }
+      if cookie.max_age_secs.is_some_and(|secs| secs <= 0) {
+        continue;
+      }
+      let mut clean = cookie;
+      clean.name = clean.name.trim().to_string();
+      clean.domain = clean.domain.trim().to_ascii_lowercase();
+      if clean.path.trim().is_empty() {
+        clean.path = "/".to_string();
+      }
+      if let Some(max_age) = clean.max_age_secs {
+        clean.max_age_secs = Some(max_age.clamp(1, 365 * 86_400));
+      }
+      filtered.push(clean);
+    }
+    if filtered.is_empty() {
+      return Ok(false);
+    }
+    let mut dedup = std::collections::BTreeMap::new();
+    for cookie in filtered {
+      dedup.insert(
+        (cookie.name.clone(), cookie.domain.clone(), cookie.path.clone()),
+        cookie,
+      );
+    }
+    let filtered: Vec<platform::ImportedCookieSpec> = dedup.into_values().collect();
+
+    let (url, proxy_raw, profile_dir) = {
+      let locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
+      }
+      if locked.store.pending_cleanup.contains(&key) {
+        return Err("该账号正在清理缓存，请稍后再试".to_string());
+      }
+      let account = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
+      let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, account)
+        .ok()
+        .flatten()
+        .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+      (
+        url,
+        effective_proxy_raw,
+        locked.app_data_dir.join("profiles").join(&key.uuid),
+      )
+    };
+
+    let cookie_hint = platform::extract_identity_hint_from_cookies(&filtered);
+    let win_cold_summary = self
+      .write_imported_cookies_to_store(
+        app,
+        &key,
+        &url,
+        &proxy_raw,
+        &profile_dir,
+        &filtered,
+        &cookie_hosts,
+      )
+      .await?;
+    Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
+    if provider_id.is_muse() {
+      crate::protocol_muse::invalidate_account_caches(&uuid);
+    }
+    if provider_id.is_hark() {
+      self.clear_pending_hark_login(&uuid);
+    }
+    if let Some(summary) = win_cold_summary {
+      self.apply_cookie_expiry_summary(app, &key, summary).await;
+    }
+
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.account_page_errors.remove(&key);
+      locked.prewarm_failed.remove(&key);
+      locked.cookie_checked_at.remove(&key);
+      if let Some(hint) = cookie_hint {
+        locked.cookie_identity_hints.insert(key.clone(), hint);
+      }
+      if let Some(target) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        target.auth_state = if provider_id.is_custom() {
+          AuthState::Authenticated
+        } else {
+          AuthState::Unknown
+        };
+        target.auth_updated_at_ms = now_ms();
+        target.cookie_expires_at_ms = None;
+        target.cookie_session_only = false;
+      }
+      locked.persist_or_notify(MessageWrites::Unchanged);
+      self.mark_store_dirty();
+      locked.notice = Some(format!(
+        "已自动同步指纹浏览器最新 Cookie（{} 条）到协议聊天登录态",
+        filtered.len()
+      ));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    self.schedule_auth_cloud_push(app);
+    Ok(true)
+  }
+
   pub async fn remove_account(
     &self,
     app: &AppHandle,

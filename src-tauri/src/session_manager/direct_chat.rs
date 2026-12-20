@@ -375,6 +375,11 @@ impl SessionManager {
     #[cfg(windows)]
     {
       let _ = &self.protocol_cookie_read_lock;
+      // 点击/进入协议聊天前，若该账号的指纹浏览器正在运行，先立即拉一次最新 Cookie 回写，
+      // 确保在指纹浏览器里刚登录完就点协议聊天也能直接用上最新登录态。
+      if crate::fp_browser::is_external(&key.uuid) {
+        crate::fp_browser::flush_cookie_sync(&key.uuid).await;
+      }
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
       let in_warm_pool = {
         let locked = self.inner.lock().await;
