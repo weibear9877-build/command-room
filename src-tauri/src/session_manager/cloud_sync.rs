@@ -1909,6 +1909,9 @@ impl SessionManager {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| req_cfg.gist_id.trim())
         .to_string();
+      next.gdrive_client_id = req_cfg.gdrive_client_id.trim().to_string();
+      next.gdrive_client_secret = req_cfg.gdrive_client_secret.clone();
+      next.gdrive_refresh_token = req_cfg.gdrive_refresh_token.trim().to_string();
       next.slot_id = clean_slot;
       if let Some(pass) = sync_passphrase {
         if !pass.trim().is_empty() {
@@ -1952,6 +1955,37 @@ impl SessionManager {
       )
       .await;
     Ok(res)
+  }
+
+  /// Google Drive 授权登录：标准桌面端 OAuth 2.0 Loopback + PKCE（用 fingerprint-chromium 打开授权页），
+  /// 授权成功后把 Refresh Token / Client ID / Client Secret 保存到本机同步配置并切换到 GoogleDrive 渠道。
+  pub async fn google_drive_oauth_authorize(
+    &self,
+    app: &AppHandle,
+    client_id: String,
+    client_secret: String,
+  ) -> Result<crate::sync_bundle::GoogleDriveAuthResult, String> {
+    let result =
+      crate::sync_bundle::google_drive_oauth_loopback(app, &client_id, &client_secret).await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let previous = locked.store.settings.webdav.clone();
+      let mut next = previous.clone();
+      next.provider = CloudSyncProvider::GoogleDrive;
+      next.gdrive_client_id = client_id.trim().to_string();
+      next.gdrive_client_secret = client_secret;
+      next.gdrive_refresh_token = result.refresh_token.clone();
+      next.filename = crate::sync_bundle::GDRIVE_DEFAULT_FILENAME.to_string();
+      next.last_sync_status = result.message.clone();
+      locked.store.settings.webdav = next;
+      if let Err(err) = locked.persist_metadata() {
+        locked.store.settings.webdav = previous;
+        return Err(err);
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(result)
   }
 
   pub async fn push_cloud_sync(
@@ -2092,6 +2126,9 @@ impl SessionManager {
       next.auth_header_name = cfg.auth_header_name.trim().to_string();
       next.auth_token = cfg.auth_token.trim().to_string();
       next.gist_id = cfg.gist_id.trim().to_string();
+      next.gdrive_client_id = cfg.gdrive_client_id.trim().to_string();
+      next.gdrive_client_secret = cfg.gdrive_client_secret.clone();
+      next.gdrive_refresh_token = cfg.gdrive_refresh_token.trim().to_string();
       next.slot_id = clean_slot;
       if let Some(ref acct) = official_acct {
         if next.provider == CloudSyncProvider::SelfHosted
@@ -2172,6 +2209,9 @@ impl SessionManager {
       auto_push_interval_mins: auto_push_interval_mins.clamp(1, 1440),
       auto_include_proxy,
       sync_realtime_enabled: cfg.sync_realtime_enabled,
+      gdrive_client_id: cfg.gdrive_client_id.trim().to_string(),
+      gdrive_client_secret: cfg.gdrive_client_secret.clone(),
+      gdrive_refresh_token: cfg.gdrive_refresh_token.trim().to_string(),
     };
     crate::sync_bundle::encode_cloud_sync_config_uri(&payload)
   }
@@ -2194,6 +2234,9 @@ impl SessionManager {
       gist_id: payload.gist_id,
       slot_id: payload.slot_id,
       sync_realtime_enabled: payload.sync_realtime_enabled,
+      gdrive_client_id: payload.gdrive_client_id,
+      gdrive_client_secret: payload.gdrive_client_secret,
+      gdrive_refresh_token: payload.gdrive_refresh_token,
     };
     let snap = self
       .update_cloud_sync_config(
@@ -2262,6 +2305,9 @@ impl SessionManager {
       gist_id: String::new(),
       slot_id: "default".to_string(),
       sync_realtime_enabled: false,
+      gdrive_client_id: String::new(),
+      gdrive_client_secret: String::new(),
+      gdrive_refresh_token: String::new(),
     };
     let _ = self
       .persist_cloud_sync_config(app, &cfg, None, None, None, Some("WebDAV 连接测试通过"))
@@ -2293,6 +2339,9 @@ impl SessionManager {
       gist_id: String::new(),
       slot_id: "default".to_string(),
       sync_realtime_enabled: false,
+      gdrive_client_id: String::new(),
+      gdrive_client_secret: String::new(),
+      gdrive_refresh_token: String::new(),
     };
     let res = self
       .push_cloud_sync(app, cfg, passphrase, include_proxy, account_keys, include_full_config)
@@ -2328,6 +2377,9 @@ impl SessionManager {
       gist_id: String::new(),
       slot_id: "default".to_string(),
       sync_realtime_enabled: false,
+      gdrive_client_id: String::new(),
+      gdrive_client_secret: String::new(),
+      gdrive_refresh_token: String::new(),
     };
     self
       .pull_cloud_sync(app, cfg, passphrase, include_proxy, include_full_config)
@@ -2367,6 +2419,9 @@ impl SessionManager {
       gist_id: String::new(),
       slot_id: "default".to_string(),
       sync_realtime_enabled: false,
+      gdrive_client_id: String::new(),
+      gdrive_client_secret: String::new(),
+      gdrive_refresh_token: String::new(),
     };
     self
       .update_cloud_sync_config(

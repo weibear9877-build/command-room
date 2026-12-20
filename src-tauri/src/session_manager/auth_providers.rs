@@ -728,10 +728,9 @@ impl SessionManager {
       self.emit_snapshot(app, &snap);
     }
 
-    let res = tokio::task::spawn_blocking(move || platform::open_external_browser(&browser_url))
-      .await
-      .map_err(|e| format!("拉起系统浏览器失败: {e}"))
-      .and_then(|r| r);
+    let res = self
+      .open_account_external_browser(uuid, browser_url, None)
+      .await;
     if let Err(err) = res {
       self.hark_login_state.lock().unwrap().nonces.remove(&nonce);
       self.finish_hark_oauth_error(app, uuid, err).await;
@@ -754,9 +753,7 @@ impl SessionManager {
     #[cfg(desktop)]
     {
       let _ = app;
-      tokio::task::spawn_blocking(move || platform::open_external_browser(&url))
-        .await
-        .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
+      self.open_account_external_browser(&uuid, url, None).await?;
     }
     #[cfg(target_os = "android")]
     platform::mobile::open_auth_tab(app, &url).await?;
@@ -847,11 +844,9 @@ impl SessionManager {
       }
     }
 
-    let open_url = oauth_url.clone();
-    let open_res = tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
-      .await
-      .map_err(|e| format!("拉起系统浏览器任务异常: {e}"))
-      .and_then(|r| r);
+    let open_res = self
+      .open_account_external_browser(&key.uuid, oauth_url.clone(), None)
+      .await;
 
     let snap_opt = {
       let mut locked = self.inner.lock().await;
@@ -874,6 +869,43 @@ impl SessionManager {
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
     }
+  }
+
+  /// 在「按账号独立」的外部指纹浏览器中打开登录授权页（Cue、Hark、Muse、Dot、Gemini 等协议外部授权）：
+  /// 传入当前账号自己的 uuid、资料目录（读取 `.fp_seed_override`）与绑定代理，
+  /// 确保同一账号（如 Cue）每次点授权登录都恢复同一个指纹种子 + 同一个资料目录（account-<uuid>）
+  /// + 同一个代理，且不会触碰电脑默认浏览器环境。
+  #[cfg(desktop)]
+  pub(super) async fn open_account_external_browser(
+    &self,
+    uuid: &str,
+    url: String,
+    profile_dir_override: Option<&std::path::Path>,
+  ) -> Result<(), String> {
+    let (profile_dir, proxy_url) = {
+      let locked = self.inner.lock().await;
+      let proxy = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.uuid == uuid)
+        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten());
+      let dir = profile_dir_override
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| locked.app_data_dir.join("profiles").join(uuid));
+      (dir, proxy)
+    };
+    let uuid_owned = uuid.to_string();
+    tokio::task::spawn_blocking(move || {
+      platform::open_external_browser_for_account(
+        &url,
+        &uuid_owned,
+        Some(profile_dir.as_path()),
+        proxy_url.as_ref(),
+      )
+    })
+    .await
+    .map_err(|e| format!("拉起指纹浏览器失败: {e}"))?
   }
 
   pub async fn start_cue_browser_login(
@@ -929,10 +961,9 @@ impl SessionManager {
         });
       }
       #[cfg(desktop)]
-      let open_res = tokio::task::spawn_blocking(move || platform::open_external_browser(&auth_url))
-        .await
-        .map_err(|err| format!("拉起系统浏览器失败: {err}"))
-        .and_then(|r| r);
+      let open_res: Result<(), String> = self
+        .open_account_external_browser(&uuid, auth_url.clone(), None)
+        .await;
       #[cfg(target_os = "android")]
       let open_res = platform::mobile::open_auth_tab(app, &auth_url).await;
       if let Err(err) = open_res {
@@ -2979,9 +3010,9 @@ impl SessionManager {
     #[cfg(desktop)]
     {
       let open_url = auth_url.clone();
-      tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
-        .await
-        .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
+      self
+        .open_account_external_browser(&uuid, open_url, None)
+        .await?;
     }
     #[cfg(mobile)]
     {
@@ -3147,9 +3178,9 @@ impl SessionManager {
 
       if bridge_tab_id.is_none() {
         let open_url = login_url.clone();
-        tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
-          .await
-          .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
+        self
+          .open_account_external_browser(&uuid, open_url, Some(profile_dir.as_path()))
+          .await?;
       }
 
       let can_auto_monitor = bridge_tab_id.is_some()

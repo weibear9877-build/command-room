@@ -1604,6 +1604,7 @@ impl SessionManager {
     let spec_for_nav = provider_spec.clone();
     let key_for_nav = key.clone();
     let proxy_for_nav = proxy_url.cloned();
+    let profile_for_nav = profile_dir.to_path_buf();
     let wv_label_for_nav = webview_label.to_string();
 
     let alive_popup = Arc::clone(&alive_flag);
@@ -1614,6 +1615,7 @@ impl SessionManager {
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
     let proxy_for_popup = proxy_url.cloned();
+    let profile_for_popup = profile_dir.to_path_buf();
     let popup_counter = Arc::new(AtomicU64::new(1));
 
     let alive_load = Arc::clone(&alive_flag);
@@ -1816,6 +1818,7 @@ impl SessionManager {
             let _ = crate::platform::open_external_browser_for_account(
               url.as_str(),
               &key_for_nav.uuid,
+              Some(profile_for_nav.as_path()),
               proxy_for_nav.as_ref(),
             );
           }
@@ -1847,6 +1850,7 @@ impl SessionManager {
           let _ = crate::platform::open_external_browser_for_account(
             unwrapped.as_str(),
             &key_for_popup.uuid,
+            Some(profile_for_popup.as_path()),
             proxy_for_popup.as_ref(),
           );
           return tauri::webview::NewWindowResponse::Deny;
@@ -1872,6 +1876,7 @@ impl SessionManager {
               let _ = crate::platform::open_external_browser_for_account(
                 url.as_str(),
                 &key_for_popup.uuid,
+                Some(profile_for_popup.as_path()),
                 proxy_for_popup.as_ref(),
               );
             }
@@ -1900,6 +1905,7 @@ impl SessionManager {
       let spec_popup_nav = spec_for_popup.clone();
       let key_popup_nav = key_for_popup.clone();
       let proxy_for_popup_nav = proxy_for_popup.clone();
+      let profile_for_popup_nav = profile_for_popup.clone();
 
       let popup_title = Self::format_popup_title(&url);
 
@@ -2036,6 +2042,7 @@ impl SessionManager {
               let _ = crate::platform::open_external_browser_for_account(
                 target.as_str(),
                 &key_popup_nav.uuid,
+                Some(profile_for_popup_nav.as_path()),
                 proxy_for_popup_nav.as_ref(),
               );
               if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
@@ -2587,6 +2594,81 @@ impl SessionManager {
       });
     }
     Ok(())
+  }
+
+  /// 分屏多开：确保指定账号的 fingerprint-chromium 正在运行（不改变当前主账号 active slot）。
+  /// 右侧 2 分屏 / 4 宫格中把左侧账号填入格子时调用；页面视区矩形由 `set_fp_split_layout` 统一同步。
+  #[cfg(windows)]
+  pub async fn ensure_fp_account_running(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<bool, String> {
+    let provider_id =
+      ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    if crate::fp_browser::is_running(&uuid) {
+      return Ok(true);
+    }
+    let (profile_dir, entry_url, proxy_url, auto_approve) = {
+      let locked = self.inner.lock().await;
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+      else {
+        return Err("未找到对应的账号记录".to_string());
+      };
+      let Some(spec) = resolve_provider(&provider_id) else {
+        return Err("未找到对应的服务配置".to_string());
+      };
+      if !spec.info.enabled {
+        return Err("该服务尚未开放应用内嵌".to_string());
+      }
+      if Self::uses_native_direct_stage(acc) {
+        return Err("该账号使用原生协议对话，无需在分屏中打开网页".to_string());
+      }
+      let proxy = Self::resolve_account_effective_proxy(&locked.store, acc)
+        .ok()
+        .flatten();
+      (
+        locked.app_data_dir.join("profiles").join(&uuid),
+        spec.info.entry_url.clone(),
+        proxy,
+        self.auto_approve.load(Ordering::SeqCst),
+      )
+    };
+    let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) else {
+      return Err("未检测到 fingerprint-chromium 指纹内核，请先安装指纹内核".to_string());
+    };
+    let Ok(url) = Url::parse(&entry_url) else {
+      return Err("服务入口地址无效".to_string());
+    };
+    crate::fp_browser::launch_account_page(
+      app,
+      &uuid,
+      provider_id.as_str(),
+      &profile_dir,
+      proxy_url.as_ref(),
+      url.as_str(),
+      &[],
+      &chrome,
+      auto_approve,
+    )
+    .await?;
+    Ok(true)
+  }
+
+  #[cfg(not(windows))]
+  pub async fn ensure_fp_account_running(
+    &self,
+    _app: &AppHandle,
+    _raw_provider: &str,
+    _raw_uuid: &str,
+  ) -> Result<bool, String> {
+    Ok(false)
   }
 
   /// 后台账号浏览器休眠（或意外退出）后，切回该账号时重新拉起 fingerprint-chromium。
