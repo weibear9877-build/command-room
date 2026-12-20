@@ -15448,3 +15448,32 @@ body.wx-split-dragging {
   gap: 8px;
   font-size: 12px;
 }
+
+/* 指纹内核状态按钮（左栏底部，设置齿轮上方） */
+#fp-kernel-btn {
+  position: relative;
+}
+#fp-kernel-btn .fp-kernel-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: none;
+  pointer-events: none;
+}
+#fp-kernel-btn.kernel-installed .fp-kernel-dot {
+  display: block;
+  background: #22c55e;
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.22);
+}
+#fp-kernel-btn.kernel-missing .fp-kernel-dot {
+  display: block;
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2);
+}
+#fp-kernel-btn:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}

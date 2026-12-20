@@ -4276,6 +4276,17 @@ async function openSpecialThanksModal(force = false): Promise<void> {
   }
 }
 
+let fpKernelInstalled: boolean | null = null;
+let fpKernelBusy = false;
+
+function updateFpKernelButton(): void {
+  const btn = document.querySelector<HTMLButtonElement>("#fp-kernel-btn");
+  if (!btn) return;
+  btn.classList.toggle("kernel-installed", fpKernelInstalled === true);
+  btn.classList.toggle("kernel-missing", fpKernelInstalled === false);
+  btn.disabled = fpKernelBusy;
+}
+
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.svg" alt="${tHtml("指挥室")}" />`;
 }
@@ -4499,6 +4510,10 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         }
         <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
           ${ICON_COMMUNITY}
+        </button>
+        <button id="fp-kernel-btn" class="wx-rail-util-btn ${fpKernelInstalled === true ? "kernel-installed" : fpKernelInstalled === false ? "kernel-missing" : ""}" title="${tHtml("指纹内核状态 / 下载")}" type="button" ${fpKernelBusy ? "disabled" : ""}>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg>
+          <span id="fp-kernel-dot" class="fp-kernel-dot" aria-hidden="true"></span>
         </button>
         <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
           ${ICON_SETTINGS}
@@ -18351,6 +18366,48 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "none") return;
     void setModal({ kind: "sponsor" });
   });
+
+  document.querySelector("#fp-kernel-btn")?.addEventListener("click", async () => {
+    if (fpKernelBusy) return;
+    try {
+      const status = await invoke<{ installed: boolean; path?: string | null; dir?: string | null; supported?: boolean }>("check_fp_kernel_status");
+      fpKernelInstalled = Boolean(status?.installed);
+      updateFpKernelButton();
+      if (status?.installed) {
+        showInlineNotice(t("已安装指纹内核：{0}", status.path || status.dir || ""));
+        return;
+      }
+      if (status && status.supported === false) {
+        showInlineNotice(t("当前平台不支持内核级指纹浏览器"));
+        return;
+      }
+      const ok = typeof window.confirm === "function"
+        ? window.confirm(t("未检测到指纹内核（fingerprint-chromium）。是否现在自动下载并安装？"))
+        : true;
+      if (!ok) return;
+      fpKernelBusy = true;
+      updateFpKernelButton();
+      showInlineNotice(t("正在下载指纹内核，请稍候…"));
+      try {
+        const out = await invoke<{ installed: boolean; path?: string | null; dir?: string | null }>("install_fp_kernel");
+        fpKernelInstalled = Boolean(out?.installed);
+        showInlineNotice(t("指纹内核安装完成：{0}", out?.path || out?.dir || ""));
+      } catch (err) {
+        showInlineNotice(t("安装指纹内核失败：{0}", String(err)));
+      } finally {
+        fpKernelBusy = false;
+        updateFpKernelButton();
+      }
+    } catch (err) {
+      showInlineNotice(t("指纹内核状态检查失败：{0}", String(err)));
+    }
+  });
+  void invoke<{ installed: boolean }>("check_fp_kernel_status")
+    .then((status) => {
+      fpKernelInstalled = Boolean(status?.installed);
+      updateFpKernelButton();
+    })
+    .catch(() => {});
 
   document.querySelector("#settings-community-btn")?.addEventListener("click", () => {
     void openCommunityModal(false);
