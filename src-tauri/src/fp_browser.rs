@@ -6,8 +6,11 @@
 //!      - `--user-data-dir=<账号资料目录>/fp-chromium`（独立配置目录）
 //!      - `--fingerprint=<由账号 UUID 确定的整数种子>`（同一账号固定、不同账号不同）
 //!      - `--proxy-server=<账号代理>`（经内置代理桥接，带鉴权的代理也能用）
-//!    然后把它去边框、SetParent 为主窗口的 WS_CHILD 子窗口，按指挥室右侧栏 WebView2 的
-//!    客户区矩形/可见性实时贴靠覆盖（主窗口拖动、缩放、切号、弹窗遮挡都会跟随，且物理上无法单独拖离）。
+//!    然后把它去边框，用 `SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main)` 设为「主窗口拥有的顶层窗口」
+//!    （owned top-level window，不设 WS_CHILD、不调用跨进程 SetParent，保留 chrome.exe 独立键盘与
+//!    中文输入法焦点），再按指挥室右侧栏 WebView2 的客户区矩形/可见性实时贴靠覆盖：
+//!    用 SetWindowRgn 物理裁掉顶部 Chromium `--app` 的 `- □ ×` 标题条与四周 1~2px 浅灰描边，
+//!    主窗口拖动、缩放、切号、弹窗遮挡都会跟随，且物理上无法单独拖离。
 //! 2. 若本机没有放置 `fingerprint-chromium`，调用方（webview_lifecycle.rs）
 //!    回退到「按账号 UUID 注入独立指纹的 WebView2」模式（`build_fingerprint_spoof_init_js`），
 //!    绝不裸跑共用指纹的原版 WebView2。
@@ -89,6 +92,7 @@ mod stub {
   pub fn set_detached(_uuid: &str, _detached: bool) -> Result<bool, String> {
     Err("仅 Windows 支持指纹浏览器窗口模式切换".to_string())
   }
+  pub fn clear_pending_detached(_uuid: &str) {}
   pub fn sleep_account(_uuid: &str) -> Result<bool, String> {
     Ok(false)
   }
@@ -183,8 +187,24 @@ mod imp {
     fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
-    fn SetParent(hwnd: Hwnd, parent: Hwnd) -> Hwnd;
-    fn GetParent(hwnd: Hwnd) -> Hwnd;
+    fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
+    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    fn SetWindowRgn(hwnd: Hwnd, hrgn: Hrgn, b_redraw: Bool) -> i32;
+  }
+
+  type Hrgn = *mut c_void;
+
+  #[repr(C)]
+  struct Point {
+    x: i32,
+    y: i32,
+  }
+
+  // ---------- Win32 原始 FFI（gdi32：贴靠时物理裁剪窗口区域的矩形 Region） ----------
+  #[link(name = "gdi32")]
+  extern "system" {
+    fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> Hrgn;
+    fn DeleteObject(ho: Hrgn) -> Bool;
   }
 
   // ---------- Win32 原始 FFI（kernel32：枚举并结束指定目录下的 chrome.exe，用于覆盖升级内核） ----------
@@ -344,6 +364,10 @@ mod imp {
     owner_set: bool,
     framed: bool,
     shown: bool,
+    /// 已应用的贴靠裁剪区域参数 (inset, clip_top, rw, rh)；未应用/需重裁时为 None。
+    clip_applied: Option<(i32, i32, i32, i32)>,
+    /// 是否已把「弹出大窗」样式/位置应用到该窗口（首次以 detached 模式拉起时由轮询应用）。
+    detached_applied: bool,
     view: ViewState,
     /// 该账号指纹浏览器的 CDP 调试端口（用于同步自动审批开关与 Cookie 回写）。
     cdp_port: u16,
@@ -370,6 +394,9 @@ mod imp {
   struct SharedState {
     main_hwnd: isize,
     accounts: HashMap<String, AccountInstance>,
+    /// 目标账号当前没有运行中的 chrome.exe 时，记录用户点击「弹出大窗/收回贴靠」选择的目标模式，
+    /// 由上层自动重新拉起 fingerprint-chromium 后消费并应用。
+    pending_detached: HashMap<String, bool>,
     poller_started: bool,
     /// 指挥室当前的“自动审批”开关，启动新页面与运行中页面都以此为准。
     auto_approve_enabled: bool,
@@ -393,6 +420,7 @@ mod imp {
       Mutex::new(SharedState {
         main_hwnd: 0,
         accounts: HashMap::new(),
+        pending_detached: HashMap::new(),
         poller_started: false,
         auto_approve_enabled: false,
         app: None,
@@ -468,10 +496,17 @@ mod imp {
   }
 
   pub fn is_detached(uuid: &str) -> bool {
-    lock_state()
-      .accounts
-      .get(uuid)
-      .is_some_and(|inst| inst.detached)
+    let st = lock_state();
+    if let Some(inst) = st.accounts.get(uuid) {
+      inst.detached
+    } else {
+      st.pending_detached.get(uuid).copied().unwrap_or(false)
+    }
+  }
+
+  /// 清除「待应用目标模式」（自动拉起失败时调用，避免状态残留）。
+  pub fn clear_pending_detached(uuid: &str) {
+    lock_state().pending_detached.remove(uuid);
   }
 
   pub fn is_running(uuid: &str) -> bool {
@@ -499,9 +534,11 @@ mod imp {
       for (other_uuid, other) in st.accounts.iter_mut() {
         if other_uuid != uuid && other.detached {
           other.detached = false;
+          other.detached_applied = false;
           other.framed = false;
           other.owner_set = false;
           other.last_applied_rect = None;
+          other.clip_applied = None;
         }
       }
     }
@@ -510,9 +547,10 @@ mod imp {
       // rect 来自 session_manager::apply_desktop_layout_locked，其中 left_phys / top_phys /
       // right_phys / wv_height_phys 已用 main_win.inner_size()（主窗口客户区物理像素）与
       // scale_factor 换算，是主窗口客户区的「物理像素」矩形。
-      // 本版贴靠时 chrome.exe 窗口被 SetParent(hwnd, main) 变为主窗口的 WS_CHILD 子窗口，
-      // 子窗口的 SetWindowPos 坐标本身就是相对父窗口客户区的物理像素，因此直接使用
-      // (rx, ry, rw, rh)，不再叠加 ClientToScreen 屏幕原点；高缩放下也不会错位。
+      // v9 起 chrome.exe 窗口为 owned top-level window（不设 WS_CHILD、不 SetParent），
+      // SetWindowPos 使用屏幕物理坐标：由轮询线程用 ClientToScreen(main, 0,0) 取主窗口客户区
+      // 屏幕原点 (ox, oy)，定位到 (ox + rx - inset, oy + ry - clip_top)，并用 SetWindowRgn
+      // 把顶部 --app 标题条与四周描边裁掉，使可见网页内容恰好落在 (ox+rx, oy+ry, rw, rh)。
       inst.view = ViewState { visible, rect };
       if visible {
         inst.last_visible_at = Instant::now();
@@ -1304,15 +1342,64 @@ mod imp {
     }
   }
 
-  /// 非 detached 贴靠状态下把外部 chrome.exe 主窗口变成主窗口的跨进程子窗口：
-  /// - `SetParent(hwnd, main)` + 常规样式加上 `WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS`，
-  ///   同时去掉 `WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME`；
+  /// 主窗口客户区原点（屏幕物理像素）与主窗口 DPI。
+  fn main_client_origin_and_dpi(main: Hwnd) -> (i32, i32, u32) {
+    unsafe {
+      let mut pt = Point { x: 0, y: 0 };
+      if ClientToScreen(main, &mut pt) == 0 {
+        pt.x = 0;
+        pt.y = 0;
+      }
+      let dpi = GetDpiForWindow(main);
+      let dpi = if dpi == 0 { 96 } else { dpi };
+      (pt.x, pt.y, dpi)
+    }
+  }
+
+  /// 贴靠裁剪参数（逻辑像素按主窗口 DPI 换算为物理像素）：
+  /// - clip_top：物理裁掉 Chromium `--app` 顶部自绘的 `- □ ×` 标题条（34 逻辑像素，约 32~34px）；
+  /// - inset：窗口左/右/下各外扩的像素数（2 逻辑像素），连同外扩像素一起裁掉，
+  ///   把 `--app` 窗口自带的 1~2px 浅灰描边也裁出可见区域之外，网页内容四边严丝合缝。
+  fn dock_clip_metrics(dpi: u32) -> (i32, i32) {
+    let scale = (dpi.max(96) as f64) / 96.0;
+    let clip_top = (34.0 * scale).round() as i32;
+    let inset = (2.0 * scale).round().max(1.0) as i32;
+    (clip_top, inset)
+  }
+
+  /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留 (inset, clip_top) ~ (rw+inset, rh+clip_top)，
+  /// 被裁掉的顶部标题条与四周描边既不可见也不可点（鼠标事件穿透），彻底杜绝单独拖动。
+  fn apply_dock_region(hwnd: Hwnd, clip_top: i32, inset: i32, rw: i32, rh: i32) -> bool {
+    unsafe {
+      let rgn = CreateRectRgn(inset, clip_top, rw + inset, rh + clip_top);
+      if rgn.is_null() {
+        return false;
+      }
+      let ok = SetWindowRgn(hwnd, rgn, 1) != 0;
+      if !ok {
+        // SetWindowRgn 失败时系统不接管 region，需要自行释放。
+        let _ = DeleteObject(rgn);
+      }
+      ok
+    }
+  }
+
+  /// 清除贴靠裁剪区域（恢复完整窗口区域，用于「弹出大窗」）。
+  fn clear_dock_region(hwnd: Hwnd) {
+    unsafe {
+      let _ = SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+    }
+  }
+
+  /// 非 detached 贴靠状态下把外部 chrome.exe 主窗口设为「主窗口拥有的顶层窗口」：
+  /// - 保持 `WS_POPUP`（无标题栏/无边框）、确保不带 `WS_CHILD`，**不调用跨进程 SetParent**；
+  ///   用 `SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main)` 设 owner（owned top-level window），
+  ///   让 chrome.exe 保留自己独立的键盘队列与中文输入法（IME）焦点，网页内可正常打字；
+  /// - 去掉 WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME；
   /// - 扩展样式：去掉 WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE | WS_EX_APPWINDOW，
   ///   并加上 WS_EX_TOOLWINDOW（任务栏不再多出一个单独的浏览器图标）；
-  /// - 作为 WS_CHILD 子窗口，它没有标题栏/可拖动区域，物理上无法自行拖离主窗口，
-  ///   主窗口拖动/缩放时子窗口随客户区坐标立即跟随（0 延迟）；
-  /// - 返回 true 表示本次发生了样式或父子关系变化（调用方需要重新应用 DWM 贴靠属性）。
-  fn dock_chrome_child(hwnd: Hwnd, main: Hwnd) -> bool {
+  /// - 返回 true 表示本次发生了样式或 owner 变化（调用方需要重新应用 DWM 贴靠属性与裁剪区域）。
+  fn dock_chrome_owner(hwnd: Hwnd, main: Hwnd) -> bool {
     if main.is_null() {
       return false;
     }
@@ -1321,7 +1408,7 @@ mod imp {
       // 在 64 位 isize 上被符号扩展后与常量比较不一致。
       let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
       let docked = (style
-        & !(WS_POPUP
+        & !(WS_CHILD
           | WS_CAPTION
           | WS_THICKFRAME
           | WS_MINIMIZEBOX
@@ -1329,12 +1416,9 @@ mod imp {
           | WS_SYSMENU
           | WS_BORDER
           | WS_DLGFRAME))
-        | WS_CHILD
-        | WS_CLIPCHILDREN
-        | WS_CLIPSIBLINGS;
+        | WS_POPUP;
       let style_changed = docked != style;
       if style_changed {
-        // 先设置 WS_CHILD，再 SetParent，否则顶层窗口变成子窗口时可能被系统拒绝。
         SetWindowLongPtrW(hwnd, GWL_STYLE, docked);
       }
       let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
@@ -1349,11 +1433,12 @@ mod imp {
       if ex_changed {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, stripped_ex);
       }
-      let parent_changed = GetParent(hwnd) != main;
-      if parent_changed {
-        SetParent(hwnd, main);
+      // owned top-level window：GWLP_HWNDPARENT 对顶层窗口即 owner（不设 WS_CHILD、不 SetParent）。
+      let owner_changed = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != (main as isize);
+      if owner_changed {
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main as isize);
       }
-      if style_changed || ex_changed || parent_changed {
+      if style_changed || ex_changed || owner_changed {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -1364,41 +1449,42 @@ mod imp {
           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
       }
-      style_changed || ex_changed || parent_changed
+      style_changed || ex_changed || owner_changed
     }
   }
 
-  /// 恢复 Chrome 顶层标准窗口（用于「弹出独立大窗」）：
-  /// - `SetParent(hwnd, null)` 解除父子关系，去掉 `WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS`，
-  ///   恢复 `WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU`；
+  /// 恢复 Chrome 标准顶层窗口（用于「弹出独立大窗」）：
+  /// - 清除贴靠裁剪区域 (`SetWindowRgn(hwnd, NULL, 1)`)，取消 owner（`GWLP_HWNDPARENT = 0`），
+  ///   恢复 `WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU` 与标准边框/`- □ ×`；
   /// - 扩展样式去掉 WS_EX_TOOLWINDOW、恢复 WS_EX_APPWINDOW（重新出现在任务栏）；
   /// - 恢复 DWM 默认圆角/阴影/窗口边。
   fn restore_chrome_frame(hwnd: Hwnd) {
     unsafe {
-      let was_child = !GetParent(hwnd).is_null();
-      if was_child {
-        // 由子窗口变回顶层窗口：先 SetParent(NULL)，再清除 WS_CHILD 并恢复顶层样式。
-        SetParent(hwnd, std::ptr::null_mut());
-      }
+      clear_dock_region(hwnd);
       let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
-      let framed = ((style & !(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN))
-        & !WS_POPUP)
+      let framed = ((style & !(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN)) & !WS_POPUP)
         | WS_POPUP
         | WS_CAPTION
         | WS_THICKFRAME
         | WS_MINIMIZEBOX
         | WS_MAXIMIZEBOX
         | WS_SYSMENU;
-      if framed != style {
+      let style_changed = framed != style;
+      if style_changed {
         SetWindowLongPtrW(hwnd, GWL_STYLE, framed);
       }
       let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
       // 弹出为独立大窗时恢复为普通应用窗口（重新出现在任务栏），去掉工具窗口标记。
       let restored_ex = (ex_style & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
-      if restored_ex != ex_style {
+      let ex_changed = restored_ex != ex_style;
+      if ex_changed {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restored_ex);
       }
-      if framed != style || restored_ex != ex_style || was_child {
+      let owner_changed = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != 0;
+      if owner_changed {
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+      }
+      if style_changed || ex_changed || owner_changed {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -1413,54 +1499,68 @@ mod imp {
     }
   }
 
+  /// 把指定 chrome.exe 窗口弹出为居中 1320x880 的独立大窗（恢复标准边框/标题栏/任务栏图标）。
+  fn pop_out_chrome_window(hwnd: Hwnd, activate: bool) {
+    restore_chrome_frame(hwnd);
+    unsafe {
+      let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
+      let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
+      let w = 1320.min(sw - 80).max(800);
+      let h = 880.min(sh - 100).max(560);
+      let x = ((sw - w) / 2).max(0);
+      let y = ((sh - h) / 2).max(0);
+      SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        x,
+        y,
+        w,
+        h,
+        if activate {
+          SWP_FRAMECHANGED | SWP_SHOWWINDOW
+        } else {
+          SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE
+        },
+      );
+      if activate {
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
+      } else {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+      }
+    }
+  }
+
   /// 切换「弹出独立大窗 / 收回贴靠」：
-  /// - 弹出：SetParent(hwnd, null) 解除 WS_CHILD 父子关系并恢复标准顶层边框/标题栏/任务栏图标，
-  ///   居中显示为 1320x880 左右的独立大窗；
-  /// - 收回：清除 detached 标记，下一次轮询（约 33ms 内）会重新 SetParent(hwnd, main) + WS_CHILD 贴回右侧栏。
+  /// - 弹出：解除 owned 关系并恢复标准顶层边框/标题栏/任务栏图标，居中显示为 1320x880 左右的独立大窗；
+  /// - 收回：清除 detached 标记，下一次轮询（约 33ms 内）会重新 owner=主窗口 + SetWindowRgn 裁剪贴回右侧栏；
+  /// - 若目标账号当前没有运行中的 chrome.exe（例如用户关掉弹出大窗后），不再报错：
+  ///   记录目标模式 `pending_detached` 并返回 Ok，由上层 `set_fp_detached` 命令自动重新拉起，
+  ///   `launch_account_page` 消费该标记后轮询即按目标模式显示。
   pub fn set_detached(uuid: &str, detached: bool) -> Result<bool, String> {
     let mut st = lock_state();
+    if !st.accounts.contains_key(uuid) {
+      st.pending_detached.insert(uuid.to_string(), detached);
+      return Ok(detached);
+    }
     let Some(inst) = st.accounts.get_mut(uuid) else {
-      return Err("该账号的指纹浏览器当前未运行".to_string());
+      return Ok(detached);
     };
     if inst.detached == detached {
       return Ok(detached);
     }
-    if detached && inst.hwnd == 0 {
-      return Err("指纹浏览器窗口尚未就绪，请稍后再试".to_string());
-    }
     inst.detached = detached;
+    inst.detached_applied = false;
+    inst.framed = false;
+    inst.owner_set = false;
+    inst.last_applied_rect = None;
+    inst.clip_applied = None;
     if inst.hwnd != 0 {
       let hwnd = inst.hwnd as Hwnd;
       if detached {
-        unsafe {
-          restore_chrome_frame(hwnd);
-          SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
-          let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
-          let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
-          let w = 1320.min(sw - 80).max(800);
-          let h = 880.min(sh - 100).max(560);
-          let x = ((sw - w) / 2).max(0);
-          let y = ((sh - h) / 2).max(0);
-          SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            x,
-            y,
-            w,
-            h,
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-          );
-          ShowWindow(hwnd, SW_SHOWNORMAL);
-          SetForegroundWindow(hwnd);
-        }
-        inst.framed = true;
-        inst.owner_set = false;
+        pop_out_chrome_window(hwnd, true);
         inst.shown = true;
-        inst.last_applied_rect = None;
-      } else {
-        inst.framed = false;
-        inst.owner_set = false;
-        inst.last_applied_rect = None;
+        inst.detached_applied = true;
       }
     }
     Ok(detached)
@@ -1586,10 +1686,6 @@ mod imp {
                 inst.cookie_fingerprint.clone(),
               ));
             }
-            if inst.detached {
-              // 弹出独立大窗：暂停贴靠控制（不移动、不隐藏、也不参与自动休眠）。
-              continue;
-            }
             if inst.hwnd == 0 {
               let found = find_chrome_window(inst.pid);
               if found != 0 {
@@ -1598,40 +1694,78 @@ mod imp {
                 inst.framed = false;
                 inst.shown = false;
                 inst.last_applied_rect = None;
+                inst.clip_applied = None;
+                inst.detached_applied = false;
               }
             }
             if inst.hwnd == 0 {
               continue;
             }
             let hwnd = inst.hwnd as Hwnd;
+            if inst.detached {
+              // 弹出独立大窗：暂停贴靠控制（不移动、不隐藏、也不参与自动休眠）；
+              // 若是刚以 detached 模式重新拉起的新实例，首次找到窗口时立即应用弹出大窗样式并居中显示。
+              if !inst.detached_applied {
+                pop_out_chrome_window(hwnd, true);
+                inst.detached_applied = true;
+                inst.shown = true;
+                inst.framed = false;
+                inst.owner_set = false;
+                inst.last_applied_rect = None;
+                inst.clip_applied = None;
+              }
+              continue;
+            }
             let should_show = inst.view.visible && main_ok;
             if should_show {
               if let Some((rx, ry, rw, rh)) = inst.view.rect {
                 if rw > 1 && rh > 1 {
-                  // 每帧核对 WS_CHILD 贴靠状态：非 detached 状态下始终把 chrome.exe 主窗口
-                  // SetParent 到主窗口并加上 WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS，
-                  // 去掉 WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
-                  // WS_SYSMENU | WS_BORDER | WS_DLGFRAME 与扩展边框样式，加上 WS_EX_TOOLWINDOW
-                  // （任务栏不出独立图标）；即使 Chromium 重建窗口后也能立即重新锁回主窗口。
-                  let redocked = dock_chrome_child(hwnd, main as Hwnd);
+                  // 每帧核对 owned top-level 贴靠状态：确保 chrome.exe 主窗口是 WS_POPUP（无 WS_CHILD、无标题栏）、
+                  // WS_EX_TOOLWINDOW（不进任务栏），以 GWLP_HWNDPARENT=主窗口 作为 owned window（保留独立输入队列/IME，
+                  // 网页内可正常打字）；即使 Chromium 重置样式后也能立即重新锁回。
+                  let redocked = dock_chrome_owner(hwnd, main as Hwnd);
                   if redocked || !inst.framed {
                     // 首次贴靠（或从「弹出大窗」收回）时关掉 Win11 圆角与四周阴影，像内嵌 WebView 一样贴平。
                     apply_dwm_docked(hwnd);
                   }
                   inst.owner_set = true;
                   inst.framed = true;
-                  // 已经是主窗口的 WS_CHILD 子窗口：SetWindowPos 坐标直接使用主窗口客户区物理像素
-                  // (rx, ry, rw, rh)，不再加屏幕原点 ClientToScreen，四边严丝合缝贴合 #wx-stage-viewport。
-                  let target = (rx, ry, rw, rh);
-                  if inst.shown && inst.last_applied_rect == Some(target) && !redocked {
-                    // 位置/尺寸/可见状态完全未变：零 Win32 重绘开销。
+
+                  let (ox, oy, dpi) = main_client_origin_and_dpi(main as Hwnd);
+                  let (clip_top, inset) = dock_clip_metrics(dpi);
+                  // 屏幕物理坐标：外扩 inset（左/右/下）并整体上移 clip_top，让窗口把 --app 顶部
+                  // `- □ ×` 标题条与四边 1~2px 浅灰描边都画在可见区域之外；再用 SetWindowRgn
+                  // 精确裁剪到 (inset, clip_top) ~ (rw+inset, rh+clip_top)，使可见网页内容恰好等于
+                  // 主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（即右侧栏 #wx-stage-viewport 纯可视矩形）。
+                  let target = (
+                    ox + rx - inset,
+                    oy + ry - clip_top,
+                    rw + inset * 2,
+                    rh + clip_top + inset,
+                  );
+                  let region_key = (inset, clip_top, rw, rh);
+                  let region_changed = if inst.clip_applied != Some(region_key) {
+                    let ok = apply_dock_region(hwnd, clip_top, inset, rw, rh);
+                    if ok {
+                      inst.clip_applied = Some(region_key);
+                    }
+                    ok
+                  } else {
+                    false
+                  };
+                  if inst.shown
+                    && inst.last_applied_rect == Some(target)
+                    && !redocked
+                    && !region_changed
+                  {
+                    // 位置/尺寸/显示状态/裁剪区域完全未变：零 Win32 重绘开销。
                     continue;
                   }
-                  // 不加 SWP_NOACTIVATE：保持正常点击激活，确保点击网页输入框时跨进程子窗口能获得键盘焦点；
-                  // 仅在显示/位置变化时才调用 SetWindowPos。
-                  // 不传 SWP_NOZORDER + 传入 HWND_TOP(NULL)：作为主窗口子窗口时保持在同一级 WebView2 之上，
+                  // 保留 SWP_NOACTIVATE：平时更新位置/尺寸时绝不抢走输入焦点（打字时主窗/chrome 焦点不受干扰）。
+                  // 仅在显示状态、位置或尺寸实际变化时才调用 SetWindowPos。
+                  // 不传 SWP_NOZORDER + 传入 HWND_TOP(NULL)：作为主窗口的 owned window 保持在主窗口之上，
                   // 不会被底板 WebView2 盖住。
-                  let flags = if inst.shown { 0 } else { SWP_SHOWWINDOW };
+                  let flags = SWP_NOACTIVATE | if inst.shown { 0 } else { SWP_SHOWWINDOW };
                   unsafe {
                     SetWindowPos(
                       hwnd,
@@ -2366,6 +2500,9 @@ mod imp {
       }
       st.auto_approve_enabled = auto_approve;
       st.app = Some(app.clone());
+      // 消费「弹出大窗/收回贴靠」目标模式：未运行时点击切换后会自动重新拉起，
+      // 在这里把目标模式带入新实例，轮询首次找到窗口后即按该模式显示。
+      let want_detached = st.pending_detached.remove(uuid).unwrap_or(false);
       st.accounts.insert(
         uuid.to_string(),
         AccountInstance {
@@ -2375,6 +2512,8 @@ mod imp {
           owner_set: false,
           framed: false,
           shown: false,
+          clip_applied: None,
+          detached_applied: false,
           view: ViewState::default(),
           cdp_port: port,
           target_id: None,
@@ -2386,7 +2525,7 @@ mod imp {
           cookie_fingerprint: initial_cookie_fp,
           cookie_sync_inflight: false,
           last_applied_rect: None,
-          detached: false,
+          detached: want_detached,
         },
       );
     }
