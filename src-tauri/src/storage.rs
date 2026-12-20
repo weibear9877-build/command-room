@@ -61,6 +61,7 @@ pub enum CloudSyncProvider {
   Cloudflare,
   GithubGist,
   SelfHosted,
+  GoogleDrive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +107,13 @@ pub struct WebDavConfig {
   pub auto_include_full_config: bool,
   #[serde(default)]
   pub sync_passphrase: String,
+  /// Google Drive 同步：用户自己的 Google OAuth 2.0 桌面应用 Client ID / Client Secret / Refresh Token。
+  #[serde(default)]
+  pub gdrive_client_id: String,
+  #[serde(default)]
+  pub gdrive_client_secret: String,
+  #[serde(default)]
+  pub gdrive_refresh_token: String,
   #[serde(default)]
   pub last_sync_at_ms: u64,
   #[serde(default)]
@@ -159,6 +167,9 @@ impl Default for WebDavConfig {
       auto_include_proxy: false,
       auto_include_full_config: false,
       sync_passphrase: String::new(),
+      gdrive_client_id: String::new(),
+      gdrive_client_secret: String::new(),
+      gdrive_refresh_token: String::new(),
       last_sync_at_ms: 0,
       last_remote_exported_at_ms: 0,
       last_sync_status: String::new(),
@@ -2549,6 +2560,27 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .and_then(|v| v.as_str())
       {
         settings.webdav.sync_passphrase = v.to_string();
+      }
+      if let Some(v) = webdav_obj
+        .get("gdriveClientId")
+        .or_else(|| webdav_obj.get("gdrive_client_id"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.gdrive_client_id = v.trim().to_string();
+      }
+      if let Some(v) = webdav_obj
+        .get("gdriveClientSecret")
+        .or_else(|| webdav_obj.get("gdrive_client_secret"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.gdrive_client_secret = v.to_string();
+      }
+      if let Some(v) = webdav_obj
+        .get("gdriveRefreshToken")
+        .or_else(|| webdav_obj.get("gdrive_refresh_token"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.gdrive_refresh_token = v.to_string();
       }
       if let Some(v) = webdav_obj
         .get("lastSyncAtMs")

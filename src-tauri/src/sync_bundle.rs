@@ -1334,6 +1334,12 @@ pub struct CloudSyncRequestConfig {
   pub slot_id: String,
   #[serde(default = "default_true_flag")]
   pub sync_realtime_enabled: bool,
+  #[serde(default)]
+  pub gdrive_client_id: String,
+  #[serde(default)]
+  pub gdrive_client_secret: String,
+  #[serde(default)]
+  pub gdrive_refresh_token: String,
 }
 
 impl CloudSyncRequestConfig {
@@ -1349,6 +1355,9 @@ impl CloudSyncRequestConfig {
       gist_id: cfg.gist_id.clone(),
       slot_id: cfg.slot_id.clone(),
       sync_realtime_enabled: cfg.sync_realtime_enabled,
+      gdrive_client_id: cfg.gdrive_client_id.clone(),
+      gdrive_client_secret: cfg.gdrive_client_secret.clone(),
+      gdrive_refresh_token: cfg.gdrive_refresh_token.clone(),
     }
   }
 }
@@ -1416,6 +1425,12 @@ pub struct CloudSyncSharePayload {
   pub auto_include_proxy: bool,
   #[serde(default = "default_true_flag")]
   pub sync_realtime_enabled: bool,
+  #[serde(default)]
+  pub gdrive_client_id: String,
+  #[serde(default)]
+  pub gdrive_client_secret: String,
+  #[serde(default)]
+  pub gdrive_refresh_token: String,
 }
 
 fn default_true_flag() -> bool {
@@ -1598,6 +1613,16 @@ pub fn validate_cloud_sync_request_config(
       }
       Ok(())
     }
+    CloudSyncProvider::GoogleDrive => {
+      if cfg.gdrive_client_id.trim().is_empty() {
+        return Err("请填写 Google OAuth Client ID（桌面应用类型）".to_string());
+      }
+      let _ = gdrive_sync_filename();
+      if require_existing_gist_id && cfg.gdrive_refresh_token.trim().is_empty() {
+        return Err("尚未授权登录 Google Drive，请先点击「授权登录 Google Drive」".to_string());
+      }
+      Ok(())
+    }
   }
 }
 
@@ -1615,6 +1640,9 @@ pub fn encode_cloud_sync_config_uri(
     gist_id: payload.gist_id.clone(),
     slot_id: payload.slot_id.clone(),
     sync_realtime_enabled: payload.sync_realtime_enabled,
+    gdrive_client_id: payload.gdrive_client_id.clone(),
+    gdrive_client_secret: payload.gdrive_client_secret.clone(),
+    gdrive_refresh_token: payload.gdrive_refresh_token.clone(),
   };
   validate_cloud_sync_request_config(&req_cfg, true)?;
   let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
@@ -1656,6 +1684,9 @@ pub fn decode_cloud_sync_config_uri(raw: &str) -> Result<CloudSyncSharePayload, 
     gist_id: payload.gist_id.clone(),
     slot_id: payload.slot_id.clone(),
     sync_realtime_enabled: payload.sync_realtime_enabled,
+    gdrive_client_id: payload.gdrive_client_id.clone(),
+    gdrive_client_secret: payload.gdrive_client_secret.clone(),
+    gdrive_refresh_token: payload.gdrive_refresh_token.clone(),
   };
   validate_cloud_sync_request_config(&req_cfg, true)?;
   let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
@@ -1751,6 +1782,511 @@ pub(crate) async fn cloud_http_request(
     let _ = allow_redirect;
     let resp = crate::platform::mobile::http_request(app, method, url, headers, body).await?;
     Ok((resp.status, resp.body))
+  }
+}
+
+// ---------- Google Drive（谷歌云盘）同步：OAuth 2.0 Loopback + PKCE，Drive REST API v3 ----------
+
+pub const GDRIVE_FOLDER_NAME: &str = "CommandRoom_Backups";
+pub const GDRIVE_DEFAULT_FILENAME: &str = "command-room-sync.maam";
+const GDRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file email";
+const GDRIVE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const GDRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+
+fn gdrive_sync_filename() -> &'static str {
+  GDRIVE_DEFAULT_FILENAME
+}
+
+fn gdrive_form_encode(pairs: &[(&str, &str)]) -> String {
+  let mut ser = url::form_urlencoded::Serializer::new(String::new());
+  for (k, v) in pairs {
+    ser.append_pair(k, v);
+  }
+  ser.finish()
+}
+
+fn build_gdrive_headers(token: &str) -> HashMap<String, String> {
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Authorization".to_string(),
+    format!("Bearer {}", token.trim()),
+  );
+  headers
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleDriveAuthResult {
+  pub refresh_token: String,
+  pub email: Option<String>,
+  pub message: String,
+}
+
+fn gdrive_oauth_response(ok: bool, title: &str, detail: &str) -> String {
+  let safe_title = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+  let safe_detail = detail.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+  let accent = if ok { "#2563eb" } else { "#dc2626" };
+  let html = format!(
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>{safe_title}</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}}.card{{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px 28px;max-width:440px;box-shadow:0 10px 30px rgba(15,23,42,.08);text-align:center}}.dot{{width:12px;height:12px;border-radius:999px;background:{accent};display:inline-block;margin-bottom:10px}}h1{{font-size:18px;margin:0 0 8px}}p{{font-size:13.5px;color:#475569;line-height:1.5;margin:0}}</style></head><body><div class=\"card\"><span class=\"dot\"></span><h1>{safe_title}</h1><p>{safe_detail}</p></div></body></html>"
+  );
+  format!(
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    html.len(),
+    html
+  )
+}
+
+/// 标准桌面端 OAuth 2.0 Loopback（http://127.0.0.1:<随机端口>/callback）+ PKCE：
+/// 1. 本地监听 127.0.0.1 随机端口，生成 PKCE code_verifier / code_challenge 与 state；
+/// 2. 用 fingerprint-chromium 打开 Google 授权页（access_type=offline&prompt=consent 确保返回 Refresh Token）；
+/// 3. 等待授权页重定向回本机 /callback，校验 state 后用授权码换取 Refresh Token（并顺带读取授权账号邮箱）。
+pub async fn google_drive_oauth_loopback(
+  app: &tauri::AppHandle,
+  client_id: &str,
+  client_secret: &str,
+) -> Result<GoogleDriveAuthResult, String> {
+  let client_id = client_id.trim();
+  if client_id.is_empty() {
+    return Err("请先填写 Google OAuth Client ID（桌面应用类型）".to_string());
+  }
+  let listener = TcpListener::bind(("127.0.0.1", 0))
+    .await
+    .map_err(|e| format!("无法监听本机 OAuth 回调端口: {e}"))?;
+  let port = listener
+    .local_addr()
+    .map_err(|e| format!("读取 OAuth 回调端口失败: {e}"))?
+    .port();
+  let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+  let mut rng = OsRng;
+  let mut verifier_bytes = [0u8; 48];
+  rng.fill_bytes(&mut verifier_bytes);
+  let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+  let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+  let mut state_bytes = [0u8; 16];
+  rng.fill_bytes(&mut state_bytes);
+  let state = URL_SAFE_NO_PAD.encode(state_bytes);
+  let query = gdrive_form_encode(&[
+    ("client_id", client_id),
+    ("redirect_uri", redirect_uri.as_str()),
+    ("response_type", "code"),
+    ("scope", GDRIVE_SCOPE),
+    ("access_type", "offline"),
+    ("prompt", "consent"),
+    ("include_granted_scopes", "true"),
+    ("state", state.as_str()),
+    ("code_challenge", code_challenge.as_str()),
+    ("code_challenge_method", "S256"),
+  ]);
+  let auth_url = format!("https://accounts.google.com/o/oauth2/v2/auth?{query}");
+
+  // 用 fingerprint-chromium 打开授权页（独立资料目录，不触碰电脑默认浏览器日常环境）。
+  let auth_url_for_open = auth_url.clone();
+  let open_res = tokio::task::spawn_blocking(move || {
+    crate::platform::open_external_browser(&auth_url_for_open)
+  })
+  .await
+  .map_err(|e| format!("拉起授权浏览器失败: {e}"))?;
+  open_res?;
+
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+  let code = loop {
+    let accept = tokio::time::timeout_at(deadline, listener.accept()).await;
+    let Ok(Ok((mut stream, _))) = accept else {
+      return Err("等待 Google Drive 授权回调超时（3 分钟），请重试".to_string());
+    };
+    let mut buf = vec![0u8; 16 * 1024];
+    let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+      Ok(Ok(n)) => n,
+      _ => 0,
+    };
+    if n == 0 {
+      continue;
+    }
+    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+    let first_line = req.lines().next().unwrap_or("").to_string();
+    let mut parts = first_line.split_whitespace();
+    let _method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let parsed = Url::parse(&format!("http://127.0.0.1{target}")).ok();
+    let Some(parsed) = parsed else {
+      let resp = gdrive_oauth_response(false, "无效的回调请求", "未收到有效的授权参数。");
+      let _ = stream.write_all(resp.as_bytes()).await;
+      let _ = stream.shutdown().await;
+      continue;
+    };
+    if parsed.path() != "/callback" {
+      let resp = gdrive_oauth_response(false, "路径无效", "请使用浏览器中打开的授权页面完成登录。");
+      let _ = stream.write_all(resp.as_bytes()).await;
+      let _ = stream.shutdown().await;
+      continue;
+    }
+    let mut code_opt: Option<String> = None;
+    let mut state_opt: Option<String> = None;
+    let mut err_opt: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+      match k.as_ref() {
+        "code" => code_opt = Some(v.to_string()),
+        "state" => state_opt = Some(v.to_string()),
+        "error" => err_opt = Some(v.to_string()),
+        _ => {}
+      }
+    }
+    if let Some(err) = err_opt {
+      let resp = gdrive_oauth_response(false, "授权已取消", &format!("Google 返回：{err}"));
+      let _ = stream.write_all(resp.as_bytes()).await;
+      let _ = stream.shutdown().await;
+      return Err(format!("Google Drive 授权被取消或拒绝：{err}"));
+    }
+    if state_opt.as_deref() != Some(state.as_str()) {
+      let resp = gdrive_oauth_response(false, "授权校验失败", "state 不匹配，请回到指挥室重新发起授权。");
+      let _ = stream.write_all(resp.as_bytes()).await;
+      let _ = stream.shutdown().await;
+      continue;
+    }
+    let Some(c) = code_opt.filter(|c| !c.trim().is_empty()) else {
+      let resp = gdrive_oauth_response(false, "缺少授权码", "回调中缺少 code 参数，请重试。");
+      let _ = stream.write_all(resp.as_bytes()).await;
+      let _ = stream.shutdown().await;
+      continue;
+    };
+    let resp = gdrive_oauth_response(
+      true,
+      "Google Drive 授权成功",
+      "已取得 Refresh Token，可以关闭此页面并回到「指挥室」继续加密上传 / 拉取同步。",
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+    break c;
+  };
+
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/x-www-form-urlencoded".to_string(),
+  );
+  let body = gdrive_form_encode(&[
+    ("code", code.as_str()),
+    ("client_id", client_id),
+    ("client_secret", client_secret.trim()),
+    ("redirect_uri", redirect_uri.as_str()),
+    ("grant_type", "authorization_code"),
+    ("code_verifier", code_verifier.as_str()),
+  ]);
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", GDRIVE_TOKEN_URL, headers, Some(body), false).await?;
+  if !(200..300).contains(&status) {
+    let detail = serde_json::from_str::<serde_json::Value>(&resp_body)
+      .ok()
+      .and_then(|v| {
+        v.get("error_description")
+          .and_then(|e| e.as_str())
+          .or_else(|| v.get("error").and_then(|e| e.as_str()))
+          .map(ToString::to_string)
+      })
+      .unwrap_or_else(|| format!("HTTP {status}"));
+    return Err(format!("换取 Google Refresh Token 失败：{detail}"));
+  }
+  let parsed: serde_json::Value =
+    serde_json::from_str(&resp_body).map_err(|_| "解析 Google OAuth 令牌响应失败".to_string())?;
+  let refresh_token = parsed
+    .get("refresh_token")
+    .and_then(|v| v.as_str())
+    .filter(|s| !s.trim().is_empty())
+    .map(ToString::to_string)
+    .ok_or_else(|| "Google 未返回 Refresh Token，请在授权页确认已同意离线访问后重试".to_string())?;
+  let access_token = parsed
+    .get("access_token")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_string();
+  let mut email: Option<String> = None;
+  if !access_token.is_empty() {
+    let headers = build_gdrive_headers(&access_token);
+    if let Ok((st, body)) = cloud_http_request(
+      app,
+      "GET",
+      &format!("{GDRIVE_API_BASE}/about?fields=user(emailAddress)"),
+      headers,
+      None,
+      false,
+    )
+    .await
+    {
+      if (200..300).contains(&st) {
+        email = serde_json::from_str::<serde_json::Value>(&body)
+          .ok()
+          .and_then(|v| {
+            v.pointer("/user/emailAddress")
+              .and_then(|e| e.as_str())
+              .map(ToString::to_string)
+          });
+      }
+    }
+  }
+  let who = email.clone().unwrap_or_else(|| "Google 账号".to_string());
+  Ok(GoogleDriveAuthResult {
+    refresh_token,
+    email,
+    message: format!("已授权登录 Google Drive（{who}），Refresh Token 已保存到本机配置"),
+  })
+}
+
+async fn gdrive_access_token(
+  app: &tauri::AppHandle,
+  cfg: &CloudSyncRequestConfig,
+) -> Result<String, String> {
+  let client_id = cfg.gdrive_client_id.trim();
+  if client_id.is_empty() {
+    return Err("请填写 Google OAuth Client ID（桌面应用类型）".to_string());
+  }
+  let refresh = cfg.gdrive_refresh_token.trim();
+  if refresh.is_empty() {
+    return Err("尚未授权登录 Google Drive，请先点击「授权登录 Google Drive」".to_string());
+  }
+  let body = gdrive_form_encode(&[
+    ("client_id", client_id),
+    ("client_secret", cfg.gdrive_client_secret.trim()),
+    ("refresh_token", refresh),
+    ("grant_type", "refresh_token"),
+  ]);
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/x-www-form-urlencoded".to_string(),
+  );
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", GDRIVE_TOKEN_URL, headers, Some(body), false).await?;
+  if !(200..300).contains(&status) {
+    let detail = serde_json::from_str::<serde_json::Value>(&resp_body)
+      .ok()
+      .and_then(|v| {
+        v.get("error_description")
+          .and_then(|e| e.as_str())
+          .or_else(|| v.get("error").and_then(|e| e.as_str()))
+          .map(ToString::to_string)
+      })
+      .unwrap_or_else(|| format!("HTTP {status}"));
+    return Err(format!(
+      "刷新 Google Drive 授权令牌失败：{detail}（如 Refresh Token 失效请重新点击授权登录）"
+    ));
+  }
+  let parsed: serde_json::Value =
+    serde_json::from_str(&resp_body).map_err(|_| "解析 Google OAuth 令牌响应失败".to_string())?;
+  parsed
+    .get("access_token")
+    .and_then(|v| v.as_str())
+    .filter(|s| !s.trim().is_empty())
+    .map(ToString::to_string)
+    .ok_or_else(|| "Google OAuth 响应中缺少 access_token".to_string())
+}
+
+async fn gdrive_find_folder(app: &tauri::AppHandle, token: &str) -> Result<Option<String>, String> {
+  let q = format!(
+    "name='{}' and mimeType='application/vnd.google-apps.folder' and trashed=false",
+    GDRIVE_FOLDER_NAME
+  );
+  let encoded = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+  let list_url = format!(
+    "{GDRIVE_API_BASE}/files?q={encoded}&fields=files(id,name)&spaces=drive&pageSize=10"
+  );
+  let headers = build_gdrive_headers(token);
+  let (status, body) = cloud_http_request(app, "GET", &list_url, headers, None, false).await?;
+  if status == 401 || status == 403 {
+    return Err("Google Drive 授权不足或已失效（401/403），请重新点击「授权登录 Google Drive」".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(format!("查询 Google Drive 文件夹失败（HTTP {status}）"));
+  }
+  let parsed: serde_json::Value =
+    serde_json::from_str(&body).map_err(|_| "解析 Google Drive 文件列表失败".to_string())?;
+  Ok(
+    parsed
+      .get("files")
+      .and_then(|f| f.as_array())
+      .and_then(|arr| arr.first())
+      .and_then(|f| f.get("id"))
+      .and_then(|v| v.as_str())
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string),
+  )
+}
+
+async fn gdrive_ensure_folder(app: &tauri::AppHandle, token: &str) -> Result<String, String> {
+  if let Some(id) = gdrive_find_folder(app, token).await? {
+    return Ok(id);
+  }
+  let mut headers = build_gdrive_headers(token);
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  let create_body = serde_json::json!({
+    "name": GDRIVE_FOLDER_NAME,
+    "mimeType": "application/vnd.google-apps.folder"
+  })
+  .to_string();
+  let (status, body) = cloud_http_request(
+    app,
+    "POST",
+    &format!("{GDRIVE_API_BASE}/files?fields=id,name"),
+    headers,
+    Some(create_body),
+    false,
+  )
+  .await?;
+  if !(200..300).contains(&status) {
+    return Err(format!(
+      "创建 Google Drive 文件夹 {GDRIVE_FOLDER_NAME} 失败（HTTP {status}）"
+    ));
+  }
+  let parsed: serde_json::Value =
+    serde_json::from_str(&body).map_err(|_| "解析 Google Drive 创建文件夹响应失败".to_string())?;
+  parsed
+    .get("id")
+    .and_then(|v| v.as_str())
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string)
+    .ok_or_else(|| "Google Drive 创建文件夹响应中缺少 id".to_string())
+}
+
+async fn gdrive_find_file_id(
+  app: &tauri::AppHandle,
+  token: &str,
+  folder_id: &str,
+  filename: &str,
+) -> Result<Option<String>, String> {
+  let q = format!("name='{filename}' and '{folder_id}' in parents and trashed=false");
+  let encoded = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+  let list_url = format!(
+    "{GDRIVE_API_BASE}/files?q={encoded}&fields=files(id,name,modifiedTime)&spaces=drive&pageSize=10"
+  );
+  let headers = build_gdrive_headers(token);
+  let (status, body) = cloud_http_request(app, "GET", &list_url, headers, None, false).await?;
+  if !(200..300).contains(&status) {
+    return Err(format!("查询 Google Drive 备份文件失败（HTTP {status}）"));
+  }
+  let parsed: serde_json::Value =
+    serde_json::from_str(&body).map_err(|_| "解析 Google Drive 文件查询响应失败".to_string())?;
+  Ok(
+    parsed
+      .get("files")
+      .and_then(|f| f.as_array())
+      .and_then(|arr| arr.first())
+      .and_then(|f| f.get("id"))
+      .and_then(|v| v.as_str())
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string),
+  )
+}
+
+async fn gdrive_upload_bundle(
+  app: &tauri::AppHandle,
+  cfg: &CloudSyncRequestConfig,
+  encrypted_json: String,
+) -> Result<String, String> {
+  let token = gdrive_access_token(app, cfg).await?;
+  let folder_id = gdrive_ensure_folder(app, &token).await?;
+  let filename = gdrive_sync_filename();
+  let existing_id = gdrive_find_file_id(app, &token, &folder_id, filename).await?;
+  let boundary = format!(
+    "commandroom_{}",
+    &sha256_hex_bytes(format!("{}:{}:{}", now_ms(), filename, encrypted_json.len()).as_bytes())[..24]
+  );
+  let metadata = match existing_id {
+    Some(_) => serde_json::json!({ "name": filename }).to_string(),
+    None => serde_json::json!({
+      "name": filename,
+      "parents": [folder_id],
+      "mimeType": "application/json"
+    })
+    .to_string(),
+  };
+  let content_type = format!("multipart/related; boundary={boundary}");
+  let mut body = String::with_capacity(encrypted_json.len() + metadata.len() + 512);
+  body.push_str(&format!(
+    "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n"
+  ));
+  body.push_str(&format!(
+    "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{encrypted_json}\r\n"
+  ));
+  body.push_str(&format!("--{boundary}--\r\n"));
+  let mut headers = build_gdrive_headers(&token);
+  headers.insert("Content-Type".to_string(), content_type);
+  let (method, url) = match existing_id {
+    Some(id) => (
+      "PATCH",
+      format!("https://www.googleapis.com/upload/drive/v3/files/{id}?uploadType=multipart&fields=id,webViewLink"),
+    ),
+    None => (
+      "POST",
+      "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink".to_string(),
+    ),
+  };
+  let (status, resp_body) =
+    cloud_http_request(app, method, &url, headers, Some(body), false).await?;
+  if !(200..300).contains(&status) {
+    let detail = serde_json::from_str::<serde_json::Value>(&resp_body)
+      .ok()
+      .and_then(|v| {
+        v.get("error")
+          .and_then(|e| e.get("message"))
+          .and_then(|m| m.as_str())
+          .map(ToString::to_string)
+      })
+      .unwrap_or_else(|| format!("HTTP {status}"));
+    return Err(format!("上传到 Google Drive 失败（{detail}）"));
+  }
+  let parsed: serde_json::Value =
+    serde_json::from_str(&resp_body).map_err(|_| "解析 Google Drive 上传响应失败".to_string())?;
+  let file_id = parsed
+    .get("id")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_string();
+  Ok(
+    parsed
+      .get("webViewLink")
+      .and_then(|v| v.as_str())
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string)
+      .unwrap_or_else(|| format!("https://drive.google.com/file/d/{file_id}/view")),
+  )
+}
+
+async fn gdrive_download_bundle(
+  app: &tauri::AppHandle,
+  cfg: &CloudSyncRequestConfig,
+) -> Result<String, String> {
+  let token = gdrive_access_token(app, cfg).await?;
+  let Some(folder_id) = gdrive_find_folder(app, &token).await? else {
+    return Err(format!(
+      "Google Drive 云端尚无备份（404）：未找到 {GDRIVE_FOLDER_NAME} 文件夹，请先在源设备上传"
+    ));
+  };
+  let file_id = gdrive_find_file_id(app, &token, &folder_id, gdrive_sync_filename())
+    .await?
+    .ok_or_else(|| {
+      format!(
+        "Google Drive 云端尚无备份（404）：{GDRIVE_FOLDER_NAME}/{GDRIVE_DEFAULT_FILENAME} 不存在，请先在源设备上传"
+      )
+    })?;
+  let headers = build_gdrive_headers(&token);
+  let url = format!("{GDRIVE_API_BASE}/files/{file_id}?alt=media");
+  let (status, body) = cloud_http_request(app, "GET", &url, headers, None, false).await?;
+  match status {
+    200..=299 => {
+      let trimmed = body.trim().to_string();
+      if trimmed.is_empty() {
+        return Err("Google Drive 备份文件为空".to_string());
+      }
+      if trimmed.len() > MAX_SYNC_BODY_BYTES {
+        return Err("Google Drive 备份体积超出限制".to_string());
+      }
+      Ok(trimmed)
+    }
+    401 | 403 => Err("Google Drive 授权不足或已失效（401/403），请重新点击「授权登录 Google Drive」".to_string()),
+    404 => Err("Google Drive 云端尚无备份文件（404）".to_string()),
+    _ => Err(format!("从 Google Drive 下载备份失败（HTTP {status}）")),
   }
 }
 
@@ -1902,6 +2438,57 @@ pub async fn test_cloud_sync_connection(
     CloudSyncProvider::SelfHosted => {
       crate::self_hosted_sync::test_connection(app, &cfg.url, &cfg.auth_token).await
     }
+    CloudSyncProvider::GoogleDrive => {
+      let token = gdrive_access_token(app, cfg).await?;
+      let headers = build_gdrive_headers(&token);
+      let (st, about_body) = cloud_http_request(
+        app,
+        "GET",
+        &format!("{GDRIVE_API_BASE}/about?fields=user(emailAddress,displayName)"),
+        headers,
+        None,
+        false,
+      )
+      .await?;
+      if st == 401 || st == 403 {
+        return Err("Google Drive 授权已失效或权限不足（401/403），请重新点击「授权登录 Google Drive」".to_string());
+      }
+      if !(200..300).contains(&st) {
+        return Err(format!("Google Drive 授权验证失败（HTTP {st}）"));
+      }
+      let email = serde_json::from_str::<serde_json::Value>(&about_body)
+        .ok()
+        .and_then(|v| {
+          v.pointer("/user/emailAddress")
+            .and_then(|e| e.as_str())
+            .map(ToString::to_string)
+        });
+      let who = email.clone().unwrap_or_else(|| "Google 账号".to_string());
+      let folder = gdrive_find_folder(app, &token).await?;
+      let file_id = match &folder {
+        Some(fid) => gdrive_find_file_id(app, &token, fid, gdrive_sync_filename()).await?,
+        None => None,
+      };
+      let exists = file_id.is_some();
+      let remote_url = file_id
+        .as_ref()
+        .map(|id| format!("https://drive.google.com/file/d/{id}/view"))
+        .unwrap_or_else(|| "https://drive.google.com/drive/folders".to_string());
+      let message = if exists {
+        format!("Google Drive 连接成功（{who}），已检测到 {GDRIVE_FOLDER_NAME}/{GDRIVE_DEFAULT_FILENAME}")
+      } else if folder.is_some() {
+        format!("Google Drive 连接成功（{who}），{GDRIVE_FOLDER_NAME} 文件夹已就绪（尚无备份，上传后将写入）")
+      } else {
+        format!("Google Drive 连接成功（{who}），首次上传将自动创建 {GDRIVE_FOLDER_NAME}/{GDRIVE_DEFAULT_FILENAME}")
+      };
+      Ok(CloudSyncTestResult {
+        ok: true,
+        remote_url,
+        file_exists: exists,
+        resolved_gist_id: None,
+        message,
+      })
+    }
   }
 }
 
@@ -2020,6 +2607,10 @@ pub async fn upload_cloud_sync_bundle(
       )
       .await?;
       Ok((format!("{clean_base}/v1/snapshot"), None))
+    }
+    CloudSyncProvider::GoogleDrive => {
+      let link = gdrive_upload_bundle(app, cfg, encrypted_json).await?;
+      Ok((link, None))
     }
   }
 }
@@ -2174,6 +2765,7 @@ pub async fn download_cloud_sync_bundle(
     CloudSyncProvider::SelfHosted => {
       crate::self_hosted_sync::pull_snapshot(app, &cfg.url, &cfg.auth_token).await
     }
+    CloudSyncProvider::GoogleDrive => gdrive_download_bundle(app, cfg).await,
   }
 }
 
@@ -2694,6 +3286,9 @@ mod tests {
       auto_push_interval_mins: 5,
       auto_include_proxy: false,
       sync_realtime_enabled: true,
+      gdrive_client_id: String::new(),
+      gdrive_client_secret: String::new(),
+      gdrive_refresh_token: String::new(),
     };
     let qr = encode_cloud_sync_config_uri(&payload).expect("encode cfg");
     assert!(is_cloud_sync_config_uri(&qr.config_uri));
