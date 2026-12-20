@@ -3197,6 +3197,7 @@ impl SessionManager {
 
     #[cfg(desktop)]
     {
+      crate::fp_browser::update_auto_approve(next_auto_approve);
       let sync_js = format!(
         "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
         if next_auto_approve { "true" } else { "false" }

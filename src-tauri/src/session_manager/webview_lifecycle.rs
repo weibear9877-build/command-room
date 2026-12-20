@@ -2357,6 +2357,7 @@ impl SessionManager {
           entry_url.as_str(),
           &cookies,
           &chrome,
+          self.auto_approve.load(Ordering::SeqCst),
         )
         .await?;
         if crate::fp_browser::should_show_fp_active_notice() {

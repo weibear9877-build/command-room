@@ -61,6 +61,8 @@ const MAX_CONCURRENT_PREWARMS: usize = 3;
 
 mod webview_scripts;
 use webview_scripts::*;
+#[cfg(desktop)]
+pub(crate) use webview_scripts::build_fp_auto_approve_init_script;
 
 mod accounts_proxy;
 mod auth_providers;

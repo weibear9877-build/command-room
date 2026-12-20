@@ -568,6 +568,17 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
         }
       }"#;
 
+/// 供内核级指纹浏览器（fingerprint-chromium，经 CDP 注入）使用的自动审批初始化脚本。
+/// 与 WebView2 版本（LOGIN_CAPTURE_INIT_JS 内嵌的 watcher）行为一致：只做页面 DOM 扫描与
+/// 安全审批按钮点击，不依赖 window.__TAURI__ / diehao-desktop:// 等 WebView2 专属桥接。
+#[cfg(desktop)]
+pub(crate) fn build_fp_auto_approve_init_script(auto_approve: bool) -> String {
+  let flag = if auto_approve { "true" } else { "false" };
+  format!(
+    "(() => {{\n  try {{\n    if (window !== window.top) return;\n    window.__maamAutoApprove = {flag};\n{WEBVIEW_AUTO_APPROVE_WATCHER_JS}\n    if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {{\n      window.__maamScanAutoApprove();\n    }}\n  }} catch (_) {{}}\n}})();"
+  )
+}
+
 #[cfg(desktop)]
 pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
   try {
