@@ -6,8 +6,8 @@
 //!      - `--user-data-dir=<账号资料目录>/fp-chromium`（独立配置目录）
 //!      - `--fingerprint=<由账号 UUID 确定的整数种子>`（同一账号固定、不同账号不同）
 //!      - `--proxy-server=<账号代理>`（经内置代理桥接，带鉴权的代理也能用）
-//!    然后把它去边框、设 owner 为主窗口，按指挥室右侧栏 WebView2 的
-//!    屏幕位置/可见性实时贴靠覆盖（主窗口拖动、缩放、切号、弹窗遮挡都会跟随）。
+//!    然后把它去边框、SetParent 为主窗口的 WS_CHILD 子窗口，按指挥室右侧栏 WebView2 的
+//!    客户区矩形/可见性实时贴靠覆盖（主窗口拖动、缩放、切号、弹窗遮挡都会跟随，且物理上无法单独拖离）。
 //! 2. 若本机没有放置 `fingerprint-chromium`，调用方（webview_lifecycle.rs）
 //!    回退到「按账号 UUID 注入独立指纹的 WebView2」模式（`build_fingerprint_spoof_init_js`），
 //!    绝不裸跑共用指纹的原版 WebView2。
@@ -166,11 +166,6 @@ mod imp {
   use crate::platform::ImportedCookieSpec;
 
   // ---------- Win32 原始 FFI（user32，避免额外依赖） ----------
-  #[repr(C)]
-  struct Point {
-    x: i32,
-    y: i32,
-  }
   type Hwnd = *mut c_void;
   type Bool = i32;
   type WndEnumProc = Option<unsafe extern "system" fn(Hwnd, isize) -> Bool>;
@@ -186,9 +181,10 @@ mod imp {
     fn EnumWindows(cb: WndEnumProc, lparam: isize) -> Bool;
     fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
     fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
-    fn ClientToScreen(hwnd: Hwnd, pt: *mut Point) -> Bool;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+    fn SetParent(hwnd: Hwnd, parent: Hwnd) -> Hwnd;
+    fn GetParent(hwnd: Hwnd) -> Hwnd;
   }
 
   // ---------- Win32 原始 FFI（kernel32：枚举并结束指定目录下的 chrome.exe，用于覆盖升级内核） ----------
@@ -287,6 +283,10 @@ mod imp {
   const GWL_STYLE: i32 = -16;
   const GWL_EXSTYLE: i32 = -20;
   const GWLP_HWNDPARENT: i32 = -8;
+  const WS_POPUP: isize = 0x8000_0000;
+  const WS_CHILD: isize = 0x4000_0000;
+  const WS_CLIPSIBLINGS: isize = 0x0400_0000;
+  const WS_CLIPCHILDREN: isize = 0x0200_0000;
   const WS_BORDER: isize = 0x0080_0000;
   const WS_DLGFRAME: isize = 0x0040_0000;
   const WS_CAPTION: isize = 0x00C0_0000;
@@ -508,11 +508,11 @@ mod imp {
     if let Some(inst) = st.accounts.get_mut(uuid) {
       // 坐标系说明（高 DPI 适配核查结论）：
       // rect 来自 session_manager::apply_desktop_layout_locked，其中 left_phys / top_phys /
-      // right_phys / wv_height_phys 已用 main_win.inner_size()（物理像素）与 scale_factor 换算，
-      // 是主窗口客户区的「物理像素」矩形（与 WebView2 set_bounds 的 PhysicalPosition/Size 同源）。
-      // 本进程（Tauri / Per-Monitor DPI Aware）的 ClientToScreen 也返回物理屏幕坐标，
-      // SetWindowPos 同样使用物理像素，因此高缩放下直接 ox + rx 即可对齐，
-      // 不能再用 dpi / 96.0 二次换算，否则 125%/150% 缩放下会错位。
+      // right_phys / wv_height_phys 已用 main_win.inner_size()（主窗口客户区物理像素）与
+      // scale_factor 换算，是主窗口客户区的「物理像素」矩形。
+      // 本版贴靠时 chrome.exe 窗口被 SetParent(hwnd, main) 变为主窗口的 WS_CHILD 子窗口，
+      // 子窗口的 SetWindowPos 坐标本身就是相对父窗口客户区的物理像素，因此直接使用
+      // (rx, ry, rw, rh)，不再叠加 ClientToScreen 屏幕原点；高缩放下也不会错位。
       inst.view = ViewState { visible, rect };
       if visible {
         inst.last_visible_at = Instant::now();
@@ -635,11 +635,12 @@ mod imp {
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
-    // 不传 --disable-blink-features=AutomationControlled（fingerprint-chromium 已内置反检测，
-    // 该参数会触发顶部黄色“不受支持的命令行标记”警告条）。
+    // 不传 --disable-blink-features=AutomationControlled（fingerprint-chromium 已内置反检测），
+    // 也不传 --disable-gpu-sandbox（148 稳定版无需此参数，且会被 Chromium 判定为不受支持的
+    // 命令行标记而弹出顶部黄色警告条）；--disable-crash-reporter / --disable-breakpad 不在
+    // Chromium 的坏标记名单中，不会触发黄条。
     cmd.arg("--disable-crash-reporter");
     cmd.arg("--disable-breakpad");
-    cmd.arg("--disable-gpu-sandbox");
     cmd.arg("--new-window");
     cmd.arg("--window-size=1280,860");
     if let Some(proxy) = proxy_url {
@@ -1303,26 +1304,40 @@ mod imp {
     }
   }
 
-  /// 非 detached 贴靠状态下彻底去掉外部窗口的所有边框与任务栏图标：
-  /// - 常规样式：WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME
+  /// 非 detached 贴靠状态下把外部 chrome.exe 主窗口变成主窗口的跨进程子窗口：
+  /// - `SetParent(hwnd, main)` + 常规样式加上 `WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS`，
+  ///   同时去掉 `WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME`；
   /// - 扩展样式：去掉 WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE | WS_EX_APPWINDOW，
-  ///   并加上 WS_EX_TOOLWINDOW（任务栏不再多出一个单独的浏览器图标）
-  /// - 变化时用 SWP_FRAMECHANGED 立即生效。
-  fn strip_chrome_frame(hwnd: Hwnd) {
+  ///   并加上 WS_EX_TOOLWINDOW（任务栏不再多出一个单独的浏览器图标）；
+  /// - 作为 WS_CHILD 子窗口，它没有标题栏/可拖动区域，物理上无法自行拖离主窗口，
+  ///   主窗口拖动/缩放时子窗口随客户区坐标立即跟随（0 延迟）；
+  /// - 返回 true 表示本次发生了样式或父子关系变化（调用方需要重新应用 DWM 贴靠属性）。
+  fn dock_chrome_child(hwnd: Hwnd, main: Hwnd) -> bool {
+    if main.is_null() {
+      return false;
+    }
     unsafe {
-      let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-      let stripped = style
-        & !(WS_CAPTION
+      // GetWindowLongPtrW 返回的样式是 32 位值：统一按 u32 归一化，避免 WS_POPUP(0x80000000)
+      // 在 64 位 isize 上被符号扩展后与常量比较不一致。
+      let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
+      let docked = (style
+        & !(WS_POPUP
+          | WS_CAPTION
           | WS_THICKFRAME
           | WS_MINIMIZEBOX
           | WS_MAXIMIZEBOX
           | WS_SYSMENU
           | WS_BORDER
-          | WS_DLGFRAME);
-      if stripped != style {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, stripped);
+          | WS_DLGFRAME))
+        | WS_CHILD
+        | WS_CLIPCHILDREN
+        | WS_CLIPSIBLINGS;
+      let style_changed = docked != style;
+      if style_changed {
+        // 先设置 WS_CHILD，再 SetParent，否则顶层窗口变成子窗口时可能被系统拒绝。
+        SetWindowLongPtrW(hwnd, GWL_STYLE, docked);
       }
-      let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+      let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
       let stripped_ex = (ex_style
         & !(WS_EX_WINDOWEDGE
           | WS_EX_CLIENTEDGE
@@ -1330,10 +1345,15 @@ mod imp {
           | WS_EX_STATICEDGE
           | WS_EX_APPWINDOW))
         | WS_EX_TOOLWINDOW;
-      if stripped_ex != ex_style {
+      let ex_changed = stripped_ex != ex_style;
+      if ex_changed {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, stripped_ex);
       }
-      if stripped != style || stripped_ex != ex_style {
+      let parent_changed = GetParent(hwnd) != main;
+      if parent_changed {
+        SetParent(hwnd, main);
+      }
+      if style_changed || ex_changed || parent_changed {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -1344,24 +1364,41 @@ mod imp {
           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
       }
+      style_changed || ex_changed || parent_changed
     }
   }
 
-  /// 恢复 Chrome 标准窗口边框、标题栏、任务栏显示与 DWM 圆角/阴影（用于「弹出独立大窗」）。
+  /// 恢复 Chrome 顶层标准窗口（用于「弹出独立大窗」）：
+  /// - `SetParent(hwnd, null)` 解除父子关系，去掉 `WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS`，
+  ///   恢复 `WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU`；
+  /// - 扩展样式去掉 WS_EX_TOOLWINDOW、恢复 WS_EX_APPWINDOW（重新出现在任务栏）；
+  /// - 恢复 DWM 默认圆角/阴影/窗口边。
   fn restore_chrome_frame(hwnd: Hwnd) {
     unsafe {
-      let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-      let framed = style | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+      let was_child = !GetParent(hwnd).is_null();
+      if was_child {
+        // 由子窗口变回顶层窗口：先 SetParent(NULL)，再清除 WS_CHILD 并恢复顶层样式。
+        SetParent(hwnd, std::ptr::null_mut());
+      }
+      let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
+      let framed = ((style & !(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN))
+        & !WS_POPUP)
+        | WS_POPUP
+        | WS_CAPTION
+        | WS_THICKFRAME
+        | WS_MINIMIZEBOX
+        | WS_MAXIMIZEBOX
+        | WS_SYSMENU;
       if framed != style {
         SetWindowLongPtrW(hwnd, GWL_STYLE, framed);
       }
-      let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+      let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
       // 弹出为独立大窗时恢复为普通应用窗口（重新出现在任务栏），去掉工具窗口标记。
       let restored_ex = (ex_style & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
       if restored_ex != ex_style {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restored_ex);
       }
-      if framed != style || restored_ex != ex_style {
+      if framed != style || restored_ex != ex_style || was_child {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -1377,8 +1414,9 @@ mod imp {
   }
 
   /// 切换「弹出独立大窗 / 收回贴靠」：
-  /// - 弹出：解除贴靠控制（清除 owner、恢复标准标题栏/边框），居中显示为 1280x860 左右的独立大窗；
-  /// - 收回：清除 detached 标记，下一次轮询会重新去边框、挂 owner 并按右侧栏矩形贴靠。
+  /// - 弹出：SetParent(hwnd, null) 解除 WS_CHILD 父子关系并恢复标准顶层边框/标题栏/任务栏图标，
+  ///   居中显示为 1320x880 左右的独立大窗；
+  /// - 收回：清除 detached 标记，下一次轮询（约 33ms 内）会重新 SetParent(hwnd, main) + WS_CHILD 贴回右侧栏。
   pub fn set_detached(uuid: &str, detached: bool) -> Result<bool, String> {
     let mut st = lock_state();
     let Some(inst) = st.accounts.get_mut(uuid) else {
@@ -1410,7 +1448,7 @@ mod imp {
             y,
             w,
             h,
-            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
           );
           ShowWindow(hwnd, SW_SHOWNORMAL);
           SetForegroundWindow(hwnd);
@@ -1517,13 +1555,6 @@ mod imp {
           let main = st.main_hwnd;
           let main_ok = main != 0
             && unsafe { IsWindowVisible(main as Hwnd) != 0 && IsIconic(main as Hwnd) == 0 };
-          let mut client_origin: Option<(i32, i32)> = None;
-          if main_ok {
-            let mut pt = Point { x: 0, y: 0 };
-            if unsafe { ClientToScreen(main as Hwnd, &mut pt) } != 0 {
-              client_origin = Some((pt.x, pt.y));
-            }
-          }
           let now = Instant::now();
           let mut exited: Vec<String> = Vec::new();
           for (uuid, inst) in st.accounts.iter_mut() {
@@ -1573,33 +1604,34 @@ mod imp {
               continue;
             }
             let hwnd = inst.hwnd as Hwnd;
-            if !inst.owner_set && main != 0 {
-              unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main);
-              }
-              inst.owner_set = true;
-            }
-            let should_show = inst.view.visible && main_ok && client_origin.is_some();
+            let should_show = inst.view.visible && main_ok;
             if should_show {
-              if let (Some((ox, oy)), Some((rx, ry, rw, rh))) = (client_origin, inst.view.rect) {
+              if let Some((rx, ry, rw, rh)) = inst.view.rect {
                 if rw > 1 && rh > 1 {
-                  // 每帧核对去边框样式：非 detached 状态下始终去掉
-                  // WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME
-                  // 与扩展边框样式，加上 WS_EX_TOOLWINDOW（任务栏不出独立图标），
-                  // 并配合 SWP_FRAMECHANGED 生效；即使 Chromium 重建窗口后也能立即贴合右侧栏、不露外框。
-                  strip_chrome_frame(hwnd);
-                  if !inst.framed {
+                  // 每帧核对 WS_CHILD 贴靠状态：非 detached 状态下始终把 chrome.exe 主窗口
+                  // SetParent 到主窗口并加上 WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS，
+                  // 去掉 WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+                  // WS_SYSMENU | WS_BORDER | WS_DLGFRAME 与扩展边框样式，加上 WS_EX_TOOLWINDOW
+                  // （任务栏不出独立图标）；即使 Chromium 重建窗口后也能立即重新锁回主窗口。
+                  let redocked = dock_chrome_child(hwnd, main as Hwnd);
+                  if redocked || !inst.framed {
                     // 首次贴靠（或从「弹出大窗」收回）时关掉 Win11 圆角与四周阴影，像内嵌 WebView 一样贴平。
                     apply_dwm_docked(hwnd);
                   }
+                  inst.owner_set = true;
                   inst.framed = true;
-                  let target = (ox + rx, oy + ry, rw, rh);
-                  if inst.shown && inst.last_applied_rect == Some(target) {
+                  // 已经是主窗口的 WS_CHILD 子窗口：SetWindowPos 坐标直接使用主窗口客户区物理像素
+                  // (rx, ry, rw, rh)，不再加屏幕原点 ClientToScreen，四边严丝合缝贴合 #wx-stage-viewport。
+                  let target = (rx, ry, rw, rh);
+                  if inst.shown && inst.last_applied_rect == Some(target) && !redocked {
                     // 位置/尺寸/可见状态完全未变：零 Win32 重绘开销。
                     continue;
                   }
-                  let flags =
-                    SWP_NOZORDER | SWP_NOACTIVATE | if inst.shown { 0 } else { SWP_SHOWWINDOW };
+                  // 不加 SWP_NOACTIVATE：保持正常点击激活，确保点击网页输入框时跨进程子窗口能获得键盘焦点；
+                  // 仅在显示/位置变化时才调用 SetWindowPos。
+                  // 不传 SWP_NOZORDER + 传入 HWND_TOP(NULL)：作为主窗口子窗口时保持在同一级 WebView2 之上，
+                  // 不会被底板 WebView2 盖住。
+                  let flags = if inst.shown { 0 } else { SWP_SHOWWINDOW };
                   unsafe {
                     SetWindowPos(
                       hwnd,
@@ -1783,6 +1815,7 @@ mod imp {
     let val = resp.json::<serde_json::Value>().await.ok()?;
     let arr = val.as_array()?;
     let mut chosen: Option<(String, String)> = None;
+    let mut initial_page: Option<(String, String)> = None;
     let mut fallback: Option<(String, String)> = None;
     for item in arr {
       let id = item
@@ -1798,6 +1831,10 @@ mod imp {
         if preferred_target == Some(id.as_str()) {
           return Some((id, ws.to_string()));
         }
+        let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if initial_page.is_none() && (url.starts_with("data:") || url.starts_with("about:")) {
+          initial_page = Some((id.clone(), ws.to_string()));
+        }
         if chosen.is_none() {
           chosen = Some((id, ws.to_string()));
         }
@@ -1807,9 +1844,10 @@ mod imp {
         fallback = Some((id, ws.to_string()));
       }
     }
-    // `--app=about:blank` 纯网页模式下页面 target 同样是 type=page；万一某些版本标记为 tab/webview，
-    // 仍可回到 fallback 以保证 CDP 注入 Cookie / Page.navigate 正常。
-    chosen.or(fallback)
+    // `--app=data:text/html,` 纯网页模式下页面 target 同样是 type=page；优先选中初始的
+    // data:/about: 空白页 target，万一某些版本标记为 tab/webview，仍可回到 fallback
+    // 以保证 CDP 注入 Cookie / Page.navigate 正常。
+    initial_page.or(chosen).or(fallback)
   }
 
   /// 对运行中的指纹浏览器页面更新自动审批开关：替换新文档注入脚本并立即生效。
@@ -1884,6 +1922,9 @@ mod imp {
         if let Ok(val) = resp.json::<serde_json::Value>().await {
           if let Some(arr) = val.as_array() {
             let mut fallback: Option<(String, Option<String>)> = None;
+            // 优先选中 `--app=data:text/html,` 的初始空白页 target（data:/about:），
+            // 避免同一 profile 恢复出其他页面 target 时 Page.navigate 写错窗口。
+            let mut initial_page: Option<(String, Option<String>)> = None;
             for item in arr {
               let Some(u) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
                 continue;
@@ -1893,18 +1934,30 @@ mod imp {
                 .get("id")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-              // `--app=about:blank` 纯网页 App 窗口的页面 target 同样为 type=page，
+              // `--app=data:text/html,` 纯网页 App 窗口的页面 target 同样为 type=page，
               // 可直接用 Page.navigate 跳到 entry_url；若遇到 tab/webview 等标记则用 fallback 兼容。
               if ty == "page" {
-                ws_url = Some(u.to_string());
-                page_target_id = id;
-                break;
+                let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if initial_page.is_none()
+                  && (url.starts_with("data:") || url.starts_with("about:"))
+                {
+                  initial_page = Some((u.to_string(), id.clone()));
+                }
+                if ws_url.is_none() {
+                  ws_url = Some(u.to_string());
+                  page_target_id = id.clone();
+                }
               }
-              if fallback.is_none()
+              if ty != "page"
+                && fallback.is_none()
                 && !matches!(ty, "service_worker" | "worker" | "background_page" | "iframe")
               {
                 fallback = Some((u.to_string(), id));
               }
+            }
+            if let Some((u, id)) = initial_page {
+              ws_url = Some(u);
+              page_target_id = id;
             }
             if ws_url.is_none() {
               if let Some((u, id)) = fallback {
@@ -2253,11 +2306,12 @@ mod imp {
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
-    // 不传 --disable-blink-features=AutomationControlled：fingerprint-chromium 已内置反检测，
-    // 该参数会触发顶部黄色“不受支持的命令行标记”警告条。
+    // 不传 --disable-blink-features=AutomationControlled（fingerprint-chromium 已内置反检测），
+    // 也不传 --disable-gpu-sandbox（148 稳定版无需此参数，且会被 Chromium 判定为不受支持的
+    // 命令行标记而弹出顶部黄色警告条）；--disable-crash-reporter / --disable-breakpad 不在
+    // Chromium 的坏标记名单中，不会触发黄条。
     cmd.arg("--disable-crash-reporter");
     cmd.arg("--disable-breakpad");
-    cmd.arg("--disable-gpu-sandbox");
     cmd.arg("--window-size=1280,860");
     cmd.arg("--window-position=-30000,-30000");
     if let Some(proxy) = proxy_url {
@@ -2268,10 +2322,12 @@ mod imp {
         cmd.arg(format!("--proxy-server={formatted}"));
       }
     }
-    // 主贴靠模式使用 Chromium `--app=` 纯网页 App 模式启动：无标签栏、无地址栏、无右上角工具栏，
-    // 然后由 CDP cdp_bootstrap 的 Page.navigate 跳到 entry_url。
+    // 主贴靠模式使用 Chromium `--app=data:text/html,` 纯网页 App 模式启动：
+    // （about:blank 会被 Chromium 忽略 --app 而退回多标签普通浏览器；data: URL 是有效地址，
+    //  可真正启用无标签栏、无地址栏、无右上角工具栏/按钮的纯网页 App 窗口）
+    // 随后由 CDP cdp_bootstrap 的 Page.navigate 跳到 entry_url。
     // （仅影响主贴靠模式；外部弹窗 open_url_with_kernel 保持普通 --new-window。）
-    cmd.arg("--app=about:blank");
+    cmd.arg("--app=data:text/html,");
 
     let child = cmd
       .spawn()
