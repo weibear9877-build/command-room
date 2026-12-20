@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ensure-fp-account-running"
+description = "Enables the ensure_fp_account_running command without any pre-configured scope."
+commands.allow = ["ensure_fp_account_running"]
+
+[[permission]]
+identifier = "deny-ensure-fp-account-running"
+description = "Denies the ensure_fp_account_running command without any pre-configured scope."
+commands.deny = ["ensure_fp_account_running"]
