@@ -403,23 +403,180 @@ mod imp {
     Ok(())
   }
 
+  const FP_RELEASE_REPO: &str = "adryfish/fingerprint-chromium";
+  const FP_HTML_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+  fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+      && tag.len() <= 128
+      && tag
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+  }
+
+  /// 从 GitHub `releases/latest` 页面最终跳转地址里取版本 tag，
+  /// 例如 `https://github.com/adryfish/fingerprint-chromium/releases/tag/150.0.7871.186` → `150.0.7871.186`。
+  fn parse_latest_release_tag(final_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(final_url).ok()?;
+    let segments: Vec<&str> = parsed
+      .path()
+      .split('/')
+      .filter(|s| !s.is_empty())
+      .collect();
+    let tag_pos = segments.iter().position(|s| *s == "tag")?;
+    let tag = *segments.get(tag_pos + 1)?;
+    if is_safe_release_tag(tag) {
+      Some(tag.to_string())
+    } else {
+      None
+    }
+  }
+
+  /// 从 `releases/expanded_assets/<tag>` 的 HTML 里提取 `releases/download/...` 资产链接。
+  /// 不依赖 `api.github.com` 匿名 REST 接口（共享出口 IP 下每小时 60 次极易触发 HTTP 403 限流）。
+  fn parse_release_asset_links(html: &str) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("href=") {
+      rest = &rest[pos + "href=".len()..];
+      let Some(quote) = rest.chars().next() else {
+        break;
+      };
+      if quote != '"' && quote != '\'' {
+        continue;
+      }
+      let after = &rest[1..];
+      let Some(end) = after.find(quote) else {
+        break;
+      };
+      let raw = &after[..end];
+      rest = &after[end + 1..];
+      let href = raw.replace("&amp;", "&");
+      let path = if let Some(rest_path) = href.strip_prefix("https://github.com/") {
+        rest_path
+      } else if let Some(rest_path) = href.strip_prefix('/') {
+        rest_path
+      } else {
+        continue;
+      };
+      let prefix = format!("{FP_RELEASE_REPO}/releases/download/");
+      if path.starts_with(&prefix) {
+        let full = format!("https://github.com/{path}");
+        if !links.iter().any(|u| u == &full) {
+          links.push(full);
+        }
+      }
+    }
+    links
+  }
+
+  /// 在资产链接里选出 Windows x64 zip：优先 x64 / win64 / ungoogled-chromium 的 Windows zip。
+  fn pick_windows_x64_zip(links: &[String]) -> Option<String> {
+    let mut best: Option<(u8, bool, String)> = None;
+    for url in links {
+      let file_name = url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+      let lower = file_name.to_ascii_lowercase();
+      if !lower.ends_with(".zip") {
+        continue;
+      }
+      let is_win = (lower.contains("windows") || lower.contains("win"))
+        && !lower.contains("darwin")
+        && !lower.contains("mac")
+        && !lower.contains("linux");
+      if !is_win {
+        continue;
+      }
+      if lower.contains("arm64") || lower.contains("aarch64") || lower.contains("_arm") {
+        continue;
+      }
+      let is_x64 = lower.contains("x64")
+        || lower.contains("x86_64")
+        || lower.contains("amd64")
+        || lower.contains("win64");
+      let is_32 = lower.contains("ia32")
+        || lower.contains("win32")
+        || lower.contains("_x86")
+        || lower.contains("x86-");
+      let score: u8 = if is_x64 {
+        3
+      } else if !is_32 {
+        2
+      } else {
+        1
+      };
+      let is_ungoogled = lower.contains("ungoogled-chromium");
+      let better = match &best {
+        None => true,
+        Some((best_score, best_ungoogled, _)) => {
+          score > *best_score || (score == *best_score && is_ungoogled && !*best_ungoogled)
+        }
+      };
+      if better {
+        best = Some((score, is_ungoogled, url.clone()));
+      }
+    }
+    best.map(|(_, _, url)| url)
+  }
+
+  /// 流式下载到文件（大文件不整包读进内存），配合放大的超时避免指纹内核包下载中断。
+  async fn download_file(client: &reqwest::Client, url: &str, dest: &Path) -> Result<u64, String> {
+    use std::io::Write;
+
+    let mut resp = client
+      .get(url)
+      .header("Accept", "*/*")
+      .send()
+      .await
+      .map_err(|e| format!("请求下载地址失败: {e}"))?;
+    if !resp.status().is_success() {
+      return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let mut file = std::fs::File::create(dest).map_err(|e| format!("创建下载文件失败: {e}"))?;
+    let mut total: u64 = 0;
+    while let Some(chunk) = resp
+      .chunk()
+      .await
+      .map_err(|e| format!("读取下载内容失败: {e}"))?
+    {
+      file
+        .write_all(&chunk)
+        .map_err(|e| format!("写入下载文件失败: {e}"))?;
+      total += chunk.len() as u64;
+    }
+    file.flush().map_err(|e| format!("保存下载文件失败: {e}"))?;
+    if total == 0 {
+      return Err("下载内容为空".to_string());
+    }
+    Ok(total)
+  }
+
   /// 一键下载安装 fingerprint-chromium（Windows x64）：
-  /// 从 GitHub latest release 找到 Windows x64 的 zip 资产 → 下载 → 解压到
-  /// `%LOCALAPPDATA%\fingerprint-chromium\`（与 `resolve_chrome` 查找路径一致）→ 校验 chrome.exe。
+  /// 先请求普通网页 `releases/latest`（跟随 302 拿版本 tag，不走 api.github.com 匿名 API），
+  /// 再请求 `releases/expanded_assets/<tag>` 解析 HTML 中的 Windows x64 zip 下载链接，
+  /// 流式下载 → 解压到 `%LOCALAPPDATA%\fingerprint-chromium\`（与 `resolve_chrome` 查找路径一致）→ 校验 chrome.exe。
   pub async fn install_kernel() -> Result<crate::fp_browser::FpKernelStatus, String> {
     let existing = check_kernel_status();
     if existing.installed {
       return Ok(existing);
     }
-    let client = reqwest::Client::builder()
-      .timeout(Duration::from_secs(900))
+    // 走系统/环境变量代理（reqwest 默认读取系统代理与 HTTPS_PROXY 等环境变量），总超时 20 分钟。
+    let client = crate::platform::new_reqwest_client_builder()
+      .user_agent(FP_HTML_USER_AGENT)
+      .connect_timeout(Duration::from_secs(30))
+      .timeout(Duration::from_secs(1200))
       .build()
       .map_err(|e| format!("创建下载客户端失败: {e}"))?;
-    let api_url = "https://api.github.com/repos/adryfish/fingerprint-chromium/releases/latest";
+    let latest_url = format!("https://github.com/{FP_RELEASE_REPO}/releases/latest");
     let resp = client
-      .get(api_url)
-      .header("User-Agent", "Diehao-Fingerprint-Kernel-Installer/1.0")
-      .header("Accept", "application/vnd.github+json")
+      .get(&latest_url)
+      .header("Accept", "text/html,application/xhtml+xml")
       .send()
       .await
       .map_err(|e| format!("获取 fingerprint-chromium 最新版本失败: {e}"))?;
@@ -429,64 +586,43 @@ mod imp {
         resp.status().as_u16()
       ));
     }
-    let info: serde_json::Value = resp
-      .json()
-      .await
-      .map_err(|e| format!("解析 fingerprint-chromium 版本信息失败: {e}"))?;
-    let assets = info
-      .get("assets")
-      .and_then(|v| v.as_array())
-      .cloned()
-      .unwrap_or_default();
-    let mut best: Option<(u8, String, String)> = None;
-    for asset in &assets {
-      let name = asset
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-      let lower = name.to_ascii_lowercase();
-      if !lower.ends_with(".zip") {
-        continue;
-      }
-      let url = asset
-        .get("browser_download_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-      if url.is_empty() {
-        continue;
-      }
-      let is_win = lower.contains("win");
-      let is_x64 = lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64");
-      let score: u8 = if is_win && is_x64 {
-        3
-      } else if is_win && !lower.contains("arm") && !lower.contains("ia32") && !lower.contains("x86") {
-        2
-      } else if is_win {
-        1
-      } else {
-        0
-      };
-      if score == 0 {
-        continue;
-      }
-      if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
-        best = Some((score, name, url));
-      }
-    }
-    let Some((_, asset_name, download_url)) = best else {
-      return Err("未在 fingerprint-chromium 最新发布中找到 Windows x64 zip 资产".to_string());
+    let final_url = resp.url().to_string();
+    drop(resp);
+    let Some(tag) = parse_latest_release_tag(&final_url) else {
+      return Err(format!(
+        "解析 fingerprint-chromium 最新版本号失败: {final_url}"
+      ));
     };
-    let bytes = client
-      .get(&download_url)
-      .header("User-Agent", "Diehao-Fingerprint-Kernel-Installer/1.0")
+    let assets_url = format!(
+      "https://github.com/{FP_RELEASE_REPO}/releases/expanded_assets/{tag}"
+    );
+    let assets_resp = client
+      .get(&assets_url)
+      .header("Accept", "text/html,application/xhtml+xml")
       .send()
       .await
-      .map_err(|e| format!("下载 {asset_name} 失败: {e}"))?
-      .bytes()
+      .map_err(|e| format!("获取 fingerprint-chromium {tag} 发布资产失败: {e}"))?;
+    if !assets_resp.status().is_success() {
+      return Err(format!(
+        "获取 fingerprint-chromium {tag} 发布资产失败: HTTP {}",
+        assets_resp.status().as_u16()
+      ));
+    }
+    let html = assets_resp
+      .text()
       .await
-      .map_err(|e| format!("读取 {asset_name} 下载内容失败: {e}"))?;
+      .map_err(|e| format!("读取 fingerprint-chromium {tag} 发布资产页面失败: {e}"))?;
+    let links = parse_release_asset_links(&html);
+    let Some(download_url) = pick_windows_x64_zip(&links) else {
+      return Err(format!(
+        "未在 fingerprint-chromium {tag} 发布中找到 Windows x64 zip 资产"
+      ));
+    };
+    let asset_name = download_url
+      .rsplit('/')
+      .next()
+      .unwrap_or("fingerprint-chromium.zip")
+      .to_string();
     let target_dir = kernel_install_dir();
     if let Some(parent) = target_dir.parent() {
       std::fs::create_dir_all(parent)
@@ -498,29 +634,34 @@ mod imp {
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-    let extract_result = (|| -> Result<(), String> {
-      let reader = std::io::Cursor::new(bytes.as_ref());
-      let mut archive = zip::ZipArchive::new(reader)
+    let zip_path = tmp_dir.join("fp-chromium.zip");
+    let extract_dir = tmp_dir.join("extract");
+    std::fs::create_dir_all(&extract_dir)
+      .map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+    let download_result = download_file(&client, &download_url, &zip_path)
+      .await
+      .map_err(|e| format!("下载 {asset_name} 失败: {e}"));
+    let finalize = (|| -> Result<(), String> {
+      let _total = download_result?;
+      let file = std::fs::File::open(&zip_path)
+        .map_err(|e| format!("打开 {asset_name} 下载文件失败: {e}"))?;
+      let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("解析内核压缩包失败: {e}"))?;
       archive
-        .extract(&tmp_dir)
+        .extract(&extract_dir)
         .map_err(|e| format!("解压内核压缩包失败: {e}"))?;
-      Ok(())
-    })();
-    let finalize = (|| -> Result<(), String> {
-      extract_result?;
-      let some_chrome = find_chrome_exe_recursive(&tmp_dir, 0)
+      let some_chrome = find_chrome_exe_recursive(&extract_dir, 0)
         .ok_or_else(|| "解压完成但未找到 chrome.exe".to_string())?;
       let src_root = some_chrome
         .parent()
         .ok_or_else(|| "无法定位 chrome.exe 所在目录".to_string())?
         .to_path_buf();
       std::fs::create_dir_all(&target_dir).map_err(|e| format!("创建内核目录失败: {e}"))?;
-      if src_root != tmp_dir {
+      if src_root != extract_dir {
         move_dir_contents(&src_root, &target_dir)
           .map_err(|e| format!("移动内核文件失败: {e}"))?;
       } else {
-        move_dir_contents(&tmp_dir, &target_dir)
+        move_dir_contents(&extract_dir, &target_dir)
           .map_err(|e| format!("移动内核文件失败: {e}"))?;
       }
       if !target_dir.join("chrome.exe").is_file() {
