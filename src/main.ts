@@ -4302,7 +4302,27 @@ async function openSpecialThanksModal(force = false): Promise<void> {
 
 let fpKernelInstalled: boolean | null = null;
 let fpKernelBusy = false;
+let fpKernelVersion: string | null = null;
+let fpKernelNeedsUpgrade = false;
+// 本版固定安装的稳定指纹内核版本（148 无 Canvas/WebGL 崩溃 Bug；150 版开着 --fingerprint 会必崩）。
+const FP_KERNEL_PINNED_VERSION = "148.0.7778.215";
 let fpKernelProgressHideTimer: number | undefined;
+
+type FpKernelStatusPayload = {
+  installed: boolean;
+  path?: string | null;
+  dir?: string | null;
+  supported?: boolean;
+  version?: string | null;
+  pinned_version?: string | null;
+  needs_upgrade?: boolean;
+};
+
+function applyFpKernelStatus(status: FpKernelStatusPayload | null | undefined): void {
+  fpKernelInstalled = Boolean(status?.installed);
+  fpKernelVersion = status?.version ?? null;
+  fpKernelNeedsUpgrade = Boolean(status?.installed && status?.needs_upgrade);
+}
 
 type FpAccountStatePayload = {
   uuid: string;
@@ -4351,9 +4371,24 @@ type FpKernelProgressPayload = {
 function updateFpKernelButton(): void {
   const btn = document.querySelector<HTMLButtonElement>("#fp-kernel-btn");
   if (!btn) return;
-  btn.classList.toggle("kernel-installed", fpKernelInstalled === true);
+  const needsUpgrade = fpKernelInstalled === true && fpKernelNeedsUpgrade;
+  btn.classList.toggle("kernel-installed", fpKernelInstalled === true && !needsUpgrade);
   btn.classList.toggle("kernel-missing", fpKernelInstalled === false);
+  btn.classList.toggle("kernel-needs-upgrade", needsUpgrade);
   btn.disabled = fpKernelBusy;
+  if (needsUpgrade) {
+    btn.title = t(
+      "指纹内核为旧版（{0}），Canvas/WebGL 会崩溃；点击一键重装/降级为稳定版 {1}",
+      fpKernelVersion || t("无版本标记"),
+      FP_KERNEL_PINNED_VERSION
+    );
+  } else if (fpKernelInstalled === true) {
+    btn.title = t("指纹内核已安装（稳定版 {0}）", fpKernelVersion || FP_KERNEL_PINNED_VERSION);
+  } else if (fpKernelInstalled === false) {
+    btn.title = t("未安装指纹内核 · 点击下载稳定版 {0}", FP_KERNEL_PINNED_VERSION);
+  } else {
+    btn.title = t("指纹内核状态 / 下载");
+  }
 }
 
 function formatFpProgressMb(bytes: number): string {
@@ -4367,7 +4402,7 @@ function fpKernelProgressLabel(evt: FpKernelProgressPayload): string {
   if (evt.stage === "done") return t("指纹内核安装完成");
   if (evt.stage === "error") return evt.message || t("指纹内核安装失败");
   if (evt.stage === "resolving" || evt.stage === "fetching") {
-    return t("正在获取指纹内核最新版本…");
+    return t("正在获取指纹内核 {0} 稳定版…", FP_KERNEL_PINNED_VERSION);
   }
   const total = Number(evt.total) || 0;
   const downloaded = Number(evt.downloaded) || 0;
@@ -4423,12 +4458,14 @@ function applyFpKernelProgress(evt: FpKernelProgressPayload): void {
   }
   if (evt.stage === "done") {
     fpKernelInstalled = true;
+    fpKernelNeedsUpgrade = false;
+    fpKernelVersion = FP_KERNEL_PINNED_VERSION;
     fpKernelBusy = false;
     updateFpKernelButton();
     const el = ensureFpKernelProgressEl();
     const textEl = el.querySelector<HTMLElement>(".fp-kernel-progress-text");
     const fillEl = el.querySelector<HTMLElement>(".fp-kernel-progress-fill");
-    const label = t("指纹内核安装完成");
+    const label = t("指纹内核 {0} 稳定版安装完成", FP_KERNEL_PINNED_VERSION);
     if (textEl) textEl.textContent = label;
     if (fillEl) {
       fillEl.classList.remove("indeterminate");
@@ -4691,7 +4728,7 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
           ${ICON_COMMUNITY}
         </button>
-        <button id="fp-kernel-btn" class="wx-rail-util-btn ${fpKernelInstalled === true ? "kernel-installed" : fpKernelInstalled === false ? "kernel-missing" : ""}" title="${tHtml("指纹内核状态 / 下载")}" type="button" ${fpKernelBusy ? "disabled" : ""}>
+        <button id="fp-kernel-btn" class="wx-rail-util-btn ${fpKernelInstalled === true && !fpKernelNeedsUpgrade ? "kernel-installed" : fpKernelInstalled === false ? "kernel-missing" : fpKernelInstalled === true && fpKernelNeedsUpgrade ? "kernel-needs-upgrade" : ""}" title="${tHtml("指纹内核状态 / 下载")}" type="button" ${fpKernelBusy ? "disabled" : ""}>
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg>
           <span id="fp-kernel-dot" class="fp-kernel-dot" aria-hidden="true"></span>
         </button>
@@ -18586,28 +18623,45 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#fp-kernel-btn")?.addEventListener("click", async () => {
     if (fpKernelBusy) return;
     try {
-      const status = await invoke<{ installed: boolean; path?: string | null; dir?: string | null; supported?: boolean }>("check_fp_kernel_status");
-      fpKernelInstalled = Boolean(status?.installed);
+      const status = await invoke<FpKernelStatusPayload>("check_fp_kernel_status");
+      applyFpKernelStatus(status);
       updateFpKernelButton();
-      if (status?.installed) {
-        showInlineNotice(t("已安装指纹内核：{0}", status.path || status.dir || ""));
+      const pinned = status?.pinned_version || FP_KERNEL_PINNED_VERSION;
+      if (status?.installed && !status.needs_upgrade) {
+        showInlineNotice(
+          t("已安装指纹内核（稳定版 {0}）：{1}", status.version || pinned, status.path || status.dir || "")
+        );
         return;
       }
       if (status && status.supported === false) {
         showInlineNotice(t("当前平台不支持内核级指纹浏览器"));
         return;
       }
-      const ok = typeof window.confirm === "function"
-        ? window.confirm(t("未检测到指纹内核（fingerprint-chromium）。是否现在自动下载并安装？"))
-        : true;
+      let confirmText: string;
+      if (status?.installed && status.needs_upgrade) {
+        // 旧版（例如有 Canvas/WebGL 崩溃 Bug 的 150 版或无版本标记的安装）：一键重装/降级覆盖为 148 稳定版。
+        confirmText = t(
+          "检测到本机指纹内核为旧版（{0}）。旧版开启指纹后网页读取 Canvas/WebGL 时会崩溃，是否立即一键重装为稳定的 {1} 版？（会先关闭正在运行的指纹浏览器，保留账号资料与 Cookie）",
+          status.version || t("无版本标记 / 150 旧版"),
+          pinned
+        );
+      } else {
+        confirmText = t(
+          "未检测到指纹内核（fingerprint-chromium）。是否现在自动下载并安装稳定版 {0}？",
+          pinned
+        );
+      }
+      const ok = typeof window.confirm === "function" ? window.confirm(confirmText) : true;
       if (!ok) return;
       fpKernelBusy = true;
       updateFpKernelButton();
-      showInlineNotice(t("正在下载指纹内核，请稍候…"));
+      showInlineNotice(t("正在下载指纹内核 {0} 稳定版，请稍候…", pinned));
       try {
-        const out = await invoke<{ installed: boolean; path?: string | null; dir?: string | null }>("install_fp_kernel");
-        fpKernelInstalled = Boolean(out?.installed);
-        showInlineNotice(t("指纹内核安装完成：{0}", out?.path || out?.dir || ""));
+        const out = await invoke<FpKernelStatusPayload>("install_fp_kernel");
+        applyFpKernelStatus(out);
+        showInlineNotice(
+          t("指纹内核 {0} 稳定版安装完成：{1}", out?.version || pinned, out?.path || out?.dir || "")
+        );
       } catch (err) {
         hideFpKernelProgress();
         showInlineNotice(t("安装指纹内核失败：{0}", String(err)));
@@ -18619,9 +18673,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       showInlineNotice(t("指纹内核状态检查失败：{0}", String(err)));
     }
   });
-  void invoke<{ installed: boolean }>("check_fp_kernel_status")
+  void invoke<FpKernelStatusPayload>("check_fp_kernel_status")
     .then((status) => {
-      fpKernelInstalled = Boolean(status?.installed);
+      applyFpKernelStatus(status);
       updateFpKernelButton();
     })
     .catch(() => {});

@@ -9064,15 +9064,33 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 .wx-stage-title-wrap {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow: hidden;
+}
+
+/* 顶栏左侧区域内默认不压缩；只有账号名与较长的代理池描述可收缩并省略号截断，
+   确保 FP #种子号、额度药丸与右侧按钮永不被挤到重叠。 */
+.wx-stage-title-wrap > * {
+  flex-shrink: 0;
+}
+
+.wx-stage-title-wrap > .wx-stage-title,
+.wx-stage-title-wrap > .wx-stage-route-pill {
+  flex-shrink: 1;
+  min-width: 0;
 }
 
 .wx-stage-title {
@@ -9082,6 +9100,8 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .wx-stage-mode-pill,
@@ -9093,6 +9113,17 @@ body,
   background: var(--wx-input-bg);
   color: var(--wx-text-sub);
   white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.wx-stage-route-pill {
+  display: inline-block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
 }
 
 .wx-stage-mode-pill.webview {
@@ -9103,8 +9134,11 @@ body,
 .wx-stage-actions {
   display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 6px;
   flex-shrink: 0;
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .wx-hdr-btn,
@@ -15473,6 +15507,11 @@ body.wx-split-dragging {
   background: #f59e0b;
   box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2);
 }
+#fp-kernel-btn.kernel-needs-upgrade .fp-kernel-dot {
+  display: block;
+  background: #ef4444;
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.24);
+}
 #fp-kernel-btn:disabled {
   opacity: 0.55;
   cursor: progress;
@@ -15534,6 +15573,12 @@ body.wx-split-dragging {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-weight: 600;
   white-space: nowrap;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
 }
 
 .wx-stage-fp-pill.custom {
@@ -15550,6 +15595,11 @@ body.wx-split-dragging {
   font-weight: 700;
   white-space: nowrap;
   border: 1px solid rgba(220, 38, 38, 0.35);
+  flex: 0 0 auto;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
 }
 
 .proxy-dup-badge {
