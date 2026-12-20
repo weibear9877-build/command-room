@@ -43,6 +43,13 @@ mod stub {
   pub fn update_auto_approve(_enabled: bool) {}
   pub fn close_account(_uuid: &str) {}
   pub fn close_all() {}
+  pub async fn flush_cookie_sync(_uuid: &str) {}
+  pub fn open_url_with_kernel(
+    _url: &str,
+    _account_uuid: Option<&str>,
+  ) -> Result<bool, String> {
+    Ok(false)
+  }
   pub fn should_show_fp_active_notice() -> bool {
     false
   }
@@ -57,7 +64,7 @@ mod stub {
       supported: false,
     }
   }
-  pub async fn install_kernel() -> Result<crate::fp_browser::FpKernelStatus, String> {
+  pub async fn install_kernel(_app: &tauri::AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
     Err("仅 Windows 支持安装 fingerprint-chromium 指纹内核".to_string())
   }
 }
@@ -70,6 +77,7 @@ pub use stub::*;
 pub async fn launch_account_page(
   _app: &tauri::AppHandle,
   _uuid: &str,
+  _provider_id: &str,
   _profile_dir: &std::path::Path,
   _proxy_url: Option<&url::Url>,
   _entry_url: &str,
@@ -88,9 +96,9 @@ mod imp {
   use std::process::{Child, Command};
   use std::sync::atomic::{AtomicBool, Ordering};
   use std::sync::{Mutex, OnceLock};
-  use std::time::Duration;
+  use std::time::{Duration, Instant};
 
-  use tauri::{AppHandle, Manager};
+  use tauri::{AppHandle, Emitter, Manager};
 
   use crate::platform::ImportedCookieSpec;
 
@@ -148,11 +156,24 @@ mod imp {
     framed: bool,
     shown: bool,
     view: ViewState,
-    /// 该账号指纹浏览器的 CDP 调试端口（用于同步自动审批开关）。
+    /// 该账号指纹浏览器的 CDP 调试端口（用于同步自动审批开关与 Cookie 回写）。
     cdp_port: u16,
     /// 主页面 targetId 与已注册的自动审批新文档脚本 identifier。
     target_id: Option<String>,
     script_id: Option<String>,
+    /// 账号所属服务标识，用于按该服务允许的域名过滤要回写的 Cookie。
+    provider_id: String,
+    /// 账号资料根目录 <app_data>/profiles/<uuid>（fp-chromium 位于其下）。
+    profile_dir: PathBuf,
+    /// 最近一次处于可见状态的时间（后台超过阈值未可见时自动休眠）。
+    last_visible_at: Instant,
+    /// 最近一次检查指纹浏览器 Cookie 变化的时间。
+    last_cookie_check_at: Instant,
+    /// 最近一次已知的 Cookie 语义指纹（与账号导入存储一致时跳过回写）。
+    cookie_fingerprint: String,
+    cookie_sync_inflight: bool,
+    /// 上一次 SetWindowPos 实际应用的屏幕物理矩形；未变化时跳过 Win32 调用。
+    last_applied_rect: Option<(i32, i32, i32, i32)>,
   }
 
   struct SharedState {
@@ -161,7 +182,16 @@ mod imp {
     poller_started: bool,
     /// 指挥室当前的“自动审批”开关，启动新页面与运行中页面都以此为准。
     auto_approve_enabled: bool,
+    /// 主窗口句柄的 AppHandle（用于后台 Cookie 回写与休眠日志）。
+    app: Option<AppHandle>,
   }
+
+  /// 贴靠轮询间隔（约 30fps，拖动/缩放更跟手）。
+  const FP_POLL_INTERVAL_MS: u64 = 33;
+  /// 后台账号浏览器自动休眠阈值：不可见超过 5 分钟后结束 chrome.exe。
+  const FP_IDLE_SLEEP_SECS: u64 = 300;
+  /// 指纹浏览器 Cookie 变化检测间隔。
+  const FP_COOKIE_SYNC_INTERVAL_SECS: u64 = 10;
 
   static STATE: OnceLock<Mutex<SharedState>> = OnceLock::new();
   static ACTIVE_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
@@ -174,6 +204,7 @@ mod imp {
         accounts: HashMap::new(),
         poller_started: false,
         auto_approve_enabled: false,
+        app: None,
       })
     })
   }
@@ -246,7 +277,17 @@ mod imp {
   pub fn note_view_state(uuid: &str, visible: bool, rect: Option<(i32, i32, i32, i32)>) {
     let mut st = lock_state();
     if let Some(inst) = st.accounts.get_mut(uuid) {
+      // 坐标系说明（高 DPI 适配核查结论）：
+      // rect 来自 session_manager::apply_desktop_layout_locked，其中 left_phys / top_phys /
+      // right_phys / wv_height_phys 已用 main_win.inner_size()（物理像素）与 scale_factor 换算，
+      // 是主窗口客户区的「物理像素」矩形（与 WebView2 set_bounds 的 PhysicalPosition/Size 同源）。
+      // 本进程（Tauri / Per-Monitor DPI Aware）的 ClientToScreen 也返回物理屏幕坐标，
+      // SetWindowPos 同样使用物理像素，因此高缩放下直接 ox + rx 即可对齐，
+      // 不能再用 dpi / 96.0 二次换算，否则 125%/150% 缩放下会错位。
       inst.view = ViewState { visible, rect };
+      if visible {
+        inst.last_visible_at = Instant::now();
+      }
     }
   }
 
@@ -323,6 +364,58 @@ mod imp {
       let _ = inst.child.kill();
       let _ = inst.child.wait();
     }
+  }
+
+  /// 用 fingerprint-chromium 在独立资料目录中打开外部链接（独立指纹种子，
+  /// 不触碰电脑默认浏览器的日常环境）。未安装指纹内核时返回 Ok(false)，
+  /// 由调用方回退到系统默认浏览器。
+  pub fn open_url_with_kernel(url: &str, account_uuid: Option<&str>) -> Result<bool, String> {
+    let clean = url.trim();
+    if clean.is_empty() {
+      return Ok(false);
+    }
+    let Some(chrome) = resolve_chrome(Path::new("")) else {
+      return Ok(false);
+    };
+    let root = external_kernel_profile_root();
+    let (seed, profile_dir) = match account_uuid.map(|u| u.trim()).filter(|u| !u.is_empty()) {
+      Some(uuid) => {
+        let seed = seed_for_uuid(uuid);
+        (seed, root.join(format!("account-{seed}")))
+      }
+      None => {
+        let seed = seed_for_uuid("command-room-external-browser");
+        (seed, root.join("default"))
+      }
+    };
+    std::fs::create_dir_all(&profile_dir)
+      .map_err(|e| format!("创建外部指纹浏览器资料目录失败: {e}"))?;
+    let mut cmd = Command::new(&chrome);
+    cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
+    cmd.arg(format!("--fingerprint={seed}"));
+    cmd.arg("--fingerprint-platform=windows");
+    cmd.arg("--no-first-run");
+    cmd.arg("--no-default-browser-check");
+    cmd.arg("--disable-sync");
+    cmd.arg("--hide-crash-restore-bubble");
+    cmd.arg("--disable-blink-features=AutomationControlled");
+    cmd.arg("--new-window");
+    cmd.arg("--window-size=1280,860");
+    cmd.arg(clean);
+    // 独立窗口，不纳入主窗口贴靠/休眠管理，也不加入主进程 Job（主程序退出后仍可继续浏览）。
+    cmd
+      .spawn()
+      .map_err(|e| format!("用指纹内核打开外部链接失败: {e}"))?;
+    Ok(true)
+  }
+
+  fn external_kernel_profile_root() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+      if !local.trim().is_empty() {
+        return PathBuf::from(local).join("fingerprint-chromium-external");
+      }
+    }
+    std::env::temp_dir().join("fingerprint-chromium-external")
   }
 
   pub fn should_show_fp_active_notice() -> bool {
@@ -525,8 +618,50 @@ mod imp {
     best.map(|(_, _, url)| url)
   }
 
-  /// 流式下载到文件（大文件不整包读进内存），配合放大的超时避免指纹内核包下载中断。
-  async fn download_file(client: &reqwest::Client, url: &str, dest: &Path) -> Result<u64, String> {
+  /// 内核下载/解压实时进度事件（前端监听 `fp-kernel-progress` 显示进度条）。
+  #[derive(Clone, serde::Serialize)]
+  struct FpKernelProgress {
+    stage: String,
+    downloaded: u64,
+    total: u64,
+    percent: u8,
+    message: String,
+  }
+
+  fn emit_kernel_progress(
+    app: &AppHandle,
+    stage: &str,
+    downloaded: u64,
+    total: u64,
+    message: &str,
+  ) {
+    let percent = if stage == "done" || stage == "extracting" {
+      100
+    } else if total > 0 {
+      (((downloaded as f64 / total as f64) * 100.0).round() as i64).clamp(0, 100) as u8
+    } else {
+      0
+    };
+    let _ = app.emit(
+      "fp-kernel-progress",
+      FpKernelProgress {
+        stage: stage.to_string(),
+        downloaded,
+        total,
+        percent,
+        message: message.to_string(),
+      },
+    );
+  }
+
+  /// 流式下载到文件（大文件不整包读进内存），配合放大的超时避免指纹内核包下载中断；
+  /// 每下载约 1MB 或 ~200ms 通过 `fp-kernel-progress` 推送一次实时进度。
+  async fn download_file(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+  ) -> Result<u64, String> {
     use std::io::Write;
 
     let mut resp = client
@@ -538,8 +673,13 @@ mod imp {
     if !resp.status().is_success() {
       return Err(format!("HTTP {}", resp.status().as_u16()));
     }
+    let expected_total = resp.content_length().unwrap_or(0);
+    emit_kernel_progress(app, "downloading", 0, expected_total, "正在下载指纹内核…");
     let mut file = std::fs::File::create(dest).map_err(|e| format!("创建下载文件失败: {e}"))?;
-    let mut total: u64 = 0;
+    let mut downloaded: u64 = 0;
+    let mut last_emitted: u64 = 0;
+    let mut last_emit_at = Instant::now();
+    const EMIT_STEP_BYTES: u64 = 1024 * 1024;
     while let Some(chunk) = resp
       .chunk()
       .await
@@ -548,24 +688,46 @@ mod imp {
       file
         .write_all(&chunk)
         .map_err(|e| format!("写入下载文件失败: {e}"))?;
-      total += chunk.len() as u64;
+      downloaded += chunk.len() as u64;
+      let enough_bytes = downloaded.saturating_sub(last_emitted) >= EMIT_STEP_BYTES;
+      let enough_time = last_emit_at.elapsed() >= Duration::from_millis(200);
+      if enough_bytes || enough_time {
+        emit_kernel_progress(
+          app,
+          "downloading",
+          downloaded,
+          expected_total,
+          "正在下载指纹内核…",
+        );
+        last_emitted = downloaded;
+        last_emit_at = Instant::now();
+      }
     }
     file.flush().map_err(|e| format!("保存下载文件失败: {e}"))?;
-    if total == 0 {
+    if downloaded == 0 {
       return Err("下载内容为空".to_string());
     }
-    Ok(total)
+    emit_kernel_progress(
+      app,
+      "downloading",
+      downloaded,
+      if expected_total > 0 { expected_total } else { downloaded },
+      "正在下载指纹内核…",
+    );
+    Ok(downloaded)
   }
 
   /// 一键下载安装 fingerprint-chromium（Windows x64）：
   /// 先请求普通网页 `releases/latest`（跟随 302 拿版本 tag，不走 api.github.com 匿名 API），
   /// 再请求 `releases/expanded_assets/<tag>` 解析 HTML 中的 Windows x64 zip 下载链接，
   /// 流式下载 → 解压到 `%LOCALAPPDATA%\fingerprint-chromium\`（与 `resolve_chrome` 查找路径一致）→ 校验 chrome.exe。
-  pub async fn install_kernel() -> Result<crate::fp_browser::FpKernelStatus, String> {
+  pub async fn install_kernel(app: &AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
     let existing = check_kernel_status();
     if existing.installed {
+      emit_kernel_progress(app, "done", 0, 0, "指纹内核已安装");
       return Ok(existing);
     }
+    emit_kernel_progress(app, "resolving", 0, 0, "正在获取指纹内核最新版本…");
     // 走系统/环境变量代理（reqwest 默认读取系统代理与 HTTPS_PROXY 等环境变量），总超时 20 分钟。
     let client = crate::platform::new_reqwest_client_builder()
       .user_agent(FP_HTML_USER_AGENT)
@@ -638,11 +800,25 @@ mod imp {
     let extract_dir = tmp_dir.join("extract");
     std::fs::create_dir_all(&extract_dir)
       .map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-    let download_result = download_file(&client, &download_url, &zip_path)
+    let download_result = match download_file(app, &client, &download_url, &zip_path)
       .await
-      .map_err(|e| format!("下载 {asset_name} 失败: {e}"));
+      .map_err(|e| format!("下载 {asset_name} 失败: {e}"))
+    {
+      Ok(n) => n,
+      Err(err) => {
+        emit_kernel_progress(app, "error", 0, 0, &err);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+      }
+    };
+    emit_kernel_progress(
+      app,
+      "extracting",
+      download_result,
+      download_result,
+      "正在解压指纹内核…",
+    );
     let finalize = (|| -> Result<(), String> {
-      let _total = download_result?;
       let file = std::fs::File::open(&zip_path)
         .map_err(|e| format!("打开 {asset_name} 下载文件失败: {e}"))?;
       let mut archive = zip::ZipArchive::new(file)
@@ -670,7 +846,17 @@ mod imp {
       Ok(())
     })();
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    finalize?;
+    if let Err(err) = finalize {
+      emit_kernel_progress(app, "error", download_result, download_result, &err);
+      return Err(err);
+    }
+    emit_kernel_progress(
+      app,
+      "done",
+      download_result,
+      download_result,
+      "指纹内核安装完成",
+    );
     let status = check_kernel_status();
     if status.installed {
       Ok(status)
@@ -768,79 +954,185 @@ mod imp {
     let _ = std::thread::Builder::new()
       .name("diehao-fp-sync".to_string())
       .spawn(|| loop {
-        std::thread::sleep(Duration::from_millis(120));
-        let mut st = lock_state();
-        if st.accounts.is_empty() {
-          continue;
-        }
-        let main = st.main_hwnd;
-        let main_ok = main != 0
-          && unsafe { IsWindowVisible(main as Hwnd) != 0 && IsIconic(main as Hwnd) == 0 };
-        let mut client_origin: Option<(i32, i32)> = None;
-        if main_ok {
-          let mut pt = Point { x: 0, y: 0 };
-          if unsafe { ClientToScreen(main as Hwnd, &mut pt) } != 0 {
-            client_origin = Some((pt.x, pt.y));
-          }
-        }
-        let mut exited: Vec<String> = Vec::new();
-        for (uuid, inst) in st.accounts.iter_mut() {
-          if let Ok(Some(_)) = inst.child.try_wait() {
-            exited.push(uuid.clone());
+        std::thread::sleep(Duration::from_millis(FP_POLL_INTERVAL_MS));
+        let mut to_check: Vec<(String, u16, String, PathBuf, Option<String>, String)> = Vec::new();
+        let mut sleeping: Vec<String> = Vec::new();
+        let app_opt: Option<AppHandle>;
+        {
+          let mut st = lock_state();
+          app_opt = st.app.clone();
+          if st.accounts.is_empty() {
             continue;
           }
-          if inst.hwnd == 0 {
-            let found = find_chrome_window(inst.pid);
-            if found != 0 {
-              inst.hwnd = found;
-              inst.owner_set = false;
-              inst.framed = false;
-              inst.shown = false;
+          let main = st.main_hwnd;
+          let main_ok = main != 0
+            && unsafe { IsWindowVisible(main as Hwnd) != 0 && IsIconic(main as Hwnd) == 0 };
+          let mut client_origin: Option<(i32, i32)> = None;
+          if main_ok {
+            let mut pt = Point { x: 0, y: 0 };
+            if unsafe { ClientToScreen(main as Hwnd, &mut pt) } != 0 {
+              client_origin = Some((pt.x, pt.y));
             }
           }
-          if inst.hwnd == 0 {
-            continue;
-          }
-          let hwnd = inst.hwnd as Hwnd;
-          if !inst.owner_set && main != 0 {
-            unsafe {
-              SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main);
+          let now = Instant::now();
+          let mut exited: Vec<String> = Vec::new();
+          for (uuid, inst) in st.accounts.iter_mut() {
+            if let Ok(Some(_)) = inst.child.try_wait() {
+              exited.push(uuid.clone());
+              continue;
             }
-            inst.owner_set = true;
-          }
-          let should_show = inst.view.visible && main_ok && client_origin.is_some();
-          if should_show {
-            if let (Some((ox, oy)), Some((rx, ry, rw, rh))) = (client_origin, inst.view.rect) {
-              if rw > 1 && rh > 1 {
-                if !inst.framed {
-                  strip_chrome_frame(hwnd);
-                  inst.framed = true;
-                }
-                let flags =
-                  SWP_NOZORDER | SWP_NOACTIVATE | if inst.shown { 0 } else { SWP_SHOWWINDOW };
-                unsafe {
-                  SetWindowPos(hwnd, std::ptr::null_mut(), ox + rx, oy + ry, rw, rh, flags);
-                }
-                if !inst.shown {
-                  unsafe {
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                  }
-                  inst.shown = true;
-                }
-                continue;
+            if inst.view.visible {
+              inst.last_visible_at = now;
+            } else if inst.last_visible_at.elapsed() >= Duration::from_secs(FP_IDLE_SLEEP_SECS) {
+              // 后台不可见过久：自动休眠，结束 chrome.exe 释放内存（资料目录与 Cookie 保留）。
+              sleeping.push(uuid.clone());
+              continue;
+            }
+            if !inst.cookie_sync_inflight
+              && inst.last_cookie_check_at.elapsed()
+                >= Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS)
+            {
+              inst.last_cookie_check_at = now;
+              inst.cookie_sync_inflight = true;
+              to_check.push((
+                uuid.clone(),
+                inst.cdp_port,
+                inst.provider_id.clone(),
+                inst.profile_dir.clone(),
+                inst.target_id.clone(),
+                inst.cookie_fingerprint.clone(),
+              ));
+            }
+            if inst.hwnd == 0 {
+              let found = find_chrome_window(inst.pid);
+              if found != 0 {
+                inst.hwnd = found;
+                inst.owner_set = false;
+                inst.framed = false;
+                inst.shown = false;
+                inst.last_applied_rect = None;
               }
             }
-          }
-          if inst.shown {
-            unsafe {
-              ShowWindow(hwnd, SW_HIDE);
+            if inst.hwnd == 0 {
+              continue;
             }
-            inst.shown = false;
+            let hwnd = inst.hwnd as Hwnd;
+            if !inst.owner_set && main != 0 {
+              unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main);
+              }
+              inst.owner_set = true;
+            }
+            let should_show = inst.view.visible && main_ok && client_origin.is_some();
+            if should_show {
+              if let (Some((ox, oy)), Some((rx, ry, rw, rh))) = (client_origin, inst.view.rect) {
+                if rw > 1 && rh > 1 {
+                  if !inst.framed {
+                    strip_chrome_frame(hwnd);
+                    inst.framed = true;
+                  }
+                  let target = (ox + rx, oy + ry, rw, rh);
+                  if inst.shown && inst.last_applied_rect == Some(target) {
+                    // 位置/尺寸/可见状态完全未变：零 Win32 重绘开销。
+                    continue;
+                  }
+                  let flags =
+                    SWP_NOZORDER | SWP_NOACTIVATE | if inst.shown { 0 } else { SWP_SHOWWINDOW };
+                  unsafe {
+                    SetWindowPos(
+                      hwnd,
+                      std::ptr::null_mut(),
+                      target.0,
+                      target.1,
+                      target.2,
+                      target.3,
+                      flags,
+                    );
+                  }
+                  inst.last_applied_rect = Some(target);
+                  if !inst.shown {
+                    unsafe {
+                      ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    inst.shown = true;
+                  }
+                  continue;
+                }
+              }
+            }
+            if inst.shown {
+              unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+              }
+              inst.shown = false;
+              inst.last_applied_rect = None;
+            }
+          }
+          for uuid in exited {
+            if let Some(mut inst) = st.accounts.remove(&uuid) {
+              let _ = inst.child.kill();
+              let _ = inst.child.wait();
+            }
+          }
+          for uuid in sleeping {
+            if let Some(mut inst) = st.accounts.remove(&uuid) {
+              if inst.hwnd != 0 && inst.shown {
+                unsafe {
+                  ShowWindow(inst.hwnd as Hwnd, SW_HIDE);
+                }
+              }
+              let _ = inst.child.kill();
+              let _ = inst.child.wait();
+              crate::observability::log_event(
+                "INFO",
+                "fp",
+                &format!("后台账号浏览器已休眠（{uuid}，空闲超过 {FP_IDLE_SLEEP_SECS} 秒）"),
+              );
+            }
           }
         }
-        for uuid in exited {
-          if let Some(mut inst) = st.accounts.remove(&uuid) {
-            let _ = inst.child.kill();
+        // 每 ~10 秒检测一次指纹浏览器 Cookie 变化，有变化时回写到账号导入存储（协议聊天登录态）。
+        if let Some(app) = app_opt {
+          for (uuid, port, provider_id, profile_dir, target_id, expected_fp) in to_check {
+            let app_task = app.clone();
+            tauri::async_runtime::spawn(async move {
+              let specs = match cdp_fetch_cookies(port, target_id.as_deref()).await {
+                Ok(s) => s,
+                Err(_) => Vec::new(),
+              };
+              let filtered = filter_cookies_for_provider(&specs, &provider_id);
+              if !filtered.is_empty() {
+                let fp = cookie_specs_fingerprint(&filtered);
+                let changed = {
+                  let st = lock_state();
+                  st.accounts.get(&uuid).is_some_and(|i| {
+                    i.cookie_fingerprint == expected_fp && i.cookie_fingerprint != fp
+                  })
+                };
+                if changed {
+                  if let Some(mgr) = app_task
+                    .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+                  {
+                    let mgr = mgr.inner().clone();
+                    if mgr
+                      .sync_cookies_to_account(&app_task, &provider_id, &uuid, filtered.clone())
+                      .await
+                      .is_ok()
+                    {
+                      write_cookie_sync_marker(&profile_dir, &filtered);
+                      let mut st = lock_state();
+                      if let Some(inst) = st.accounts.get_mut(&uuid) {
+                        inst.cookie_fingerprint = fp;
+                      }
+                    }
+                  }
+                }
+              }
+              let mut st = lock_state();
+              if let Some(inst) = st.accounts.get_mut(&uuid) {
+                inst.cookie_sync_inflight = false;
+              }
+            });
           }
         }
       });
@@ -1141,11 +1433,210 @@ mod imp {
     }
   }
 
+  // ---------- Cookie 自动回写（指纹浏览器 → 账号导入存储 / 协议聊天登录态） ----------
+
+  fn provider_cookie_hosts(provider_id: &str) -> Vec<String> {
+    crate::providers::ProviderId::parse(provider_id)
+      .and_then(|pid| crate::providers::resolve_provider(&pid))
+      .map(|spec| spec.cookie_hosts())
+      .unwrap_or_default()
+  }
+
+  /// 按服务允许的域名过滤 Cookie（与 platform::read_windows_cookie_specs 的 host_matches 规则一致）。
+  fn filter_cookies_for_provider(
+    specs: &[ImportedCookieSpec],
+    provider_id: &str,
+  ) -> Vec<ImportedCookieSpec> {
+    let hosts = provider_cookie_hosts(provider_id);
+    specs
+      .iter()
+      .filter(|spec| {
+        let host = spec.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+          return false;
+        }
+        hosts.is_empty()
+          || hosts
+            .iter()
+            .any(|allowed| crate::providers::host_matches(&host, allowed))
+      })
+      .cloned()
+      .collect()
+  }
+
+  /// Cookie 语义指纹（排序后忽略顺序与过期时间细微漂移），用于判断是否有实际变化。
+  fn cookie_specs_fingerprint(specs: &[ImportedCookieSpec]) -> String {
+    let mut parts: Vec<String> = specs
+      .iter()
+      .map(|s| {
+        let path_trim = s.path.trim();
+        let path = if path_trim.is_empty() { "/" } else { path_trim };
+        format!(
+          "{}|{}|{}|{}|{}|{}|{}",
+          s.name,
+          s.domain.trim().trim_start_matches('.').to_ascii_lowercase(),
+          path,
+          s.value,
+          if s.secure { 1 } else { 0 },
+          if s.http_only { 1 } else { 0 },
+          s.same_site.as_deref().unwrap_or("")
+        )
+      })
+      .collect();
+    parts.sort();
+    fnv_hash(&parts.join("\n"))
+  }
+
+  /// 用最新回写的 Cookie 刷新 `.diehao_cookie_sync` 标记，
+  /// 使下次拉起该账号指纹浏览器时不会再用旧的 WebView2 Cookie 覆盖回去。
+  fn write_cookie_sync_marker(profile_dir: &Path, specs: &[ImportedCookieSpec]) {
+    let cookie_values: Vec<serde_json::Value> =
+      specs.iter().filter_map(cookie_to_cdp).collect();
+    let marker = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
+    let path = profile_dir.join("fp-chromium").join(".diehao_cookie_sync");
+    let _ = std::fs::write(path, marker);
+  }
+
+  /// 通过 CDP `Network.getAllCookies` 拉取指纹浏览器当前的全部 Cookie 并转为导入格式。
+  async fn cdp_fetch_cookies(
+    port: u16,
+    preferred_target: Option<&str>,
+  ) -> Result<Vec<ImportedCookieSpec>, String> {
+    let client = reqwest::Client::builder()
+      .no_proxy()
+      .timeout(Duration::from_millis(1500))
+      .build()
+      .map_err(|e| format!("创建 CDP 客户端失败: {e}"))?;
+    let (target_id, ws_url) = cdp_pick_page(&client, port, preferred_target)
+      .await
+      .ok_or_else(|| "CDP 页面不可用".to_string())?;
+    let _ = target_id;
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
+      .await
+      .map_err(|e| format!("CDP 连接失败: {e}"))?;
+    let res = cdp_call(&mut ws, 1, "Network.getAllCookies", serde_json::json!({})).await?;
+    let _ = ws.close(None).await;
+    let arr = res
+      .get("cookies")
+      .and_then(|v| v.as_array())
+      .cloned()
+      .unwrap_or_default();
+    let now_ms_v = crate::storage::now_ms();
+    let mut specs = Vec::new();
+    for c in arr {
+      let name = c
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+      let value = c
+        .get("value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      let domain = c
+        .get("domain")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+      let path = c
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("/")
+        .to_string();
+      if name.is_empty() || value.is_empty() || domain.is_empty() {
+        continue;
+      }
+      let session = c.get("session").and_then(|v| v.as_bool()).unwrap_or(false);
+      let expires = c.get("expires").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+      let max_age_secs = if session || expires <= 0.0 {
+        None
+      } else {
+        let exp_ms = (expires * 1000.0) as i64;
+        if exp_ms <= now_ms_v as i64 {
+          continue;
+        }
+        Some((((exp_ms - now_ms_v as i64) / 1000).max(1)).min(365 * 86_400))
+      };
+      let same_site = c
+        .get("sameSite")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "lax" | "strict" | "none"));
+      specs.push(ImportedCookieSpec {
+        name,
+        value,
+        domain,
+        path,
+        secure: c.get("secure").and_then(|v| v.as_bool()).unwrap_or(false),
+        http_only: c.get("httpOnly").and_then(|v| v.as_bool()).unwrap_or(false),
+        same_site,
+        max_age_secs,
+      });
+    }
+    Ok(specs)
+  }
+
+  /// 即将进入协议聊天前主动拉一次指纹浏览器最新 Cookie 并回写（最多等待 2.5 秒）。
+  pub async fn flush_cookie_sync(uuid: &str) {
+    let info = {
+      let st = lock_state();
+      st.app.as_ref().and_then(|app| {
+        st.accounts.get(uuid).map(|i| {
+          (
+            app.clone(),
+            i.cdp_port,
+            i.provider_id.clone(),
+            i.profile_dir.clone(),
+            i.target_id.clone(),
+            i.cookie_fingerprint.clone(),
+          )
+        })
+      })
+    };
+    let Some((app, port, provider_id, profile_dir, target_id, expected_fp)) = info else {
+      return;
+    };
+    let fut = async {
+      let Ok(specs) = cdp_fetch_cookies(port, target_id.as_deref()).await else {
+        return;
+      };
+      let filtered = filter_cookies_for_provider(&specs, &provider_id);
+      if filtered.is_empty() {
+        return;
+      }
+      let fp = cookie_specs_fingerprint(&filtered);
+      if fp == expected_fp {
+        return;
+      }
+      if let Some(mgr) =
+        app.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+      {
+        let mgr = mgr.inner().clone();
+        if mgr
+          .sync_cookies_to_account(&app, &provider_id, uuid, filtered.clone())
+          .await
+          .is_ok()
+        {
+          write_cookie_sync_marker(&profile_dir, &filtered);
+          let mut st = lock_state();
+          if let Some(inst) = st.accounts.get_mut(uuid) {
+            inst.cookie_fingerprint = fp;
+          }
+        }
+      }
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(2500), fut).await;
+  }
+
   // ---------- 拉起与登记 ----------
 
   pub async fn launch_account_page(
     app: &AppHandle,
     uuid: &str,
+    provider_id: &str,
     profile_dir: &Path,
     proxy_url: Option<&url::Url>,
     entry_url: &str,
@@ -1189,6 +1680,12 @@ mod imp {
       .spawn()
       .map_err(|e| format!("启动 fingerprint-chromium 失败: {e}"))?;
     let pid = child.id();
+    // 把 chrome.exe 挂到主进程创建的 Job Object（KILL_ON_JOB_CLOSE）：
+    // 哪怕主程序崩溃/被任务管理器强杀，系统也会自动结束外部 chrome.exe，避免残留。
+    {
+      use std::os::windows::io::AsRawHandle;
+      crate::windows_job::assign_child_handle(child.as_raw_handle());
+    }
 
     let main_hwnd = app
       .get_window("main")
@@ -1210,12 +1707,15 @@ mod imp {
       Some(cookie_fingerprint)
     };
 
+    let initial_cookie_fp = cookie_specs_fingerprint(&filter_cookies_for_provider(cookies, provider_id));
+
     {
       let mut st = lock_state();
       if main_hwnd != 0 {
         st.main_hwnd = main_hwnd;
       }
       st.auto_approve_enabled = auto_approve;
+      st.app = Some(app.clone());
       st.accounts.insert(
         uuid.to_string(),
         AccountInstance {
@@ -1229,6 +1729,13 @@ mod imp {
           cdp_port: port,
           target_id: None,
           script_id: None,
+          provider_id: provider_id.to_string(),
+          profile_dir: profile_dir.to_path_buf(),
+          last_visible_at: Instant::now(),
+          last_cookie_check_at: Instant::now(),
+          cookie_fingerprint: initial_cookie_fp,
+          cookie_sync_inflight: false,
+          last_applied_rect: None,
         },
       );
     }

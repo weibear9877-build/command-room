@@ -159,6 +159,16 @@ pub fn open_external_browser(url: &str) -> Result<(), String> {
   if clean.is_empty() {
     return Err("目标链接为空".to_string());
   }
+  #[cfg(windows)]
+  {
+    // 优先用 fingerprint-chromium 在独立资料目录 + 独立指纹种子下拉起独立窗口，
+    // 不调用电脑默认浏览器，避免泄露日常浏览器环境；仅在未安装内核时才退回系统浏览器。
+    match crate::fp_browser::open_url_with_kernel(clean, None) {
+      Ok(true) => return Ok(()),
+      Ok(false) => {}
+      Err(_) => {}
+    }
+  }
   #[cfg(target_os = "macos")]
   {
     let out = std::process::Command::new("/usr/bin/open")
@@ -193,6 +203,25 @@ pub fn open_external_browser(url: &str) -> Result<(), String> {
     }
   }
   open::that_detached(clean).map_err(|e| format!("打开系统浏览器失败: {e}"))
+}
+
+/// 优先用该账号的独立指纹种子与独立资料目录拉起 fingerprint-chromium 打开外部链接；
+/// 未安装指纹内核（或启动失败）时退回系统默认浏览器。
+#[cfg(desktop)]
+pub fn open_external_browser_for_account(url: &str, account_uuid: &str) -> Result<(), String> {
+  let clean = url.trim();
+  if clean.is_empty() {
+    return Err("目标链接为空".to_string());
+  }
+  #[cfg(windows)]
+  {
+    if let Ok(true) = crate::fp_browser::open_url_with_kernel(clean, Some(account_uuid)) {
+      return Ok(());
+    }
+  }
+  #[cfg(not(windows))]
+  let _ = account_uuid;
+  open_external_browser(clean)
 }
 
 pub const SUPPORTS_ACCOUNT_PROXY: bool = true;
