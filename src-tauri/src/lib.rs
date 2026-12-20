@@ -3,6 +3,7 @@ mod browser_bridge;
 mod desktop_tools;
 mod doc_extract;
 mod extensions;
+mod fp_browser;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
@@ -4034,6 +4035,7 @@ pub fn run() {
         }
         extensions::on_app_exit();
         singbox_sidecar::shutdown_all();
+        fp_browser::close_all();
       }
       #[cfg(target_os = "macos")]
       if let tauri::RunEvent::Reopen {
