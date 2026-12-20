@@ -504,6 +504,10 @@ pub(crate) struct InnerState {
   modal_active: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_drawer_open: bool,
+  /// 前端是否使用 `.wx-webview-mount-hole` 实测的纯可视区域矩形（此时 right_inset 已包含右侧抽屉宽度，
+  /// 后端不再额外叠加 drawer_phys，避免双重扣减导致贴靠错位）。
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  desktop_viewport_measured: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_left_pane_width: f64,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -1352,6 +1356,7 @@ impl SessionManager {
         notice: loaded.startup_notice,
         modal_active: false,
         desktop_drawer_open: false,
+        desktop_viewport_measured: false,
         desktop_left_pane_width: LEFT_PANE_WIDTH,
         desktop_top_offset: DESKTOP_WEBVIEW_TOP_OFFSET,
         desktop_right_inset: 0.0,
@@ -3693,7 +3698,7 @@ impl SessionManager {
     let drawer_w = DESKTOP_RIGHT_DRAWER_WIDTH * zoom_x;
     let right_inset_logical = locked.desktop_right_inset * zoom_x;
     let drawer_open = locked.desktop_drawer_open && (win_w - left_pane_w - right_inset_logical) >= 605.0;
-    let drawer_phys = if drawer_open {
+    let drawer_phys = if drawer_open && !locked.desktop_viewport_measured {
       ((drawer_w * scale).round().max(0.0) as u32)
         .min(phys_size.width.saturating_sub(left_phys).saturating_sub(right_inset_phys))
     } else {

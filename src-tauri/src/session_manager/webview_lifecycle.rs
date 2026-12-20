@@ -273,6 +273,7 @@ impl SessionManager {
     bottom_inset: Option<f64>,
     viewport_width: Option<f64>,
     viewport_height: Option<f64>,
+    measured_viewport: Option<bool>,
   ) -> Result<(), String> {
     let clamped_width = if width.is_finite() {
       width.clamp(0.0, 900.0)
@@ -333,6 +334,12 @@ impl SessionManager {
     let mut locked = self.inner.lock().await;
     let mut changed = (locked.desktop_left_pane_width - clamped_width).abs() >= 0.25;
     locked.desktop_left_pane_width = clamped_width;
+
+    let next_measured = measured_viewport.unwrap_or(false);
+    if locked.desktop_viewport_measured != next_measured {
+      changed = true;
+    }
+    locked.desktop_viewport_measured = next_measured;
 
     if let Some(t) = clamped_top {
       if (locked.desktop_top_offset - t).abs() >= 0.25 {
