@@ -697,10 +697,11 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
-  ${If} ${FileExists} "$INSTDIR\sing-box.exe"
-    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process -Name sing-box -ErrorAction SilentlyContinue | Where-Object { $$_.Path -ieq $\'$INSTDIR\sing-box.exe$\' } | Stop-Process -Force -ErrorAction SilentlyContinue"'
-    Sleep 300
-  ${EndIf}
+  ; 强制结束可能占用安装目录文件的残留进程（sing-box 内核、指挥室主程序），
+  ; 避免覆盖安装时报 "Error opening file for writing: sing-box.exe"。
+  nsExec::ExecToLog 'taskkill /F /IM sing-box.exe /T'
+  nsExec::ExecToLog 'taskkill /F /IM ${MAINBINARYNAME}.exe /T'
+  Sleep 500
   File "${MAINBINARYSRCPATH}"
 
   ; Copy resources
