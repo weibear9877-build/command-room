@@ -162,6 +162,10 @@ const APP_COMMANDS: &[&str] = &[
   "stop_group_relay",
   "check_fp_kernel_status",
   "install_fp_kernel",
+  "get_fp_account_state",
+  "rotate_fp_seed",
+  "set_fp_detached",
+  "sleep_fp_account",
 ];
 
 fn inject_local_build_env() {
