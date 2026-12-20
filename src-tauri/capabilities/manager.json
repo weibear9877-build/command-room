@@ -167,6 +167,8 @@
     "allow-delete-mcp-server",
     "allow-test-mcp-server",
     "allow-pick-local-attachment-files",
-    "allow-stop-group-relay"
+    "allow-stop-group-relay",
+    "allow-check-fp-kernel-status",
+    "allow-install-fp-kernel"
   ]
 }
