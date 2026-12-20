@@ -1,6 +1,21 @@
 use super::*;
 
 impl SessionManager {
+  /// 判断该账号是否应走内核级指纹浏览器（本机存在 fingerprint-chromium）。
+  /// 内核可用时，账号 WebView2 只作 about:blank 空白底板，绝不加载目标网站。
+  #[cfg(desktop)]
+  fn fp_kernel_installed(app_data_dir: &std::path::Path, key: &AccountKey) -> bool {
+    #[cfg(windows)]
+    {
+      crate::fp_browser::resolve_chrome(&app_data_dir.join("profiles").join(&key.uuid)).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+      let _ = (app_data_dir, key);
+      false
+    }
+  }
+
   #[cfg(desktop)]
   #[cfg_attr(not(has_local_extensions), allow(dead_code))]
   pub async fn set_extra_desktop_webviews(
@@ -111,9 +126,12 @@ impl SessionManager {
     let label_opt = {
       let locked = self.inner.lock().await;
       let auto_approve = locked.store.settings.auto_approve;
-      locked.warm_pool.get(&key).map(|e| {
+      locked.warm_pool.get(&key).and_then(|e| {
+        if Self::fp_kernel_installed(&locked.app_data_dir, &key) {
+          return None;
+        }
         Self::resume_warm_entry_if_needed(app, e, auto_approve);
-        e.webview_label.clone()
+        Some(e.webview_label.clone())
       })
     };
     if let Some(label) = label_opt {
@@ -565,6 +583,7 @@ impl SessionManager {
           .filter(|(k, entry)| {
             (force || !entry.suspended.load(Ordering::SeqCst))
               && (force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
+              && !Self::fp_kernel_installed(&locked.app_data_dir, *k)
           })
           .map(|(k, v)| {
             if force {
@@ -1054,7 +1073,9 @@ impl SessionManager {
                 if let Some(main_win) = app.get_window("main") {
                   let _ = main_win.set_title(&title);
                 }
-                let need_watcher = !watcher_running && !crate::fp_browser::is_external(&key.uuid);
+                let need_watcher = !watcher_running
+                  && !crate::fp_browser::is_external(&key.uuid)
+                  && !Self::fp_kernel_installed(&locked.app_data_dir, &key);
                 if let Some(entry) = locked.warm_pool.get_mut(&key) {
                   entry.last_used_ms = now_ms();
                   if need_watcher {
@@ -1707,10 +1728,20 @@ impl SessionManager {
       builder = builder.initialization_script(tz_script);
     }
     let popup_timezone_js = timezone_js;
+    #[cfg(windows)]
+    let fp_guard_dir = profile_dir.to_path_buf();
 
     let mut builder = builder
     .on_navigation(move |url| {
       if !alive_nav.load(Ordering::SeqCst) {
+        return false;
+      }
+      // 内核级指纹浏览器可用时，底下 WebView2 永远只停在 about:blank 空白底板：
+      // 无论谁（导航调用、页面脚本跳转、重定向、弹窗回调）尝试加载目标站一律拒绝。
+      #[cfg(windows)]
+      if url.as_str() != "about:blank"
+        && crate::fp_browser::resolve_chrome(&fp_guard_dir).is_some()
+      {
         return false;
       }
       if url.scheme() == "diehao-desktop" {
@@ -2283,6 +2314,91 @@ impl SessionManager {
     };
     let uses_proxy = proxy_url.is_some();
 
+    // 先判定本机是否存在内核级指纹浏览器：存在时立刻走外调 fingerprint-chromium 分支，
+    // 底下 WebView2 只作 about:blank 空白底板，绝不再做任何目标站导航、代理/绑定配置或注入脚本等待。
+    #[cfg(windows)]
+    {
+      if let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) {
+        let entry_url: Url = entry_url_str
+          .parse()
+          .map_err(|err| format!("服务入口地址错误: {err}"))?;
+        {
+          let locked = self.inner.lock().await;
+          if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
+            drop(locked);
+            let _ = webview.close();
+            return Ok(());
+          }
+        }
+        // 如果该 WebView2 之前加载过页面（例如旧版兜底模式），强制拉回 about:blank；
+        // 并且 build_desktop_account_webview 的 on_navigation 钩子已锁死：内核可用时拒绝一切非 about:blank 导航。
+        if webview
+          .url()
+          .ok()
+          .is_some_and(|u| u.as_str() != "about:blank")
+        {
+          if let Ok(blank) = Url::parse("about:blank") {
+            let _ = webview.navigate(blank);
+          }
+        }
+        let cookies = platform::read_windows_cookie_specs(webview, Vec::new())
+          .await
+          .unwrap_or_default();
+        crate::fp_browser::launch_account_page(
+          app,
+          &key.uuid,
+          key.provider_id.as_str(),
+          &profile_dir,
+          proxy_url.as_ref(),
+          entry_url.as_str(),
+          &cookies,
+          &chrome,
+          self.auto_approve.load(Ordering::SeqCst),
+        )
+        .await?;
+        if crate::fp_browser::should_show_fp_active_notice() {
+          let mut locked = self.inner.lock().await;
+          locked.notice = Some(format!(
+            "已启用内核级指纹浏览器 fingerprint-chromium（账号指纹种子 FP #{}，独立资料目录与代理）",
+            crate::fp_browser::resolve_seed(&key.uuid, &profile_dir)
+          ));
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+        }
+        let expected_gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mgr = Arc::clone(self);
+        let app_c = app.clone();
+        let key_c = key.clone();
+        let entry_url_early = entry_url.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr
+            .wait_paint_and_finalize_desktop(
+              &app_c,
+              key_c,
+              view_instance_id,
+              entry_url_early,
+              expected_gen,
+              false,
+            )
+            .await;
+        });
+        return Ok(());
+      }
+      if crate::fp_browser::should_show_webview_fallback_notice() {
+        let mut locked = self.inner.lock().await;
+        if Self::is_view_instance_valid(&locked, key, view_instance_id) {
+          locked.notice = Some(
+            "未检测到 fingerprint-chromium：已使用按账号 UUID 隔离指纹的 WebView2 模式（已注入独立指纹，绝不裸跑共用指纹）；把 fingerprint-chromium 的 chrome.exe 放到程序目录 fingerprint-chromium\\chrome.exe 即可启用内核级指纹"
+              .to_string(),
+          );
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+        }
+      }
+    }
+
     platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
     if key.provider_id.is_xiaodou() {
       self.ensure_xiaodou_webview_cookies(app, key).await;
@@ -2375,67 +2491,6 @@ impl SessionManager {
         return Ok(());
       }
     }
-    #[cfg(windows)]
-    {
-      if let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) {
-        let cookies = platform::read_windows_cookie_specs(webview, Vec::new())
-          .await
-          .unwrap_or_default();
-        crate::fp_browser::launch_account_page(
-          app,
-          &key.uuid,
-          key.provider_id.as_str(),
-          &profile_dir,
-          proxy_url.as_ref(),
-          entry_url.as_str(),
-          &cookies,
-          &chrome,
-          self.auto_approve.load(Ordering::SeqCst),
-        )
-        .await?;
-        if crate::fp_browser::should_show_fp_active_notice() {
-          let mut locked = self.inner.lock().await;
-          locked.notice = Some(format!(
-            "已启用内核级指纹浏览器 fingerprint-chromium（账号指纹种子 FP #{}，独立资料目录与代理）",
-            crate::fp_browser::resolve_seed(&key.uuid, &profile_dir)
-          ));
-          let snap = Self::snapshot_from_locked(&locked);
-          drop(locked);
-          self.emit_snapshot(app, &snap);
-        }
-        let expected_gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let mgr = Arc::clone(self);
-        let app_c = app.clone();
-        let key_c = key.clone();
-        let entry_url_early = entry_url.clone();
-        tauri::async_runtime::spawn(async move {
-          mgr
-            .wait_paint_and_finalize_desktop(
-              &app_c,
-              key_c,
-              view_instance_id,
-              entry_url_early,
-              expected_gen,
-              false,
-            )
-            .await;
-        });
-        return Ok(());
-      }
-      if crate::fp_browser::should_show_webview_fallback_notice() {
-        let mut locked = self.inner.lock().await;
-        if Self::is_view_instance_valid(&locked, key, view_instance_id) {
-          locked.notice = Some(
-            "未检测到 fingerprint-chromium：已使用按账号 UUID 隔离指纹的 WebView2 模式（已注入独立指纹，绝不裸跑共用指纹）；把 fingerprint-chromium 的 chrome.exe 放到程序目录 fingerprint-chromium\\chrome.exe 即可启用内核级指纹"
-              .to_string(),
-          );
-          let snap = Self::snapshot_from_locked(&locked);
-          drop(locked);
-          self.emit_snapshot(app, &snap);
-        }
-      }
-    }
-
     webview.navigate(entry_url.clone()).map_err(|err| format!("导航到服务入口失败: {err}"))?;
 
     {
@@ -2569,6 +2624,17 @@ impl SessionManager {
     let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) else {
       return;
     };
+    // 内核可用时底板 WebView2 必须始终停在 about:blank：若之前加载过目标页（如旧版兜底模式遗留），立即拉回空白。
+    if let Some(wv) = webview_label
+      .as_deref()
+      .and_then(|label| app.get_webview(label))
+    {
+      if wv.url().ok().is_some_and(|u| u.as_str() != "about:blank") {
+        if let Ok(blank) = Url::parse("about:blank") {
+          let _ = wv.navigate(blank);
+        }
+      }
+    }
     let cookies = match webview_label
       .as_deref()
       .and_then(|label| app.get_webview(label))
@@ -2967,6 +3033,7 @@ impl SessionManager {
 
       let mut need_watcher = false;
       let probe_notify;
+      let fp_active = Self::fp_kernel_installed(&locked.app_data_dir, &key);
       if let Some(entry) = locked.warm_pool.get_mut(&key) {
         if entry.view_instance_id != view_instance_id
           || entry.load_gen.load(Ordering::SeqCst) != expected_load_gen
@@ -2979,7 +3046,7 @@ impl SessionManager {
           entry.staged_painted = true;
         }
         entry.last_url = Some(loaded_url);
-        if !entry.watcher_running && !crate::fp_browser::is_external(&key.uuid) {
+        if !entry.watcher_running && !crate::fp_browser::is_external(&key.uuid) && !fp_active {
           entry.watcher_running = true;
           need_watcher = true;
         }
@@ -4317,6 +4384,11 @@ impl SessionManager {
         .or_else(|| acc.proxy_url.clone())
         .unwrap_or_default();
       let p_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
+      #[cfg(windows)]
+      if crate::fp_browser::resolve_chrome(&p_dir).is_some() {
+        // 内核级指纹浏览器模式下不再另开隐藏 WebView2 访问 Meta 账户中心（避免与底板/指纹浏览器重复加载）。
+        return;
+      }
       (proxy_str, p_dir)
     };
 
@@ -4490,6 +4562,11 @@ impl SessionManager {
             .iter()
             .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid);
           if !account_exists {
+            None
+          } else if crate::fp_browser::is_external(&key.uuid)
+            || Self::fp_kernel_installed(&locked.app_data_dir, &key)
+          {
+            // 内核级指纹浏览器接管后，WebView2 只作空白底板：不再运行身份探针或旧会话重置导航。
             None
           } else {
             let is_visible = locked
