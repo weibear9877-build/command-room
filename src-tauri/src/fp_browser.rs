@@ -14,6 +14,14 @@
 //!
 //! 说明：非 Windows 平台只提供空实现，保证其他端可以正常编译。
 
+/// 本版固定使用的稳定指纹内核版本。
+/// 注意：adryfish/fingerprint-chromium 150.0.7871.186 存在官方未修复的严重 Bug（Issue #94/#95/#115）：
+/// 开启 `--fingerprint=<seed>` 后网页一旦调用 Canvas getImageData / toDataURL / WebGL readPixels
+/// 渲染进程必崩（Crashpad_NotConnectedToHandler）；148.0.7778.215 无此问题。
+pub const FP_KERNEL_PINNED_TAG: &str = "148.0.7778.215";
+/// 对应版本 GitHub Release 中实测存在的 Windows x64 zip 资产文件名。
+pub const FP_KERNEL_PINNED_WIN64_ZIP: &str = "ungoogled-chromium_148.0.7778.215-1.1_windows_x64.zip";
+
 /// 指纹内核（fingerprint-chromium）状态，供前端按钮展示与提示。
 #[derive(Clone, serde::Serialize)]
 pub struct FpKernelStatus {
@@ -24,6 +32,12 @@ pub struct FpKernelStatus {
   pub dir: Option<String>,
   /// 当前平台是否支持内核级指纹浏览器（仅 Windows 桌面端）。
   pub supported: bool,
+  /// 已安装内核的版本标记（`.fp_kernel_tag` 内容；旧版/手动安装可能为 None）。
+  pub version: Option<String>,
+  /// 本版固定使用的稳定内核版本（148，无 Canvas 崩溃 Bug）。
+  pub pinned_version: String,
+  /// 已安装但版本标记不是 pinned_version（例如有 Bug 的 150 版），需要一键重装/降级覆盖。
+  pub needs_upgrade: bool,
 }
 
 /// 自定义指纹种子覆盖文件路径：`<profiles>/<uuid>/fp-chromium/.fp_seed_override`。
@@ -108,6 +122,9 @@ mod stub {
       path: None,
       dir: None,
       supported: false,
+      version: None,
+      pinned_version: crate::fp_browser::FP_KERNEL_PINNED_TAG.to_string(),
+      needs_upgrade: false,
     }
   }
   pub async fn install_kernel(_app: &tauri::AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
@@ -174,13 +191,134 @@ mod imp {
     fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
   }
 
+  // ---------- Win32 原始 FFI（kernel32：枚举并结束指定目录下的 chrome.exe，用于覆盖升级内核） ----------
+  type Handle = *mut c_void;
+  const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+  const PROCESS_TERMINATE: u32 = 0x0001;
+  const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+  const INVALID_HANDLE_VALUE_ISIZE: isize = -1;
+
+  #[repr(C)]
+  struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+  }
+
+  #[link(name = "kernel32")]
+  extern "system" {
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
+    fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+    fn QueryFullProcessImageNameW(
+      h_process: Handle,
+      dw_flags: u32,
+      lp_exe_name: *mut u16,
+      lpdw_size: *mut u32,
+    ) -> i32;
+    fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
+    fn CloseHandle(h_object: Handle) -> i32;
+    fn GetCurrentProcessId() -> u32;
+  }
+
+  /// 结束指定目录下的所有 `chrome.exe`（仅匹配可执行文件路径在 dirs 下的进程，
+  /// 不碰用户自己的 Google Chrome）。用于内核版本重装/降级覆盖前释放文件占用。
+  fn kill_chrome_processes_in_dirs(dirs: &[PathBuf]) -> usize {
+    let norm_dirs: Vec<String> = dirs
+      .iter()
+      .map(|d| {
+        d.to_string_lossy()
+          .replace('/', "\\")
+          .trim_end_matches('\\')
+          .to_ascii_lowercase()
+      })
+      .filter(|d| !d.is_empty())
+      .collect();
+    if norm_dirs.is_empty() {
+      return 0;
+    }
+    let mut killed = 0usize;
+    unsafe {
+      let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if snap.is_null() || snap as isize == INVALID_HANDLE_VALUE_ISIZE {
+        return 0;
+      }
+      let self_pid = GetCurrentProcessId();
+      let mut entry: ProcessEntry32W = std::mem::zeroed();
+      entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+      let mut has_entry = Process32FirstW(snap, &mut entry) != 0;
+      while has_entry {
+        let pid = entry.th32_process_id;
+        if pid != 0 && pid != self_pid {
+          let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
+          if !h.is_null() {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+              let path = String::from_utf16_lossy(&buf[..len as usize])
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+              let matched = path.ends_with("\\chrome.exe")
+                && norm_dirs
+                  .iter()
+                  .any(|dir| path.starts_with(&format!("{dir}\\")));
+              if matched && TerminateProcess(h, 1) != 0 {
+                killed += 1;
+              }
+            }
+            CloseHandle(h);
+          }
+        }
+        has_entry = Process32NextW(snap, &mut entry) != 0;
+      }
+      CloseHandle(snap);
+    }
+    killed
+  }
+
   const GWL_STYLE: i32 = -16;
+  const GWL_EXSTYLE: i32 = -20;
   const GWLP_HWNDPARENT: i32 = -8;
+  const WS_BORDER: isize = 0x0080_0000;
+  const WS_DLGFRAME: isize = 0x0040_0000;
   const WS_CAPTION: isize = 0x00C0_0000;
   const WS_THICKFRAME: isize = 0x0004_0000;
   const WS_MINIMIZEBOX: isize = 0x0002_0000;
   const WS_MAXIMIZEBOX: isize = 0x0001_0000;
   const WS_SYSMENU: isize = 0x0008_0000;
+  const WS_EX_DLGMODALFRAME: isize = 0x0000_0001;
+  const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+  const WS_EX_WINDOWEDGE: isize = 0x0000_0100;
+  const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
+  const WS_EX_STATICEDGE: isize = 0x0002_0000;
+  const WS_EX_APPWINDOW: isize = 0x0004_0000;
+  const DWMWA_NCRENDERING_POLICY: u32 = 2;
+  const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+  const DWMWA_BORDER_COLOR: u32 = 34;
+  const DWMNCRP_ENABLED: i32 = 1;
+  const DWMNCRP_DISABLED: i32 = 2;
+  const DWMWCP_DEFAULT: i32 = 0;
+  const DWMWCP_DONOTROUND: i32 = 1;
+  const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+  const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+  #[link(name = "dwmapi")]
+  extern "system" {
+    fn DwmSetWindowAttribute(
+      hwnd: Hwnd,
+      dw_attribute: u32,
+      pv_attribute: *const c_void,
+      cb_attribute: u32,
+    ) -> i32;
+  }
   const SW_HIDE: i32 = 0;
   const SW_SHOWNORMAL: i32 = 1;
   const SW_SHOWNOACTIVATE: i32 = 4;
@@ -486,6 +624,10 @@ mod imp {
     std::fs::create_dir_all(&profile_dir)
       .map_err(|e| format!("创建外部指纹浏览器资料目录失败: {e}"))?;
     let mut cmd = Command::new(&chrome);
+    // 工作目录固定到 chrome.exe 所在目录：保证能找到同目录的 DLL 与 crashpad handler。
+    if let Some(parent) = chrome.parent() {
+      cmd.current_dir(parent);
+    }
     cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
@@ -493,7 +635,11 @@ mod imp {
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
-    cmd.arg("--disable-blink-features=AutomationControlled");
+    // 不传 --disable-blink-features=AutomationControlled（fingerprint-chromium 已内置反检测，
+    // 该参数会触发顶部黄色“不受支持的命令行标记”警告条）。
+    cmd.arg("--disable-crash-reporter");
+    cmd.arg("--disable-breakpad");
+    cmd.arg("--disable-gpu-sandbox");
     cmd.arg("--new-window");
     cmd.arg("--window-size=1280,860");
     if let Some(proxy) = proxy_url {
@@ -543,17 +689,47 @@ mod imp {
       .unwrap_or_else(|| PathBuf::from("fingerprint-chromium"))
   }
 
+  /// 内核版本标记文件：`<内核目录>\.fp_kernel_tag`，内容为安装时的版本号
+  /// （本版固定写 `148.0.7778.215`）。旧版为 150 或有 Bug 的安装可能没有该文件或写成 150。
+  fn kernel_tag_path(dir: &Path) -> PathBuf {
+    dir.join(".fp_kernel_tag")
+  }
+
+  fn read_kernel_tag(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(kernel_tag_path(dir)).ok()?;
+    let tag = raw.trim().to_string();
+    if tag.is_empty() {
+      None
+    } else {
+      Some(tag)
+    }
+  }
+
+  fn write_kernel_tag(dir: &Path, tag: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(kernel_tag_path(dir), format!("{tag}\n"));
+  }
+
   pub fn check_kernel_status() -> crate::fp_browser::FpKernelStatus {
     let found = resolve_chrome(Path::new(""));
-    let dir = found
+    let dir_path = found.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let dir = dir_path
       .as_ref()
-      .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+      .map(|d| d.to_string_lossy().to_string())
       .or_else(|| Some(kernel_install_dir().to_string_lossy().to_string()));
+    let version = dir_path.as_deref().and_then(read_kernel_tag);
+    let pinned = crate::fp_browser::FP_KERNEL_PINNED_TAG.to_string();
+    let installed = found.is_some();
+    // 已安装但不是本版固定的 148 稳定版（比如旧的 150 版，或无标记的手动安装）→ 建议一键重装/降级。
+    let needs_upgrade = installed && version.as_deref() != Some(pinned.as_str());
     crate::fp_browser::FpKernelStatus {
-      installed: found.is_some(),
+      installed,
       path: found.map(|p| p.to_string_lossy().to_string()),
       dir,
       supported: true,
+      version,
+      pinned_version: pinned,
+      needs_upgrade,
     }
   }
 
@@ -613,6 +789,8 @@ mod imp {
 
   /// 从 GitHub `releases/latest` 页面最终跳转地址里取版本 tag，
   /// 例如 `https://github.com/adryfish/fingerprint-chromium/releases/tag/150.0.7871.186` → `150.0.7871.186`。
+  /// （现已改为固定安装 148.0.7778.215 稳定版，保留此解析函数备用。）
+  #[allow(dead_code)]
   fn parse_latest_release_tag(final_url: &str) -> Option<String> {
     let parsed = url::Url::parse(final_url).ok()?;
     let segments: Vec<&str> = parsed
@@ -820,17 +998,32 @@ mod imp {
     Ok(downloaded)
   }
 
-  /// 一键下载安装 fingerprint-chromium（Windows x64）：
-  /// 先请求普通网页 `releases/latest`（跟随 302 拿版本 tag，不走 api.github.com 匿名 API），
-  /// 再请求 `releases/expanded_assets/<tag>` 解析 HTML 中的 Windows x64 zip 下载链接，
-  /// 流式下载 → 解压到 `%LOCALAPPDATA%\fingerprint-chromium\`（与 `resolve_chrome` 查找路径一致）→ 校验 chrome.exe。
+  /// 一键下载安装固定稳定版 fingerprint-chromium（Windows x64，148.0.7778.215）：
+  /// - 不再使用 `releases/latest`（当前最新 150.0.7871.186 开启 `--fingerprint` 后网页调用
+  ///   Canvas getImageData/toDataURL 或 WebGL readPixels 渲染进程必崩：Crashpad_NotConnectedToHandler）；
+  /// - 请求 `releases/expanded_assets/148.0.7778.215` 解析 Windows x64 zip，
+  ///   解析失败则直接用实测存在的直链 `.../releases/download/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_windows_x64.zip`；
+  /// - 如果已安装旧版（无 `.fp_kernel_tag` 或不是 148），先结束运行中的指纹内核 chrome.exe，再解压覆盖；
+  /// - 安装完成后写入 `<内核目录>\.fp_kernel_tag = 148.0.7778.215`。
   pub async fn install_kernel(app: &AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
+    let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
     let existing = check_kernel_status();
-    if existing.installed {
-      emit_kernel_progress(app, "done", 0, 0, "指纹内核已安装");
+    if existing.installed && !existing.needs_upgrade {
+      emit_kernel_progress(app, "done", 0, 0, "指纹内核已是稳定版 148.0.7778.215");
       return Ok(existing);
     }
-    emit_kernel_progress(app, "resolving", 0, 0, "正在获取指纹内核最新版本…");
+    let upgrading = existing.installed;
+    emit_kernel_progress(
+      app,
+      "resolving",
+      0,
+      0,
+      if upgrading {
+        "正在准备重装指纹内核 148.0.7778.215 稳定版…"
+      } else {
+        "正在获取指纹内核 148.0.7778.215 稳定版…"
+      },
+    );
     // 走系统/环境变量代理（reqwest 默认读取系统代理与 HTTPS_PROXY 等环境变量），总超时 20 分钟。
     let client = crate::platform::new_reqwest_client_builder()
       .user_agent(FP_HTML_USER_AGENT)
@@ -838,57 +1031,41 @@ mod imp {
       .timeout(Duration::from_secs(1200))
       .build()
       .map_err(|e| format!("创建下载客户端失败: {e}"))?;
-    let latest_url = format!("https://github.com/{FP_RELEASE_REPO}/releases/latest");
-    let resp = client
-      .get(&latest_url)
-      .header("Accept", "text/html,application/xhtml+xml")
-      .send()
-      .await
-      .map_err(|e| format!("获取 fingerprint-chromium 最新版本失败: {e}"))?;
-    if !resp.status().is_success() {
-      return Err(format!(
-        "获取 fingerprint-chromium 最新版本失败: HTTP {}",
-        resp.status().as_u16()
-      ));
-    }
-    let final_url = resp.url().to_string();
-    drop(resp);
-    let Some(tag) = parse_latest_release_tag(&final_url) else {
-      return Err(format!(
-        "解析 fingerprint-chromium 最新版本号失败: {final_url}"
-      ));
-    };
     let assets_url = format!(
-      "https://github.com/{FP_RELEASE_REPO}/releases/expanded_assets/{tag}"
+      "https://github.com/{FP_RELEASE_REPO}/releases/expanded_assets/{pinned_tag}"
     );
-    let assets_resp = client
+    let mut resolved_url: Option<String> = None;
+    if let Ok(assets_resp) = client
       .get(&assets_url)
       .header("Accept", "text/html,application/xhtml+xml")
       .send()
       .await
-      .map_err(|e| format!("获取 fingerprint-chromium {tag} 发布资产失败: {e}"))?;
-    if !assets_resp.status().is_success() {
-      return Err(format!(
-        "获取 fingerprint-chromium {tag} 发布资产失败: HTTP {}",
-        assets_resp.status().as_u16()
-      ));
+    {
+      if assets_resp.status().is_success() {
+        if let Ok(html) = assets_resp.text().await {
+          let links = parse_release_asset_links(&html);
+          resolved_url = pick_windows_x64_zip(&links);
+        }
+      }
     }
-    let html = assets_resp
-      .text()
-      .await
-      .map_err(|e| format!("读取 fingerprint-chromium {tag} 发布资产页面失败: {e}"))?;
-    let links = parse_release_asset_links(&html);
-    let Some(download_url) = pick_windows_x64_zip(&links) else {
-      return Err(format!(
-        "未在 fingerprint-chromium {tag} 发布中找到 Windows x64 zip 资产"
-      ));
-    };
+    let download_url = resolved_url.unwrap_or_else(|| {
+      format!(
+        "https://github.com/{FP_RELEASE_REPO}/releases/download/{pinned_tag}/{}",
+        crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP
+      )
+    });
     let asset_name = download_url
       .rsplit('/')
       .next()
       .unwrap_or("fingerprint-chromium.zip")
       .to_string();
-    let target_dir = kernel_install_dir();
+    // 覆盖安装时写回当前生效的内核目录（可能与默认 %LOCALAPPDATA% 目录不同），否则用默认安装目录。
+    let target_dir = existing
+      .path
+      .as_ref()
+      .map(PathBuf::from)
+      .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+      .unwrap_or_else(kernel_install_dir);
     if let Some(parent) = target_dir.parent() {
       std::fs::create_dir_all(parent)
         .map_err(|e| format!("创建内核安装目录失败: {e}"))?;
@@ -921,6 +1098,30 @@ mod imp {
       download_result,
       "正在解压指纹内核…",
     );
+    // 覆盖安装/降级前必须先停掉运行中的指纹内核 chrome.exe（仅限内核目录下的进程，不动用户自己的 Chrome）。
+    close_all();
+    let mut kill_dirs: Vec<PathBuf> = vec![target_dir.clone(), kernel_install_dir()];
+    if let Some(existing_dir) = resolve_chrome(Path::new(""))
+      .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+      kill_dirs.push(existing_dir);
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+      if !local.trim().is_empty() {
+        kill_dirs.push(PathBuf::from(local).join("fingerprint-chromium"));
+      }
+    }
+    kill_dirs.sort();
+    kill_dirs.dedup();
+    let killed = kill_chrome_processes_in_dirs(&kill_dirs);
+    if killed > 0 || upgrading {
+      crate::observability::log_event(
+        "INFO",
+        "fp",
+        &format!("重装指纹内核 {pinned_tag} 前已停止 {killed} 个指纹内核 chrome.exe 进程"),
+      );
+      tokio::time::sleep(Duration::from_millis(700)).await;
+    }
     let finalize = (|| -> Result<(), String> {
       let file = std::fs::File::open(&zip_path)
         .map_err(|e| format!("打开 {asset_name} 下载文件失败: {e}"))?;
@@ -935,13 +1136,29 @@ mod imp {
         .parent()
         .ok_or_else(|| "无法定位 chrome.exe 所在目录".to_string())?
         .to_path_buf();
+      let move_src = if src_root != extract_dir { src_root } else { extract_dir.clone() };
+      // 覆盖旧版：先整体清空旧内核目录（失败则逐项覆盖），并在被占用时重试。
+      if target_dir.exists() {
+        let _ = std::fs::remove_dir_all(&target_dir);
+      }
       std::fs::create_dir_all(&target_dir).map_err(|e| format!("创建内核目录失败: {e}"))?;
-      if src_root != extract_dir {
-        move_dir_contents(&src_root, &target_dir)
-          .map_err(|e| format!("移动内核文件失败: {e}"))?;
-      } else {
-        move_dir_contents(&extract_dir, &target_dir)
-          .map_err(|e| format!("移动内核文件失败: {e}"))?;
+      let mut last_err = String::new();
+      let mut moved = false;
+      for _attempt in 0..8 {
+        match move_dir_contents(&move_src, &target_dir) {
+          Ok(()) => {
+            moved = true;
+            break;
+          }
+          Err(e) => {
+            last_err = e.to_string();
+            let _ = kill_chrome_processes_in_dirs(std::slice::from_ref(&target_dir));
+            std::thread::sleep(Duration::from_millis(450));
+          }
+        }
+      }
+      if !moved {
+        return Err(format!("移动内核文件失败: {last_err}"));
       }
       if !target_dir.join("chrome.exe").is_file() {
         return Err("安装完成后未在目标目录找到 chrome.exe".to_string());
@@ -953,15 +1170,16 @@ mod imp {
       emit_kernel_progress(app, "error", download_result, download_result, &err);
       return Err(err);
     }
+    write_kernel_tag(&target_dir, pinned_tag);
     emit_kernel_progress(
       app,
       "done",
       download_result,
       download_result,
-      "指纹内核安装完成",
+      "指纹内核 148.0.7778.215 稳定版安装完成",
     );
     let status = check_kernel_status();
-    if status.installed {
+    if status.installed && status.version.as_deref() == Some(pinned_tag) {
       Ok(status)
     } else {
       Ok(crate::fp_browser::FpKernelStatus {
@@ -969,6 +1187,9 @@ mod imp {
         path: Some(target_dir.join("chrome.exe").to_string_lossy().to_string()),
         dir: Some(target_dir.to_string_lossy().to_string()),
         supported: true,
+        version: Some(pinned_tag.to_string()),
+        pinned_version: pinned_tag.to_string(),
+        needs_upgrade: false,
       })
     }
   }
@@ -1027,13 +1248,92 @@ mod imp {
     data.hwnd
   }
 
+  /// 贴靠状态下的 DWM 属性：禁用 Win11 圆角、禁用非客户区阴影/渲染、去掉窗口细边，
+  /// 让外调 fingerprint-chromium 看起来就是主窗口内嵌的纯网页区域（四周无阴影、无圆角、无黑边）。
+  fn apply_dwm_docked(hwnd: Hwnd) {
+    unsafe {
+      let corner: i32 = DWMWCP_DONOTROUND;
+      let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+      );
+      let nc_policy: i32 = DWMNCRP_DISABLED;
+      let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_NCRENDERING_POLICY,
+        &nc_policy as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+      );
+      let border: u32 = DWMWA_COLOR_NONE;
+      let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border as *const u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
+      );
+    }
+  }
+
+  /// 恢复 DWM 默认属性（Win11 圆角、普通阴影渲染、默认窗口边）。
+  fn restore_dwm_defaults(hwnd: Hwnd) {
+    unsafe {
+      let corner: i32 = DWMWCP_DEFAULT;
+      let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+      );
+      let nc_policy: i32 = DWMNCRP_ENABLED;
+      let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_NCRENDERING_POLICY,
+        &nc_policy as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+      );
+      let border: u32 = DWMWA_COLOR_DEFAULT;
+      let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border as *const u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
+      );
+    }
+  }
+
+  /// 非 detached 贴靠状态下彻底去掉外部窗口的所有边框与任务栏图标：
+  /// - 常规样式：WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME
+  /// - 扩展样式：去掉 WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE | WS_EX_APPWINDOW，
+  ///   并加上 WS_EX_TOOLWINDOW（任务栏不再多出一个单独的浏览器图标）
+  /// - 变化时用 SWP_FRAMECHANGED 立即生效。
   fn strip_chrome_frame(hwnd: Hwnd) {
     unsafe {
       let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
       let stripped = style
-        & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+        & !(WS_CAPTION
+          | WS_THICKFRAME
+          | WS_MINIMIZEBOX
+          | WS_MAXIMIZEBOX
+          | WS_SYSMENU
+          | WS_BORDER
+          | WS_DLGFRAME);
       if stripped != style {
         SetWindowLongPtrW(hwnd, GWL_STYLE, stripped);
+      }
+      let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+      let stripped_ex = (ex_style
+        & !(WS_EX_WINDOWEDGE
+          | WS_EX_CLIENTEDGE
+          | WS_EX_DLGMODALFRAME
+          | WS_EX_STATICEDGE
+          | WS_EX_APPWINDOW))
+        | WS_EX_TOOLWINDOW;
+      if stripped_ex != ex_style {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, stripped_ex);
+      }
+      if stripped != style || stripped_ex != ex_style {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -1047,13 +1347,21 @@ mod imp {
     }
   }
 
-  /// 恢复 Chrome 标准窗口边框与标题栏（用于「弹出独立大窗」）。
+  /// 恢复 Chrome 标准窗口边框、标题栏、任务栏显示与 DWM 圆角/阴影（用于「弹出独立大窗」）。
   fn restore_chrome_frame(hwnd: Hwnd) {
     unsafe {
       let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
       let framed = style | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
       if framed != style {
         SetWindowLongPtrW(hwnd, GWL_STYLE, framed);
+      }
+      let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+      // 弹出为独立大窗时恢复为普通应用窗口（重新出现在任务栏），去掉工具窗口标记。
+      let restored_ex = (ex_style & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+      if restored_ex != ex_style {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restored_ex);
+      }
+      if framed != style || restored_ex != ex_style {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -1064,6 +1372,7 @@ mod imp {
           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
       }
+      restore_dwm_defaults(hwnd);
     }
   }
 
@@ -1274,10 +1583,16 @@ mod imp {
             if should_show {
               if let (Some((ox, oy)), Some((rx, ry, rw, rh))) = (client_origin, inst.view.rect) {
                 if rw > 1 && rh > 1 {
+                  // 每帧核对去边框样式：非 detached 状态下始终去掉
+                  // WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME
+                  // 与扩展边框样式，加上 WS_EX_TOOLWINDOW（任务栏不出独立图标），
+                  // 并配合 SWP_FRAMECHANGED 生效；即使 Chromium 重建窗口后也能立即贴合右侧栏、不露外框。
+                  strip_chrome_frame(hwnd);
                   if !inst.framed {
-                    strip_chrome_frame(hwnd);
-                    inst.framed = true;
+                    // 首次贴靠（或从「弹出大窗」收回）时关掉 Win11 圆角与四周阴影，像内嵌 WebView 一样贴平。
+                    apply_dwm_docked(hwnd);
                   }
+                  inst.framed = true;
                   let target = (ox + rx, oy + ry, rw, rh);
                   if inst.shown && inst.last_applied_rect == Some(target) {
                     // 位置/尺寸/可见状态完全未变：零 Win32 重绘开销。
@@ -1468,10 +1783,8 @@ mod imp {
     let val = resp.json::<serde_json::Value>().await.ok()?;
     let arr = val.as_array()?;
     let mut chosen: Option<(String, String)> = None;
+    let mut fallback: Option<(String, String)> = None;
     for item in arr {
-      if item.get("type").and_then(|v| v.as_str()) != Some("page") {
-        continue;
-      }
       let id = item
         .get("id")
         .and_then(|v| v.as_str())
@@ -1480,14 +1793,23 @@ mod imp {
       let Some(ws) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
         continue;
       };
-      if preferred_target == Some(id.as_str()) {
-        return Some((id, ws.to_string()));
-      }
-      if chosen.is_none() {
-        chosen = Some((id, ws.to_string()));
+      let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+      if ty == "page" {
+        if preferred_target == Some(id.as_str()) {
+          return Some((id, ws.to_string()));
+        }
+        if chosen.is_none() {
+          chosen = Some((id, ws.to_string()));
+        }
+      } else if fallback.is_none()
+        && !matches!(ty, "service_worker" | "worker" | "background_page" | "iframe")
+      {
+        fallback = Some((id, ws.to_string()));
       }
     }
-    chosen
+    // `--app=about:blank` 纯网页模式下页面 target 同样是 type=page；万一某些版本标记为 tab/webview，
+    // 仍可回到 fallback 以保证 CDP 注入 Cookie / Page.navigate 正常。
+    chosen.or(fallback)
   }
 
   /// 对运行中的指纹浏览器页面更新自动审批开关：替换新文档注入脚本并立即生效。
@@ -1561,16 +1883,33 @@ mod imp {
       if let Ok(resp) = client.get(&list_url).send().await {
         if let Ok(val) = resp.json::<serde_json::Value>().await {
           if let Some(arr) = val.as_array() {
+            let mut fallback: Option<(String, Option<String>)> = None;
             for item in arr {
-              if item.get("type").and_then(|v| v.as_str()) == Some("page") {
-                if let Some(u) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-                  ws_url = Some(u.to_string());
-                  page_target_id = item
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                  break;
-                }
+              let Some(u) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+                continue;
+              };
+              let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+              let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+              // `--app=about:blank` 纯网页 App 窗口的页面 target 同样为 type=page，
+              // 可直接用 Page.navigate 跳到 entry_url；若遇到 tab/webview 等标记则用 fallback 兼容。
+              if ty == "page" {
+                ws_url = Some(u.to_string());
+                page_target_id = id;
+                break;
+              }
+              if fallback.is_none()
+                && !matches!(ty, "service_worker" | "worker" | "background_page" | "iframe")
+              {
+                fallback = Some((u.to_string(), id));
+              }
+            }
+            if ws_url.is_none() {
+              if let Some((u, id)) = fallback {
+                ws_url = Some(u);
+                page_target_id = id;
               }
             }
           }
@@ -1901,6 +2240,10 @@ mod imp {
     close_account(uuid);
 
     let mut cmd = Command::new(chrome);
+    // 工作目录固定到 chrome.exe 所在目录：保证能找到同目录 DLL 与 crashpad handler。
+    if let Some(parent) = chrome.parent() {
+      cmd.current_dir(parent);
+    }
     cmd.arg(format!("--user-data-dir={}", fp_profile.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
@@ -1910,7 +2253,11 @@ mod imp {
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
-    cmd.arg("--disable-blink-features=AutomationControlled");
+    // 不传 --disable-blink-features=AutomationControlled：fingerprint-chromium 已内置反检测，
+    // 该参数会触发顶部黄色“不受支持的命令行标记”警告条。
+    cmd.arg("--disable-crash-reporter");
+    cmd.arg("--disable-breakpad");
+    cmd.arg("--disable-gpu-sandbox");
     cmd.arg("--window-size=1280,860");
     cmd.arg("--window-position=-30000,-30000");
     if let Some(proxy) = proxy_url {
@@ -1921,7 +2268,10 @@ mod imp {
         cmd.arg(format!("--proxy-server={formatted}"));
       }
     }
-    cmd.arg("about:blank");
+    // 主贴靠模式使用 Chromium `--app=` 纯网页 App 模式启动：无标签栏、无地址栏、无右上角工具栏，
+    // 然后由 CDP cdp_bootstrap 的 Page.navigate 跳到 entry_url。
+    // （仅影响主贴靠模式；外部弹窗 open_url_with_kernel 保持普通 --new-window。）
+    cmd.arg("--app=about:blank");
 
     let child = cmd
       .spawn()
