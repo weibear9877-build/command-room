@@ -129,6 +129,7 @@ const APP_COMMANDS: &[&str] = &[
   "test_cloud_sync",
   "push_cloud_sync",
   "pull_cloud_sync",
+  "google_drive_oauth_authorize",
   "self_hosted_sync_auth",
   "self_hosted_sync_list_devices",
   "self_hosted_sync_revoke_device",
@@ -165,6 +166,8 @@ const APP_COMMANDS: &[&str] = &[
   "get_fp_account_state",
   "rotate_fp_seed",
   "set_fp_detached",
+  "set_fp_split_layout",
+  "ensure_fp_account_running",
   "sleep_fp_account",
 ];
 
