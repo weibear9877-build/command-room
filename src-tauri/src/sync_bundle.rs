@@ -118,6 +118,9 @@ pub struct SyncBundlePayload {
   pub account_cookies: BTreeMap<String, Vec<ImportedCookieSpec>>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub dot_oauth_credentials: BTreeMap<String, crate::protocol_dot::DotOAuthCredentials>,
+  /// 各账号自定义指纹种子（uuid → seed），对应资料目录下的 fp-chromium/.fp_seed_override。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub fp_seeds: BTreeMap<String, u32>,
   #[serde(default)]
   pub group_chats: Vec<GroupChatRecord>,
   #[serde(default)]
@@ -2515,6 +2518,7 @@ mod tests {
       }],
       account_cookies: cookies,
       dot_oauth_credentials: BTreeMap::new(),
+      fp_seeds: BTreeMap::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
