@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-fp-auth-view"
+description = "Enables the set_fp_auth_view command without any pre-configured scope."
+commands.allow = ["set_fp_auth_view"]
+
+[[permission]]
+identifier = "deny-set-fp-auth-view"
+description = "Denies the set_fp_auth_view command without any pre-configured scope."
+commands.deny = ["set_fp_auth_view"]
