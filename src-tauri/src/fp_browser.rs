@@ -9,7 +9,9 @@
 //!    然后把它去边框，用 `SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main)` 设为「主窗口拥有的顶层窗口」
 //!    （owned top-level window，不设 WS_CHILD、不调用跨进程 SetParent，保留 chrome.exe 独立键盘与
 //!    中文输入法焦点），再按指挥室右侧栏 WebView2 的客户区矩形/可见性实时贴靠覆盖：
-//!    用 SetWindowRgn 物理裁掉顶部 Chromium `--app` 的 `- □ ×` 标题条与四周 1~2px 浅灰描边，
+//!    v15 起不再上移裁剪 `- □ ×` 标题条（实测 148 内核剥掉 WS_CAPTION 后窗口顶部就是网页内容第 0 px，
+//!    上移偏移只会让网页盖住分屏顶栏与灰边框），而是让窗口精确贴合 `(ox+rx, oy+ry, rw, rh)`；
+//!    仅保留 `SetWindowRgn(0, 0, rw, rh)` 裁剪 Chromium 最小尺寸造成的右侧/底部溢出。
 //!    主窗口拖动、缩放、切号、弹窗遮挡都会跟随，且物理上无法单独拖离。
 //! 2. 若本机没有放置 `fingerprint-chromium`，调用方（webview_lifecycle.rs）
 //!    回退到「按账号 UUID 注入独立指纹的 WebView2」模式（`build_fingerprint_spoof_init_js`），
@@ -790,8 +792,8 @@ mod imp {
       // scale_factor 换算，是主窗口客户区的「物理像素」矩形。
       // v9 起 chrome.exe 窗口为 owned top-level window（不设 WS_CHILD、不 SetParent），
       // SetWindowPos 使用屏幕物理坐标：由轮询线程用 ClientToScreen(main, 0,0) 取主窗口客户区
-      // 屏幕原点 (ox, oy)，定位到 (ox + rx - inset, oy + ry - clip_top)，并用 SetWindowRgn
-      // 把顶部 --app 标题条与四周描边裁掉，使可见网页内容恰好落在 (ox+rx, oy+ry, rw, rh)。
+      // 屏幕原点 (ox, oy)，v15 起精确定位到 (ox + rx, oy + ry, rw, rh)（clip_top = inset = 0），
+      // 并用 SetWindowRgn(0, 0, rw, rh) 只裁掉 Chromium 最小尺寸导致的右侧/底部溢出。
       inst.view = ViewState { visible, rect };
       if visible {
         inst.last_visible_at = Instant::now();
@@ -1733,22 +1735,25 @@ mod imp {
     }
   }
 
-  /// 贴靠裁剪参数（逻辑像素按主窗口 DPI 换算为物理像素）：
-  /// - clip_top：物理裁掉 Chromium `--app` 顶部自绘的 `- □ ×` 标题条（34 逻辑像素，约 32~34px）；
-  /// - inset：窗口左/右/下各外扩的像素数（6 逻辑像素），连同外扩像素一起裁掉，
-  ///   把 `--app` 窗口自带的浅灰描边完全裁出可见区域之外，网页内容四边严丝合缝。
-  fn dock_clip_metrics(dpi: u32) -> (i32, i32) {
-    let scale = (dpi.max(96) as f64) / 96.0;
-    let clip_top = (34.0 * scale).round() as i32;
-    let inset = (6.0 * scale).round().max(1.0) as i32;
-    (clip_top, inset)
+  /// 贴靠裁剪参数（逻辑像素按主窗口 DPI 换算为物理像素）。
+  /// v15 彻底取消上移偏移与左右/下外扩：
+  /// - v14 真机照片实证：Windows 11 + Chromium 148 在 `dock_chrome_owner` 剥掉 `WS_CAPTION | WS_THICKFRAME`
+  ///   后，窗口顶部 y=0 就是网页内容（没有 `- □ ×` 标题条），而且跨进程 GPU/DirectComposition 窗口上
+  ///   上移 clip_top 并未被 SetWindowRgn 裁掉，导致网页内容直接盖住 `.wx-split-pane-head` 与 `.wx-split-cell`
+  ///   2px 灰边框（2 分屏照片里两格顶栏和边框完全消失）。
+  /// - 因此 clip_top = 0、inset = 0：Chrome 窗口从 `(ox + rx, oy + ry)` 开始、宽高 `(rw, rh)`，
+  ///   物理上永远不可能越过 `.wx-split-hole` / `.wx-webview-mount-hole` 的边界，格子顶栏与边框 100% 露出。
+  /// - 保留 `SetWindowRgn(0, 0, rw, rh)`：4 分屏下 Chromium 最小宽度可能大于 rw，用它裁掉右/下的溢出部分，
+  ///   防止相邻格子互相重叠。
+  fn dock_clip_metrics(_dpi: u32) -> (i32, i32) {
+    (0, 0)
   }
 
-  /// v13/v14：实际提交给 SetWindowPos 的外框宽高 = hole + 四周裁剪偏置。
-  /// 真机实测：只要这个尺寸不被撑大，Chromium 就会老老实实按此尺寸显示（网页视口宽度≈ hole + 2×inset），
-  /// 不会反过来改写窗口尺寸/窗口区域；超出 hole 的 6px 左右描边与顶部 34px 标题条全部交给 SetWindowRgn 裁掉。
-  /// v12 曾把它撑到 640×480，结果既让 Chromium 与轮询线程反复拉扯（窗口乱跳、裁剪区域被清），
-  /// 又让网页视口比格子宽出很多造成右/下被切——v14 彻底恢复精确尺寸。
+  /// 实际提交给 SetWindowPos 的外框宽高 = hole + 裁剪偏置（v15 起偏置为 0，即精确等于 hole 宽高）。
+  /// 真机实测：只要这个尺寸不被撑大，Chromium 就会老老实实按此尺寸显示；Chromium 自行撑大时只接受
+  /// 左/上对齐，超出 hole 的右/下部分交给 SetWindowRgn(0, 0, rw, rh) 裁掉。
+  /// v12 曾把它硬撑到 640×480，结果既让 Chromium 与轮询线程反复拉扯（窗口乱跳、裁剪区域被清），
+  /// 又让网页视口比格子宽出很多造成右/下被切——v14 起恢复精确尺寸。
   fn dock_outer_size(rw: i32, rh: i32, clip_top: i32, inset: i32) -> (i32, i32) {
     (rw + inset * 2, rh + clip_top + inset)
   }
@@ -1772,7 +1777,8 @@ mod imp {
     }
   }
 
-  /// 当前窗口区域是否正好是期望的 (inset, clip_top) ~ (inset + hole_w, clip_top + hole_h)。
+  /// 当前窗口区域是否正好是期望的 (inset, clip_top) ~ (inset + hole_w, clip_top + hole_h)
+  /// （v15 起 inset = clip_top = 0，即 (0, 0) ~ (hole_w, hole_h)）。
   /// v14：改用 GetWindowRgnBox 直接读取（不创建/释放 GDI 对象），每帧开销极低。
   /// 返回值：0 = ERROR，1 = NULLREGION（窗口没有裁剪区域 = 整窗可见），2 = 单矩形，3 = 复杂区域。
   fn window_region_matches(hwnd: Hwnd, clip_top: i32, inset: i32, hole_w: i32, hole_h: i32) -> bool {
@@ -1793,8 +1799,8 @@ mod imp {
     }
   }
 
-  /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留 (inset, clip_top) ~ (rw+inset, rh+clip_top)，
-  /// 被裁掉的顶部标题条与四周描边既不可见也不可点（鼠标事件穿透），彻底杜绝单独拖动。
+  /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留 (inset, clip_top) ~ (rw+inset, rh+clip_top)；
+  /// v15 起为 (0, 0) ~ (rw, rh)，只裁剪 Chromium 最小尺寸撑出 hole 的右/下溢出部分。
   fn apply_dock_region(hwnd: Hwnd, clip_top: i32, inset: i32, rw: i32, rh: i32) -> bool {
     unsafe {
       let rgn = CreateRectRgn(inset, clip_top, rw + inset, rh + clip_top);
@@ -2461,10 +2467,10 @@ mod imp {
 
                   let (ox, oy, dpi) = main_client_origin_and_dpi(main as Hwnd);
                   let (clip_top, inset) = dock_clip_metrics(dpi);
-                  // 屏幕物理坐标：外扩 inset（左/右/下）并整体上移 clip_top，让窗口把 --app 顶部
-                  // `- □ ×` 标题条与四周描边都画在可见区域之外；再用 SetWindowRgn
-                  // 严格裁剪到 (inset, clip_top) ~ (inset+rw, clip_top+rh)，使可见网页内容恰好等于
-                  // 主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（单窗、分屏格或授权舞台的纯可视矩形）。
+                  // v15：干净地取消 clip_top / inset 偏移，Chrome 窗口精确贴合主窗口客户区内的
+                  // (ox+rx, oy+ry, rw, rh)（单窗、分屏格或授权舞台的纯可视矩形），
+                  // 物理上不可能向上/向左盖住格子顶栏与灰边框；SetWindowRgn(0, 0, rw, rh) 只负责
+                  // 裁掉 Chromium 最小尺寸造成的右/下溢出，防止相邻格子互相重叠。
                   let (outer_w, outer_h) = dock_outer_size(rw, rh, clip_top, inset);
                   let target = (ox + rx - inset, oy + ry - clip_top, outer_w, outer_h);
                   let region_key = (inset, clip_top, rw, rh);
