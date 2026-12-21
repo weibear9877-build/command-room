@@ -428,7 +428,7 @@ export const english = {
   "重置": "Reset",
   "调整应用内字体与界面显示比例。": "Scale text and interface size across the app.",
   "同步调整界面与内置网页字号，桌面端也支持 Cmd/Ctrl + +/-/0 快捷缩放，右侧网页支持 Ctrl + 滚轮微调。": "Scale text and UI together with embedded web pages. Also supports Cmd/Ctrl + +/-/0 on desktop and Ctrl + scroll inside pages.",
-  "启用协议直连加速（Hark / Muse / Cue / 小豆，失败自动回退 WebView）": "Use direct connections for Hark, Muse, Cue, and Xiaodou, with a WebView fallback",
+  "启用协议直连加速（Hark / Muse / Cue / 小豆）": "Use direct connections for Hark, Muse, Cue, and Xiaodou",
   "消息提醒与提示音（协议直聊 / 群聊回复）": "Notifications and sounds for direct and group replies",
   "测试通知": "Test notification",
   "AI 回复时弹出系统通知": "Show a system notification for AI replies",
