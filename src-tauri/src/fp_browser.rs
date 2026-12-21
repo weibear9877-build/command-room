@@ -569,7 +569,7 @@ mod imp {
     fit_script_id: Option<String>,
     /// v17：Chrome 网页内容子窗口相对窗口外框的裁剪偏移 (left, top, right, bottom)，
     /// 由子窗口 Chrome_RenderWidgetHostHWND 实测得到（自动适应任意 DPI / 地址栏高度）。
-    content_insets: Option<(i32, i32, i32, i32)>,
+    content_insets: Option<DockCrop>,
     /// v17：是否已经把该窗口从任务栏移除（ITaskbarList::DeleteTab）。
     taskbar_removed: bool,
   }
