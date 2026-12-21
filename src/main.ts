@@ -2848,8 +2848,6 @@ let desktopSidebarLayout: DesktopSidebarLayout = loadDesktopSidebarLayout();
 let desktopLayoutAnimTimer: number | null = null;
 let desktopBackendWidthRaf: number | null = null;
 let desktopStageResizeObserver: ResizeObserver | null = null;
-let observedDesktopStageEl: HTMLElement | null = null;
-let observedDesktopHoleEl: HTMLElement | null = null;
 let lastSyncedDesktopLayoutKey = "";
 
 // ---------- 右侧舞台「单窗 / 2 分屏 / 4 宫格」多开分屏 ----------
@@ -3012,26 +3010,18 @@ function syncFpSplitLayoutToBackend(immediate = false): void {
   }
 }
 
-/** v11：强制立即重新测量并同步单窗/分屏几何（模式切换、收回贴靠、最大化还原、DPI 变化后调用）。 */
+/** v12：强制立即重新测量并同步单窗/分屏几何（模式切换、收回贴靠、最大化还原、DPI 变化后调用）。
+ *  不再使用 90ms / 320ms 延时补发（那会让贴靠窗口在布局稳定前反复跳位），
+ *  布局动画/侧栏收展期间由 ResizeObserver 逐帧即时同步，收敛后只发一次。 */
 function forceFpLayoutResync(): void {
   lastSyncedFpSplitKey = "";
   lastSyncedDesktopLayoutKey = "";
-  const run = () => {
+  requestAnimationFrame(() => {
+    lastSyncedFpSplitKey = "";
     syncDesktopLeftPaneWidthToBackend(true);
     syncFpSplitLayoutToBackend(true);
     syncFpAuthView(true);
-  };
-  requestAnimationFrame(run);
-  window.setTimeout(() => {
-    lastSyncedFpSplitKey = "";
-    syncFpSplitLayoutToBackend(true);
-    syncFpAuthView(true);
-  }, 90);
-  window.setTimeout(() => {
-    lastSyncedFpSplitKey = "";
-    syncFpSplitLayoutToBackend(true);
-    syncFpAuthView(true);
-  }, 320);
+  });
 }
 
 /** v11：把协议账号外部授权窗口（Cue/Hark/Dot/Gemini）内嵌到授权舞台的实测矩形上报给后端。 */
@@ -3132,6 +3122,73 @@ async function activateFpSplitAccount(providerId: string, uuid: string): Promise
   await placeFpSplitAccount(target, providerId, uuid);
 }
 
+/** v12：主窗口无边框（Windows decorations=false）四边与四角拖拽缩放。
+ *  页面内覆盖层/WebView2 会吃掉原生非客户区命中，这里在 window 捕获阶段做 6px 边缘命中：
+ *  上/下/左/右与四个角调用 Tauri start_resize_dragging，并由 mousemove 切换对应缩放光标；
+ *  同时阻止顶部 6px 缩放区触发「拖动窗口」。*/
+let windowEdgeResizeInstalled = false;
+function installWindowEdgeResize(): void {
+  if (windowEdgeResizeInstalled) return;
+  windowEdgeResizeInstalled = true;
+  const EDGE = 6;
+  const hit = (x: number, y: number): string => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (vw < 50 || vh < 50) return "";
+    const left = x <= EDGE;
+    const right = x >= vw - EDGE;
+    const top = y <= EDGE;
+    const bottom = y >= vh - EDGE;
+    if (top && left) return "nw";
+    if (top && right) return "ne";
+    if (bottom && left) return "sw";
+    if (bottom && right) return "se";
+    if (top) return "n";
+    if (bottom) return "s";
+    if (left) return "w";
+    if (right) return "e";
+    return "";
+  };
+  const cursorFor = (dir: string): string => {
+    switch (dir) {
+      case "n": return "ns-resize";
+      case "s": return "ns-resize";
+      case "e": return "ew-resize";
+      case "w": return "ew-resize";
+      case "ne": return "nesw-resize";
+      case "sw": return "nesw-resize";
+      case "nw": return "nwse-resize";
+      case "se": return "nwse-resize";
+      default: return "";
+    }
+  };
+  window.addEventListener(
+    "mousedown",
+    (ev) => {
+      if (!snapshot || snapshot.platform !== "windows") return;
+      if (ev.button !== 0 || modal.kind !== "none") return;
+      const dir = hit(ev.clientX, ev.clientY);
+      if (!dir) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      void invoke("window_control", { action: "start_resize", direction: dir }).catch(() => {});
+    },
+    true
+  );
+  window.addEventListener(
+    "mousemove",
+    (ev) => {
+      if (!snapshot || snapshot.platform !== "windows") return;
+      if (modal.kind !== "none") return;
+      const dir = hit(ev.clientX, ev.clientY);
+      const c = cursorFor(dir);
+      if (document.body.style.cursor !== c) document.body.style.cursor = c;
+    },
+    true
+  );
+}
+
 function attachDesktopStageResizeObserver(): void {
   if (typeof ResizeObserver === "undefined" || !snapshot || isMobilePlatform(snapshot.platform)) {
     return;
@@ -3142,33 +3199,31 @@ function attachDesktopStageResizeObserver(): void {
     document.querySelector<HTMLElement>(".wx-stage");
   if (!stageEl) {
     desktopStageResizeObserver?.disconnect();
-    observedDesktopStageEl = null;
-    observedDesktopHoleEl = null;
     return;
   }
-  // 观察右侧舞台与它的纯可视区域（单窗 .wx-webview-mount-hole / 分屏 .wx-split-grid / 协议授权 .wx-auth-hole）：
-  // 抽屉开合、顶栏换行、模式切换、窗口缩放时第一时间重新测量并同步给后端。
-  const holeEl =
-    stageEl.querySelector<HTMLElement>(".wx-webview-mount-hole") ??
-    stageEl.querySelector<HTMLElement>(".wx-split-grid") ??
-    stageEl.querySelector<HTMLElement>(".wx-auth-hole");
-  if (
-    observedDesktopStageEl === stageEl &&
-    observedDesktopHoleEl === holeEl &&
-    desktopStageResizeObserver
-  ) {
-    return;
-  }
+  // v12：观察右侧舞台本体、舞台主体（.wx-stage-split / .wx-stage-body）、分屏网格和每一个可视 hole
+  // （单窗 .wx-webview-mount-hole / 分屏各格 .wx-split-hole / 协议授权 .wx-auth-hole）。
+  // 侧栏「会话」图标或缝隙按钮收起/展开、窗口缩放、顶栏换行、模式切换时，容器尺寸一变化就立即
+  // 在下一帧重新实测并把所有 hole 的物理坐标同步给后端，避免分屏不均与窗口跳位。
   desktopStageResizeObserver?.disconnect();
+  const observed: HTMLElement[] = [stageEl];
+  const pushIf = (el: HTMLElement | null | undefined) => {
+    if (el && !observed.includes(el)) observed.push(el);
+  };
+  pushIf(stageEl.querySelector<HTMLElement>(".wx-stage-split"));
+  pushIf(stageEl.querySelector<HTMLElement>(".wx-stage-body"));
+  pushIf(stageEl.querySelector<HTMLElement>(".wx-split-grid"));
+  pushIf(stageEl.querySelector<HTMLElement>(".wx-webview-mount-hole"));
+  stageEl.querySelectorAll<HTMLElement>(".wx-split-hole").forEach((el) => pushIf(el));
+  pushIf(stageEl.querySelector<HTMLElement>(".wx-auth-hole"));
   desktopStageResizeObserver = new ResizeObserver(() => {
+    lastSyncedFpSplitKey = "";
+    lastSyncedDesktopLayoutKey = "";
     syncDesktopLeftPaneWidthToBackend(false);
     syncFpSplitLayoutToBackend(false);
     syncFpAuthView(false);
   });
-  desktopStageResizeObserver.observe(stageEl);
-  if (holeEl) desktopStageResizeObserver.observe(holeEl);
-  observedDesktopStageEl = stageEl;
-  observedDesktopHoleEl = holeEl;
+  observed.forEach((el) => desktopStageResizeObserver!.observe(el));
 }
 
 function saveDesktopSidebarLayout(): void {
@@ -5270,6 +5325,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         ${remoteCount > 0 ? `<span class="wx-stage-route-pill">💻 ${remoteCount}</span>` : ""}
       </div>
       <div class="glass-topbar-right">
+        ${state.platform === "windows" ? renderFpSplitModeSegHtml() : ""}
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
@@ -6565,10 +6621,10 @@ function renderDesktopLeftStageSplitBtn(): string {
 
 function renderFpSplitModeSegHtml(): string {
   return `
-    <div class="wx-split-mode-seg" role="group" aria-label="${tHtml("多开分屏布局")}">
-      <button class="wx-split-mode-opt ${fpSplitMode === 1 ? "active" : ""}" data-fp-split-mode="1" type="button" title="${tHtml("单窗")}">${tHtml("单窗")}</button>
-      <button class="wx-split-mode-opt ${fpSplitMode === 2 ? "active" : ""}" data-fp-split-mode="2" type="button" title="${tHtml("2 分屏")}">${tHtml("2 分屏")}</button>
-      <button class="wx-split-mode-opt ${fpSplitMode === 4 ? "active" : ""}" data-fp-split-mode="4" type="button" title="${tHtml("4 宫格")}">${tHtml("4 宫格")}</button>
+    <div class="wx-split-mode-seg wx-topbar-split-mode" role="group" aria-label="${tHtml("多开分屏布局")}">
+      <button class="wx-split-mode-opt ${fpSplitMode === 1 ? "active" : ""}" data-fp-split-mode="1" type="button" title="${tHtml("单屏")}">${tHtml("单屏")}</button>
+      <button class="wx-split-mode-opt ${fpSplitMode === 2 ? "active" : ""}" data-fp-split-mode="2" type="button" title="${tHtml("2分屏")}">${tHtml("2分屏")}</button>
+      <button class="wx-split-mode-opt ${fpSplitMode === 4 ? "active" : ""}" data-fp-split-mode="4" type="button" title="${tHtml("4分屏")}">${tHtml("4分屏")}</button>
     </div>
   `;
 }
@@ -6654,30 +6710,30 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
     }
     const barActions = acc
       ? `<span class="wx-split-cell-actions">
-          <button class="wx-split-cell-btn" data-fp-slot-pick="${i}" type="button" title="${tHtml("选择 / 更换该格绑定的账号")}">${tHtml("选择账号")}</button>
+          <button class="wx-split-cell-btn" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 更换该格绑定的账号")}">${tHtml("选号")}</button>
           <button class="wx-split-cell-btn" data-fp-slot-rotate="${i}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
           <button class="wx-split-cell-btn ${detached ? "active" : ""}" data-fp-detach-uuid="${escapeHtml(acc.uuid)}" data-fp-slot-detach="${i}" data-provider-id="${escapeHtml(acc.providerId)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠该格")}">${detached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
           <button class="wx-split-cell-btn" data-fp-slot-sleep="${i}" type="button" title="${tHtml("休眠释放：结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠")}</button>
-          <button class="wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("从该格移除（不结束进程）")}">×</button>
+          <button class="wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("× 清空该格（不结束进程）")}">×</button>
         </span>
         ${active ? `<span class="wx-split-cell-active-tag">${tHtml("当前格")}</span>` : ""}`
       : `
         ${active ? `<span class="wx-split-cell-active-tag">${tHtml("当前格")}</span>` : ""}
         <span class="wx-split-cell-actions">
-          <button class="wx-split-cell-btn primary" data-fp-slot-pick="${i}" type="button" title="${tHtml("选择要放入该格的账号")}">${tHtml("＋ 选择账号")}</button>
+          <button class="wx-split-cell-btn primary" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 选择要放入该格的账号")}">${tHtml("＋ 选号")}</button>
         </span>`;
     const bodyHtml = acc
       ? `<div class="wx-split-hole" data-fp-slot-hole="${i}"></div>`
       : `<div class="wx-split-cell-empty" data-fp-slot-select="${i}" data-fp-slot-pick="${i}">
           <div class="wx-split-cell-empty-inner">
             <div class="wx-split-cell-empty-title">${active ? tHtml("第 {0} 格 · 当前激活格", i + 1) : tHtml("第 {0} 格 · 空位", i + 1)}</div>
-            <div class="wx-split-cell-empty-desc">${tHtml("点下方「＋ 选择账号」在格内选号，或直接点左侧网页账号填入本格")}</div>
-            <button class="wx-split-cell-empty-btn" data-fp-slot-pick="${i}" type="button">${tHtml("＋ 选择账号")}</button>
+            <div class="wx-split-cell-empty-desc">${tHtml("点下方「＋ 选号」在格内选账号，或直接点左侧网页账号填入本格")}</div>
+            <button class="wx-split-cell-empty-btn" data-fp-slot-pick="${i}" type="button">${tHtml("＋ 选号")}</button>
           </div>
         </div>`;
     cells.push(`
       <div class="wx-split-cell ${active ? "active" : ""} ${acc ? "has-account" : "empty"}" data-fp-slot-index="${i}">
-        <div class="wx-split-cell-bar" data-fp-slot-select="${i}">
+        <div class="wx-split-cell-bar wx-split-pane-head" data-fp-slot-select="${i}">
           <span class="wx-split-cell-index">${i + 1}</span>
           <span class="wx-split-cell-name" title="${acc ? escapeHtml(localizeAccountAlias(acc.alias)) : ""}">${acc ? escapeHtml(localizeAccountAlias(acc.alias)) : tHtml("空位")}</span>
           ${acc && prov ? `<span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>` : ""}
@@ -6804,7 +6860,6 @@ function renderFpAuthStage(
           <span class="wx-stage-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" data-fp-seed-auth="1" title="${tHtml("当前指纹种子号（独立授权目录 account-{0}）", acc.uuid)}">FP #…</span>
         </div>
         <div class="wx-stage-actions">
-          ${renderFpSidebarCollapseBtn()}
           <button class="wx-hdr-btn" data-fp-auth-rotate="${escapeHtml(acc.uuid)}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-auth-reopen="${kind}" type="button" title="${tHtml("换新指纹：关闭授权窗口、清理缓存并用新随机种子重新打开授权页")}">${tHtml("换新指纹")}</button>
           <button class="wx-hdr-btn ${detached ? "active" : ""}" data-fp-auth-detach="${escapeHtml(acc.uuid)}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-auth-reopen="${kind}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠右侧栏")}">${detached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
           ${kindActions}
@@ -6845,12 +6900,6 @@ async function reopenFpAuthFlow(kind: string, uuid: string, providerId: string):
   forceFpLayoutResync();
 }
 
-function renderFpSidebarCollapseBtn(): string {
-  const visible = desktopSidebarLayout.listVisible;
-  const label = visible ? t("收起左侧列表") : t("展开左侧列表");
-  return `<button class="wx-hdr-btn icon-only ${visible ? "active" : ""}" data-toggle-desktop-pane="list" type="button" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}" aria-expanded="${visible ? "true" : "false"}">${visible ? ICON_PANEL_LEFT_CLOSE : ICON_PANEL_RIGHT_OPEN}</button>`;
-}
-
 function renderDesktopStageArea(
   state: ManagerSnapshot,
   provider: ProviderInfo,
@@ -6865,6 +6914,17 @@ function renderDesktopStageArea(
           <div class="wx-stage-primary">
             ${extTab.renderStage(extCtx)}
           </div>
+        </div>
+      </main>
+    `;
+  }
+  // v12：2分屏 / 4分屏是独立于左侧选中账号的右侧布局。无论当前左侧选中什么账号（网页账号、
+  // 原生协议账号或尚未选中），都直接渲染分屏网格；每个分屏格都带独立固定顶栏 + 下方贴合的 hole。
+  if (state.platform === "windows" && fpSplitMode > 1 && !isGroupsView) {
+    return `
+      <main class="wx-stage wx-stage-split-multi">
+        <div class="wx-stage-split wx-stage-body">
+          ${renderFpSplitStageGrid(state)}
         </div>
       </main>
     `;
@@ -6949,7 +7009,6 @@ function renderDesktopStageArea(
             ${isWindowsFp ? `<span id="fp-seed-pill" class="wx-stage-fp-pill" data-fp-seed-uuid="${escapeHtml(activeAcc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>` : ""}
           </div>
           <div class="wx-stage-actions">
-            ${isWindowsFp ? renderFpSplitModeSegHtml() : ""}
             ${
               presence.state === "offline"
                 ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-remove-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
@@ -6963,7 +7022,6 @@ function renderDesktopStageArea(
                 : ""
             }
             <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>
-            ${renderFpSidebarCollapseBtn()}
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? t("收起详情面板") : t("展开详情面板")}">${ICON_MORE_DOTS}</button>
             ${renderDesktopLeftStageSplitBtn()}
             ${winControls}
@@ -18264,26 +18322,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const splitTargetAcc = state.accounts.find(
       (a) => a.providerId === targetPid && a.uuid === uuid
     );
-    // v11：只有当前右侧确实显示着分屏舞台（.wx-split-grid，即激活账号是网页账号且非原生协议舞台）时，
-    // 左侧点击才填入当前激活格；若当前在原生协议账号（Cue 等）舞台，则正常切回网页账号以重新显示分屏。
-    const splitActiveAcc = state.activeAccount
-      ? state.accounts.find(
-          (a) =>
-            a.providerId === state.activeAccount!.providerId &&
-            a.uuid === state.activeAccount!.uuid
-        )
-      : undefined;
+    // v12：2分屏 / 4分屏下右侧始终是分屏网格（与当前激活账号无关），点左侧网页账号直接填入当前格。
     const splitStageShown =
-      fpSplitMode > 1 &&
-      Boolean(splitActiveAcc) &&
-      !usesNativeDirectStage(splitActiveAcc!) &&
-      Boolean(document.querySelector(".wx-split-grid"));
+      state.platform === "windows" && fpSplitMode > 1 && viewMode !== "groups";
     if (
-      state.platform === "windows" &&
-      !isMobilePlatform(state.platform) &&
-      fpSplitMode > 1 &&
       splitStageShown &&
-      viewMode !== "groups" &&
       splitTargetAcc
     ) {
       if (usesNativeDirectStage(splitTargetAcc)) {
@@ -18643,6 +18686,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const listWasCollapsed = isDesktop && !desktopSidebarLayout.listVisible;
       const needSwitchFromOtherTab = isDesktop && desktopTab !== "chats";
       const curSnap = snapshot;
+
+      // v12：最左侧导航栏的「会话」图标（全部会话）再次点击时收起/展开左侧列表，
+      // 不再需要舞台顶栏里的额外按钮；收起/展开后立即同步右侧单窗/分屏几何。
+      if (
+        isDesktop &&
+        next === "all" &&
+        chatPlatformFilter === "all" &&
+        !needSwitchFromOtherTab &&
+        desktopSidebarLayout.listVisible &&
+        !(viewMode === "provider" && curSnap && curSnap.activeAccount?.providerId === "group")
+      ) {
+        desktopSidebarLayout.listVisible = false;
+        saveDesktopSidebarLayout();
+        applyDesktopSidebarDom(false);
+        lastSyncedDesktopLayoutKey = "";
+        lastSyncedFpSplitKey = "";
+        syncDesktopLeftPaneWidthToBackend(true);
+        requestAnimationFrame(() => {
+          lastSyncedDesktopLayoutKey = "";
+          lastSyncedFpSplitKey = "";
+          syncDesktopLeftPaneWidthToBackend(true);
+          syncFpSplitLayoutToBackend(true);
+          syncFpAuthView(true);
+        });
+        syncFpSplitLayoutToBackend(true);
+        syncFpAuthView(true);
+        return;
+      }
 
       type FilterSwitch =
         | { kind: "group"; groupId: string }
@@ -19917,21 +19988,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       if (ev.detail === 2) {
-        void invoke("window_control", { action: "toggle_maximize" }).catch(() => {});
+        void invoke("window_control", { action: "toggle_maximize", direction: null }).catch(() => {});
       } else {
-        void invoke("window_control", { action: "start_dragging" }).catch(() => {});
+        void invoke("window_control", { action: "start_dragging", direction: null }).catch(() => {});
       }
     });
   });
 
   document.querySelector("#win-minimize-btn")?.addEventListener("click", () => {
-    void invoke("window_control", { action: "minimize" }).catch(() => {});
+    void invoke("window_control", { action: "minimize", direction: null }).catch(() => {});
   });
   document.querySelector("#win-maximize-btn")?.addEventListener("click", () => {
-    void invoke("window_control", { action: "toggle_maximize" }).catch(() => {});
+    void invoke("window_control", { action: "toggle_maximize", direction: null }).catch(() => {});
   });
   document.querySelector("#win-close-btn")?.addEventListener("click", () => {
-    void invoke("window_control", { action: "close" }).catch(() => {});
+    void invoke("window_control", { action: "close", direction: null }).catch(() => {});
   });
 
   document.querySelector("#group-chat-rail-btn")?.addEventListener("click", async () => {
@@ -29800,6 +29871,7 @@ async function bootstrap(): Promise<void> {
   };
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
+  if (snapshot.platform === "windows") installWindowEdgeResize();
   // v11：舞台几何兜底守护——每 450ms 重测一次（无变化时前端 key 不变，不会发 IPC），
   // 并在 DPI / 缩放比变化时立即重测；保证任何模式切换 / 最大化还原 / DPI 变化后贴靠矩形总能收敛到位。
   window.setInterval(() => {

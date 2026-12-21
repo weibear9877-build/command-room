@@ -13154,7 +13154,7 @@ body.wx-col-resizing * {
   top: 0;
   left: 0;
   right: 0;
-  height: 14px;
+  height: 6px;
   z-index: 6;
   -webkit-app-region: drag;
 }
@@ -15628,6 +15628,27 @@ body.wx-split-dragging {
   overflow: hidden;
   flex-shrink: 0;
 }
+/* v12：主顶栏「命令 Ctrl K」旁的分屏布局切换（单屏 / 2分屏 / 4分屏） */
+.glass-topbar-right .wx-topbar-split-mode {
+  height: 28px;
+  border-radius: 999px;
+  background: var(--lg-item-bg, var(--wx-card-bg));
+  border-color: var(--wx-border);
+}
+.glass-topbar-right .wx-topbar-split-mode .wx-split-mode-opt {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.glass-topbar-right .wx-topbar-split-mode .wx-split-mode-opt + .wx-split-mode-opt {
+  border-left: none;
+}
+.glass-topbar-right .wx-topbar-split-mode .wx-split-mode-opt.active {
+  background: var(--wx-card-bg);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
+}
 .wx-split-mode-opt {
   height: 28px;
   padding: 0 8px;
@@ -15650,22 +15671,34 @@ body.wx-split-dragging {
   font-weight: 600;
 }
 .wx-split-grid {
-  flex: 1;
+  flex: 1 1 0%;
+  width: 100%;
+  height: 100%;
   min-width: 0;
   min-height: 0;
   display: grid;
   gap: 6px;
   padding: 6px;
   box-sizing: border-box;
+  overflow: hidden;
   background: var(--wx-stage-bg);
 }
+/* v12：严格均分（minmax(0,1fr)），格子内容/最小宽度绝不撑偏列宽 */
 .wx-split-grid.mode-2 {
-  grid-template-columns: 1fr 1fr;
-  grid-template-rows: 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
 }
 .wx-split-grid.mode-4 {
-  grid-template-columns: 1fr 1fr;
-  grid-template-rows: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+.wx-stage-split-multi {
+  background: var(--wx-stage-bg);
+}
+.wx-stage-split-multi > .wx-stage-split {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 .wx-split-cell {
   display: flex;
@@ -15773,9 +15806,10 @@ body.wx-split-dragging {
   border-color: #e5484d;
 }
 .wx-split-hole {
-  flex: 1;
+  flex: 1 1 0%;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   background: transparent;
 }
 
@@ -15825,8 +15859,9 @@ body.wx-split-dragging {
 
 /* 2) 2 分屏 / 4 宫格：每格独立边框 + 可换行格子顶栏 + 空位选号入口 + 格内选号面板 */
 .wx-desktop .wx-split-grid {
-  gap: 8px;
-  padding: 8px;
+  gap: 6px;
+  padding: 6px;
+  overflow: hidden;
 }
 .wx-desktop .wx-split-cell {
   position: relative;
@@ -15835,6 +15870,9 @@ body.wx-split-dragging {
   border: 1px solid var(--wx-border);
   border-radius: 8px;
   background: var(--wx-card-bg);
+  /* v12：分屏格作为尺寸容器，格子顶栏 / 选号面板 / 提示文案按格子实际宽高自动切换紧凑样式 */
+  container-type: size;
+  container-name: splitpane;
 }
 .wx-desktop .wx-split-cell.has-account {
   border-color: color-mix(in srgb, var(--wx-accent) 42%, var(--wx-border));
@@ -15843,52 +15881,69 @@ body.wx-split-dragging {
   border-color: var(--wx-accent);
   box-shadow: 0 0 0 1px var(--wx-accent);
 }
-.wx-desktop .wx-split-cell-bar {
-  flex: 0 0 auto;
-  height: auto;
+/* v12：每个分屏格的独立固定高度顶栏（紧贴 hole 上方、永不换行/增高、始终可见） */
+.wx-desktop .wx-split-cell-bar,
+.wx-desktop .wx-split-pane-head {
+  flex: 0 0 34px;
+  height: 34px;
   min-height: 34px;
-  flex-wrap: wrap;
+  max-height: 34px;
+  flex-wrap: nowrap;
   align-items: center;
-  row-gap: 4px;
-  column-gap: 6px;
-  padding: 4px 8px;
-  overflow: visible;
-  white-space: normal;
+  row-gap: 0;
+  column-gap: 5px;
+  padding: 0 6px;
+  overflow: hidden;
+  white-space: nowrap;
   background: var(--wx-header-bg);
   border-bottom: 1px solid var(--wx-border);
+  box-sizing: border-box;
+  position: relative;
+  z-index: 2;
 }
 .wx-desktop .wx-split-cell-name {
   flex: 0 1 auto;
-  max-width: 160px;
+  max-width: 110px;
+  min-width: 0;
 }
 .wx-desktop .wx-split-cell-meta {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  flex: 1 1 120px;
+  gap: 5px;
+  flex: 1 1 0%;
   min-width: 0;
-  overflow: visible;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .wx-desktop .wx-split-cell-route {
   display: inline-block;
-  max-width: 160px;
+  flex: 0 1 auto;
+  max-width: 130px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   vertical-align: bottom;
 }
+.wx-desktop .wx-split-cell-meta .wx-split-fp-pill {
+  flex: 0 0 auto;
+}
 .wx-desktop .wx-split-cell-actions {
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
+  flex-wrap: nowrap;
+  gap: 3px;
   margin-left: auto;
   flex-shrink: 0;
 }
 .wx-desktop .wx-split-cell-btn {
   height: 22px;
-  padding: 0 7px;
-  font-size: 11px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+.wx-desktop .wx-split-cell-active-tag {
+  flex-shrink: 0;
 }
 .wx-desktop .wx-split-cell-btn.primary {
   color: var(--wx-accent);
@@ -15951,7 +16006,7 @@ body.wx-split-dragging {
   position: absolute;
   left: 6px;
   right: 6px;
-  top: 40px;
+  top: 38px;
   bottom: 6px;
   z-index: 6;
   display: flex;
@@ -16064,6 +16119,109 @@ body.wx-split-dragging {
   color: var(--wx-text-sub);
 }
 
+/* v12：分屏格自适应样式（按格子实际宽高，container queries） */
+@container splitpane (max-width: 620px) {
+  .wx-split-cell-bar,
+  .wx-split-pane-head {
+    column-gap: 4px;
+    padding: 0 5px;
+  }
+  .wx-split-cell-route {
+    max-width: 86px;
+  }
+  .wx-split-cell-name {
+    max-width: 84px;
+  }
+  .wx-split-cell-btn {
+    padding: 0 5px;
+    font-size: 10px;
+  }
+}
+@container splitpane (max-width: 520px) {
+  .wx-split-cell-route,
+  .wx-split-cell .wx-brand-tag,
+  .wx-split-cell-active-tag {
+    display: none !important;
+  }
+  .wx-split-cell-name {
+    max-width: 70px;
+    font-size: 11px;
+  }
+  .wx-split-cell-index {
+    width: 14px;
+    height: 14px;
+    font-size: 9px;
+  }
+  .wx-split-fp-pill {
+    font-size: 9.5px;
+    padding: 0 4px;
+  }
+  .wx-split-cell-btn {
+    height: 20px;
+    padding: 0 4px;
+    font-size: 9.5px;
+  }
+  .wx-split-picker-sub {
+    display: none;
+  }
+  .wx-split-picker-head {
+    padding: 6px 8px;
+    font-size: 11.5px;
+  }
+  .wx-split-pick-item {
+    padding: 5px 6px;
+    font-size: 11px;
+    gap: 4px;
+  }
+  .wx-split-cell-empty-desc {
+    font-size: 10.5px;
+  }
+}
+@container splitpane (max-width: 400px) {
+  .wx-split-cell-index {
+    display: none;
+  }
+  .wx-split-cell-name {
+    max-width: 56px;
+    font-size: 10.5px;
+  }
+  .wx-split-cell-btn {
+    height: 19px;
+    padding: 0 3px;
+    font-size: 9px;
+    border-radius: 3px;
+  }
+  .wx-split-cell-actions {
+    gap: 2px;
+  }
+  .wx-split-fp-pill {
+    font-size: 9px;
+    padding: 0 3px;
+  }
+  .wx-split-pick-route {
+    display: none;
+  }
+  .wx-split-cell-empty-title {
+    font-size: 11.5px;
+  }
+  .wx-split-cell-empty-btn {
+    height: 26px;
+    padding: 0 10px;
+    font-size: 11px;
+  }
+}
+@container splitpane (max-height: 300px) {
+  .wx-split-cell-empty {
+    padding: 6px;
+  }
+  .wx-split-cell-empty-desc {
+    display: none;
+  }
+  .wx-split-cell-empty-inner {
+    gap: 5px;
+  }
+}
+
 /* 3) 协议账号（Cue / Hark / Dot / Gemini）授权等待舞台：顶栏 + 内嵌授权窗口 */
 .wx-stage.wx-stage-auth {
   background: transparent;
@@ -16116,6 +16274,10 @@ body.wx-split-dragging {
     padding: 0 6px;
     font-size: 11.5px;
   }
+  .glass-topbar-right .wx-topbar-split-mode .wx-split-mode-opt {
+    padding: 0 7px;
+    font-size: 11px;
+  }
   .wx-desktop .wx-stage-header .wx-stage-title {
     font-size: 14px;
     max-width: 150px;
@@ -16151,7 +16313,7 @@ body.wx-split-dragging {
     font-size: 10.5px;
   }
   .wx-desktop .wx-split-picker {
-    top: 56px;
+    top: 38px;
   }
 }
 
