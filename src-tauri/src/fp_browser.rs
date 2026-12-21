@@ -241,6 +241,8 @@ mod imp {
     fn IsIconic(hwnd: Hwnd) -> Bool;
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> Bool;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> Bool;
+    /// v20：恢复原生窗口样式后强制重绘（含非客户区/子窗口），避免残留旧外框。
+    fn RedrawWindow(hwnd: Hwnd, lprc_update: *const Rect, hrgn_update: Hrgn, flags: u32) -> Bool;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     fn EnumWindows(cb: WndEnumProc, lparam: isize) -> Bool;
@@ -539,6 +541,11 @@ mod imp {
   const SWP_NOACTIVATE: u32 = 0x0010;
   const SWP_FRAMECHANGED: u32 = 0x0020;
   const SWP_SHOWWINDOW: u32 = 0x0040;
+  const RDW_INVALIDATE: u32 = 0x0001;
+  const RDW_ERASE: u32 = 0x0004;
+  const RDW_FRAME: u32 = 0x0020;
+  const RDW_ALLCHILDREN: u32 = 0x0080;
+  const RDW_UPDATENOW: u32 = 0x0100;
   const WM_SIZE: u32 = 0x0005;
   const WM_MOVE: u32 = 0x0003;
   const WM_MOVING: u32 = 0x0216;
@@ -2406,8 +2413,10 @@ mod imp {
     unsafe {
       clear_dock_region(hwnd);
       let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
+      // v20：清掉 WS_POPUP 后绝不再加回去——纯 WS_OVERLAPPEDWINDOW（WS_CAPTION | WS_THICKFRAME |
+      // WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU），与普通 Chrome 窗口完全一致，
+      // 否则 Cloudflare Turnstile 仍会把它识别为无边框弹出窗而报验证失败。
       let framed = ((style & !(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN)) & !WS_POPUP)
-        | WS_POPUP
         | WS_CAPTION
         | WS_THICKFRAME
         | WS_MINIMIZEBOX
@@ -2447,6 +2456,13 @@ mod imp {
       }
       let _ = taskbar_tab_action(hwnd, true);
       restore_dwm_defaults(hwnd);
+      // v20：SetWindowPos(SWP_FRAMECHANGED) 之后同步重绘整窗（含标题栏/边框/子窗口），立即刷新为原生外框。
+      let _ = RedrawWindow(
+        hwnd,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+      );
     }
   }
 
@@ -2479,6 +2495,13 @@ mod imp {
       } else {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
       }
+      // v20：显示后再刷一次整窗重绘，确保弹出大窗以纯原生 WS_OVERLAPPEDWINDOW 外观完整呈现。
+      let _ = RedrawWindow(
+        hwnd,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+      );
     }
   }
 
