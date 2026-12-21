@@ -223,7 +223,8 @@ mod imp {
     fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn SetWindowRgn(hwnd: Hwnd, hrgn: Hrgn, b_redraw: Bool) -> i32;
-    fn GetWindowRgn(hwnd: Hwnd, hrgn: Hrgn) -> i32;
+    /// v14：直接读取窗口区域的外接矩形与区域类型（不创建 GDI 对象），用于每帧低成本核对裁剪区。
+    fn GetWindowRgnBox(hwnd: Hwnd, lprc: *mut Rect) -> i32;
     fn IsWindow(hwnd: Hwnd) -> Bool;
     fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
     fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
@@ -263,7 +264,6 @@ mod imp {
   #[link(name = "gdi32")]
   extern "system" {
     fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> Hrgn;
-    fn GetRgnBox(hrgn: Hrgn, lprc: *mut Rect) -> i32;
     fn DeleteObject(ho: Hrgn) -> Bool;
   }
 
@@ -453,6 +453,10 @@ mod imp {
     cookie_sync_inflight: bool,
     /// 上一次 SetWindowPos 实际应用的屏幕物理矩形；未变化时跳过 Win32 调用。
     last_applied_rect: Option<(i32, i32, i32, i32)>,
+    /// v14：上一次尝试 SetWindowPos 的时间（节流保护：窗口被 Chromium 拉回时绝不以 30fps 反复重设造成跳动）。
+    last_pos_attempt: Option<Instant>,
+    /// v14：上一次记录「裁剪区域被重置并重套」日志的时间（最多每 10 秒一条，避免刷日志）。
+    last_region_relog: Option<Instant>,
     /// 是否处于「弹出独立大窗」状态：为 true 时暂停贴靠控制并恢复标准窗口边框/标题栏。
     detached: bool,
     /// v11：下一轮询帧强制执行一次完整的重新贴靠（重新剥样式 + 重设裁剪区域 + SWP_FRAMECHANGED）。
@@ -1057,6 +1061,8 @@ mod imp {
           cookie_fingerprint: String::new(),
           cookie_sync_inflight: false,
           last_applied_rect: None,
+          last_pos_attempt: None,
+          last_region_relog: None,
           detached: want_detached,
           force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
@@ -1738,11 +1744,11 @@ mod imp {
     (clip_top, inset)
   }
 
-  /// v13：实际提交给 SetWindowPos 的外框宽高 = hole + 四周裁剪偏置（不再人为撑大到 640×480）。
-  /// v12 撑大外框反而触发了 Chromium 对窗口尺寸/窗口区域的反复重设（SetWindowRgn 裁剪被清掉，
-  /// Chrome 窗口向上盖住了 34px 的格子顶栏）。v13 恢复 v9–v11 已被真机验证的精确外框；
-  /// 即使 Chromium 自行把外框改大，下面的 window_outer_rect_ok 也会接受“≥ 所需大小”，
-  /// 只保证左上角对齐，超出部分交给 SetWindowRgn 严格裁掉，避免与 Chromium 对抗。
+  /// v13/v14：实际提交给 SetWindowPos 的外框宽高 = hole + 四周裁剪偏置。
+  /// 真机实测：只要这个尺寸不被撑大，Chromium 就会老老实实按此尺寸显示（网页视口宽度≈ hole + 2×inset），
+  /// 不会反过来改写窗口尺寸/窗口区域；超出 hole 的 6px 左右描边与顶部 34px 标题条全部交给 SetWindowRgn 裁掉。
+  /// v12 曾把它撑到 640×480，结果既让 Chromium 与轮询线程反复拉扯（窗口乱跳、裁剪区域被清），
+  /// 又让网页视口比格子宽出很多造成右/下被切——v14 彻底恢复精确尺寸。
   fn dock_outer_size(rw: i32, rh: i32, clip_top: i32, inset: i32) -> (i32, i32) {
     (rw + inset * 2, rh + clip_top + inset)
   }
@@ -1767,33 +1773,23 @@ mod imp {
   }
 
   /// 当前窗口区域是否正好是期望的 (inset, clip_top) ~ (inset + hole_w, clip_top + hole_h)。
-  /// v12：每帧核对；Chromium 在窗口尺寸变化/重绘后可能把窗口区域清空或改回整窗，
-  /// 一旦发现丢失就立即重新 SetWindowRgn，确保 chrome 1 像素都不溢出分屏格。
+  /// v14：改用 GetWindowRgnBox 直接读取（不创建/释放 GDI 对象），每帧开销极低。
+  /// 返回值：0 = ERROR，1 = NULLREGION（窗口没有裁剪区域 = 整窗可见），2 = 单矩形，3 = 复杂区域。
   fn window_region_matches(hwnd: Hwnd, clip_top: i32, inset: i32, hole_w: i32, hole_h: i32) -> bool {
     unsafe {
-      let scratch = CreateRectRgn(0, 0, 0, 0);
-      if scratch.is_null() {
-        return false;
-      }
-      let kind = GetWindowRgn(hwnd, scratch);
-      let mut ok = false;
-      // GetWindowRgn: 0 = ERROR, 1 = NULLREGION（无裁剪区域 = 整窗可见）
-      if kind > 1 {
-        let mut rc = Rect {
-          left: 0,
-          top: 0,
-          right: 0,
-          bottom: 0,
-        };
-        if GetRgnBox(scratch, &mut rc) != 0 {
-          ok = rc.left == inset
-            && rc.top == clip_top
-            && rc.right == inset + hole_w
-            && rc.bottom == clip_top + hole_h;
-        }
-      }
-      let _ = DeleteObject(scratch);
-      ok
+      let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      let kind = GetWindowRgnBox(hwnd, &mut rc);
+      // 我们永远设置的是单个矩形（返回 SIMPLEREGION=2）；无区域/失败（≤ 1）时直接判不匹配。
+      (kind == 2 || kind == 3)
+        && rc.left == inset
+        && rc.top == clip_top
+        && rc.right == inset + hole_w
+        && rc.bottom == clip_top + hole_h
     }
   }
 
@@ -1814,6 +1810,14 @@ mod imp {
     }
   }
 
+  /// 确保窗口区域等于期望裁剪区；返回 true 表示本次重新设置了区域。
+  fn ensure_dock_region(hwnd: Hwnd, clip_top: i32, inset: i32, rw: i32, rh: i32) -> bool {
+    if window_region_matches(hwnd, clip_top, inset, rw, rh) {
+      return false;
+    }
+    apply_dock_region(hwnd, clip_top, inset, rw, rh)
+  }
+
   /// 清除贴靠裁剪区域（恢复完整窗口区域，用于「弹出大窗」）。
   fn clear_dock_region(hwnd: Hwnd) {
     unsafe {
@@ -1832,7 +1836,7 @@ mod imp {
     ry: i32,
     clip_top: i32,
     inset: i32,
-    /// v12：实际 SetWindowPos 的外框宽高（≥ Chromium 最小尺寸，超出部分由窗口区域裁掉）。
+    /// v14：实际提交给 SetWindowPos 的外框宽高（= hole + 裁剪偏置，与轮询线程完全一致）。
     ww: i32,
     hh: i32,
   }
@@ -1840,6 +1844,8 @@ mod imp {
   static DOCK_TARGETS: OnceLock<Mutex<Vec<DockTarget>>> = OnceLock::new();
   static MAIN_SUBCLASS_HWND: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
+  /// v14：防止主窗口子类回调重入（拖动/缩放/层级消息里再次触发自身）。
+  static DOCK_SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
   fn dock_targets() -> &'static Mutex<Vec<DockTarget>> {
     DOCK_TARGETS.get_or_init(|| Mutex::new(Vec::new()))
@@ -1849,16 +1855,30 @@ mod imp {
   /// 在主窗口收到 WM_MOVE/WM_MOVING/WM_WINDOWPOSCHANGING/WM_WINDOWPOSCHANGED/WM_SIZE/
   /// WM_EXITSIZEMOVE 的同一条消息里同步调用 SetWindowPos，拖动/缩放时零延迟跟手，
   /// 不等待 33ms 轮询，也不阻塞主线程（只做 try_lock + 快速 SetWindowPos）。
+  /// v14 关键修复（根治 30fps 互相拉扯导致的「跳网页」与裁剪区被清）：
+  /// - 加防重入标记：本函数自己发出的 SetWindowPos 如果又触发主窗口的消息，直接忽略，不会无限循环；
+  /// - 先用 GetWindowRect 比对：窗口已经在目标位置（左上角一致、宽高 ≥ 所需）时不再调 SetWindowPos；
+  /// - 改用 SWP_NOZORDER：Chrome 是主窗口的 owned window（GWLP_HWNDPARENT），系统保证其永远在主窗口之上，
+  ///   不再把 Chrome 提到 HWND_TOP 改 z-order（改 z-order 会惊动主窗口与其它 owned 窗口，引发反复重排）。
   fn sync_docked_targets_now(main: Hwnd) {
-    let Ok(targets) = dock_targets().try_lock() else {
+    if DOCK_SYNC_ACTIVE.swap(true, Ordering::SeqCst) {
       return;
+    }
+    let targets = match dock_targets().try_lock() {
+      Ok(t) => t,
+      Err(_) => {
+        DOCK_SYNC_ACTIVE.store(false, Ordering::SeqCst);
+        return;
+      }
     };
     if targets.is_empty() {
+      DOCK_SYNC_ACTIVE.store(false, Ordering::SeqCst);
       return;
     }
     unsafe {
       let mut pt = Point { x: 0, y: 0 };
       if ClientToScreen(main, &mut pt) == 0 {
+        DOCK_SYNC_ACTIVE.store(false, Ordering::SeqCst);
         return;
       }
       for t in targets.iter() {
@@ -1867,6 +1887,9 @@ mod imp {
         }
         let x = pt.x + t.rx - t.inset;
         let y = pt.y + t.ry - t.clip_top;
+        if window_outer_rect_ok(t.hwnd as Hwnd, (x, y, t.ww, t.hh)) {
+          continue;
+        }
         SetWindowPos(
           t.hwnd as Hwnd,
           std::ptr::null_mut(),
@@ -1874,10 +1897,20 @@ mod imp {
           y,
           t.ww,
           t.hh,
-          SWP_NOACTIVATE,
+          SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+        // 位置变化后补一次裁剪区域：防止 Chromium 在处理移动/改尺寸消息时把窗口区域清掉。
+        let _ = ensure_dock_region(
+          t.hwnd as Hwnd,
+          t.clip_top,
+          t.inset,
+          t.ww - t.inset * 2,
+          t.hh - t.clip_top - t.inset,
         );
       }
     }
+    drop(targets);
+    DOCK_SYNC_ACTIVE.store(false, Ordering::SeqCst);
   }
 
   unsafe extern "system" fn fp_main_subclass_proc(
@@ -2293,12 +2326,12 @@ mod imp {
               None
             };
             let visible_now = effective_rect.is_some() && main_ok;
-            // v13：单窗 / 2分屏 / 4分屏统一做「桌面基准 760px + 等比缩放」适配。
-            // v12 的 Emulation.setDeviceMetricsOverride 在真实窗口里会把页面渲染成错位/截断，
-            // v13 改为对页面根元素设置 CSS zoom（z = clamp(hole_css_w / 760, 0.42, 1.0)）：
-            // 布局宽度变为 760 CSS 后再等比缩进格子，Hark 的 600px 卡片 / BrowserLeaks 的
-            // body min-width:640px 都能完整显示、不切字不溢出；不动 screen.* / DPR 指纹。
-            // hole 宽度 ≥ 760（单屏宽裕）时 z=1，清除缩放恢复 1:1；弹出大窗 / 隐藏时下发 None 清除。
+            // v14：仅当页面自身内容横向装不下格子时才等比缩小（不再固定按 760 基准硬缩）。
+            // v13 的 z = hole_css_w / 760 在 4 分屏把 Hark 这种本来就支持窄屏的响应式页面也缩成 0.42（一小块）。
+            // 现在只向页面传当前 hole 尺寸（CSS px），由页面脚本按真实 scrollWidth 判断：
+            // 装得下就保持 1:1 铺满格子；装不下才 z = clamp(hole / 自然宽度, 0.42, 1.0) 缩放，
+            // 并强制 scrollLeft=0 / overflow-x hidden，绝不把页面往左/往右滚出切字。
+            // 目标尺寸变化 ≤ 3 CSS px 视为没变，不重复下发（避免页面反复重排闪烁）。
             let desired_viewport: Option<(i32, i32)> = if !inst.detached
               && !is_auth
               && visible_now
@@ -2315,10 +2348,12 @@ mod imp {
             } else {
               None
             };
-            if inst.cdp_port != 0
-              && inst.viewport_applied != desired_viewport
-              && !inst.viewport_inflight
-            {
+            let viewport_changed = match (inst.viewport_applied, desired_viewport) {
+              (None, None) => false,
+              (Some(a), Some(b)) => (a.0 - b.0).abs() > 3 || (a.1 - b.1).abs() > 3,
+              _ => true,
+            };
+            if inst.cdp_port != 0 && viewport_changed && !inst.viewport_inflight {
               let retry_ok = inst
                 .viewport_last_attempt
                 .map(|t| t.elapsed() >= Duration::from_millis(1200))
@@ -2363,6 +2398,17 @@ mod imp {
                 inst.cookie_fingerprint.clone(),
               ));
             }
+            if inst.hwnd != 0 && unsafe { IsWindow(inst.hwnd as Hwnd) } == 0 {
+              // v14：Chromium 重建顶层窗口（句柄失效）时重新枚举，避免对已销毁句柄持续操作。
+              inst.hwnd = 0;
+              inst.shown = false;
+              inst.owner_set = false;
+              inst.framed = false;
+              inst.last_applied_rect = None;
+              inst.clip_applied = None;
+              inst.last_pos_attempt = None;
+              inst.force_resync = true;
+            }
             if inst.hwnd == 0 {
               let found = find_chrome_window(inst.pid);
               if found != 0 {
@@ -2371,6 +2417,7 @@ mod imp {
                 inst.framed = false;
                 inst.shown = false;
                 inst.last_applied_rect = None;
+                inst.last_pos_attempt = None;
                 inst.clip_applied = None;
                 inst.detached_applied = false;
               }
@@ -2401,12 +2448,13 @@ mod imp {
                   // WS_EX_TOOLWINDOW（不进任务栏），以 GWLP_HWNDPARENT=主窗口 作为 owned window（保留独立输入队列/IME，
                   // 网页内可正常打字）；即使 Chromium 重置样式后也能立即重新锁回。
                   let redocked = dock_chrome_owner(hwnd, main as Hwnd);
-                  let force_frame = inst.force_resync;
-                  if redocked || !inst.framed || force_frame {
-                    // 首次贴靠、从「弹出大窗」收回或强制重贴时：重新剥掉系统标题栏/边框（已由
-                    // dock_chrome_owner 清掉 WS_CAPTION/WS_THICKFRAME 等），并关掉 Win11 圆角/阴影，
-                    // 再以 SWP_FRAMECHANGED 让新样式立刻生效。
+                  if redocked || !inst.framed || inst.force_resync {
+                    // 首次贴靠、从「弹出大窗」收回或强制重贴时：关掉 Win11 圆角/阴影，
+                    // 样式变更已由 dock_chrome_owner 以 SWP_FRAMECHANGED 生效。
                     apply_dwm_docked(hwnd);
+                    if redocked {
+                      inst.clip_applied = None;
+                    }
                   }
                   inst.owner_set = true;
                   inst.framed = true;
@@ -2420,66 +2468,83 @@ mod imp {
                   let (outer_w, outer_h) = dock_outer_size(rw, rh, clip_top, inset);
                   let target = (ox + rx - inset, oy + ry - clip_top, outer_w, outer_h);
                   let region_key = (inset, clip_top, rw, rh);
-                  let need_region = inst.clip_applied != Some(region_key) || redocked || force_frame;
-                  // v13：每帧核对左上角与最小尺寸、以及窗口区域。Chromium 自行把外框改大时接受（只裁不抢），
-                  // 一旦裁剪区域丢失立即重套，保证 Chrome 永远不溢出、不向上盖住格子顶栏。
-                  let rect_matches = inst.shown
-                    && inst.last_applied_rect == Some(target)
-                    && !redocked
-                    && !force_frame
-                    && window_outer_rect_ok(hwnd, target);
-                  let region_matches = !need_region
-                    && window_region_matches(hwnd, clip_top, inset, rw, rh);
-                  if rect_matches && region_matches {
-                    to_dock_targets.push(DockTarget {
-                      hwnd: inst.hwnd,
-                      rx,
-                      ry,
-                      clip_top,
-                      inset,
-                      ww: outer_w,
-                      hh: outer_h,
-                    });
-                    continue;
-                  }
-                  // 保留 SWP_NOACTIVATE：平时更新位置/尺寸时绝不抢走输入焦点（打字时主窗/chrome 焦点不受干扰）。
-                  // 仅在显示状态、位置或尺寸实际变化时才调用 SetWindowPos。
-                  // 不传 SWP_NOZORDER + 传入 HWND_TOP(NULL)：作为主窗口的 owned window 保持在主窗口之上，
-                  // 不会被底板 WebView2 盖住。
-                  let mut flags = SWP_NOACTIVATE;
-                  if !inst.shown {
-                    flags |= SWP_SHOWWINDOW;
-                  }
-                  if redocked || force_frame {
-                    flags |= SWP_FRAMECHANGED;
-                  }
-                  if !rect_matches {
-                    unsafe {
-                      SetWindowPos(
-                        hwnd,
-                        std::ptr::null_mut(),
-                        target.0,
-                        target.1,
-                        target.2,
-                        target.3,
-                        flags,
+                  let had_region = inst.clip_applied == Some(region_key);
+
+                  // v14：每帧核对两件事：
+                  //  1) 外框位置/最小尺寸（Chromium 自行改大时接受，只保证左上角对齐）；
+                  //  2) 窗口裁剪区域是否仍等于 hole。任一不满足才动手，且位置重设带 90ms 节流，
+                  //     彻底杜绝「轮询每 33ms 重设 → Chromium 再改回 → 再重设」的互相拉扯（跳网页）与区域被反复清掉。
+                  let pos_ok = inst.shown && window_outer_rect_ok(hwnd, target);
+                  let need_pos = !inst.shown
+                    || inst.force_resync
+                    || inst.last_applied_rect != Some(target)
+                    || !pos_ok;
+                  if need_pos {
+                    let throttle_ok = inst.force_resync
+                      || !inst.shown
+                      || inst
+                        .last_pos_attempt
+                        .map(|t| t.elapsed() >= Duration::from_millis(90))
+                        .unwrap_or(true);
+                    if throttle_ok {
+                      // v9/v10 真机验证过的顺序：先套裁剪区域、再 SetWindowPos。
+                      // 关键：不改 z-order（SWP_NOZORDER）——Chrome 是主窗口的 owned window，系统保证它在主窗口之上；
+                      // 传入 HWND_TOP 会改变 z-order，惊动主窗口子类化回调 → 相互触发 SetWindowPos → 死循环抖动。
+                      let _ = apply_dock_region(hwnd, clip_top, inset, rw, rh);
+                      let mut flags = SWP_NOACTIVATE;
+                      // 仅首次显示 / 样式重贴（如从弹出大窗收回）那一帧把窗口提到顶层以恢复 owned 层级；
+                      // 其余情况一律 SWP_NOZORDER（不动 z-order，避免惊动主窗口子类化回调引发往复 SetWindowPos）。
+                      if !redocked && inst.shown {
+                        flags |= SWP_NOZORDER;
+                      }
+                      if !inst.shown {
+                        flags |= SWP_SHOWWINDOW;
+                      }
+                      unsafe {
+                        SetWindowPos(
+                          hwnd,
+                          std::ptr::null_mut(),
+                          target.0,
+                          target.1,
+                          target.2,
+                          target.3,
+                          flags,
+                        );
+                      }
+                      // 定位/改尺寸之后再套一次：防止 Chromium 处理 WM_SIZE 时把窗口区域重置。
+                      let region_ok = apply_dock_region(hwnd, clip_top, inset, rw, rh);
+                      inst.clip_applied = if region_ok { Some(region_key) } else { None };
+                      inst.last_applied_rect = Some(target);
+                      inst.last_pos_attempt = Some(Instant::now());
+                      inst.force_resync = false;
+                      if !inst.shown {
+                        unsafe {
+                          ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        }
+                        inst.shown = true;
+                      }
+                    } else {
+                      // 节流期内：不动位置，但仍保证裁剪区域不丢（防止 Chrome 露出一帧顶栏）。
+                      let _ = ensure_dock_region(hwnd, clip_top, inset, rw, rh);
+                    }
+                  } else if ensure_dock_region(hwnd, clip_top, inset, rw, rh) {
+                    // 位置没变但裁剪区丢失（被 Chromium 重置）：立即重套。限频记日志方便以后排查。
+                    inst.clip_applied = Some(region_key);
+                    let should_log = had_region
+                      && inst
+                        .last_region_relog
+                        .map(|t| t.elapsed() >= Duration::from_secs(10))
+                        .unwrap_or(true);
+                    if should_log {
+                      inst.last_region_relog = Some(Instant::now());
+                      crate::observability::log_event(
+                        "INFO",
+                        "fp",
+                        &format!("裁剪区域被重置，已重套（{uuid}，hole={rw}x{rh}）"),
                       );
                     }
-                  }
-                  // 裁剪区域放在定位/改尺寸之后重新套一次：确保窗口尺寸变化后区域与可见区完全一致，
-                  // 且收回贴靠瞬间旧边框/标题条就被裁掉。
-                  if need_region || !region_matches {
-                    if apply_dock_region(hwnd, clip_top, inset, rw, rh) {
-                      inst.clip_applied = Some(region_key);
-                    }
-                  }
-                  inst.force_resync = false;
-                  inst.last_applied_rect = Some(target);
-                  if !inst.shown {
-                    unsafe {
-                      ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    }
-                    inst.shown = true;
+                  } else {
+                    inst.clip_applied = Some(region_key);
                   }
                   to_dock_targets.push(DockTarget {
                     hwnd: inst.hwnd,
@@ -2500,6 +2565,7 @@ mod imp {
               }
               inst.shown = false;
               inst.last_applied_rect = None;
+              inst.last_pos_attempt = None;
             }
           }
           if let Ok(mut t) = dock_targets().lock() {
@@ -2824,41 +2890,82 @@ mod imp {
     Some((target_id, script_id))
   }
 
-  /// v13：网页等比适配基准宽度（CSS px）。hole 宽度 < 760 时按 hole/760 等比缩小根元素。
-  const FIT_BASE_W_CSS: f64 = 760.0;
-  const FIT_MIN_SCALE: f64 = 0.42;
+  /// v14：网页自适应缩放参数。
+  /// - 最小缩放比例（4 分屏极窄格子 + 固定 640/886px 宽的页面时的底板）；
+  /// - 页面「自然需要宽度」超过窗口实际视口宽度时才缩放（响应式页面如 Hark 保持 1:1 铺满格子）；
+  /// - 不使用固定 760 基准，避免 4 分屏把 Hark 缩成一小块；
+  /// - 缩放后强制横向回到最左（scrollLeft=0 且 overflow-x:hidden），绝不因横向溢出/滚动而切掉左边缘文字。
+  const FIT_MIN_SCALE: f64 = 0.35;
 
-  fn fit_scale_for_hole(hole_css_w: i32) -> f64 {
-    let raw = (hole_css_w as f64) / FIT_BASE_W_CSS;
-    if !raw.is_finite() {
-      return 1.0;
-    }
-    raw.clamp(FIT_MIN_SCALE, 1.0)
-  }
-
-  /// 清除网页上的缩放/旧版 transform 覆盖（恢复 1:1）。
+  /// 清除网页上的缩放/旧版 transform 覆盖（恢复 1:1），并清掉 v13 遗留的 overflow-x 锁定。
   fn fit_reset_js() -> &'static str {
-    "(() => { try { const de = document.documentElement; if (de) { de.style.removeProperty('zoom'); de.style.transform = ''; de.style.transformOrigin = ''; } window.__wxFitZoom = 1; } catch (_) {} })()"
+    "(() => { try { const de = document.documentElement; if (de) { de.style.removeProperty('zoom'); de.style.removeProperty('overflow-x'); de.style.transform = ''; de.style.transformOrigin = ''; de.scrollLeft = 0; } if (document.body) document.body.scrollLeft = 0; window.__wxFitZoom = 1; window.__wxFitZ = 1; } catch (_) {} })()"
   }
 
-  /// 生成「对根元素设置 CSS zoom」脚本；设置 zoom 后布局宽度 = 窗口宽 / z，
-  /// 页面按桌面宽度（约 760CSS）排版再整体等比缩进格子，不切字、不横向溢出。
-  /// 不触碰 screen.* / devicePixelRatio 等指纹字段。
-  fn fit_zoom_js(z: f64) -> String {
-    if z >= 0.999 {
-      return fit_reset_js().to_string();
-    }
-    format!(
-      "(() => {{ const z = {z:.5}; window.__wxFitZoom = z; const apply = () => {{ try {{ const de = document.documentElement; if (de) de.style.setProperty('zoom', String(z), 'important'); }} catch (_) {{}} }}; apply(); try {{ if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply, {{ once: true }}); window.addEventListener('load', apply, {{ once: true }}); }} catch (_) {{}} }})()"
-    )
+  /// v14：自适应等比缩放脚本（注入到页面根元素 CSS zoom，不触碰 screen.* / devicePixelRatio 指纹）。
+  /// 逻辑：先撤掉旧 zoom 并量出页面在 1:1 下的自然宽度 needW = max(innerWidth, html.scrollWidth, body.scrollWidth)；
+  /// 若 needW > innerWidth + 2，则 z = clamp(innerWidth / needW, 0.35, 1.0)，把整页等比缩进窗口；
+  /// 否则保持 1:1（清除 zoom）。缩放后把横向滚动强制回 0 并加 overflow-x:hidden。
+  /// 同时存为 window.__wxFitApply，后续窗口尺寸变化可直接调用；新文档（跳转/刷新）由
+  /// Page.addScriptToEvaluateOnNewDocument 重新执行本脚本。
+  fn fit_apply_js(hole_css_w: i32) -> String {
+    let template = r#"(() => {
+  try {
+    window.__wxFitHoleW = __HOLE_W__;
+    window.__wxFitApply = function(holeW) {
+      try {
+        var de = document.documentElement;
+        if (!de) return;
+        var body = document.body;
+        var prev = typeof window.__wxFitZ === 'number' ? window.__wxFitZ : 1;
+        if (prev !== 1) {
+          de.style.removeProperty('zoom');
+          de.style.removeProperty('overflow-x');
+        }
+        var vw = Math.max(1, window.innerWidth || holeW || 1);
+        var sw = de.scrollWidth || 0;
+        if (body) sw = Math.max(sw, body.scrollWidth || 0, body.offsetWidth || 0);
+        var needW = Math.max(vw, sw);
+        var z = 1;
+        if (needW > vw + 2) {
+          z = vw / needW;
+          if (z < __MIN_SCALE__) z = __MIN_SCALE__;
+          if (z > 1) z = 1;
+        }
+        z = Math.round(z * 1000) / 1000;
+        window.__wxNaturalW = needW;
+        window.__wxFitZ = z;
+        window.__wxFitZoom = z;
+        if (z < 0.999) {
+          de.style.setProperty('zoom', String(z), 'important');
+          de.style.setProperty('overflow-x', 'hidden', 'important');
+        } else {
+          de.style.removeProperty('zoom');
+          de.style.removeProperty('overflow-x');
+        }
+        try { window.scrollTo(0, window.scrollY || window.pageYOffset || 0); } catch (e1) {}
+        try { de.scrollLeft = 0; if (body) body.scrollLeft = 0; } catch (e2) {}
+      } catch (e) {}
+    };
+    var apply = function() { try { window.__wxFitApply(window.__wxFitHoleW); } catch (e) {} };
+    apply();
+    try {
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply, { once: true });
+      window.addEventListener('load', apply, { once: true });
+      setTimeout(apply, 350);
+      setTimeout(apply, 1500);
+    } catch (e) {}
+  } catch (e) {}
+})()"#;
+    template
+      .replace("__HOLE_W__", &hole_css_w.to_string())
+      .replace("__MIN_SCALE__", &format!("{:.3}", FIT_MIN_SCALE))
   }
 
-  /// v13：通过本地 CDP 对页面根元素应用 / 清除「桌面基准 + 等比缩放」。
-  /// - Some((hole_w, hole_h))：z = clamp(hole_w / 760, 0.42, 1.0)。
-  ///   z < 1 时立即 Runtime.evaluate 设置 document.documentElement.style.zoom，
-  ///   并用 Page.addScriptToEvaluateOnNewDocument 注册，保证之后新加载/跳转的文档同样生效；
-  ///   z = 1 时移除旧注册脚本并清除 zoom（恢复 1:1）。
-  /// - None：弹出大窗 / 隐藏 / 切回原生，移除脚本并清除 zoom。
+  /// v14：通过本地 CDP 向页面下发/清除「自适应等比缩放」。
+  /// - Some((hole_w, hole_h))：立即 Runtime.evaluate 执行自适应脚本，并注册为
+  ///   新文档（跳转/刷新）脚本；页面自身装得下时它会保持 1:1。
+  /// - None：弹出大窗 / 隐藏 / 切回原生，移除脚本并清除 zoom 恢复 1:1。
   /// 返回 (是否成功, 新的新文档脚本 identifier)。
   async fn cdp_apply_fit(
     port: u16,
@@ -2899,8 +3006,7 @@ mod imp {
     }
     let (ok, new_id) = match fit {
       Some((hole_w, _hole_h)) => {
-        let z = fit_scale_for_hole(hole_w);
-        let js = fit_zoom_js(z);
+        let js = fit_apply_js(hole_w);
         let applied = cdp_call(
           &mut ws,
           4,
@@ -2910,20 +3016,18 @@ mod imp {
         .await
         .is_ok();
         let mut script_id: Option<String> = None;
-        if z < 0.999 {
-          if let Ok(res) = cdp_call(
-            &mut ws,
-            5,
-            "Page.addScriptToEvaluateOnNewDocument",
-            serde_json::json!({ "source": js }),
-          )
-          .await
-          {
-            script_id = res
-              .get("identifier")
-              .and_then(|v| v.as_str())
-              .map(|s| s.to_string());
-          }
+        if let Ok(res) = cdp_call(
+          &mut ws,
+          5,
+          "Page.addScriptToEvaluateOnNewDocument",
+          serde_json::json!({ "source": js }),
+        )
+        .await
+        {
+          script_id = res
+            .get("identifier")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         }
         (applied, script_id)
       }
@@ -3435,6 +3539,8 @@ mod imp {
           cookie_fingerprint: initial_cookie_fp,
           cookie_sync_inflight: false,
           last_applied_rect: None,
+          last_pos_attempt: None,
+          last_region_relog: None,
           detached: want_detached,
           force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
