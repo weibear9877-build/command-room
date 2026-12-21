@@ -1,4 +1,4 @@
-module diehao/mobile-sing-box
+module commandroom/mobile-sing-box
 
 go 1.25.0
 
