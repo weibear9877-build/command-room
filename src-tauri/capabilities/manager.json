@@ -175,6 +175,7 @@
     "allow-rotate-fp-seed",
     "allow-set-fp-detached",
     "allow-set-fp-split-layout",
+    "allow-set-fp-auth-view",
     "allow-ensure-fp-account-running",
     "allow-sleep-fp-account"
   ]
