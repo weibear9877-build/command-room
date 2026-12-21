@@ -692,7 +692,7 @@ mod tests {
 
   impl TempDir {
     fn new(prefix: &str) -> Self {
-      let path = std::env::temp_dir().join(format!("diehao-db-{prefix}-{}", Uuid::new_v4().simple()));
+      let path = std::env::temp_dir().join(format!("command-room-db-{prefix}-{}", Uuid::new_v4().simple()));
       fs::create_dir_all(&path).unwrap();
       Self(path)
     }
