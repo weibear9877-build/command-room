@@ -283,6 +283,129 @@ pub fn build_protocol_http_client(
   Ok(built)
 }
 
+// ---------- v23：协议 Cookie 归属登记 + Cloudflare/WAF 403 识别 + 隐藏 148 内核页面代发兜底 ----------
+
+/// 协议 Cookie 请求头 → 账号 UUID 的登记表。只保存最近使用的少量映射，用于在协议请求被
+/// Cloudflare/WAF 403（或被误判 401）时找到对应账号的指纹浏览器页面代为发送同源 fetch。
+static PROTOCOL_COOKIE_OWNERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+pub fn register_protocol_cookie_owner(cookie_header: &str, uuid: &str) {
+  let key = cookie_header.trim();
+  let clean = uuid.trim();
+  if key.is_empty() || clean.is_empty() {
+    return;
+  }
+  let map = PROTOCOL_COOKIE_OWNERS.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(mut guard) = map.lock() {
+    if guard.len() > 256 {
+      guard.clear();
+    }
+    guard.insert(key.to_string(), clean.to_string());
+  }
+}
+
+pub fn lookup_protocol_account_uuid(cookie_header: &str) -> Option<String> {
+  let key = cookie_header.trim();
+  if key.is_empty() {
+    return None;
+  }
+  let map = PROTOCOL_COOKIE_OWNERS.get()?;
+  let guard = map.lock().ok()?;
+  guard.get(key).cloned()
+}
+
+/// 粗判一段 Cookie 请求头里是否包含认证类 Cookie（session/token/auth/__Secure-/__Host- 等）。
+/// 仅用于防止“只同步到 __cf_bm 之类的噪声 Cookie 就把已有登录态覆盖”的兜底判断。
+pub fn cookie_header_has_auth(header: &str) -> bool {
+  header.split(';').any(|pair| {
+    let name = pair.split('=').next().unwrap_or("").trim();
+    let value = pair.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
+    !name.is_empty() && !value.is_empty() && crate::platform::is_auth_cookie_name(name)
+  })
+}
+
+/// 判断 403 是否为 Cloudflare / WAF 拦截页（而非账号登录失效）。
+pub fn looks_like_cloudflare_block(status: u16, headers: &reqwest::header::HeaderMap, body: &[u8]) -> bool {
+  if status != 403 {
+    return false;
+  }
+  if headers.get("cf-mitigated").is_some() {
+    return true;
+  }
+  let server_cf = headers
+    .get(reqwest::header::SERVER)
+    .and_then(|v| v.to_str().ok())
+    .map(|s| s.to_ascii_lowercase().contains("cloudflare"))
+    .unwrap_or(false);
+  let text = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_ascii_lowercase();
+  server_cf
+    || text.contains("just a moment")
+    || text.contains("attention required")
+    || text.contains("cf-chl")
+    || text.contains("cloudflare")
+    || text.contains("challenge-platform")
+    || text.trim_start().starts_with('<')
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserFetchResponse {
+  pub status: u16,
+  pub headers: reqwest::header::HeaderMap,
+  pub body: Vec<u8>,
+}
+
+impl BrowserFetchResponse {
+  pub fn text_lossy(&self) -> String {
+    String::from_utf8_lossy(&self.body).to_string()
+  }
+  pub fn is_success(&self) -> bool {
+    (200..300).contains(&self.status)
+  }
+}
+
+/// v23：让该 Cookie 所属账号的隐藏 fingerprint-chromium 页面（真实 148 内核网络栈 + 页面自身 Cookie）
+/// 同源代发一次 HTTP 请求，用于绕过 Cloudflare 对 Rust HTTP 客户端 TLS 指纹的 403 拦截。
+/// 仅在账号处于协议模式（窗口隐藏）时才会拉起/复用内核，绝不打断正在网页模式显示的窗口。
+pub async fn browser_fetch_fallback(
+  cookie_header: &str,
+  method: &str,
+  url: &str,
+  headers: &reqwest::header::HeaderMap,
+  body: Option<&[u8]>,
+) -> Result<BrowserFetchResponse, String> {
+  let uuid = lookup_protocol_account_uuid(cookie_header)
+    .ok_or_else(|| "未找到该 Cookie 对应的账号实例".to_string())?;
+  let mut pairs: Vec<(String, String)> = Vec::new();
+  for (name, value) in headers.iter() {
+    let lower = name.as_str().to_ascii_lowercase();
+    if matches!(
+      lower.as_str(),
+      "cookie" | "host" | "content-length" | "origin" | "referer" | "connection" | "user-agent" | "accept-encoding"
+    ) || lower.starts_with("sec-")
+    {
+      continue;
+    }
+    if let Ok(v) = value.to_str() {
+      pairs.push((name.as_str().to_string(), v.to_string()));
+    }
+  }
+  let res = crate::fp_browser::cdp_page_fetch(&uuid, method, url, &pairs, body).await?;
+  let mut hm = reqwest::header::HeaderMap::new();
+  for (k, v) in res.headers {
+    if let (Ok(kn), Ok(hv)) = (
+      reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+      reqwest::header::HeaderValue::from_str(&v),
+    ) {
+      hm.append(kn, hv);
+    }
+  }
+  Ok(BrowserFetchResponse {
+    status: res.status,
+    headers: hm,
+    body: res.body,
+  })
+}
+
 fn extract_url_path_lower(url: &str) -> String {
   let no_frag = url.split('#').next().unwrap_or(url);
   let no_query = no_frag.split('?').next().unwrap_or(no_frag);

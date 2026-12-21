@@ -275,9 +275,14 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
     reqwest::header::ACCEPT,
     reqwest::header::HeaderValue::from_static("application/json"),
   );
+  // v23：与 148 内核（Windows Chromium 148）保持一致，避免 UA / 平台与真实浏览器矛盾触发风控。
+  h.insert(
+    reqwest::header::USER_AGENT,
+    reqwest::header::HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"),
+  );
   h.insert(
     reqwest::header::HeaderName::from_static("sec-ch-ua"),
-    reqwest::header::HeaderValue::from_static("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\""),
+    reqwest::header::HeaderValue::from_static("\"Chromium\";v=\"148\", \"Not_A Brand\";v=\"24\""),
   );
   h.insert(
     reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
@@ -285,7 +290,7 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   );
   h.insert(
     reqwest::header::HeaderName::from_static("sec-ch-ua-platform"),
-    reqwest::header::HeaderValue::from_static("\"macOS\""),
+    reqwest::header::HeaderValue::from_static("\"Windows\""),
   );
   h.insert(
     reqwest::header::HeaderName::from_static("sec-fetch-site"),
@@ -323,11 +328,15 @@ pub async fn auth_check(
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 鉴权请求失败: {e}")),
   };
   let status = resp.status().as_u16();
+  let resp_headers = resp.headers().clone();
   let body_text = resp.text().await.unwrap_or_default();
   if status == 401 {
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
   }
   if status == 403 {
+    if crate::protocol_client::looks_like_cloudflare_block(403, &resp_headers, body_text.as_bytes()) {
+      return ProtocolOutcome::FallbackWebView("Muse 鉴权被 Cloudflare 风控拦截(403)，非登录过期".to_string());
+    }
     let trimmed = body_text.trim_start();
     let low = trimmed.to_ascii_lowercase();
     let looks_like_waf_html = trimmed.starts_with('<')

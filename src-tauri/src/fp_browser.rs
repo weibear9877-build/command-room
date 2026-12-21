@@ -74,6 +74,14 @@ pub fn write_seed_override(profile_dir: &std::path::Path, seed: u32) -> Result<(
     .map_err(|e| format!("保存自定义指纹种子失败: {e}"))
 }
 
+/// v23：通过 CDP 在账号指纹浏览器页面内执行同源 fetch 得到的响应（用于 Cloudflare 403 兜底代发）。
+#[derive(Debug, Clone)]
+pub struct CdpFetchResponse {
+  pub status: u16,
+  pub headers: Vec<(String, String)>,
+  pub body: Vec<u8>,
+}
+
 #[cfg(not(windows))]
 mod stub {
   use std::path::{Path, PathBuf};
@@ -114,6 +122,35 @@ mod stub {
   pub fn close_account(_uuid: &str) {}
   pub fn close_all() {}
   pub async fn flush_cookie_sync(_uuid: &str) {}
+  /// v23：记录主窗口 AppHandle（非 Windows 无实现）。
+  pub fn set_app_handle(_app: &tauri::AppHandle) {}
+  /// v23：直接读取 fp-chromium 完整 Cookie 并构造入口 URL 的协议请求头（非 Windows 无实现）。
+  pub async fn protocol_cookie_header(
+    _uuid: &str,
+    _provider_id: &str,
+    _entry_url: &str,
+  ) -> Option<String> {
+    None
+  }
+  /// v23：协议模式缺 Cookie 时用隐藏 CDP 内核兜底读取请求头（非 Windows 无实现）。
+  pub async fn rescue_protocol_cookie_header(
+    _app: &tauri::AppHandle,
+    _uuid: &str,
+    _provider_id: &str,
+    _entry_url: &str,
+  ) -> Option<String> {
+    None
+  }
+  /// v23：内核页面同源代发（非 Windows 无实现）。
+  pub async fn cdp_page_fetch(
+    _uuid: &str,
+    _method: &str,
+    _url: &str,
+    _headers: &[(String, String)],
+    _body: Option<&[u8]>,
+  ) -> Result<crate::fp_browser::CdpFetchResponse, String> {
+    Err("仅 Windows 支持内核页面代发".to_string())
+  }
   /// v22：刷新/恢复指定账号的指纹浏览器页面（非 Windows 无实现）。
   pub async fn reload_fp_account(_app: &tauri::AppHandle, _uuid: &str) -> Result<(), String> {
     Ok(())
@@ -716,6 +753,16 @@ mod imp {
 
   static STATE: OnceLock<Mutex<SharedState>> = OnceLock::new();
   static ACTIVE_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
+  /// v23：全局保存一次 AppHandle，供协议模式兜底拉起隐藏 CDP 内核时使用。
+  static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+  pub fn set_app_handle(app: &AppHandle) {
+    let _ = APP_HANDLE.set(app.clone());
+    let mut st = lock_state();
+    if st.app.is_none() {
+      st.app = Some(app.clone());
+    }
+  }
 
   fn state() -> &'static Mutex<SharedState> {
     STATE.get_or_init(|| {
@@ -3544,16 +3591,34 @@ mod imp {
           for (uuid, port, provider_id, profile_dir, target_id, expected_fp) in to_check {
             let app_task = app.clone();
             tauri::async_runtime::spawn(async move {
-              let specs = if port != 0 {
+              // v23：带 CDP 实例取完整 CDP Cookie（权威）；零 CDP 实例从磁盘只读解密，
+              // 必须「完整（无 v20/无解密失败）且含认证 Cookie」才允许回写，绝不拿残缺/噪声集合覆盖已有登录态。
+              let (specs, authoritative, usable) = if port != 0 {
                 match cdp_fetch_cookies(port, target_id.as_deref()).await {
-                  Ok(s) => s,
-                  Err(_) => Vec::new(),
+                  Ok(s) => (s, true, true),
+                  Err(_) => (Vec::new(), true, false),
                 }
               } else {
-                // v22：零 CDP 单屏（宽屏普通窗口没有 --remote-debugging-port）从磁盘只读读取并解密 Cookie。
-                read_fp_chromium_cookies_from_disk(&profile_dir).unwrap_or_default()
+                match read_fp_chromium_cookies_from_disk(&profile_dir) {
+                  Ok(read) if read.is_complete() => (read.specs, false, true),
+                  Ok(_) => (Vec::new(), false, false),
+                  Err(_) => (Vec::new(), false, false),
+                }
               };
-              let filtered = filter_cookies_for_provider(&specs, &provider_id);
+              let filtered = if usable {
+                filter_cookies_for_provider(&specs, &provider_id)
+              } else {
+                Vec::new()
+              };
+              let filtered = if !authoritative
+                && !filtered
+                  .iter()
+                  .any(|c| crate::platform::is_auth_cookie_name(&c.name))
+              {
+                Vec::new()
+              } else {
+                filtered
+              };
               if !filtered.is_empty() {
                 let fp = cookie_specs_fingerprint(&filtered);
                 let changed = {
@@ -3568,7 +3633,7 @@ mod imp {
                   {
                     let mgr = mgr.inner().clone();
                     if mgr
-                      .sync_cookies_to_account(&app_task, &provider_id, &uuid, filtered.clone())
+                      .sync_cookies_to_account(&app_task, &provider_id, &uuid, filtered.clone(), authoritative)
                       .await
                       .is_ok()
                     {
@@ -4257,7 +4322,7 @@ mod imp {
     Ok(specs)
   }
 
-  /// 即将进入协议聊天前主动拉一次指纹浏览器最新 Cookie 并回写（最多等待 2.5 秒）。
+  /// 即将进入协议聊天前主动拉一次指纹浏览器最新 Cookie 并回写（最多等待 6 秒）。
   pub async fn flush_cookie_sync(uuid: &str) {
     let info = {
       let st = lock_state();
@@ -4277,10 +4342,11 @@ mod imp {
     let Some((app, port, provider_id, profile_dir, target_id, expected_fp)) = info else {
       return;
     };
-    // v22：零 CDP 单屏（port == 0）不再直接放弃回写，而是只读拷贝 fp-chromium 的 Cookies SQLite
-    // 并在本地用 DPAPI + AES-256-GCM 解密读取 —— 全程不开启/不连接任何 CDP 调试端口，
-    // 不会给登录页/人机验证带入自动化痕迹；带 CDP 的实例仍走原 CDP 读取。
+    // v22/v23：带 CDP 的实例直接走 CDP（完整权威）；零 CDP 单屏只读拷贝 SQLite 并本地解密，
+    // 必须完整且含认证 Cookie 才允许回写；不完整（如 v20 App-Bound）时若账号处于协议模式，
+    // 由隐藏 CDP 内核兜底读取，绝不拿残缺 Cookie 覆盖已有登录态。
     let fut = async {
+      let mut authoritative = port != 0;
       let specs = if port != 0 {
         match cdp_fetch_cookies(port, target_id.as_deref()).await {
           Ok(s) => s,
@@ -4288,12 +4354,25 @@ mod imp {
         }
       } else {
         match read_fp_chromium_cookies_from_disk(&profile_dir) {
-          Ok(s) => s,
-          Err(_) => return,
+          Ok(read) if read.is_complete() => read.specs,
+          _ => match rescue_protocol_specs(&app, uuid, &provider_id).await {
+            Ok(s) => {
+              authoritative = true;
+              s
+            }
+            Err(_) => return,
+          },
         }
       };
       let filtered = filter_cookies_for_provider(&specs, &provider_id);
       if filtered.is_empty() {
+        return;
+      }
+      if !authoritative
+        && !filtered
+          .iter()
+          .any(|c| crate::platform::is_auth_cookie_name(&c.name))
+      {
         return;
       }
       let fp = cookie_specs_fingerprint(&filtered);
@@ -4305,7 +4384,7 @@ mod imp {
       {
         let mgr = mgr.inner().clone();
         if mgr
-          .sync_cookies_to_account(&app, &provider_id, uuid, filtered.clone())
+          .sync_cookies_to_account(&app, &provider_id, uuid, filtered.clone(), authoritative)
           .await
           .is_ok()
         {
@@ -4320,7 +4399,7 @@ mod imp {
         }
       }
     };
-    let _ = tokio::time::timeout(Duration::from_millis(3500), fut).await;
+    let _ = tokio::time::timeout(Duration::from_millis(9000), fut).await;
   }
 
   /// v22：Cookie 回写成功后，立刻用最新 Cookie 按协议接口校验一次登录态（Hark / Muse），
@@ -4472,11 +4551,27 @@ mod imp {
     }
   }
 
+  /// v23：从磁盘 SQLite 解密得到的 Cookie 快照及其完整性。
+  /// 只要存在任何无法解密的加密 Cookie（例如 Chromium v20 App-Bound）或解密失败，
+  /// `is_complete()` 就为 false，调用方严禁用这种不完整快照覆盖/清空已有登录 Cookie。
+  struct DiskCookieRead {
+    specs: Vec<ImportedCookieSpec>,
+    total_rows: usize,
+    failed_decrypt: usize,
+    v20_skipped: usize,
+  }
+
+  impl DiskCookieRead {
+    fn is_complete(&self) -> bool {
+      self.failed_decrypt == 0 && self.v20_skipped == 0
+    }
+  }
+
   /// v22：零 CDP 单屏（宽屏普通窗口，未开 --remote-debugging-port）下读取 fp-chromium 当前 Cookie：
   /// 把 `fp-chromium/Network/Cookies` 连同 -wal/-shm 只读拷贝到临时目录，用 Local State 的 DPAPI 主密钥
   /// 解密每条 v10/v11 Cookie，全程不接触 CDP / 调试端口，不会给登录页或 Turnstile 带入自动化痕迹。
-  /// 若遇到 Chrome v20 应用绑定加密（无法用 DPAPI 主密钥解密）则返回空集合，留待后续重试。
-  fn read_fp_chromium_cookies_from_disk(profile_dir: &Path) -> Result<Vec<ImportedCookieSpec>, String> {
+  /// v23：显式识别 v20/v24 App-Bound 加密并回报完整性，交给上层决定是否回写（绝不静默丢 Cookie 覆盖）。
+  fn read_fp_chromium_cookies_from_disk(profile_dir: &Path) -> Result<DiskCookieRead, String> {
     let fp_profile = profile_dir.join("fp-chromium");
     // Chromium 默认资料目录为 <user-data-dir>/Default，Cookies 在 Default/Network/Cookies；
     // 同时兼容少数扁平目录布局。
@@ -4496,7 +4591,7 @@ mod imp {
     ));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
     let dst = tmp_dir.join("Cookies");
-    let read_res = (|| -> Result<Vec<ImportedCookieSpec>, String> {
+    let read_res = (|| -> Result<DiskCookieRead, String> {
       std::fs::copy(&db_path, &dst).map_err(|e| format!("复制 Cookies 数据库失败: {e}"))?;
       for suffix in ["-wal", "-shm"] {
         let mut sidecar_os = db_path.as_os_str().to_os_string();
@@ -4553,14 +4648,34 @@ mod imp {
         .flatten()
         .collect();
       let now_secs = (crate::storage::now_ms() / 1000) as i64;
+      let total_rows = rows.len();
+      let mut failed_decrypt = 0usize;
+      let mut v20_skipped = 0usize;
       let mut specs = Vec::new();
       for r in rows {
+        // v23：先判断过期，再解密，避免把已过期行误计为解密失败。
+        let max_age_secs = if r.expires_utc <= 0 {
+          None
+        } else {
+          let exp = chrome_us_to_unix_secs(r.expires_utc);
+          if exp <= now_secs {
+            continue;
+          }
+          Some((exp - now_secs).max(1).min(365 * 86_400))
+        };
         let final_value = if !r.value.trim().is_empty() {
           r.value
         } else if !r.encrypted_value.is_empty() {
+          if r.encrypted_value.starts_with(b"v20") || r.encrypted_value.starts_with(b"v24") {
+            v20_skipped += 1;
+            continue;
+          }
           match decrypt_chromium_cookie_value(&key, &r.encrypted_value, &r.host_key, db_version) {
             Some(v) => v,
-            None => continue,
+            None => {
+              failed_decrypt += 1;
+              continue;
+            }
           }
         } else {
           continue;
@@ -4571,15 +4686,6 @@ mod imp {
         {
           continue;
         }
-        let max_age_secs = if r.expires_utc <= 0 {
-          None
-        } else {
-          let exp = chrome_us_to_unix_secs(r.expires_utc);
-          if exp <= now_secs {
-            continue;
-          }
-          Some((exp - now_secs).max(1).min(365 * 86_400))
-        };
         specs.push(ImportedCookieSpec {
           name: r.name.trim().to_string(),
           value: final_value,
@@ -4595,7 +4701,12 @@ mod imp {
           max_age_secs,
         });
       }
-      Ok(specs)
+      Ok(DiskCookieRead {
+        specs,
+        total_rows,
+        failed_decrypt,
+        v20_skipped,
+      })
     })();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     read_res
@@ -4902,6 +5013,7 @@ mod imp {
         st.main_hwnd = main_hwnd;
       }
       st.auto_approve_enabled = auto_approve;
+      let _ = APP_HANDLE.set(app.clone());
       st.app = Some(app.clone());
       // 消费「弹出大窗/收回贴靠」目标模式：未运行时点击切换后会自动重新拉起，
       // 在这里把目标模式带入新实例，轮询首次找到窗口后即按该模式显示。
@@ -4975,6 +5087,407 @@ mod imp {
     }
 
     Ok(())
+  }
+
+  // ---------- v23：协议 Cookie 直读 / 隐藏 CDP 内核兜底 / 页面同源代发 ----------
+
+  /// 按入口 URL 匹配 Cookie（域名后缀、路径前缀、Secure），并去重同名 Cookie（保留路径更长者）。
+  fn cookie_header_from_specs(specs: &[ImportedCookieSpec], entry_url: &str) -> String {
+    let Ok(u) = url::Url::parse(entry_url) else {
+      return String::new();
+    };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    if host.is_empty() {
+      return String::new();
+    }
+    let req_path = u.path().to_string();
+    let is_https = u.scheme().eq_ignore_ascii_case("https");
+    let mut chosen: HashMap<String, (usize, String)> = HashMap::new();
+    for spec in specs {
+      let name = spec.name.trim();
+      let value = spec.value.trim();
+      if name.is_empty() || value.is_empty() {
+        continue;
+      }
+      let dom = spec.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+      if dom.is_empty() {
+        continue;
+      }
+      if host != dom && !host.ends_with(&format!(".{dom}")) {
+        continue;
+      }
+      if spec.secure && !is_https {
+        continue;
+      }
+      let sp_raw = spec.path.trim();
+      let sp = if sp_raw.is_empty() { "/" } else { sp_raw };
+      let path_ok = sp == "/"
+        || req_path == sp
+        || (req_path.starts_with(sp) && req_path.as_bytes().get(sp.len()) == Some(&b'/'));
+      if !path_ok {
+        continue;
+      }
+      let score = sp.len();
+      let replace = chosen
+        .get(name)
+        .map(|(prev, _)| score >= *prev)
+        .unwrap_or(true);
+      if replace {
+        chosen.insert(name.to_string(), (score, value.to_string()));
+      }
+    }
+    let mut names: Vec<&String> = chosen.keys().collect();
+    names.sort();
+    names
+      .into_iter()
+      .filter_map(|n| chosen.get(n).map(|(_, v)| format!("{n}={v}")))
+      .collect::<Vec<_>>()
+      .join("; ")
+  }
+
+  /// v23：直接从 fp-chromium 读取该账号当前最新 Cookie 生成入口 URL 的请求头。
+  /// - 带 CDP 的实例：直接 Network.getAllCookies（完整含 httpOnly，权威）；
+  /// - 零 CDP 实例：仅当磁盘解密完整（无 v20/无失败项）且非空时使用。
+  /// 不依赖 WebView2 存储来回倒一手，避免 v22 那种“写入损坏再读错”的链路。
+  pub async fn protocol_cookie_header(
+    uuid: &str,
+    provider_id: &str,
+    entry_url: &str,
+  ) -> Option<String> {
+    let (port, target_id, profile_dir) = {
+      let st = lock_state();
+      let inst = st.accounts.get(uuid)?;
+      (inst.cdp_port, inst.target_id.clone(), inst.profile_dir.clone())
+    };
+    if port != 0 {
+      if let Ok(specs) = cdp_fetch_cookies(port, target_id.as_deref()).await {
+        let filtered = filter_cookies_for_provider(&specs, provider_id);
+        let header = cookie_header_from_specs(&filtered, entry_url);
+        if !header.trim().is_empty() {
+          return Some(header);
+        }
+      }
+      return None;
+    }
+    match read_fp_chromium_cookies_from_disk(&profile_dir) {
+      Ok(read) if read.is_complete() => {
+        let filtered = filter_cookies_for_provider(&read.specs, provider_id);
+        let header = cookie_header_from_specs(&filtered, entry_url);
+        if header.trim().is_empty() {
+          None
+        } else {
+          Some(header)
+        }
+      }
+      _ => None,
+    }
+  }
+
+  /// v23：协议模式下将零 CDP 实例重启为「隐藏 + 带 CDP」的指纹内核（同一资料目录与登录态），
+  /// 仅在账号处于协议模式（lightweight_chat=true，网页窗口本就隐藏）时允许，绝不打断正在显示的网页窗口。
+  async fn ensure_protocol_cdp_port(app: &AppHandle, uuid: &str) -> Result<u16, String> {
+    {
+      let st = lock_state();
+      if let Some(inst) = st.accounts.get(uuid) {
+        if inst.cdp_port != 0 {
+          return Ok(inst.cdp_port);
+        }
+      }
+    }
+    let mgr = app
+      .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+      .map(|s| s.inner().clone())
+      .ok_or_else(|| "会话管理器不可用".to_string())?;
+    let (provider_id, profile_dir, proxy_url, entry_url) = {
+      let locked = mgr.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.uuid == uuid)
+        .cloned()
+        .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      if !acc.lightweight_chat {
+        return Err("账号当前为网页模式，不切换调试端口".to_string());
+      }
+      let spec = crate::providers::resolve_provider(&acc.provider_id)
+        .ok_or_else(|| "未找到对应的服务配置".to_string())?;
+      if !spec.info.enabled {
+        return Err("该服务尚未开放应用内嵌".to_string());
+      }
+      let proxy = crate::session_manager::SessionManager::resolve_account_effective_proxy(
+        &locked.store,
+        &acc,
+      )
+      .ok()
+      .flatten();
+      (
+        acc.provider_id.as_str().to_string(),
+        locked.app_data_dir.join("profiles").join(uuid),
+        proxy,
+        spec.info.entry_url.clone(),
+      )
+    };
+    let chrome = resolve_chrome(&profile_dir).ok_or_else(|| {
+      "未检测到 fingerprint-chromium 指纹内核，请先安装指纹内核".to_string()
+    })?;
+    let url = url::Url::parse(&entry_url).map_err(|e| format!("服务入口地址错误: {e}"))?;
+    if lock_state().accounts.contains_key(uuid) {
+      let _ = sleep_account(uuid);
+    }
+    // 不注入 Cookie、不开自动审批，只开 CDP；同资料目录会保留浏览器自己的登录 Cookie。
+    launch_account_page(
+      app,
+      uuid,
+      &provider_id,
+      &profile_dir,
+      proxy_url.as_ref(),
+      url.as_str(),
+      &[],
+      &chrome,
+      false,
+      true,
+    )
+    .await?;
+    let port = lock_state()
+      .accounts
+      .get(uuid)
+      .map(|i| i.cdp_port)
+      .unwrap_or(0);
+    if port == 0 {
+      return Err("未分配到 CDP 调试端口".to_string());
+    }
+    Ok(port)
+  }
+
+  /// 带重试地等待刚拉起的 CDP 内核就绪并读取全部 Cookie。
+  async fn cdp_fetch_cookies_wait(
+    port: u16,
+    target_id: Option<&str>,
+  ) -> Result<Vec<ImportedCookieSpec>, String> {
+    let mut last_err = String::from("CDP 尚未就绪");
+    let deadline = Instant::now() + Duration::from_millis(4500);
+    for _ in 0..20 {
+      if Instant::now() >= deadline {
+        break;
+      }
+      match cdp_fetch_cookies(port, target_id).await {
+        Ok(s) if !s.is_empty() => return Ok(s),
+        Ok(_) => last_err = "CDP Cookie 为空".to_string(),
+        Err(e) => last_err = e,
+      }
+      tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err(last_err)
+  }
+
+  async fn rescue_protocol_specs(
+    app: &AppHandle,
+    uuid: &str,
+    _provider_id: &str,
+  ) -> Result<Vec<ImportedCookieSpec>, String> {
+    let port = ensure_protocol_cdp_port(app, uuid).await?;
+    cdp_fetch_cookies_wait(port, None).await
+  }
+
+  /// v23：协议模式缺少有效 Cookie（比如 v22 已被覆盖）时的兜底：
+  /// 拉起/复用隐藏 CDP 内核，直接把浏览器里真实登录着的 Cookie 构造成协议请求头。
+  pub async fn rescue_protocol_cookie_header(
+    app: &AppHandle,
+    uuid: &str,
+    provider_id: &str,
+    entry_url: &str,
+  ) -> Option<String> {
+    let port = ensure_protocol_cdp_port(app, uuid).await.ok()?;
+    let specs = cdp_fetch_cookies_wait(port, None).await.ok()?;
+    let filtered = filter_cookies_for_provider(&specs, provider_id);
+    let header = cookie_header_from_specs(&filtered, entry_url);
+    if header.trim().is_empty() {
+      None
+    } else {
+      Some(header)
+    }
+  }
+
+  async fn cdp_call_timeout(
+    ws: &mut LocalWs,
+    id: i64,
+    method: &str,
+    params: serde_json::Value,
+    timeout_secs: u64,
+  ) -> Result<serde_json::Value, String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let payload = serde_json::json!({ "id": id, "method": method, "params": params });
+    ws.send(Message::Text(payload.to_string().into()))
+      .await
+      .map_err(|e| format!("CDP 发送失败: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+      let next = tokio::time::timeout_at(deadline, ws.next())
+        .await
+        .map_err(|_| "CDP 响应超时".to_string())?
+        .ok_or_else(|| "CDP 连接已关闭".to_string())?
+        .map_err(|e| format!("CDP 接收失败: {e}"))?;
+      if let Message::Text(text) = next {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
+          if val.get("id").and_then(|v| v.as_i64()) == Some(id) {
+            if let Some(err) = val.get("error") {
+              return Err(format!("CDP 错误({method}): {err}"));
+            }
+            return Ok(val.get("result").cloned().unwrap_or(serde_json::Value::Null));
+          }
+        }
+      }
+    }
+  }
+
+  fn cdp_origin_of(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw).ok()?;
+    let scheme = u.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+      return None;
+    }
+    let host = u.host_str()?.to_ascii_lowercase();
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{scheme}://{host}{port}"))
+  }
+
+  /// v23：在账号指纹浏览器页面内执行同源 fetch（真实 148 内核 TLS/HTTP2 指纹 + 页面 Cookie + cf_clearance），
+  /// 用于 Cloudflare 对 Rust HTTP 客户端返回 403 时的兜底代发。
+  pub async fn cdp_page_fetch(
+    uuid: &str,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+  ) -> Result<crate::fp_browser::CdpFetchResponse, String> {
+    let clean = uuid.trim();
+    let app_opt = {
+      let st = lock_state();
+      st.app.clone()
+    };
+    let app = app_opt
+      .or_else(|| APP_HANDLE.get().cloned())
+      .ok_or_else(|| "指纹浏览器尚未初始化".to_string())?;
+    let port = ensure_protocol_cdp_port(&app, clean).await?;
+    let client = reqwest::Client::builder()
+      .no_proxy()
+      .timeout(Duration::from_millis(1500))
+      .build()
+      .map_err(|e| format!("创建 CDP 客户端失败: {e}"))?;
+    let (_target_id, ws_url) = cdp_pick_page(&client, port, None)
+      .await
+      .ok_or_else(|| "CDP 页面不可用".to_string())?;
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
+      .await
+      .map_err(|e| format!("CDP 连接失败: {e}"))?;
+    let want_origin = cdp_origin_of(url).ok_or_else(|| "代发 URL 无效".to_string())?;
+    // 检查当前页面是否已在目标站点源，不在则导航到该源首页（入口页）并等待就绪。
+    let mut cur = fetch_cdp_eval_string(&mut ws, 1, "location.href").await.unwrap_or_default();
+    if cdp_origin_of(&cur).as_deref() != Some(want_origin.as_str()) {
+      let nav_url = format!("{want_origin}/");
+      let _ = cdp_call_timeout(
+        &mut ws,
+        2,
+        "Page.navigate",
+        serde_json::json!({ "url": nav_url }),
+        5,
+      )
+      .await;
+      for _ in 0..24 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        cur = fetch_cdp_eval_string(&mut ws, 3, "location.href").await.unwrap_or_default();
+        let ready = fetch_cdp_eval_string(&mut ws, 4, "document.readyState").await.unwrap_or_default();
+        if cdp_origin_of(&cur).as_deref() == Some(want_origin.as_str())
+          && (ready == "interactive" || ready == "complete")
+        {
+          break;
+        }
+      }
+    }
+    let url_json = serde_json::to_string(url).map_err(|e| format!("序列化 URL 失败: {e}"))?;
+    let method_json = serde_json::to_string(&method.to_ascii_uppercase())
+      .map_err(|e| format!("序列化方法失败: {e}"))?;
+    let headers_json = serde_json::to_string(headers).map_err(|e| format!("序列化请求头失败: {e}"))?;
+    let body_json = match body {
+      Some(b) => serde_json::to_string(&base64::engine::general_purpose::STANDARD.encode(b))
+        .map_err(|e| format!("序列化请求体失败: {e}"))?,
+      None => "null".to_string(),
+    };
+    let js = format!(
+      r#"(async()=>{{try{{const H={headers};const B={body};const init={{method:{method},headers:H,credentials:'include',cache:'no-store',redirect:'follow'}};if(B!==null){{const bin=atob(B);const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);init.body=u;}}const r=await fetch({url},init);const ab=await r.arrayBuffer();const u8=new Uint8Array(ab);let s='';const c=0x8000;for(let i=0;i<u8.length;i+=c){{s+=String.fromCharCode.apply(null,u8.subarray(i,i+c));}}const hs=[];r.headers.forEach((v,k)=>hs.push([k,v]));return JSON.stringify({{ok:true,status:r.status,headers:hs,b64:btoa(s),url:r.url}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e)}});}}}})()"#,
+      headers = headers_json,
+      body = body_json,
+      method = method_json,
+      url = url_json
+    );
+    let eval = cdp_call_timeout(
+      &mut ws,
+      5,
+      "Runtime.evaluate",
+      serde_json::json!({ "expression": js, "awaitPromise": true, "returnByValue": true }),
+      45,
+    )
+    .await?;
+    let _ = ws.close(None).await;
+    if eval.get("exceptionDetails").is_some() {
+      return Err("页面代发脚本异常".to_string());
+    }
+    let raw = eval
+      .get("result")
+      .and_then(|r| r.get("value"))
+      .and_then(|v| v.as_str())
+      .unwrap_or("");
+    if raw.is_empty() {
+      return Err("页面代发返回为空".to_string());
+    }
+    let parsed: serde_json::Value =
+      serde_json::from_str(raw).map_err(|e| format!("页面代发结果解析失败: {e}"))?;
+    if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+      return Err(format!(
+        "页面代发失败: {}",
+        parsed.get("error").and_then(|v| v.as_str()).unwrap_or("未知错误")
+      ));
+    }
+    let status = parsed.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let body_b64 = parsed.get("b64").and_then(|v| v.as_str()).unwrap_or("");
+    let body_bytes = base64::engine::general_purpose::STANDARD
+      .decode(body_b64)
+      .unwrap_or_default();
+    let mut resp_headers: Vec<(String, String)> = Vec::new();
+    if let Some(arr) = parsed.get("headers").and_then(|v| v.as_array()) {
+      for pair in arr {
+        if let Some(p) = pair.as_array() {
+          let k = p.first().and_then(|v| v.as_str()).unwrap_or("");
+          let v = p.get(1).and_then(|v| v.as_str()).unwrap_or("");
+          if !k.is_empty() {
+            resp_headers.push((k.to_string(), v.to_string()));
+          }
+        }
+      }
+    }
+    Ok(crate::fp_browser::CdpFetchResponse {
+      status,
+      headers: resp_headers,
+      body: body_bytes,
+    })
+  }
+
+  async fn fetch_cdp_eval_string(ws: &mut LocalWs, id: i64, expr: &str) -> Option<String> {
+    let v = cdp_call_timeout(
+      ws,
+      id,
+      "Runtime.evaluate",
+      serde_json::json!({ "expression": expr, "returnByValue": true }),
+      4,
+    )
+    .await
+    .ok()?;
+    v.get("result")
+      .and_then(|r| r.get("value"))
+      .and_then(|x| x.as_str())
+      .map(|s| s.to_string())
   }
 }
 

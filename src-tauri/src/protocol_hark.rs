@@ -48,6 +48,8 @@ fn allocate_hark_seen_order(messages: &HashMap<String, HarkMsgState>, id: &str) 
     .saturating_add(1)
 }
 
+const HARK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
+
 fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   let mut h = reqwest::header::HeaderMap::new();
   if let Ok(v) = reqwest::header::HeaderValue::from_str(cookie_header) {
@@ -65,7 +67,102 @@ fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
     reqwest::header::ACCEPT,
     reqwest::header::HeaderValue::from_static("application/json"),
   );
+  // v23：请求头与 148 内核（Windows Chromium 148）保持一致，降低 Cloudflare 风控概率。
+  h.insert(
+    reqwest::header::USER_AGENT,
+    reqwest::header::HeaderValue::from_static(HARK_BROWSER_UA),
+  );
+  h.insert(
+    reqwest::header::ACCEPT_LANGUAGE,
+    reqwest::header::HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
+  );
+  h.insert(
+    reqwest::header::HeaderName::from_static("sec-ch-ua"),
+    reqwest::header::HeaderValue::from_static("\"Chromium\";v=\"148\", \"Not_A Brand\";v=\"24\""),
+  );
+  h.insert(
+    reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
+    reqwest::header::HeaderValue::from_static("?0"),
+  );
+  h.insert(
+    reqwest::header::HeaderName::from_static("sec-ch-ua-platform"),
+    reqwest::header::HeaderValue::from_static("\"Windows\""),
+  );
+  h.insert(
+    reqwest::header::HeaderName::from_static("sec-fetch-site"),
+    reqwest::header::HeaderValue::from_static("same-origin"),
+  );
+  h.insert(
+    reqwest::header::HeaderName::from_static("sec-fetch-mode"),
+    reqwest::header::HeaderValue::from_static("cors"),
+  );
+  h.insert(
+    reqwest::header::HeaderName::from_static("sec-fetch-dest"),
+    reqwest::header::HeaderValue::from_static("empty"),
+  );
   h
+}
+
+fn hark_full_url(url: &str, query: &[(&str, &str)]) -> String {
+  if query.is_empty() {
+    return url.to_string();
+  }
+  match url::Url::parse(url) {
+    Ok(mut u) => {
+      {
+        let mut qp = u.query_pairs_mut();
+        for (k, v) in query {
+          qp.append_pair(k, v);
+        }
+      }
+      u.to_string()
+    }
+    Err(_) => url.to_string(),
+  }
+}
+
+/// v23：Hark 接口的 HTTP 响应（统一 reqwest 与隐藏 148 内核页面代发两种通道）。
+async fn hark_get_text(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  url: &str,
+  query: &[(&str, &str)],
+) -> Result<(u16, reqwest::header::HeaderMap, String), String> {
+  let resp = client
+    .get(url)
+    .query(query)
+    .headers(hark_headers(cookie_header))
+    .send()
+    .await
+    .map_err(|e| crate::protocol_client::format_reqwest_error(&e))?;
+  let status = resp.status().as_u16();
+  let headers = resp.headers().clone();
+  let text = resp.text().await.unwrap_or_default();
+  if status == 401 || status == 403 {
+    // Cloudflare 403 / 401 误判时，改用该账号隐藏 148 内核页面同源代发（真实 TLS + 页面 Cookie）。
+    let full_url = hark_full_url(url, query);
+    if let Ok(fb) = crate::protocol_client::browser_fetch_fallback(
+      cookie_header,
+      "GET",
+      &full_url,
+      &hark_headers(cookie_header),
+      None,
+    )
+    .await
+    {
+      let body_text = fb.text_lossy();
+      return Ok((fb.status, fb.headers, body_text));
+    }
+  }
+  Ok((status, headers, text))
+}
+
+fn hark_403_message(headers: &reqwest::header::HeaderMap, body: &str) -> String {
+  if crate::protocol_client::looks_like_cloudflare_block(403, headers, body.as_bytes()) {
+    "Hark 接口被 Cloudflare 拦截（HTTP 403），非登录过期；已尝试 148 内核代发仍失败".to_string()
+  } else {
+    "Hark 接口返回 HTTP 403（站点风控拦截），非登录过期".to_string()
+  }
 }
 
 pub async fn check_session(
@@ -78,21 +175,23 @@ pub async fn check_session(
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
     return ProtocolOutcome::FallbackWebView("初始化协议客户端失败".to_string());
   };
-  let resp = match client
-    .get(format!("{HARK_API_BASE}/auth/get-session"))
-    .headers(hark_headers(cookie_header))
-    .send()
-    .await
+  let (status, headers, text) = match hark_get_text(
+    &client,
+    cookie_header,
+    &format!("{HARK_API_BASE}/auth/get-session"),
+    &[],
+  )
+  .await
   {
-    Ok(r) => r,
+    Ok(v) => v,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 会话检查请求失败: {e}")),
   };
-  if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+  if status == 401 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
-  let Ok(text) = resp.text().await else {
-    return ProtocolOutcome::FallbackWebView("读取 Hark 会话响应失败".to_string());
-  };
+  if status == 403 {
+    return ProtocolOutcome::FallbackWebView(hark_403_message(&headers, &text));
+  }
   let trimmed = text.trim();
   if trimmed == "null" || trimmed.is_empty() {
     return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
@@ -348,19 +447,23 @@ pub async fn fetch_account_status(
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
     return ProtocolOutcome::FallbackWebView("初始化协议客户端失败".to_string());
   };
-  let sess_resp = match client
-    .get(format!("{HARK_API_BASE}/auth/get-session"))
-    .headers(hark_headers(cookie_header))
-    .send()
-    .await
+  let (sess_status, sess_headers, sess_text) = match hark_get_text(
+    &client,
+    cookie_header,
+    &format!("{HARK_API_BASE}/auth/get-session"),
+    &[],
+  )
+  .await
   {
-    Ok(r) => r,
+    Ok(v) => v,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("请求 Hark 会话失败: {e}")),
   };
-  if sess_resp.status().as_u16() == 401 || sess_resp.status().as_u16() == 403 {
+  if sess_status == 401 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
-  let sess_text = sess_resp.text().await.unwrap_or_default();
+  if sess_status == 403 {
+    return ProtocolOutcome::FallbackWebView(hark_403_message(&sess_headers, &sess_text));
+  }
   let trimmed = sess_text.trim();
   if trimmed == "null" || trimmed.is_empty() {
     return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
@@ -386,18 +489,23 @@ pub async fn fetch_account_status(
     .map(ToString::to_string);
 
   let (mut quota_text, mut quota_percent, mut quota_detail) = (None, None, None);
-  if let Ok(bill_resp) = client
-    .get(format!("{HARK_API_BASE}/billing/summary"))
-    .headers(hark_headers(cookie_header))
-    .send()
-    .await
+  if let Ok((code, b_headers, b_text)) = hark_get_text(
+    &client,
+    cookie_header,
+    &format!("{HARK_API_BASE}/billing/summary"),
+    &[],
+  )
+  .await
   {
-    let code = bill_resp.status().as_u16();
-    if code == 401 || code == 403 {
+    if code == 401 {
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }
-    if bill_resp.status().is_success() {
-      if let Ok(bill_val) = bill_resp.json::<Value>().await {
+    if code == 403 {
+      // 403 是风控/Cloudflare 拦截，不能当成登录过期把绿点置灰；仅返回不降级提示。
+      return ProtocolOutcome::FallbackWebView(hark_403_message(&b_headers, &b_text));
+    }
+    if (200..300).contains(&code) {
+      if let Ok(bill_val) = serde_json::from_str::<Value>(&b_text) {
         if let Some((qt, qp, qd)) = parse_hark_billing_summary(&bill_val) {
           quota_text = qt;
           quota_percent = qp;
@@ -408,14 +516,16 @@ pub async fn fetch_account_status(
   }
 
   if email.is_none() {
-    if let Ok(prof_resp) = client
-      .get(format!("{HARK_API_BASE}/profile"))
-      .headers(hark_headers(cookie_header))
-      .send()
-      .await
+    if let Ok((code, _p_headers, p_text)) = hark_get_text(
+      &client,
+      cookie_header,
+      &format!("{HARK_API_BASE}/profile"),
+      &[],
+    )
+    .await
     {
-      if prof_resp.status().is_success() {
-        if let Ok(prof_val) = prof_resp.json::<Value>().await {
+      if (200..300).contains(&code) {
+        if let Ok(prof_val) = serde_json::from_str::<Value>(&p_text) {
           email = prof_val
             .get("email")
             .and_then(|v| v.as_str())
@@ -1167,6 +1277,35 @@ async fn send_hark_get_with_retry(
   }
 }
 
+async fn send_hark_get_v23(
+  client: &mut reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  url: &str,
+  query: &[(&str, &str)],
+  timeout_secs: u64,
+) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), String> {
+  let resp = send_hark_get_with_retry(client, proxy_url, cookie_header, url, query, timeout_secs).await?;
+  let status = resp.status().as_u16();
+  let headers = resp.headers().clone();
+  let bytes = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+  if status == 401 || status == 403 {
+    let full_url = hark_full_url(url, query);
+    if let Ok(fb) = crate::protocol_client::browser_fetch_fallback(
+      cookie_header,
+      "GET",
+      &full_url,
+      &hark_headers(cookie_header),
+      None,
+    )
+    .await
+    {
+      return Ok((fb.status, fb.headers, fb.body));
+    }
+  }
+  Ok((status, headers, bytes))
+}
+
 async fn poll_hark_once_with_retry(
   client: &mut reqwest::Client,
   proxy_url: Option<&url::Url>,
@@ -1183,22 +1322,22 @@ async fn poll_hark_once_with_retry(
     ("dial", "initial"),
     ("first", "1"),
   ];
-  let resp = send_hark_get_with_retry(client, proxy_url, cookie_header, &poll_url, &query, 35).await?;
-  if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+  let (status, headers, bytes) =
+    send_hark_get_v23(client, proxy_url, cookie_header, &poll_url, &query, 35).await?;
+  if status == 401 {
     return Err("NEEDS_AUTH:Hark 登录已过期".to_string());
   }
-  if !resp.status().is_success() {
+  if status == 403 {
+    return Err(format!(
+      "BLOCKED:{}",
+      hark_403_message(&headers, &String::from_utf8_lossy(&bytes))
+    ));
+  }
+  if !(200..300).contains(&status) {
     return Ok(None);
   }
-  match resp.json::<Value>().await {
+  match serde_json::from_slice::<Value>(&bytes) {
     Ok(v) => Ok(Some(v)),
-    Err(e) if crate::protocol_client::is_retryable_transport_or_tls_error(&e) => {
-      crate::protocol_client::evict_protocol_http_client(proxy_url);
-      if let Ok(fresh) = crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 35) {
-        *client = fresh;
-      }
-      Ok(None)
-    }
     Err(_) => Ok(None),
   }
 }
@@ -1210,7 +1349,7 @@ async fn fetch_main_hark_conversation(
   tz: &str,
 ) -> ProtocolOutcome<String> {
   let main_url = format!("{HARK_API_BASE}/conversations/main");
-  let main_resp = match send_hark_get_with_retry(
+  let (status, headers, bytes) = match send_hark_get_v23(
     client,
     proxy_url,
     cookie_header,
@@ -1220,19 +1359,22 @@ async fn fetch_main_hark_conversation(
   )
   .await
   {
-    Ok(r) => r,
+    Ok(v) => v,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 获取主会话失败: {e}")),
   };
-  if main_resp.status().as_u16() == 401 || main_resp.status().as_u16() == 403 {
+  if status == 401 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
-  if !main_resp.status().is_success() {
-    return ProtocolOutcome::FallbackWebView(format!(
-      "Hark 主会话返回 HTTP {}",
-      main_resp.status().as_u16()
+  if status == 403 {
+    return ProtocolOutcome::FallbackWebView(hark_403_message(
+      &headers,
+      &String::from_utf8_lossy(&bytes),
     ));
   }
-  let Ok(main_json) = main_resp.json::<Value>().await else {
+  if !(200..300).contains(&status) {
+    return ProtocolOutcome::FallbackWebView(format!("Hark 主会话返回 HTTP {status}"));
+  }
+  let Ok(main_json) = serde_json::from_slice::<Value>(&bytes) else {
     return ProtocolOutcome::FallbackWebView("Hark 主会话 JSON 解析失败".to_string());
   };
   let Some(cid) = main_json
@@ -1276,8 +1418,11 @@ async fn upload_hark_attachments(
       .await
       .map_err(|e| format!("Hark 申请上传签名失败: {e}"))?;
     let p_status = presign_resp.status().as_u16();
-    if p_status == 401 || p_status == 403 {
+    if p_status == 401 {
       return Err("NEEDS_AUTH:Hark 登录已过期".to_string());
+    }
+    if p_status == 403 {
+      return Err("Hark 上传签名被站点风控拦截 (HTTP 403)，非登录过期".to_string());
     }
     if !presign_resp.status().is_success() {
       return Err(format!("Hark 上传签名返回 HTTP {p_status}"));
@@ -1391,6 +1536,9 @@ async fn poll_hark_reply(
       Err(err) => {
         if let Some(msg) = err.strip_prefix("NEEDS_AUTH:") {
           return ProtocolOutcome::NeedsAuth(msg.to_string());
+        }
+        if let Some(msg) = err.strip_prefix("BLOCKED:") {
+          return ProtocolOutcome::FallbackWebView(msg.to_string());
         }
       }
     }
@@ -1514,6 +1662,9 @@ pub async fn send_and_poll_reply(
         if let Some(msg) = err.strip_prefix("NEEDS_AUTH:") {
           return ProtocolOutcome::NeedsAuth(msg.to_string());
         }
+        if let Some(msg) = err.strip_prefix("BLOCKED:") {
+          return ProtocolOutcome::FallbackWebView(msg.to_string());
+        }
       }
     }
   }
@@ -1636,7 +1787,26 @@ pub async fn send_and_poll_reply(
         ));
       }
     };
-    let status = send_resp.status().as_u16();
+    let mut status = send_resp.status().as_u16();
+    let send_resp_headers = send_resp.headers().clone();
+    let mut browser_resp: Option<crate::protocol_client::BrowserFetchResponse> = None;
+    if status == 401 || status == 403 {
+      let send_full = hark_full_url(&send_url, &[("cid", cid.as_str())]);
+      if let Ok(body_bytes) = serde_json::to_vec(&send_body) {
+        if let Ok(fb) = crate::protocol_client::browser_fetch_fallback(
+          cookie_header,
+          "POST",
+          &send_full,
+          &hark_headers(cookie_header),
+          Some(&body_bytes),
+        )
+        .await
+        {
+          status = fb.status;
+          browser_resp = Some(fb);
+        }
+      }
+    }
     if matches!(status, 400 | 401 | 403 | 404 | 422 | 429) {
       if let Some(checkpoint) = checkpoint {
         if let Err(error) = checkpoint(false).await {
@@ -1644,20 +1814,36 @@ pub async fn send_and_poll_reply(
         }
       }
     }
-    if status == 401 || status == 403 {
+    if status == 401 {
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }
-    if send_resp.status().is_success() {
+    if status == 403 {
+      let msg = match browser_resp.as_ref() {
+        Some(fb) => {
+          let body_str = fb.text_lossy();
+          hark_403_message(&fb.headers, &body_str)
+        }
+        None => {
+          let body_text = send_resp.text().await.unwrap_or_default();
+          hark_403_message(&send_resp_headers, &body_text)
+        }
+      };
+      return ProtocolOutcome::FallbackWebView(msg);
+    }
+    if (200..300).contains(&status) {
       send_ok = true;
       break;
     }
-    let body_snip: String = send_resp
-      .text()
-      .await
-      .unwrap_or_default()
-      .chars()
-      .take(180)
-      .collect();
+    let body_snip: String = match browser_resp.as_ref() {
+      Some(fb) => fb.text_lossy().chars().take(180).collect(),
+      None => send_resp
+        .text()
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(180)
+        .collect(),
+    };
     last_send_err = if body_snip.is_empty() {
       format!("Hark 发送返回 HTTP {status}")
     } else {
@@ -1864,6 +2050,7 @@ pub async fn resolve_approval_and_resume_with_ignored(
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 提交审批失败: {e}")),
   };
   let mut status = resp.status().as_u16();
+  let resp_status_headers = resp.headers().clone();
   let dec_low = decision_value.trim().to_ascii_lowercase();
   let is_negative = dec_low.contains("deny")
     || dec_low.contains("reject")
@@ -1880,10 +2067,49 @@ pub async fn resolve_approval_and_resume_with_ignored(
       }
     }
   }
-  if status == 401 || status == 403 {
+  if status == 401 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
-  if !resp.status().is_success() && !matches!(status, 404 | 409 | 410) {
+  let mut browser_ok = false;
+  if status == 403 {
+    let body = serde_json::json!({
+      "conversationId": cid,
+      "dispatchId": dispatch_id,
+      "requestId": request_id,
+      "type": "user_input",
+      "value": decision_value,
+    });
+    let tool_url = format!("{HARK_API_BASE}/messages/tool-response");
+    let mut fb_opt: Option<crate::protocol_client::BrowserFetchResponse> = None;
+    if let Ok(body_bytes) = serde_json::to_vec(&body) {
+      fb_opt = crate::protocol_client::browser_fetch_fallback(
+        cookie_header,
+        "POST",
+        &tool_url,
+        &hark_headers(cookie_header),
+        Some(&body_bytes),
+      )
+      .await
+      .ok();
+    }
+    match fb_opt {
+      Some(fb) if fb.status == 401 => {
+        return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
+      }
+      Some(fb) if fb.is_success() => {
+        browser_ok = true;
+      }
+      Some(fb) => {
+        let body_str = fb.text_lossy();
+        return ProtocolOutcome::FallbackWebView(hark_403_message(&fb.headers, &body_str));
+      }
+      None => {
+        let body_str = resp.text().await.unwrap_or_default();
+        return ProtocolOutcome::FallbackWebView(hark_403_message(&resp_status_headers, &body_str));
+      }
+    }
+  }
+  if !browser_ok && !resp.status().is_success() && !matches!(status, 404 | 409 | 410) {
     let snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
     return ProtocolOutcome::FallbackWebView(if snip.is_empty() {
       format!("Hark 审批提交返回 HTTP {status}")

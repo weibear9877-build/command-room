@@ -2440,7 +2440,7 @@ fn is_noise_cookie_name(name: &str) -> bool {
 }
 
 #[allow(dead_code)]
-fn is_auth_cookie_name(name: &str) -> bool {
+pub fn is_auth_cookie_name(name: &str) -> bool {
   let lower = name.trim().to_ascii_lowercase();
   const KEYWORDS: &[&str] = &[
     "session",
