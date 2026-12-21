@@ -5692,17 +5692,17 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const id = `acc:${acc.providerId}:${acc.uuid}`;
     const pinned = desktopPinnedIds.has(id);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
-    // v15：删掉「网页隔离会话」这类固定副标题；异常状态优先显示，否则正在右侧屏幕显示的账号
-    // 显示绿字「● 已打开」，未显示的留空。
-    const shownOnRight = isAccountShownOnRightStage(state, acc);
+    // v16：删掉「网页隔离会话」这类固定副标题；异常状态优先显示，否则正在右侧屏幕显示的账号
+    // 按其形态显示绿字「网页会话」/「轻量会话」，未打开的留空。
+    const rightStageLabel = resolveRightStageSessionLabel(state, acc);
     let preview = "";
     let previewOpened = false;
     if (presence.state === "offline") {
       preview = pageError ? tBackend(pageError) : t("登录态失效，请重登");
     } else if (presence.state === "limited" && !lastDirect) {
       preview = t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "");
-    } else if (shownOnRight) {
-      preview = t("● 已打开");
+    } else if (rightStageLabel) {
+      preview = rightStageLabel;
       previewOpened = true;
     }
     const latestDirectTs = latestMessageTimestamp(directChat?.messages);
@@ -6774,6 +6774,10 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
     // 此时格内是纯 DOM 的原生协议聊天/登录界面，不再创建 .wx-split-hole 也不拉起 fingerprint-chromium。
     const isNative = Boolean(acc && usesNativeDirectStage(acc));
     const authWaitKind = acc && isNative ? resolveFpAuthWaitKind(state, acc) : null;
+    // v16：支持双模式的账号（Hark / Muse / 小豆）在每个分屏格顶栏也提供「⚡ 协议 | 网页」一键切换。
+    const modeSegHtml = acc && supportsLightweightMode(acc)
+      ? renderFpModeSeg(acc, isNative ? "light" : "web")
+      : "";
     const barActions = acc
       ? isNative
         ? `<span class="wx-split-cell-actions">
@@ -6819,6 +6823,7 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
                 : `<span class="wx-brand-tag">${escapeHtml(providerShort)}</span>`
               : ""
           }
+          ${modeSegHtml}
           ${acc ? `<span class="wx-stage-route-pill wx-split-cell-route" title="${escapeHtml(routeLabel)}">${escapeHtml(routeLabel)}</span>` : ""}
           ${acc && !isNative ? `<span class="wx-stage-fp-pill wx-split-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>` : ""}
           ${barActions}
@@ -7418,20 +7423,11 @@ function renderDesktopStageArea(
       : activeAcc.proxyUrl
         ? t("独立代理")
         : "";
-    const supportsLightweight =
-      activeAcc.providerId === "xiaodou" ||
-      ((activeAcc.providerId === "hark" || activeAcc.providerId === "muse") &&
-        (activeAcc.authState === "authenticated" || Boolean(activeAcc.lightweightChat)));
+    const supportsLightweight = supportsLightweightMode(activeAcc);
     const isWindowsFp = state.platform === "windows";
     const activeDupExit = findDuplicateExitIp(state, activeAcc);
-    const modeHtml = supportsLightweight
-      ? `
-        <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换")}">
-          <button class="wx-mode-opt" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(activeAcc.uuid)}" data-lightweight-enabled="0" title="${tHtml("切换到轻量原生协议对话")}" type="button">${tHtml("⚡ 协议")}</button>
-          <span class="wx-mode-opt active">${tHtml("网页")}</span>
-        </div>
-      `
-      : "";
+    // v16：单屏网页顶栏统一用「⚡ 协议 | 网页」分段控件（点「⚡ 协议」切到轻量会话）。
+    const modeHtml = supportsLightweight ? renderFpModeSeg(activeAcc, "web") : "";
     return `
       <main class="wx-stage wx-stage-webview">
         <header class="wx-stage-header" data-wx-drag="1">
@@ -13916,17 +13912,17 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     const pageError = findAccountPageError(state, acc);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
     const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
-    // v15：删掉「网页隔离会话」这类固定副标题；异常状态优先显示，否则正在右侧屏幕显示的账号
-    // 显示绿字「● 已打开」，未显示的留空。
-    const shownOnRight = isAccountShownOnRightStage(state, acc);
+    // v16：删掉「网页隔离会话」这类固定副标题；异常状态优先显示，否则正在右侧屏幕显示的账号
+    // 按其形态显示绿字「网页会话」/「轻量会话」，未打开的留空。
+    const rightStageLabel = resolveRightStageSessionLabel(state, acc);
     let preview = "";
     let previewOpened = false;
     if (presence.state === "offline") {
       preview = pageError ? tBackend(pageError) : t("登录态失效，请重登");
     } else if (presence.state === "limited" && !lastMsg) {
       preview = t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "");
-    } else if (shownOnRight) {
-      preview = t("● 已打开");
+    } else if (rightStageLabel) {
+      preview = rightStageLabel;
       previewOpened = true;
     }
 
@@ -14595,6 +14591,41 @@ function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   }
   if (acc.authState !== "authenticated") return false;
   return (acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat);
+}
+
+/** v16：哪些账号支持「网页 ↔ 轻量协议」双模式一键切换。
+ *  - Hark / Muse：登录后（或已开启轻量模式）可在网页会话与轻量原生协议会话之间切换；
+ *  - 小豆：桌面端支持轻量协议 ↔ 网页双模式；
+ *  - Cue / Dot / Gemini 为纯原生协议账号（后端不允许关闭轻量协议标志），不提供网页切换。 */
+function supportsLightweightMode(acc: AccountRecord | undefined): boolean {
+  if (!acc) return false;
+  if (acc.providerId === "xiaodou") return !isMobilePlatform(snapshot?.platform);
+  if (acc.providerId === "hark" || acc.providerId === "muse") {
+    return acc.authState === "authenticated" || Boolean(acc.lightweightChat);
+  }
+  return false;
+}
+
+/** v16：顶栏/分屏格顶栏的「⚡ 协议 | 网页」一键切换分段控件（与单屏顶栏同一套样式与 data 绑定）。
+ *  - mode = "web"：当前是网页会话，点「⚡ 协议」切到轻量会话（data-lightweight-enabled=1）；
+ *  - mode = "light"：当前是轻量会话，点「网页」切回网页会话（data-lightweight-enabled=0）。 */
+function renderFpModeSeg(acc: AccountRecord, mode: "web" | "light"): string {
+  const protoHtml =
+    mode === "light"
+      ? `<span class="wx-mode-opt active">${tHtml("⚡ 协议")}</span>`
+      : `<button class="wx-mode-opt" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="1" title="${tHtml("切换到轻量会话（原生协议对话）")}" type="button">${tHtml("⚡ 协议")}</button>`;
+  const webHtml =
+    mode === "web"
+      ? `<span class="wx-mode-opt active">${tHtml("网页")}</span>`
+      : `<button class="wx-mode-opt" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="0" title="${tHtml("切换到网页会话")}" type="button">${tHtml("网页")}</button>`;
+  return `<div class="wx-mode-seg wx-split-mode-seg" role="group" aria-label="${tHtml("网页 / 轻量会话切换")}">${protoHtml}${webHtml}</div>`;
+}
+
+/** v16：账号在左侧列表副标题的会话形态文案：正在右侧以网页形式显示 → 网页会话；
+ *  以轻量/原生协议界面显示 → 轻量会话；未在右侧显示返回空。 */
+function resolveRightStageSessionLabel(state: ManagerSnapshot, acc: AccountRecord): string {
+  if (!isAccountShownOnRightStage(state, acc)) return "";
+  return usesNativeDirectStage(acc) ? t("轻量会话") : t("网页会话");
 }
 
 type DirectShellConfig = {
@@ -25393,12 +25424,39 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!uuid) return;
       const targetPid = resolveElementProviderId(btn, provider.id);
       const enabled = btn.dataset.lightweightEnabled !== "1";
+      const busyKey = `lw:${targetPid}:${uuid}`;
+      if (fpSplitActionBusy.has(busyKey)) return;
+      fpSplitActionBusy.add(busyKey);
       cueStageError = "";
-      await callCommand("set_account_lightweight_chat", {
-        providerId: targetPid,
-        uuid,
-        enabled,
-      });
+      try {
+        await callCommand("set_account_lightweight_chat", {
+          providerId: targetPid,
+          uuid,
+          enabled,
+        });
+        // v16：网页 ↔ 轻量会话切换后与右侧屏幕联动（Windows 指纹浏览器）：
+        // - 切回轻量会话：立即收回并结束该账号的 fingerprint-chromium 窗口（资料与 Cookie 保留），
+        //   单屏/分屏格都切回轻量聊天界面；左侧列表副标题随之显示「轻量会话」。
+        // - 切回网页会话：若该账号在分屏格中，立即重新拉起它的独立指纹浏览器窗口。
+        if (snapshot && snapshot.platform === "windows") {
+          const slotKey = fpSplitSlots.find((k) => {
+            const p = parseFpSplitSlotKey(k || "");
+            return Boolean(p && p.providerId === targetPid && p.uuid === uuid);
+          });
+          if (enabled) {
+            try {
+              await invoke<boolean>("sleep_fp_account", { uuid });
+            } catch {
+              // 未运行/已释放时忽略
+            }
+          } else if (fpSplitMode > 1 && slotKey) {
+            await ensureFpSplitSlotRunning(slotKey);
+          }
+          forceFpLayoutResync();
+        }
+      } finally {
+        fpSplitActionBusy.delete(busyKey);
+      }
     });
   });
 
