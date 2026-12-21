@@ -609,6 +609,8 @@ mod imp {
     content_insets: Option<DockCrop>,
     /// v18：剥成 WS_POPUP 后的短时间内持续重测裁剪偏移（等 Chrome 按新窗口样式完成重排）。
     crop_settle_until: Option<Instant>,
+    /// v19：显示前「外框/裁剪区域校验」连续失败的次数；超过 40 帧后兜底显示，避免永远隐藏。
+    show_fail_count: u32,
     /// v17：是否已经把该窗口从任务栏移除（ITaskbarList::DeleteTab）。
     taskbar_removed: bool,
   }
