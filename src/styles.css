@@ -9607,6 +9607,35 @@ body,
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
+/* v22：顶栏 / 分屏格「协议 | 网页」切换选中态一目了然：
+ * 当前态用实心高对比色块 + 白字（协议=绿、网页=蓝），非当前项保持淡色并带悬停高亮。 */
+.wx-mode-opt.proto {
+  color: #0a8f4d;
+}
+.wx-mode-opt.web {
+  color: #2563eb;
+}
+.wx-mode-opt:not(.active):hover {
+  background: rgba(7, 193, 96, 0.12);
+}
+.wx-mode-opt.web:not(.active):hover {
+  background: rgba(37, 99, 235, 0.12);
+}
+.wx-mode-opt.proto.active {
+  background: #07c160;
+  color: #ffffff;
+  font-weight: 700;
+  box-shadow: 0 1px 3px rgba(7, 193, 96, 0.4);
+  padding: 0 9px;
+}
+.wx-mode-opt.web.active {
+  background: #2563eb;
+  color: #ffffff;
+  font-weight: 700;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.4);
+  padding: 0 9px;
+}
+
 .wx-stage-mode-pill.proto {
   background: rgba(7, 193, 96, 0.14);
   color: #07c160;
