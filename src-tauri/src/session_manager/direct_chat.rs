@@ -377,10 +377,66 @@ impl SessionManager {
       let _ = &self.protocol_cookie_read_lock;
       // 点击/进入协议聊天前，若该账号的指纹浏览器正在运行，先立即拉一次最新 Cookie 回写，
       // 确保在指纹浏览器里刚登录完就点协议聊天也能直接用上最新登录态。
+      crate::fp_browser::set_app_handle(app);
       if crate::fp_browser::is_external(&key.uuid) {
         crate::fp_browser::flush_cookie_sync(&key.uuid).await;
       }
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
+      let entry_url_str = spec.info.entry_url.clone();
+      let provider_str = key.provider_id.as_str().to_string();
+      // v23：优先直接读取 fp-chromium 内核里的最新完整 Cookie 构造请求头（带 CDP 走 CDP；零 CDP 仅用
+      // 完整磁盘解密快照），不再依赖 WebView2 存储来回倒一手，避开 v22 的损坏覆盖链路。
+      let mut fresh: Option<String> = None;
+      if key.provider_id.is_hark() || key.provider_id.is_muse() {
+        fresh =
+          crate::fp_browser::protocol_cookie_header(&key.uuid, &provider_str, &entry_url_str).await;
+        let fresh_has_auth = fresh
+          .as_deref()
+          .map(crate::protocol_client::cookie_header_has_auth)
+          .unwrap_or(false);
+        if !fresh_has_auth {
+          // 仅当该账号处于协议模式（lightweight_chat=true）且当前活跃或内核已在运行时，
+          // 才允许用隐藏 CDP 内核兜底读取，绝不打断正在网页模式显示的窗口。
+          let allow_rescue = {
+            let locked = self.inner.lock().await;
+            let lightweight = locked
+              .store
+              .accounts
+              .iter()
+              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+              .map(|a| a.lightweight_chat)
+              .unwrap_or(false);
+            let active = locked
+              .active_slot
+              .as_ref()
+              .is_some_and(|s| &s.account_key == key);
+            lightweight && (active || crate::fp_browser::is_external(&key.uuid))
+          };
+          if allow_rescue {
+            if let Some(h) = crate::fp_browser::rescue_protocol_cookie_header(
+              app,
+              &key.uuid,
+              &provider_str,
+              &entry_url_str,
+            )
+            .await
+            {
+              if !h.trim().is_empty() {
+                fresh = Some(h);
+              }
+            }
+          }
+        }
+      }
+      if let Some(header) = fresh.filter(|h| {
+        !h.trim().is_empty() && crate::protocol_client::cookie_header_has_auth(h)
+      }) {
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          cache.insert(key.clone(), (header.clone(), now_ms()));
+        }
+        crate::protocol_client::register_protocol_cookie_owner(&header, &key.uuid);
+        return Ok(header);
+      }
       let in_warm_pool = {
         let locked = self.inner.lock().await;
         locked.warm_pool.contains_key(key)
@@ -390,6 +446,7 @@ impl SessionManager {
         if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
           if let Some((header, ts)) = cache.get(key) {
             if now.saturating_sub(*ts) < 300_000 && !header.trim().is_empty() {
+              crate::protocol_client::register_protocol_cookie_owner(header, &key.uuid);
               return Ok(header.clone());
             }
           }
@@ -411,6 +468,7 @@ impl SessionManager {
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
             cache.insert(key.clone(), (header.clone(), now_ms()));
           }
+          crate::protocol_client::register_protocol_cookie_owner(header, &key.uuid);
           return Ok(header.clone());
         }
       }
@@ -418,6 +476,7 @@ impl SessionManager {
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
         if let Some((cached, ts)) = cache.get(key) {
           if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
+            crate::protocol_client::register_protocol_cookie_owner(cached, &key.uuid);
             return Ok(cached.clone());
           }
         }

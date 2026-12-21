@@ -2342,6 +2342,7 @@ impl SessionManager {
     raw_provider: &str,
     raw_uuid: &str,
     incoming: Vec<platform::ImportedCookieSpec>,
+    authoritative: bool,
   ) -> Result<bool, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -2396,6 +2397,15 @@ impl SessionManager {
       );
     }
     let filtered: Vec<platform::ImportedCookieSpec> = dedup.into_values().collect();
+    // v23：非权威来源（本地 SQLite 解密快照）必须含至少一个认证类 Cookie 才允许回写，
+    // 且下面写入时绝不清空/删除已有 Cookie，只做合并（AddOrUpdateCookie）。
+    if !authoritative
+      && !filtered
+        .iter()
+        .any(|c| platform::is_auth_cookie_name(&c.name))
+    {
+      return Ok(false);
+    }
 
     let (url, proxy_raw, profile_dir) = {
       let locked = self.inner.lock().await;
@@ -2426,6 +2436,8 @@ impl SessionManager {
     };
 
     let cookie_hint = platform::extract_identity_hint_from_cookies(&filtered);
+    // v23：clear_hosts 传空 → 写入只合并/覆盖同 key Cookie，严禁清空既有登录态；
+    // 即使本次快照不完整或只读到噪声 Cookie，也不会把旧的有效登录 Cookie 删掉。
     let win_cold_summary = self
       .write_imported_cookies_to_store(
         app,
@@ -2434,9 +2446,10 @@ impl SessionManager {
         &proxy_raw,
         &profile_dir,
         &filtered,
-        &cookie_hosts,
+        &[],
       )
       .await?;
+    self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
     if provider_id.is_muse() {
       crate::protocol_muse::invalidate_account_caches(&uuid);
