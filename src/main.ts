@@ -3189,6 +3189,39 @@ function installWindowEdgeResize(): void {
   );
 }
 
+/** v13：文档级窗口拖动委托（只装一次）。修复 v12 把顶部拖动区改成 6px 缩放热区后主窗口拖不动的问题：
+ *  - 顶部 6px 由 installWindowEdgeResize 在 window 捕获阶段吃掉（不会到达这里）；
+ *  - 其余落在主顶栏空白（含 .wx-topbar-drag-space）、[data-wx-drag] 区域的左键按住 -> start_dragging；
+ *  - 按钮/链接/输入框/菜单/分段控件/搜索框/分隔器不触发；双击空白 -> 最大化/还原。 */
+let windowDragDelegateInstalled = false;
+function installWindowDragDelegate(): void {
+  if (windowDragDelegateInstalled) return;
+  windowDragDelegateInstalled = true;
+  const INTERACTIVE =
+    "button, a, input, textarea, select, option, [role='button'], [role='menu'], [role='group'], [contenteditable='true'], .wx-search-box, .wx-mode-seg, .wx-pane-toggle-group, .wx-col-resizer, .glass-seg-pill";
+  // 用冒泡阶段：按钮等交互控件自己的处理先执行；不阻止空白的默认行为以外的其他事件。
+  document.addEventListener("mousedown", (ev) => {
+    if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+    if (ev.button !== 0 || modal.kind !== "none") return;
+    if (document.body.classList.contains("wx-col-resizing")) return;
+    const target = ev.target as HTMLElement | null;
+    if (!target) return;
+    if (target.closest(INTERACTIVE)) return;
+    const region = target.closest<HTMLElement>(
+      ".wx-topbar-drag-space, .glass-topbar, [data-wx-drag]"
+    );
+    if (!region) return;
+    // 顶部 6px 属于缩放热区，不在这里拖动（通常已被捕获阶段拦截，这里再兜一层）。
+    if (ev.clientY <= 6) return;
+    ev.preventDefault();
+    if (ev.detail === 2) {
+      void invoke("window_control", { action: "toggle_maximize", direction: null }).catch(() => {});
+    } else {
+      void invoke("window_control", { action: "start_dragging", direction: null }).catch(() => {});
+    }
+  });
+}
+
 function attachDesktopStageResizeObserver(): void {
   if (typeof ResizeObserver === "undefined" || !snapshot || isMobilePlatform(snapshot.platform)) {
     return;
@@ -5324,6 +5357,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         </div>
         ${remoteCount > 0 ? `<span class="wx-stage-route-pill">💻 ${remoteCount}</span>` : ""}
       </div>
+      <div class="wx-topbar-drag-space" data-wx-drag="1" aria-hidden="true"></div>
       <div class="glass-topbar-right">
         ${state.platform === "windows" ? renderFpSplitModeSegHtml() : ""}
         <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
@@ -19977,24 +20011,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await invoke("open_external_url", { url }).catch(() => {});
   });
 
-  document.querySelectorAll<HTMLElement>("[data-wx-drag]").forEach((el) => {
-    el.addEventListener("mousedown", (ev) => {
-      if (isMobilePlatform(state.platform) || ev.button !== 0 || modal.kind !== "none") return;
-      const target = ev.target as HTMLElement | null;
-      if (
-        target?.closest(
-          "button, a, input, textarea, select, [role='button'], [role='menu'], .wx-search-box, .wx-mode-seg, .wx-pane-toggle-group, .wx-col-resizer"
-        )
-      ) {
-        return;
-      }
-      if (ev.detail === 2) {
-        void invoke("window_control", { action: "toggle_maximize", direction: null }).catch(() => {});
-      } else {
-        void invoke("window_control", { action: "start_dragging", direction: null }).catch(() => {});
-      }
-    });
-  });
+  // v13：主窗口拖动改为「文档级事件委托 + 统一判定」，不再给每个 [data-wx-drag] 元素逐个绑 mousedown：
+  //  - 顶部 6px 留给 installWindowEdgeResize 做上下缩放（capture 阶段 stopImmediatePropagation）；
+  //  - 主顶栏空白处、.wx-topbar-drag-space、data-wx-drag 区域（顶栏 / 舞台顶栏 / 分组顶栏）按住即可拖动整个窗口；
+  //  - 双击空白区域最大化 / 还原；按钮、链接、输入框、分段控件、搜索框一律不触发拖动。
+  installWindowDragDelegate();
 
   document.querySelector("#win-minimize-btn")?.addEventListener("click", () => {
     void invoke("window_control", { action: "minimize", direction: null }).catch(() => {});

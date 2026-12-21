@@ -13159,6 +13159,22 @@ body.wx-col-resizing * {
   -webkit-app-region: drag;
 }
 
+/* v13：主顶栏中间的可拖动空白区（顶部 6px 之外，按住即可拖动整个窗口） */
+.wx-topbar-drag-space {
+  flex: 1 1 24px;
+  align-self: stretch;
+  min-width: 24px;
+  height: 100%;
+  cursor: default;
+  -webkit-app-region: drag;
+}
+.glass-topbar {
+  cursor: default;
+}
+.glass-topbar-left {
+  cursor: default;
+}
+
 .glass-topbar-left {
   flex: 1 1 auto;
   display: flex;
