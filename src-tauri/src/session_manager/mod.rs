@@ -3715,7 +3715,21 @@ impl SessionManager {
       .saturating_sub(top_phys)
       .saturating_sub(bottom_inset_phys);
 
+    // v19：走内核指纹浏览器（fingerprint-chromium）或处于 2/4 分屏时，所有账号底板 WebView2
+    // （about:blank 白底）必须绝对隐藏：它们原本以「整块舞台矩形」显示，会盖住分屏顶栏、
+    // 空位卡片与单屏顶栏（v18 实测「顶栏没了」的根因）；网页内容由贴靠的 chrome.exe 提供。
+    #[cfg(windows)]
+    let fp_force_hide_stage = crate::fp_browser::split_mode() > 1
+      || locked.active_slot.as_ref().is_some_and(|slot| {
+        Self::fp_kernel_installed(&locked.app_data_dir, &slot.account_key)
+      });
+    #[cfg(not(windows))]
+    let fp_force_hide_stage = false;
+
     let active_committed_label = locked.active_slot.as_ref().and_then(|slot| {
+      if fp_force_hide_stage {
+        return None;
+      }
       let hiding_native_stage = slot.account_key.provider_id.is_external()
         || locked
           .store
@@ -3795,12 +3809,27 @@ impl SessionManager {
 
     let auto_approve = locked.store.settings.auto_approve;
     for entry in locked.warm_pool.values() {
-      let keep_visible = Some(&entry.webview_label) == active_committed_label.as_ref()
-        || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref())
-        || extra_rects.contains_key(&entry.account_key);
-      let keep_group_behind =
-        group_work_behind && locked.in_flight_group_members.contains_key(&entry.account_key);
-      let keep_group_offscreen_win = !keep_visible
+      // v19：该账号已走内核指纹浏览器，或当前处于分屏模式：底板 WebView2 永远隐藏。
+      let fp_owned = {
+        #[cfg(windows)]
+        {
+          crate::fp_browser::split_mode() > 1
+            || Self::fp_kernel_installed(&locked.app_data_dir, &entry.account_key)
+        }
+        #[cfg(not(windows))]
+        {
+          false
+        }
+      };
+      let keep_visible = !fp_owned
+        && (Some(&entry.webview_label) == active_committed_label.as_ref()
+          || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref())
+          || extra_rects.contains_key(&entry.account_key));
+      let keep_group_behind = !fp_owned
+        && group_work_behind
+        && locked.in_flight_group_members.contains_key(&entry.account_key);
+      let keep_group_offscreen_win = !fp_owned
+        && !keep_visible
         && group_work_offscreen_win
         && locked.in_flight_group_members.contains_key(&entry.account_key);
       if keep_group_behind {

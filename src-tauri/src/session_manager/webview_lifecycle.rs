@@ -4,7 +4,7 @@ impl SessionManager {
   /// 判断该账号是否应走内核级指纹浏览器（本机存在 fingerprint-chromium）。
   /// 内核可用时，账号 WebView2 只作 about:blank 空白底板，绝不加载目标网站。
   #[cfg(desktop)]
-  fn fp_kernel_installed(app_data_dir: &std::path::Path, key: &AccountKey) -> bool {
+  pub(super) fn fp_kernel_installed(app_data_dir: &std::path::Path, key: &AccountKey) -> bool {
     #[cfg(windows)]
     {
       crate::fp_browser::resolve_chrome(&app_data_dir.join("profiles").join(&key.uuid)).is_some()
