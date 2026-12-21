@@ -20112,6 +20112,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const raw = Number(btn.dataset.fpSplitMode);
       const nextMode: FpSplitMode = raw === 2 ? 2 : raw === 4 ? 4 : 1;
       if (fpSplitMode === nextMode) return;
+      const leavingSplitMode = fpSplitMode > 1 && nextMode === 1;
+      // v18：从 2 分屏 / 4 分屏切回单屏时，记住分屏中最后点击/激活的格子账号；
+      // 若该格为空或账号已不存在，则取第一个非空分屏格账号，切回单屏后自动切换过去并显示其页面。
+      let carryOverKey: { providerId: ProviderId; uuid: string } | null = null;
+      if (leavingSplitMode) {
+        const candidateKeys = [fpSplitSlots[fpSplitActiveSlot] || "", ...fpSplitSlots];
+        for (const k of candidateKeys) {
+          const parsed = parseFpSplitSlotKey(k);
+          if (!parsed) continue;
+          if (
+            state.accounts.some(
+              (a) => a.providerId === parsed.providerId && a.uuid === parsed.uuid
+            )
+          ) {
+            carryOverKey = {
+              providerId: parsed.providerId as ProviderId,
+              uuid: parsed.uuid,
+            };
+            break;
+          }
+        }
+      }
       fpSplitMode = nextMode;
       fpSplitPickerSlot = -1;
       if (nextMode > 1) {
@@ -20146,6 +20168,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         for (const key of fpSplitSlots) {
           if (key) await ensureFpSplitSlotRunning(key);
         }
+      }
+      if (carryOverKey) {
+        const targetPid = carryOverKey.providerId;
+        const targetUuid = carryOverKey.uuid;
+        viewMode = "provider";
+        clearUnreadForTarget(unreadKeyForAccount(targetPid, targetUuid));
+        touchChatActivity(
+          targetPid === "api" || targetPid === "cli"
+            ? `ext:${targetUuid}`
+            : `acc:${targetPid}:${targetUuid}`
+        );
+        directTopicsOpen = false;
+        const targetAcc = state.accounts.find(
+          (a) => a.providerId === targetPid && a.uuid === targetUuid
+        );
+        const alreadyWarm = state.warmAccounts.some(
+          (k) => k.providerId === targetPid && k.uuid === targetUuid
+        );
+        await callCommand(
+          "switch_account",
+          { providerId: targetPid, uuid: targetUuid },
+          alreadyWarm || usesNativeDirectStage(targetAcc)
+            ? null
+            : { providerId: targetPid, uuid: targetUuid }
+        );
       }
       forceFpLayoutResync();
     });
