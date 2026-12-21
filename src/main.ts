@@ -2910,6 +2910,27 @@ function fpSplitAccountKey(acc: { providerId: string; uuid: string }): string {
 
 loadFpSplitLayout();
 
+// ---------- v11：指纹浏览器舞台几何同步（单窗 / 分屏 / 协议授权窗口） ----------
+// 分屏选号浮层当前打开的格子索引（-1 = 未打开）
+let fpSplitPickerSlot = -1;
+// 协议账号「弹出大窗」状态缓存（授权页顶栏按钮文案）
+const fpAuthDetachedByUuid = new Map<string, boolean>();
+// 普通账号/分屏格「弹出大窗」状态缓存（格子顶栏按钮文案）
+const fpDetachedByUuid = new Map<string, boolean>();
+// 最近一次上报给后端的协议授权舞台矩形键与账号
+let lastFpAuthViewKey = "";
+let lastFpAuthViewUuid: string | null = null;
+
+/** 弹窗/扩展页/侧栏收起等覆盖层是否遮住了右侧舞台（与 syncDesktopOverlayActive 保持一致）。 */
+function fpStageOverlayHidden(): boolean {
+  return (
+    modal.kind !== "none" ||
+    hasActiveExtensionModal() ||
+    Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
+    !isDesktopSplitLeftVisible()
+  );
+}
+
 function syncFpSplitLayoutToBackend(immediate = false): void {
   if (!snapshot || snapshot.platform !== "windows") return;
   const push = () => {
@@ -2917,33 +2938,9 @@ function syncFpSplitLayoutToBackend(immediate = false): void {
     if (!snapshot || snapshot.platform !== "windows") return;
     const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
     const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
-    if (fpSplitMode === 1) {
-      const key = `single|${vw.toFixed(1)}|${vh.toFixed(1)}`;
-      if (lastSyncedFpSplitKey === key) return;
-      lastSyncedFpSplitKey = key;
-      void invoke("set_fp_split_layout", {
-        mode: 1,
-        viewW: vw,
-        viewH: vh,
-        slots: [],
-      }).catch(() => {});
-      return;
-    }
-    const gridEl = document.querySelector<HTMLElement>(".wx-split-grid");
-    const suppressed = modal.kind !== "none" || !gridEl;
-    if (suppressed) {
-      const key = `suppressed|${fpSplitMode}|${vw.toFixed(1)}|${vh.toFixed(1)}`;
-      if (lastSyncedFpSplitKey === key) return;
-      lastSyncedFpSplitKey = key;
-      void invoke("set_fp_split_layout", {
-        mode: fpSplitMode,
-        viewW: vw,
-        viewH: vh,
-        slots: [],
-      }).catch(() => {});
-      return;
-    }
-    const holes = document.querySelectorAll<HTMLElement>("[data-fp-slot-hole]");
+    // 弹窗、扩展页、选号浮层打开时隐藏所有贴靠中的指纹窗口（它们由系统窗口层绘制，DOM 遮不住）。
+    const blocked = fpStageOverlayHidden() || (fpSplitMode > 1 && fpSplitPickerSlot >= 0);
+    let singleSlot: { uuid: string; x: number; y: number; width: number; height: number } | null = null;
     const slots: Array<{
       uuid: string;
       x: number;
@@ -2952,19 +2949,42 @@ function syncFpSplitLayoutToBackend(immediate = false): void {
       height: number;
     }> = [];
     const rectParts: string[] = [];
-    holes.forEach((el) => {
-      const idx = Number(el.dataset.fpSlotHole);
-      const parsed = parseFpSplitSlotKey(fpSplitSlots[idx] || "");
-      if (!parsed) return;
-      const r = el.getBoundingClientRect();
-      if (r.width > 1 && r.height > 1) {
-        slots.push({ uuid: parsed.uuid, x: r.left, y: r.top, width: r.width, height: r.height });
-        rectParts.push(
-          `${parsed.uuid}:${r.left.toFixed(1)},${r.top.toFixed(1)},${r.width.toFixed(1)},${r.height.toFixed(1)}`
-        );
+    if (!blocked) {
+      if (fpSplitMode > 1) {
+        const gridEl = document.querySelector<HTMLElement>(".wx-split-grid");
+        if (gridEl) {
+          const holes = document.querySelectorAll<HTMLElement>("[data-fp-slot-hole]");
+          holes.forEach((el) => {
+            const idx = Number(el.dataset.fpSlotHole);
+            const parsed = parseFpSplitSlotKey(fpSplitSlots[idx] || "");
+            if (!parsed) return;
+            const r = el.getBoundingClientRect();
+            if (r.width > 1 && r.height > 1) {
+              slots.push({ uuid: parsed.uuid, x: r.left, y: r.top, width: r.width, height: r.height });
+              rectParts.push(
+                `${parsed.uuid}:${r.left.toFixed(1)},${r.top.toFixed(1)},${r.width.toFixed(1)},${r.height.toFixed(1)}`
+              );
+            }
+          });
+        }
+      } else {
+        // 单窗：以右侧实际可视区域 .wx-webview-mount-hole 的实测矩形为准，
+        // 任何模式切换 / 收回贴靠 / 最大化还原 / Resize / DPI 变化后都立即重新测量上报，
+        // 后端换用 SetWindowPos + SetWindowRgn 四边贴满，不再用旧版的 left_pane_width*zoom 估算。
+        const holeEl = document.querySelector<HTMLElement>(".wx-webview-mount-hole");
+        const activeKey = snapshot.activeAccount;
+        if (holeEl && activeKey) {
+          const r = holeEl.getBoundingClientRect();
+          if (r.width > 1 && r.height > 1) {
+            singleSlot = { uuid: activeKey.uuid, x: r.left, y: r.top, width: r.width, height: r.height };
+          }
+        }
       }
-    });
-    const key = `split|${fpSplitMode}|${vw.toFixed(1)}|${vh.toFixed(1)}|${rectParts.join(";")}`;
+    }
+    const singlePart = singleSlot
+      ? `${singleSlot.uuid}:${singleSlot.x.toFixed(1)},${singleSlot.y.toFixed(1)},${singleSlot.width.toFixed(1)},${singleSlot.height.toFixed(1)}`
+      : "none";
+    const key = `${fpSplitMode}|${blocked ? "blocked" : "open"}|${vw.toFixed(1)}|${vh.toFixed(1)}|${singlePart}|${rectParts.join(";")}`;
     if (lastSyncedFpSplitKey === key) return;
     lastSyncedFpSplitKey = key;
     void invoke("set_fp_split_layout", {
@@ -2972,6 +2992,11 @@ function syncFpSplitLayoutToBackend(immediate = false): void {
       viewW: vw,
       viewH: vh,
       slots,
+      singleUuid: singleSlot ? singleSlot.uuid : null,
+      singleX: singleSlot ? singleSlot.x : null,
+      singleY: singleSlot ? singleSlot.y : null,
+      singleWidth: singleSlot ? singleSlot.width : null,
+      singleHeight: singleSlot ? singleSlot.height : null,
     }).catch(() => {});
   };
   if (immediate) {
@@ -2987,6 +3012,68 @@ function syncFpSplitLayoutToBackend(immediate = false): void {
   }
 }
 
+/** v11：强制立即重新测量并同步单窗/分屏几何（模式切换、收回贴靠、最大化还原、DPI 变化后调用）。 */
+function forceFpLayoutResync(): void {
+  lastSyncedFpSplitKey = "";
+  lastSyncedDesktopLayoutKey = "";
+  const run = () => {
+    syncDesktopLeftPaneWidthToBackend(true);
+    syncFpSplitLayoutToBackend(true);
+    syncFpAuthView(true);
+  };
+  requestAnimationFrame(run);
+  window.setTimeout(() => {
+    lastSyncedFpSplitKey = "";
+    syncFpSplitLayoutToBackend(true);
+    syncFpAuthView(true);
+  }, 90);
+  window.setTimeout(() => {
+    lastSyncedFpSplitKey = "";
+    syncFpSplitLayoutToBackend(true);
+    syncFpAuthView(true);
+  }, 320);
+}
+
+/** v11：把协议账号外部授权窗口（Cue/Hark/Dot/Gemini）内嵌到授权舞台的实测矩形上报给后端。 */
+function syncFpAuthView(force = false): void {
+  if (!snapshot || snapshot.platform !== "windows") return;
+  const hole =
+    fpStageOverlayHidden()
+      ? null
+      : document.querySelector<HTMLElement>(".wx-auth-hole[data-fp-auth-uuid]");
+  const uuid = hole && hole.dataset.fpAuthUuid ? hole.dataset.fpAuthUuid : "";
+  if (!uuid) {
+    if (lastFpAuthViewUuid) {
+      const prev = lastFpAuthViewUuid;
+      lastFpAuthViewUuid = null;
+      lastFpAuthViewKey = "";
+      void invoke("set_fp_auth_view", { uuid: prev, visible: false }).catch(() => {});
+    }
+    return;
+  }
+  const r = hole!.getBoundingClientRect();
+  const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
+  const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+  if (r.width <= 1 || r.height <= 1 || vw <= 1 || vh <= 1) return;
+  const key = `${uuid}|${r.left.toFixed(1)},${r.top.toFixed(1)},${r.width.toFixed(1)},${r.height.toFixed(1)}|${vw.toFixed(1)}x${vh.toFixed(1)}`;
+  if (!force && key === lastFpAuthViewKey && lastFpAuthViewUuid === uuid) return;
+  if (lastFpAuthViewUuid && lastFpAuthViewUuid !== uuid) {
+    void invoke("set_fp_auth_view", { uuid: lastFpAuthViewUuid, visible: false }).catch(() => {});
+  }
+  lastFpAuthViewKey = key;
+  lastFpAuthViewUuid = uuid;
+  void invoke("set_fp_auth_view", {
+    uuid,
+    visible: true,
+    x: r.left,
+    y: r.top,
+    width: r.width,
+    height: r.height,
+    viewW: vw,
+    viewH: vh,
+  }).catch(() => {});
+}
+
 async function ensureFpSplitSlotRunning(slotKey: string): Promise<void> {
   const parsed = parseFpSplitSlotKey(slotKey);
   if (!parsed || !snapshot || snapshot.platform !== "windows") return;
@@ -3000,28 +3087,49 @@ async function ensureFpSplitSlotRunning(slotKey: string): Promise<void> {
   }
 }
 
-async function activateFpSplitAccount(providerId: string, uuid: string): Promise<void> {
+/** 把一个账号放入指定分屏格（已存在于其他格时两格互换），并拉起/同步该账号的指纹浏览器。 */
+async function placeFpSplitAccount(slotIdx: number, providerId: string, uuid: string): Promise<void> {
+  if (slotIdx < 0 || slotIdx >= fpSplitSlots.length) return;
   const key = `${providerId}:${uuid}`;
   const existingIdx = fpSplitSlots.indexOf(key);
-  if (existingIdx >= 0) {
-    fpSplitActiveSlot = existingIdx;
+  if (existingIdx === slotIdx) {
+    fpSplitActiveSlot = slotIdx;
+    fpSplitPickerSlot = -1;
     saveFpSplitLayout();
     render();
     return;
   }
-  let target = fpSplitSlots.findIndex((s) => !s);
-  if (target < 0) {
-    target = Math.max(0, Math.min(fpSplitActiveSlot, fpSplitSlots.length - 1));
+  if (existingIdx >= 0) {
+    const prev = fpSplitSlots[slotIdx] || "";
+    fpSplitSlots[existingIdx] = prev;
   }
-  if (target < 0) return;
-  fpSplitSlots[target] = key;
-  const nextEmpty = fpSplitSlots.findIndex((s) => !s);
-  fpSplitActiveSlot = nextEmpty >= 0 ? nextEmpty : target;
+  fpSplitSlots[slotIdx] = key;
+  fpSplitPickerSlot = -1;
+  const nextEmpty = fpSplitSlots.findIndex((s, i) => !s && i !== slotIdx);
+  fpSplitActiveSlot = nextEmpty >= 0 ? nextEmpty : slotIdx;
   lastSyncedFpSplitKey = "";
   saveFpSplitLayout();
   render();
   await ensureFpSplitSlotRunning(key);
+  await refreshFpAccountUi(uuid);
   syncFpSplitLayoutToBackend(true);
+}
+
+async function activateFpSplitAccount(providerId: string, uuid: string): Promise<void> {
+  // 左侧账号点击：直接填入当前激活格（若该账号已在某格则激活该格；若已在本格则不重复拉起）。
+  if (fpSplitMode <= 1 || fpSplitSlots.length === 0) return;
+  const key = `${providerId}:${uuid}`;
+  const existingIdx = fpSplitSlots.indexOf(key);
+  if (existingIdx >= 0) {
+    fpSplitActiveSlot = existingIdx;
+    fpSplitPickerSlot = -1;
+    saveFpSplitLayout();
+    render();
+    return;
+  }
+  let target = fpSplitActiveSlot;
+  if (!(target >= 0 && target < fpSplitSlots.length)) target = 0;
+  await placeFpSplitAccount(target, providerId, uuid);
 }
 
 function attachDesktopStageResizeObserver(): void {
@@ -3038,9 +3146,12 @@ function attachDesktopStageResizeObserver(): void {
     observedDesktopHoleEl = null;
     return;
   }
-  // 右侧舞台内专供账号网页的纯可视区域（#wx-stage-viewport 语义元素）：抽屉开合/顶栏变化时
-  // 仅它的尺寸会变（stage 尺寸不变），一并观察才能在开合抽屉时第一时间把新矩形同步给后端。
-  const holeEl = stageEl.querySelector<HTMLElement>(".wx-webview-mount-hole");
+  // 观察右侧舞台与它的纯可视区域（单窗 .wx-webview-mount-hole / 分屏 .wx-split-grid / 协议授权 .wx-auth-hole）：
+  // 抽屉开合、顶栏换行、模式切换、窗口缩放时第一时间重新测量并同步给后端。
+  const holeEl =
+    stageEl.querySelector<HTMLElement>(".wx-webview-mount-hole") ??
+    stageEl.querySelector<HTMLElement>(".wx-split-grid") ??
+    stageEl.querySelector<HTMLElement>(".wx-auth-hole");
   if (
     observedDesktopStageEl === stageEl &&
     observedDesktopHoleEl === holeEl &&
@@ -3052,6 +3163,7 @@ function attachDesktopStageResizeObserver(): void {
   desktopStageResizeObserver = new ResizeObserver(() => {
     syncDesktopLeftPaneWidthToBackend(false);
     syncFpSplitLayoutToBackend(false);
+    syncFpAuthView(false);
   });
   desktopStageResizeObserver.observe(stageEl);
   if (holeEl) desktopStageResizeObserver.observe(holeEl);
@@ -3076,8 +3188,19 @@ function getEffectiveListWidth(): number {
   const vw = window.innerWidth;
   if (Number.isFinite(vw) && vw > 320) {
     const rw = getEffectiveRailWidth();
-    const maxList = Math.max(0, Math.floor(vw - rw - 260));
-    return Math.min(raw, maxList);
+    const avail = Math.max(0, vw - rw);
+    // v11：窄窗口自适应——左侧会话栏随窗口收窄自动变窄，把更多宽度留给右侧网页；
+    // 用户仍可拖拽调整或一键折叠（rail/list 开关）。
+    const responsiveCap =
+      vw < 860
+        ? Math.max(132, Math.floor(avail * 0.26))
+        : vw < 1100
+          ? Math.max(168, Math.floor(avail * 0.32))
+          : vw < 1360
+            ? Math.max(200, Math.floor(avail * 0.38))
+            : Number.POSITIVE_INFINITY;
+    const maxList = Math.max(0, Math.floor(avail - 300));
+    return Math.min(raw, Math.floor(responsiveCap), maxList);
   }
   return raw;
 }
@@ -3826,11 +3949,7 @@ function buildDesktopExtensionContext(state: ManagerSnapshot): DesktopExtensionC
 
 function syncDesktopOverlayActive(): void {
   if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-  const shouldHide =
-    modal.kind !== "none" ||
-    hasActiveExtensionModal() ||
-    Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
-    !isDesktopSplitLeftVisible();
+  const shouldHide = fpStageOverlayHidden();
   if (lastSyncedDesktopOverlayActive === shouldHide) return;
   lastSyncedDesktopOverlayActive = shouldHide;
   void invoke<ManagerSnapshot>("set_modal_active", { active: shouldHide })
@@ -3860,9 +3979,10 @@ async function setDesktopDrawerOpen(open: boolean): Promise<void> {
   } catch {
   }
   rerenderPreservingScroll();
-  // 抽屉开合会改变右侧舞台中纯可视区域（.wx-webview-mount-hole）的宽度，立即把新矩形同步给后端。
+  // 抽屉开合会改变右侧舞台中纯可视区域的宽度（单窗 hole / 分屏格子 / 授权窗口），立即把新矩形同步给后端。
   lastSyncedDesktopLayoutKey = "";
   syncDesktopLeftPaneWidthToBackend(true);
+  forceFpLayoutResync();
 }
 
 function saveCollapsedMobileGroups(): void {
@@ -4554,29 +4674,54 @@ type FpAccountStatePayload = {
 };
 const fpAccountUiSeqByUuid = new Map<string, number>();
 
-async function refreshFpAccountUi(uuid: string): Promise<void> {
+async function refreshFpAccountUi(uuid: string, opts?: { auth?: boolean }): Promise<void> {
   const clean = (uuid || "").trim();
   if (!clean) return;
-  const seq = (fpAccountUiSeqByUuid.get(clean) ?? 0) + 1;
-  fpAccountUiSeqByUuid.set(clean, seq);
+  const isAuth = Boolean(opts?.auth);
+  const seqKey = isAuth ? `auth:${clean}` : clean;
+  const seq = (fpAccountUiSeqByUuid.get(seqKey) ?? 0) + 1;
+  fpAccountUiSeqByUuid.set(seqKey, seq);
   try {
-    const st = await invoke<FpAccountStatePayload>("get_fp_account_state", { uuid: clean });
-    if (fpAccountUiSeqByUuid.get(clean) !== seq) return;
+    const st = await invoke<FpAccountStatePayload>("get_fp_account_state", {
+      uuid: clean,
+      auth: isAuth ? true : undefined,
+    });
+    if (fpAccountUiSeqByUuid.get(seqKey) !== seq) return;
     document.querySelectorAll<HTMLElement>("[data-fp-seed-uuid]").forEach((el) => {
       if (el.dataset.fpSeedUuid !== clean) return;
+      if (Boolean(el.dataset.fpSeedAuth) !== isAuth) return;
       el.textContent = `FP #${st.seed}`;
       el.classList.toggle("custom", Boolean(st.customSeed));
       el.title = st.customSeed
         ? t("当前指纹种子（自定义）：FP #{0}", st.seed)
         : t("当前指纹种子（由账号 UUID 生成）：FP #{0}", st.seed);
     });
-    const toggleBtn = document.querySelector<HTMLButtonElement>("#fp-window-toggle-btn");
-    if (toggleBtn && toggleBtn.dataset.fpUuid === clean) {
-      toggleBtn.textContent = st.detached ? t("收回贴靠") : t("弹出大窗");
-      toggleBtn.classList.toggle("active", Boolean(st.detached));
-      toggleBtn.title = st.detached
-        ? t("把指纹浏览器收回贴靠到右侧栏")
-        : t("弹出为独立大窗口（恢复标准标题栏与边框）");
+    if (!isAuth) {
+      const toggleBtn = document.querySelector<HTMLButtonElement>("#fp-window-toggle-btn");
+      if (toggleBtn && toggleBtn.dataset.fpUuid === clean) {
+        toggleBtn.textContent = st.detached ? t("收回贴靠") : t("弹出大窗");
+        toggleBtn.classList.toggle("active", Boolean(st.detached));
+        toggleBtn.title = st.detached
+          ? t("把指纹浏览器收回贴靠到右侧栏")
+          : t("弹出为独立大窗口（恢复标准标题栏与边框）");
+      }
+      document.querySelectorAll<HTMLButtonElement>("[data-fp-detach-uuid]").forEach((btn) => {
+        if (btn.dataset.fpDetachUuid !== clean) return;
+        btn.textContent = st.detached ? t("收回贴靠") : t("弹出大窗");
+        btn.classList.toggle("active", Boolean(st.detached));
+      });
+      fpDetachedByUuid.set(clean, Boolean(st.detached));
+      fpAuthDetachedByUuid.delete(clean);
+    } else {
+      fpAuthDetachedByUuid.set(clean, Boolean(st.detached));
+      document.querySelectorAll<HTMLButtonElement>("[data-fp-auth-detach]").forEach((btn) => {
+        if (btn.dataset.fpAuthDetach !== clean) return;
+        btn.textContent = st.detached ? t("收回贴靠") : t("弹出大窗");
+        btn.classList.toggle("active", Boolean(st.detached));
+        btn.title = st.detached
+          ? t("把授权指纹浏览器收回贴靠到右侧栏")
+          : t("弹出为独立大窗口（恢复标准标题栏与边框）");
+      });
     }
   } catch {
   }
@@ -6428,6 +6573,65 @@ function renderFpSplitModeSegHtml(): string {
   `;
 }
 
+function fpAccountRouteLabel(state: ManagerSnapshot, acc: AccountRecord): string {
+  const poolSummary = resolveAccountPoolSummary(state, acc);
+  if (poolSummary) {
+    return poolSummary.pinnedNodeName
+      ? t("代理池: {0} · {1}", poolSummary.poolName, poolSummary.pinnedNodeName)
+      : t("代理池: {0}", poolSummary.poolName);
+  }
+  return acc.proxyUrl ? t("独立代理") : t("直连");
+}
+
+function isFpSplitEmbeddableAccount(state: ManagerSnapshot, acc: AccountRecord): boolean {
+  if (usesNativeDirectStage(acc)) return false;
+  const prov = state.providers.find((p) => p.id === acc.providerId);
+  if (prov && prov.enabled === false) return false;
+  return true;
+}
+
+function renderFpSplitAccountPicker(state: ManagerSnapshot, slotIdx: number): string {
+  const embeddable = state.accounts.filter((a) => isFpSplitEmbeddableAccount(state, a));
+  const nativeOnly = state.accounts.filter((a) => !isFpSplitEmbeddableAccount(state, a));
+  const renderRow = (acc: AccountRecord, usable: boolean): string => {
+    const prov = state.providers.find((p) => p.id === acc.providerId);
+    const key = `${acc.providerId}:${acc.uuid}`;
+    const occupiedIdx = fpSplitSlots.indexOf(key);
+    const occupiedTag = !usable
+      ? `<span class="wx-split-pick-tag">${tHtml("协议账号 · 无网页")}</span>`
+      : occupiedIdx >= 0 && occupiedIdx !== slotIdx
+        ? `<span class="wx-split-pick-tag">${tHtml("已在第 {0} 格", occupiedIdx + 1)}</span>`
+        : occupiedIdx === slotIdx
+          ? `<span class="wx-split-pick-tag current">${tHtml("当前格")}</span>`
+          : "";
+    return `
+        <button class="wx-split-pick-item ${occupiedIdx === slotIdx ? "selected" : ""} ${usable ? "" : "is-disabled"}" type="button"
+          ${usable ? "" : "disabled"}
+          ${usable ? `data-fp-split-pick-uuid="${escapeHtml(acc.uuid)}" data-fp-split-pick-provider="${escapeHtml(acc.providerId)}" data-fp-split-pick-slot="${slotIdx}"` : ""}>
+          <span class="wx-split-pick-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+          ${prov ? `<span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>` : ""}
+          <span class="wx-split-pick-route">${escapeHtml(fpAccountRouteLabel(state, acc))}</span>
+          ${occupiedTag}
+        </button>
+      `;
+  };
+  const rows =
+    embeddable.map((a) => renderRow(a, true)).join("") +
+    nativeOnly.map((a) => renderRow(a, false)).join("");
+  return `
+    <div class="wx-split-picker" data-fp-split-picker-slot="${slotIdx}">
+      <div class="wx-split-picker-head">
+        <span>${tHtml("选择要放入第 {0} 格的账号", slotIdx + 1)}</span>
+        <button class="wx-split-picker-close" data-fp-split-picker-close="${slotIdx}" type="button" title="${tHtml("关闭")}" aria-label="${tHtml("关闭")}">×</button>
+      </div>
+      <div class="wx-split-picker-sub">${tHtml("也可以直接点左侧网页账号填入当前格（协议账号无网页，不支持分屏）")}</div>
+      <div class="wx-split-picker-list">
+        ${rows || `<div class="wx-split-picker-empty">${tHtml("没有可放入分屏的网页账号")}</div>`}
+      </div>
+    </div>
+  `;
+}
+
 function renderFpSplitStageGrid(state: ManagerSnapshot): string {
   const count = fpSplitMode > 1 ? fpSplitMode : 2;
   const cells: string[] = [];
@@ -6441,38 +6645,210 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
       : undefined;
     const prov = acc ? state.providers.find((p) => p.id === acc.providerId) : undefined;
     const active = i === fpSplitActiveSlot;
+    const detached = acc ? Boolean(fpDetachedByUuid.get(acc.uuid)) : false;
+    const pickerOpen = fpSplitPickerSlot === i;
     let meta = "";
     if (acc) {
-      const poolSummary = resolveAccountPoolSummary(state, acc);
-      const routeLabel = poolSummary
-        ? poolSummary.pinnedNodeName
-          ? t("代理池: {0} · {1}", poolSummary.poolName, poolSummary.pinnedNodeName)
-          : t("代理池: {0}", poolSummary.poolName)
-        : acc.proxyUrl
-          ? t("独立代理")
-          : t("直连");
-      meta = `<span class="wx-split-cell-route">${escapeHtml(routeLabel)}</span> · <span class="wx-split-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}">FP #…</span>`;
+      meta = `<span class="wx-split-cell-route" title="${escapeHtml(fpAccountRouteLabel(state, acc))}">${escapeHtml(fpAccountRouteLabel(state, acc))}</span>
+        <span class="wx-split-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}">FP #…</span>`;
     }
+    const barActions = acc
+      ? `<span class="wx-split-cell-actions">
+          <button class="wx-split-cell-btn" data-fp-slot-pick="${i}" type="button" title="${tHtml("选择 / 更换该格绑定的账号")}">${tHtml("选择账号")}</button>
+          <button class="wx-split-cell-btn" data-fp-slot-rotate="${i}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
+          <button class="wx-split-cell-btn ${detached ? "active" : ""}" data-fp-detach-uuid="${escapeHtml(acc.uuid)}" data-fp-slot-detach="${i}" data-provider-id="${escapeHtml(acc.providerId)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠该格")}">${detached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
+          <button class="wx-split-cell-btn" data-fp-slot-sleep="${i}" type="button" title="${tHtml("休眠释放：结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠")}</button>
+          <button class="wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("从该格移除（不结束进程）")}">×</button>
+        </span>
+        ${active ? `<span class="wx-split-cell-active-tag">${tHtml("当前格")}</span>` : ""}`
+      : `
+        ${active ? `<span class="wx-split-cell-active-tag">${tHtml("当前格")}</span>` : ""}
+        <span class="wx-split-cell-actions">
+          <button class="wx-split-cell-btn primary" data-fp-slot-pick="${i}" type="button" title="${tHtml("选择要放入该格的账号")}">${tHtml("＋ 选择账号")}</button>
+        </span>`;
+    const bodyHtml = acc
+      ? `<div class="wx-split-hole" data-fp-slot-hole="${i}"></div>`
+      : `<div class="wx-split-cell-empty" data-fp-slot-select="${i}" data-fp-slot-pick="${i}">
+          <div class="wx-split-cell-empty-inner">
+            <div class="wx-split-cell-empty-title">${active ? tHtml("第 {0} 格 · 当前激活格", i + 1) : tHtml("第 {0} 格 · 空位", i + 1)}</div>
+            <div class="wx-split-cell-empty-desc">${tHtml("点下方「＋ 选择账号」在格内选号，或直接点左侧网页账号填入本格")}</div>
+            <button class="wx-split-cell-empty-btn" data-fp-slot-pick="${i}" type="button">${tHtml("＋ 选择账号")}</button>
+          </div>
+        </div>`;
     cells.push(`
-      <div class="wx-split-cell ${active ? "active" : ""} ${acc ? "has-account" : "empty"}" data-fp-slot-index="${i}" data-fp-slot-select="${i}">
-        <div class="wx-split-cell-bar">
+      <div class="wx-split-cell ${active ? "active" : ""} ${acc ? "has-account" : "empty"}" data-fp-slot-index="${i}">
+        <div class="wx-split-cell-bar" data-fp-slot-select="${i}">
           <span class="wx-split-cell-index">${i + 1}</span>
-          <span class="wx-split-cell-name">${acc ? escapeHtml(localizeAccountAlias(acc.alias)) : tHtml("空位 · 点左侧账号填入")}</span>
+          <span class="wx-split-cell-name" title="${acc ? escapeHtml(localizeAccountAlias(acc.alias)) : ""}">${acc ? escapeHtml(localizeAccountAlias(acc.alias)) : tHtml("空位")}</span>
           ${acc && prov ? `<span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>` : ""}
           ${acc ? `<span class="wx-split-cell-meta">${meta}</span>` : ""}
-          ${active ? `<span class="wx-split-cell-active-tag">${tHtml("当前格")}</span>` : ""}
-          ${
-            acc
-              ? `<button class="wx-split-cell-btn" data-fp-slot-sleep="${i}" type="button" title="${tHtml("休眠释放：结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠")}</button>
-                 <button class="wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("从该格移除（不结束进程）")}">×</button>`
-              : ""
-          }
+          ${barActions}
         </div>
-        <div class="wx-split-hole" data-fp-slot-hole="${i}"></div>
+        ${bodyHtml}
+        ${pickerOpen ? renderFpSplitAccountPicker(state, i) : ""}
       </div>
     `);
   }
   return `<div class="wx-split-grid mode-${count}">${cells.join("")}</div>`;
+}
+
+type FpAuthWaitKind = "cue" | "hark" | "dot" | "gemini";
+
+/** 当前账号是否正处于「等待外部浏览器 OAuth 授权」状态（Cue/Hark/Dot/Gemini 协议账号）。 */
+function resolveFpAuthWaitKind(state: ManagerSnapshot, acc: AccountRecord): FpAuthWaitKind | null {
+  if (acc.providerId === "cue" && state.cueBrowserWaitingUuid === acc.uuid) return "cue";
+  if (acc.providerId === "hark" && state.harkBrowserWaitingUuid === acc.uuid) return "hark";
+  if (acc.providerId === "dot" && state.dotBrowserWaitingUuid === acc.uuid) return "dot";
+  if (acc.providerId === "gemini" && state.geminiBrowserWaitingUuid === acc.uuid) return "gemini";
+  return null;
+}
+
+/** v11：协议账号授权等待舞台——右侧顶栏展示代理池 + FP #种子号 + 换新指纹 + 弹出大窗，
+ *  下方内嵌该账号独立的 fingerprint-chromium 授权窗口（.wx-auth-hole 实测矩形上报后端贴靠）。 */
+function renderFpAuthStage(
+  state: ManagerSnapshot,
+  prov: ProviderInfo,
+  acc: AccountRecord,
+  kind: FpAuthWaitKind
+): string {
+  const presence = resolveAccountPresence(state, acc);
+  const routeLabel = fpAccountRouteLabel(state, acc);
+  const detached = Boolean(fpAuthDetachedByUuid.get(acc.uuid));
+  const providerShort = localizeProviderShortName(prov);
+  const waitHint =
+    fpKernelInstalled === false
+      ? t("未检测到指纹内核，已在系统默认浏览器打开授权页；授权完成后会自动回传凭据。")
+      : kind === "cue"
+        ? t("正在内嵌的独立指纹浏览器中等待 Cue / Google 授权，完成后自动回传凭据。")
+      : kind === "hark"
+        ? t("正在内嵌的独立指纹浏览器中等待授权，完成后自动同步会话。")
+        : kind === "dot"
+          ? t("正在内嵌的独立指纹浏览器中等待 OpenAI / ChatGPT 授权，完成后自动回调并接入 Dot 原生协议。")
+          : t("正在内嵌的独立指纹浏览器中等待 Google 登录，进入 Gemini 后自动回填 Cookie。");
+  const pasteHtml = (() => {
+    if (kind === "cue" && cueShowTokenPaste) {
+      return `
+        <div class="cue-token-box wx-auth-paste-box">
+          <div class="cue-token-head">
+            <span>${tHtml("粘贴 Cue Token / 回调 URL / Cookie")}</span>
+            <button id="cue-toggle-paste-btn-close" class="mini-link-btn" type="button">${tHtml("收起")}</button>
+          </div>
+          <textarea id="cue-token-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="${tHtml("粘贴 cue://...token=...、cue_session_id 或 Cookie JSON")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueTokenDraft)}</textarea>
+          <div class="cue-token-actions">
+            <button id="cue-import-token-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并写入")}</button>
+          </div>
+        </div>
+      `;
+    }
+    if (kind === "dot" && dotShowManualPaste) {
+      return `
+        <div class="cue-token-box wx-auth-paste-box">
+          <div class="cue-token-head">
+            <span>${tHtml("粘贴回调 URL / OpenAI Token")}</span>
+            <button class="mini-link-btn" data-fp-auth-paste-close="dot" type="button">${tHtml("收起")}</button>
+          </div>
+          <textarea id="dot-callback-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="${tHtml("粘贴 http://localhost:1455/auth/callback?code=... 或 Access Token")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(dotCallbackDraft)}</textarea>
+          <div class="cue-token-actions">
+            <button id="dot-complete-callback-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并写入")}</button>
+          </div>
+        </div>
+      `;
+    }
+    if (kind === "gemini" && geminiShowCookiePaste) {
+      return `
+        <div class="cue-token-box wx-auth-paste-box">
+          <div class="cue-token-head">
+            <span>${tHtml("导入 / 更新 Gemini Cookie")}</span>
+            <button class="mini-link-btn" data-fp-auth-paste-close="gemini" type="button">${tHtml("收起")}</button>
+          </div>
+          <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="${tHtml("粘贴包含 __Secure-1PSID / __Secure-1PSIDTS 的 Cookie")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
+          <div class="cue-token-actions">
+            <button id="gemini-import-cookie-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并更新")}</button>
+          </div>
+        </div>
+      `;
+    }
+    return "";
+  })();
+  const stageError =
+    kind === "cue"
+      ? cueStageError
+      : kind === "hark"
+        ? harkStageError
+        : cueStageError;
+  const kindActions =
+    kind === "cue"
+      ? `<button id="cue-toggle-paste-btn" class="wx-hdr-btn" type="button" title="${tHtml("粘贴 Token / 回调链接")}">${tHtml("粘贴 Token")}</button>
+         <button id="cue-cancel-waiting-btn" class="wx-hdr-btn danger" type="button" title="${tHtml("取消等待并返回登录页")}">${tHtml("取消等待")}</button>`
+      : kind === "hark"
+        ? `<button id="hark-reopen-browser-btn" class="wx-hdr-btn" type="button" ${harkStageBusy ? "disabled" : ""}>${tHtml("重新打开授权页")}</button>
+           <button id="hark-cancel-waiting-btn" class="wx-hdr-btn danger" type="button" ${harkStageBusy ? "disabled" : ""}>${tHtml("取消等待")}</button>`
+        : kind === "dot"
+          ? `<button id="dot-browser-login-btn" class="wx-hdr-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新打开授权页")}</button>
+             ${state.dotOauthAuthorizeUrl ? `<button id="dot-copy-oauth-url-btn" class="wx-hdr-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("复制授权链接")}</button>` : ""}
+             <button id="dot-toggle-paste-btn" class="wx-hdr-btn" type="button">${tHtml("粘贴回调")}</button>
+             <button id="dot-cancel-waiting-btn" class="wx-hdr-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("取消等待")}</button>`
+          : `<button id="gemini-start-browser-login-btn" class="wx-hdr-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新打开授权页")}</button>
+             <button id="gemini-toggle-paste-btn" class="wx-hdr-btn" type="button">${tHtml("粘贴 Cookie")}</button>
+             <button id="gemini-cancel-browser-login-btn" class="wx-hdr-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("取消等待")}</button>`;
+  return `
+    <main class="wx-stage wx-stage-webview wx-stage-auth" data-fp-auth-stage="${kind}" data-fp-auth-uuid="${escapeHtml(acc.uuid)}">
+      <header class="wx-stage-header wx-auth-header" data-wx-drag="1">
+        <div class="wx-stage-title-wrap" data-wx-drag="1">
+          ${renderDesktopPaneToggleGroup()}
+          <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
+          <span class="wx-stage-title">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+          <span class="wx-brand-tag">${escapeHtml(providerShort)}</span>
+          <span class="wx-stage-mode-pill auth-pending" title="${tHtml("正在等待外部浏览器完成 OAuth 授权")}">${tHtml("授权登录中")}</span>
+          <span class="wx-stage-route-pill" id="fp-auth-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(routeLabel)}</span>
+          <span class="wx-stage-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" data-fp-seed-auth="1" title="${tHtml("当前指纹种子号（独立授权目录 account-{0}）", acc.uuid)}">FP #…</span>
+        </div>
+        <div class="wx-stage-actions">
+          ${renderFpSidebarCollapseBtn()}
+          <button class="wx-hdr-btn" data-fp-auth-rotate="${escapeHtml(acc.uuid)}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-auth-reopen="${kind}" type="button" title="${tHtml("换新指纹：关闭授权窗口、清理缓存并用新随机种子重新打开授权页")}">${tHtml("换新指纹")}</button>
+          <button class="wx-hdr-btn ${detached ? "active" : ""}" data-fp-auth-detach="${escapeHtml(acc.uuid)}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-auth-reopen="${kind}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠右侧栏")}">${detached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
+          ${kindActions}
+        </div>
+      </header>
+      ${stageError ? `<div class="wx-auth-strip"><div class="update-error-box" role="alert">${escapeHtml(tBackend(stageError))}</div></div>` : ""}
+      ${pasteHtml ? `<div class="wx-auth-strip">${pasteHtml}</div>` : ""}
+      <div class="wx-auth-hint">${tHtml(waitHint)}</div>
+      <div class="wx-stage-split">
+        <div class="wx-auth-hole" data-fp-auth-uuid="${escapeHtml(acc.uuid)}"></div>
+      </div>
+    </main>
+  `;
+}
+
+async function reopenFpAuthFlow(kind: string, uuid: string, providerId: string): Promise<void> {
+  try {
+    switch (kind) {
+      case "cue":
+        snapshot = await invoke<ManagerSnapshot>("start_cue_browser_login", { uuid });
+        break;
+      case "hark":
+        snapshot = await invoke<ManagerSnapshot>("reopen_hark_browser_login", { uuid });
+        break;
+      case "dot":
+        snapshot = await invoke<ManagerSnapshot>("start_dot_browser_login", { uuid });
+        break;
+      case "gemini":
+        snapshot = await invoke<ManagerSnapshot>("start_gemini_browser_login", { uuid });
+        break;
+      default:
+        return;
+    }
+  } catch (err) {
+    showInlineNotice(String(err));
+  }
+  void providerId;
+  forceFpLayoutResync();
+}
+
+function renderFpSidebarCollapseBtn(): string {
+  const visible = desktopSidebarLayout.listVisible;
+  const label = visible ? t("收起左侧列表") : t("展开左侧列表");
+  return `<button class="wx-hdr-btn icon-only ${visible ? "active" : ""}" data-toggle-desktop-pane="list" type="button" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}" aria-expanded="${visible ? "true" : "false"}">${visible ? ICON_PANEL_LEFT_CLOSE : ICON_PANEL_RIGHT_OPEN}</button>`;
 }
 
 function renderDesktopStageArea(
@@ -6509,6 +6885,22 @@ function renderDesktopStageArea(
     !switchingKey &&
     state.conflicts.length === 0;
   const winControls = "";
+
+  // v11：Cue/Hark/Dot/Gemini 协议账号进入登录/重登授权等待时，右侧直接展示「代理 + FP # + 换新指纹 + 弹出大窗」顶栏
+  // 并把该账号独立的 fingerprint-chromium 授权窗口内嵌到顶栏下方（仅 Windows 指纹内核平台）。
+  if (
+    state.platform === "windows" &&
+    !isGroupsView &&
+    !switchingKey &&
+    state.conflicts.length === 0 &&
+    activeAcc
+  ) {
+    const waitKind = resolveFpAuthWaitKind(state, activeAcc);
+    if (waitKind) {
+      const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
+      return renderFpAuthStage(state, prov, activeAcc, waitKind);
+    }
+  }
 
   if (isWebViewStage && activeAcc) {
     const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
@@ -6571,6 +6963,7 @@ function renderDesktopStageArea(
                 : ""
             }
             <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>
+            ${renderFpSidebarCollapseBtn()}
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? t("收起详情面板") : t("展开详情面板")}">${ICON_MORE_DOTS}</button>
             ${renderDesktopLeftStageSplitBtn()}
             ${winControls}
@@ -17055,15 +17448,23 @@ function render(): void {
     applyDesktopSidebarDom(false);
     syncDesktopLeftPaneWidthToBackend(false);
     syncFpSplitLayoutToBackend(false);
+    syncFpAuthView(false);
   }
 
   bindEvents(snapshot, provider);
   const fpSeedUuids = new Set<string>();
+  const fpAuthSeedUuids = new Set<string>();
   document.querySelectorAll<HTMLElement>("[data-fp-seed-uuid]").forEach((el) => {
-    if (el.dataset.fpSeedUuid) fpSeedUuids.add(el.dataset.fpSeedUuid);
+    const uuid = el.dataset.fpSeedUuid;
+    if (!uuid) return;
+    if (el.dataset.fpSeedAuth) fpAuthSeedUuids.add(uuid);
+    else fpSeedUuids.add(uuid);
   });
   fpSeedUuids.forEach((uuid) => {
     void refreshFpAccountUi(uuid);
+  });
+  fpAuthSeedUuids.forEach((uuid) => {
+    void refreshFpAccountUi(uuid, { auth: true });
   });
   // 启动后首次发现分屏布局：自动拉起不在活跃主账号的其他格账号并同步格子矩形
   if (!fpSplitBootstrapped && snapshot.platform === "windows" && fpSplitMode > 1) {
@@ -17863,14 +18264,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const splitTargetAcc = state.accounts.find(
       (a) => a.providerId === targetPid && a.uuid === uuid
     );
+    // v11：只有当前右侧确实显示着分屏舞台（.wx-split-grid，即激活账号是网页账号且非原生协议舞台）时，
+    // 左侧点击才填入当前激活格；若当前在原生协议账号（Cue 等）舞台，则正常切回网页账号以重新显示分屏。
+    const splitActiveAcc = state.activeAccount
+      ? state.accounts.find(
+          (a) =>
+            a.providerId === state.activeAccount!.providerId &&
+            a.uuid === state.activeAccount!.uuid
+        )
+      : undefined;
+    const splitStageShown =
+      fpSplitMode > 1 &&
+      Boolean(splitActiveAcc) &&
+      !usesNativeDirectStage(splitActiveAcc!) &&
+      Boolean(document.querySelector(".wx-split-grid"));
     if (
       state.platform === "windows" &&
       !isMobilePlatform(state.platform) &&
       fpSplitMode > 1 &&
+      splitStageShown &&
       viewMode !== "groups" &&
-      splitTargetAcc &&
-      !usesNativeDirectStage(splitTargetAcc)
+      splitTargetAcc
     ) {
+      if (usesNativeDirectStage(splitTargetAcc)) {
+        // 协议账号没有可内嵌网页（例如 Cue 原生协议），不能放进分屏格；提醒并保持分屏视图。
+        showInlineNotice(
+          t("「{0}」是原生协议账号（无网页），不能放进分屏格；请在左侧切到网页账号", localizeAccountAlias(splitTargetAcc.alias))
+        );
+        return;
+      }
       await activateFpSplitAccount(targetPid, uuid);
       return;
     }
@@ -18752,8 +19174,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       requestAnimationFrame(() => {
         lastSyncedDesktopLayoutKey = "";
         syncDesktopLeftPaneWidthToBackend(true);
+        syncFpSplitLayoutToBackend(true);
+        syncFpAuthView(true);
       });
       syncDrawerIfNeeded();
+      syncFpSplitLayoutToBackend(true);
+      syncFpAuthView(true);
     });
   });
 
@@ -19106,6 +19532,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const nextMode: FpSplitMode = raw === 2 ? 2 : raw === 4 ? 4 : 1;
       if (fpSplitMode === nextMode) return;
       fpSplitMode = nextMode;
+      fpSplitPickerSlot = -1;
       if (nextMode > 1) {
         const prev = fpSplitSlots.filter(Boolean);
         fpSplitSlots = Array.from({ length: nextMode }, (_, i) => prev[i] || "");
@@ -19131,18 +19558,26 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       lastSyncedFpSplitKey = "";
       saveFpSplitLayout();
       render();
+      // 模式切换后立即重测整张舞台（含单窗 .wx-webview-mount-hole）并同步后端，消除切换瞬间的贴靠滞后。
+      forceFpLayoutResync();
       if (nextMode > 1) {
         for (const key of fpSplitSlots) {
           if (key) await ensureFpSplitSlotRunning(key);
         }
       }
-      syncFpSplitLayoutToBackend(true);
+      forceFpLayoutResync();
     });
   });
 
   document.querySelectorAll<HTMLElement>("[data-fp-slot-select]").forEach((cell) => {
     cell.addEventListener("click", (ev) => {
-      if ((ev.target as HTMLElement | null)?.closest("[data-fp-slot-clear], [data-fp-slot-sleep]")) return;
+      if (
+        (ev.target as HTMLElement | null)?.closest(
+          "[data-fp-slot-clear], [data-fp-slot-sleep], [data-fp-slot-pick], [data-fp-slot-rotate], [data-fp-slot-detach], [data-fp-split-picker]"
+        )
+      ) {
+        return;
+      }
       const idx = Number(cell.dataset.fpSlotSelect);
       if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
       if (fpSplitActiveSlot === idx) return;
@@ -19152,12 +19587,45 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  // v11：格内「选择 / 更换账号」→ 打开（或关闭）格子内选号面板
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-pick]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const idx = Number(btn.dataset.fpSlotPick);
+      if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
+      fpSplitPickerSlot = fpSplitPickerSlot === idx ? -1 : idx;
+      fpSplitActiveSlot = idx;
+      saveFpSplitLayout();
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-split-picker-close]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      fpSplitPickerSlot = -1;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-split-pick-uuid]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const slotIdx = Number(btn.dataset.fpSplitPickSlot);
+      const providerId = btn.dataset.fpSplitPickProvider || "";
+      const uuid = btn.dataset.fpSplitPickUuid || "";
+      if (!Number.isFinite(slotIdx) || !providerId || !uuid) return;
+      void placeFpSplitAccount(slotIdx, providerId as ProviderId, uuid);
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-clear]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       const idx = Number(btn.dataset.fpSlotClear);
       if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
       fpSplitSlots[idx] = "";
+      fpSplitPickerSlot = -1;
       lastSyncedFpSplitKey = "";
       saveFpSplitLayout();
       render();
@@ -19172,6 +19640,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
       const parsed = parseFpSplitSlotKey(fpSplitSlots[idx] || "");
       fpSplitSlots[idx] = "";
+      fpSplitPickerSlot = -1;
       lastSyncedFpSplitKey = "";
       saveFpSplitLayout();
       render();
@@ -19184,6 +19653,128 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       syncFpSplitLayoutToBackend(true);
+    });
+  });
+
+  // v11：分屏格「换新指纹」——只换该格账号的种子并重启其指纹浏览器（不影响其他格）
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-rotate]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const idx = Number(btn.dataset.fpSlotRotate);
+      const uuid = btn.dataset.fpUuid;
+      const pid = btn.dataset.providerId;
+      if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length || !uuid || !pid || btn.disabled) return;
+      const confirmed = window.confirm(
+        t("确定要换新指纹吗？将关闭该格账号运行中的指纹浏览器、清理缓存并用新的随机指纹重启（资料与 Cookie 会保留）。")
+      );
+      if (!confirmed) return;
+      btn.disabled = true;
+      try {
+        const newSeed = await invoke<number>("rotate_fp_seed", { providerId: pid, uuid });
+        showInlineNotice(t("已换新指纹：FP #{0}，正在用新指纹重启该格指纹浏览器", newSeed));
+        await ensureFpSplitSlotRunning(fpSplitSlots[idx] || `${pid}:${uuid}`);
+        await refreshFpAccountUi(uuid);
+        forceFpLayoutResync();
+      } catch (err) {
+        showInlineNotice(String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // v11：分屏格「弹出大窗 / 收回贴靠」
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-detach]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const uuid = btn.dataset.fpDetachUuid;
+      const providerId = btn.dataset.providerId;
+      if (!uuid || btn.disabled) return;
+      const nextDetached = !btn.classList.contains("active");
+      btn.disabled = true;
+      try {
+        const detached = await invoke<boolean>("set_fp_detached", {
+          uuid,
+          providerId,
+          detached: nextDetached,
+        });
+        fpDetachedByUuid.set(uuid, Boolean(detached));
+        btn.classList.toggle("active", Boolean(detached));
+        btn.textContent = detached ? t("收回贴靠") : t("弹出大窗");
+        forceFpLayoutResync();
+      } catch (err) {
+        showInlineNotice(t("切换指纹窗口模式失败：{0}", String(err)));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // v11：协议授权页顶栏「换新指纹」——只换该账号种子并重新打开内嵌授权页
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-auth-rotate]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const uuid = btn.dataset.fpAuthRotate;
+      const pid = btn.dataset.providerId;
+      const kind = btn.dataset.fpAuthReopen || "";
+      if (!uuid || !pid || btn.disabled) return;
+      const confirmed = window.confirm(
+        t("确定要换新指纹吗？将关闭授权指纹浏览器、清理缓存并用新的随机种子重新打开授权页（账号资料与 Cookie 会保留）。")
+      );
+      if (!confirmed) return;
+      btn.disabled = true;
+      try {
+        const newSeed = await invoke<number>("rotate_fp_seed", {
+          providerId: pid,
+          uuid,
+          authOnly: true,
+        });
+        showInlineNotice(t("已换新指纹：FP #{0}，正在用新指纹重新打开授权页", newSeed));
+        await refreshFpAccountUi(uuid, { auth: true });
+        await reopenFpAuthFlow(kind, uuid, pid);
+      } catch (err) {
+        showInlineNotice(String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // v11：协议授权页顶栏「弹出大窗 / 收回贴靠」
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-auth-detach]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const uuid = btn.dataset.fpAuthDetach;
+      const providerId = btn.dataset.providerId;
+      if (!uuid || btn.disabled) return;
+      const nextDetached = !btn.classList.contains("active");
+      btn.disabled = true;
+      try {
+        const detached = await invoke<boolean>("set_fp_detached", {
+          uuid,
+          providerId,
+          detached: nextDetached,
+          auth: true,
+        });
+        fpAuthDetachedByUuid.set(uuid, Boolean(detached));
+        btn.classList.toggle("active", Boolean(detached));
+        btn.textContent = detached ? t("收回贴靠") : t("弹出大窗");
+        syncFpAuthView(true);
+      } catch (err) {
+        showInlineNotice(t("切换指纹窗口模式失败：{0}", String(err)));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // v11：授权页手动粘贴区的「收起」按钮
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-auth-paste-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const kind = btn.dataset.fpAuthPasteClose || "";
+      if (kind === "dot") dotShowManualPaste = false;
+      else if (kind === "gemini") geminiShowCookiePaste = false;
+      else if (kind === "cue") cueShowTokenPaste = false;
+      cueStageError = "";
+      rerenderPreservingScroll();
     });
   });
 
@@ -19201,6 +19792,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const newSeed = await invoke<number>("rotate_fp_seed", { providerId: pid, uuid });
       showInlineNotice(t("已换新指纹：FP #{0}，正在用新指纹重启指纹浏览器", newSeed));
       await refreshFpAccountUi(uuid);
+      forceFpLayoutResync();
     } catch (err) {
       showInlineNotice(String(err));
     } finally {
@@ -19226,6 +19818,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       btn.title = detached
         ? t("把指纹浏览器收回贴靠到右侧栏")
         : t("弹出为独立大窗口（恢复标准标题栏与边框）");
+      // 弹出/收回后立即重测单窗可视矩形并同步后端（收回时后端在下一帧强制重贴并重裁标题条）。
+      forceFpLayoutResync();
     } catch (err) {
       showInlineNotice(t("切换指纹窗口模式失败：{0}", String(err)));
     } finally {
@@ -28858,9 +29452,18 @@ async function bootstrap(): Promise<void> {
         if (!uuid) return;
         void refreshFpAccountUi(uuid);
         showInlineNotice(t("已关闭弹出大窗，自动收回贴靠到右侧栏"));
+        forceFpLayoutResync();
       }),
       3000,
       "listen:fp-detached-reset"
+    ),
+    withBootTimeout(
+      listen<{ uuid?: string }>("fp-layout-resync", () => {
+        // 后端收回贴靠/重新贴靠后通知前端立即重测并重新上报舞台矩形。
+        forceFpLayoutResync();
+      }),
+      3000,
+      "listen:fp-layout-resync"
     ),
   ]);
 
@@ -29192,9 +29795,31 @@ async function bootstrap(): Promise<void> {
       applyDesktopSidebarDom(false);
     }
     syncDesktopLeftPaneWidthToBackend(false);
+    syncFpSplitLayoutToBackend(false);
+    syncFpAuthView(false);
   };
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
+  // v11：舞台几何兜底守护——每 450ms 重测一次（无变化时前端 key 不变，不会发 IPC），
+  // 并在 DPI / 缩放比变化时立即重测；保证任何模式切换 / 最大化还原 / DPI 变化后贴靠矩形总能收敛到位。
+  window.setInterval(() => {
+    if (!snapshot || snapshot.platform !== "windows" || document.hidden) return;
+    syncFpSplitLayoutToBackend(false);
+    syncFpAuthView(false);
+  }, 450);
+  const watchFpDprChange = () => {
+    try {
+      const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      const onChange = () => {
+        mq.removeEventListener("change", onChange);
+        forceFpLayoutResync();
+        watchFpDprChange();
+      };
+      mq.addEventListener("change", onChange);
+    } catch {
+    }
+  };
+  watchFpDprChange();
   requestAnimationFrame(handleDesktopLayoutChange);
   void refreshProxyHealth(snapshot.selectedProviderId);
   setTimeout(() => {

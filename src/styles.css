@@ -15778,3 +15778,486 @@ body.wx-split-dragging {
   min-height: 0;
   background: transparent;
 }
+
+/* ================= v11：舞台贴靠 / 分屏格独立选号 / 协议授权内嵌 / 窄窗口自适应 ================= */
+
+/* 1) 右侧顶栏：允许按需换行（顶栏变高时内嵌指纹窗口由前端实测 hole 矩形自动跟随），
+      绝不把「代理池 + FP #种子号」这一行挤没、截断或盖住 */
+.wx-desktop .wx-stage-header {
+  height: auto;
+  min-height: 52px;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  row-gap: 5px;
+  column-gap: 8px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  overflow: visible;
+  align-items: center;
+}
+.wx-desktop .wx-stage-header > .wx-stage-title-wrap {
+  flex: 1 1 320px;
+  min-width: 0;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  overflow: visible;
+}
+.wx-desktop .wx-stage-header .wx-stage-title {
+  flex: 0 1 auto;
+  max-width: 220px;
+}
+.wx-desktop .wx-stage-header .wx-stage-route-pill {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+.wx-desktop .wx-stage-header .wx-stage-fp-pill,
+.wx-desktop .wx-stage-header #fp-seed-pill {
+  flex: 0 0 auto;
+}
+.wx-desktop .wx-stage-header > .wx-stage-actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 4px;
+  white-space: normal;
+  min-width: 0;
+}
+
+/* 2) 2 分屏 / 4 宫格：每格独立边框 + 可换行格子顶栏 + 空位选号入口 + 格内选号面板 */
+.wx-desktop .wx-split-grid {
+  gap: 8px;
+  padding: 8px;
+}
+.wx-desktop .wx-split-cell {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--wx-border);
+  border-radius: 8px;
+  background: var(--wx-card-bg);
+}
+.wx-desktop .wx-split-cell.has-account {
+  border-color: color-mix(in srgb, var(--wx-accent) 42%, var(--wx-border));
+}
+.wx-desktop .wx-split-cell.active {
+  border-color: var(--wx-accent);
+  box-shadow: 0 0 0 1px var(--wx-accent);
+}
+.wx-desktop .wx-split-cell-bar {
+  flex: 0 0 auto;
+  height: auto;
+  min-height: 34px;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 4px;
+  column-gap: 6px;
+  padding: 4px 8px;
+  overflow: visible;
+  white-space: normal;
+  background: var(--wx-header-bg);
+  border-bottom: 1px solid var(--wx-border);
+}
+.wx-desktop .wx-split-cell-name {
+  flex: 0 1 auto;
+  max-width: 160px;
+}
+.wx-desktop .wx-split-cell-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 120px;
+  min-width: 0;
+  overflow: visible;
+}
+.wx-desktop .wx-split-cell-route {
+  display: inline-block;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+.wx-desktop .wx-split-cell-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.wx-desktop .wx-split-cell-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+.wx-desktop .wx-split-cell-btn.primary {
+  color: var(--wx-accent);
+  border-color: color-mix(in srgb, var(--wx-accent) 55%, var(--wx-border));
+}
+.wx-desktop .wx-split-cell-btn.active {
+  color: var(--wx-accent);
+  border-color: var(--wx-accent);
+}
+.wx-desktop .wx-split-cell-empty {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  cursor: pointer;
+  background: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 12px,
+    color-mix(in srgb, var(--wx-text-sub) 5%, transparent) 12px,
+    color-mix(in srgb, var(--wx-text-sub) 5%, transparent) 24px
+  );
+}
+.wx-desktop .wx-split-cell-empty-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  max-width: 300px;
+}
+.wx-desktop .wx-split-cell-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wx-text);
+}
+.wx-desktop .wx-split-cell-empty-desc {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--wx-text-sub);
+}
+.wx-desktop .wx-split-cell-empty-btn {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 6px;
+  border: 1px dashed var(--wx-accent);
+  background: color-mix(in srgb, var(--wx-accent) 10%, transparent);
+  color: var(--wx-accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wx-desktop .wx-split-cell-empty-btn:hover {
+  background: color-mix(in srgb, var(--wx-accent) 18%, transparent);
+}
+.wx-desktop .wx-split-picker {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 40px;
+  bottom: 6px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--wx-card-bg);
+  border: 1px solid var(--wx-border);
+  border-radius: 8px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24);
+}
+.wx-desktop .wx-split-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--wx-text);
+  border-bottom: 1px solid var(--wx-border);
+}
+.wx-desktop .wx-split-picker-close {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--wx-text-sub);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.wx-desktop .wx-split-picker-close:hover {
+  background: var(--wx-list-hover);
+  color: var(--wx-text);
+}
+.wx-desktop .wx-split-picker-sub {
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--wx-text-sub);
+  border-bottom: 1px solid var(--wx-border);
+}
+.wx-desktop .wx-split-picker-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wx-desktop .wx-split-pick-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--wx-input-bg);
+  color: var(--wx-text);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+}
+.wx-desktop .wx-split-pick-item:hover {
+  border-color: var(--wx-accent);
+}
+.wx-desktop .wx-split-pick-item.selected {
+  border-color: var(--wx-accent);
+  background: color-mix(in srgb, var(--wx-accent) 12%, transparent);
+}
+.wx-desktop .wx-split-pick-name {
+  flex: 0 1 auto;
+  max-width: 46%;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wx-desktop .wx-split-pick-route {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: right;
+  font-size: 11px;
+  color: var(--wx-text-sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wx-desktop .wx-split-pick-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--wx-card-bg);
+  color: var(--wx-text-sub);
+  white-space: nowrap;
+}
+.wx-desktop .wx-split-pick-tag.current {
+  background: color-mix(in srgb, var(--wx-accent) 16%, transparent);
+  color: var(--wx-accent);
+}
+.wx-desktop .wx-split-picker-empty {
+  padding: 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--wx-text-sub);
+}
+
+/* 3) 协议账号（Cue / Hark / Dot / Gemini）授权等待舞台：顶栏 + 内嵌授权窗口 */
+.wx-stage.wx-stage-auth {
+  background: transparent;
+}
+.wx-stage-mode-pill.auth-pending {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+.wx-auth-hint {
+  flex: 0 0 auto;
+  padding: 5px 14px;
+  font-size: 11.5px;
+  color: var(--wx-text-sub);
+  background: var(--wx-header-bg);
+  border-bottom: 1px solid var(--wx-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wx-auth-strip {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  background: var(--wx-header-bg);
+  border-bottom: 1px solid var(--wx-border);
+}
+.wx-auth-strip .update-error-box,
+.wx-auth-strip .wx-auth-paste-box {
+  margin: 0;
+}
+.wx-auth-hole {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+}
+
+/* 4) 窄窗口自适应：顶栏按钮更紧凑、分屏格文字收紧 */
+@media (max-width: 1180px) {
+  .wx-desktop .wx-stage-header {
+    padding-left: 10px;
+    padding-right: 10px;
+    column-gap: 6px;
+  }
+  .wx-desktop .wx-stage-header .wx-hdr-btn {
+    height: 28px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+  .wx-desktop .wx-split-mode-opt {
+    padding: 0 6px;
+    font-size: 11.5px;
+  }
+  .wx-desktop .wx-stage-header .wx-stage-title {
+    font-size: 14px;
+    max-width: 150px;
+  }
+  .wx-desktop .wx-stage-header .wx-stage-route-pill,
+  .wx-desktop .wx-stage-header .wx-stage-fp-pill {
+    font-size: 10.5px;
+    padding: 2px 6px;
+  }
+  .wx-desktop .wx-split-cell-route {
+    max-width: 110px;
+  }
+}
+@media (max-width: 900px) {
+  .wx-desktop .wx-stage-header > .wx-stage-title-wrap {
+    flex-basis: 100%;
+  }
+  .wx-desktop .wx-stage-header > .wx-stage-actions {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+  .wx-desktop .wx-split-grid {
+    gap: 6px;
+    padding: 6px;
+  }
+  .wx-desktop .wx-split-cell-bar {
+    font-size: 11px;
+    padding: 4px 6px;
+  }
+  .wx-desktop .wx-split-cell-btn {
+    height: 21px;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+  .wx-desktop .wx-split-picker {
+    top: 56px;
+  }
+}
+
+/* 5) 设置 / 同步等内部面板在窄窗口下的响应式换行与横向滚动 */
+.wx-desktop .dash-table-wrap,
+.wx-desktop .md-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.wx-desktop .inline-modal .modal-card,
+.wx-desktop .inline-modal .sync-modal-card,
+.wx-desktop .inline-modal .proxy-pool-modal,
+.wx-desktop .inline-modal .ext-agents-card {
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
+  overflow-x: auto;
+}
+.wx-desktop .sync-tabs {
+  grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+}
+.wx-desktop .sync-meta-grid {
+  grid-template-columns: minmax(72px, auto) minmax(0, 1fr);
+}
+.wx-desktop .sync-meta-val,
+.wx-desktop .modal-hint code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+}
+.wx-desktop .sync-ops-row,
+.wx-desktop .pool-label-row,
+.wx-desktop .cookie-import-actions,
+.wx-desktop .modal-footer {
+  flex-wrap: wrap;
+}
+.wx-desktop .modal-card table {
+  max-width: 100%;
+}
+@media (max-width: 900px) {
+  .wx-desktop > .inline-modal .settings-modal-card.is-two-col {
+    flex-direction: column;
+    width: calc(100vw - 16px);
+    height: min(86vh, calc(100vh - 24px));
+  }
+  .wx-desktop .settings-nav-col {
+    width: 100%;
+    flex: 0 0 auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    padding: 8px 10px;
+    border-right: none;
+    border-bottom: 1px solid var(--wx-border);
+  }
+  .wx-desktop .settings-nav-title {
+    display: none;
+  }
+  .wx-desktop .settings-nav-footer {
+    margin-top: 0;
+    margin-left: auto;
+    padding-top: 0;
+    border-top: none;
+    flex-direction: row;
+    flex-shrink: 0;
+  }
+  .wx-desktop .settings-nav-item {
+    white-space: nowrap;
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+  .wx-desktop .settings-content-col {
+    padding: 12px 14px;
+  }
+}
+
+/* v11：原生协议单聊 / 群聊顶栏在窄窗口下同样允许换行，不裁掉右侧信息与按钮 */
+.wx-desktop .group-chat-header,
+.wx-desktop .cue-direct-header {
+  height: auto;
+  min-height: 52px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+@media (max-width: 1180px) {
+  .wx-desktop .group-chat-header .wx-hdr-btn,
+  .wx-desktop .cue-direct-header .wx-hdr-btn,
+  .wx-desktop .group-chat-header .btn,
+  .wx-desktop .cue-direct-header .btn {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+}
+
+/* v11：分屏选号面板中的不可用（原生协议）账号行 */
+.wx-desktop .wx-split-pick-item.is-disabled,
+.wx-desktop .wx-split-pick-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  border-color: transparent;
+}
+.wx-desktop .wx-split-pick-item.is-disabled:hover,
+.wx-desktop .wx-split-pick-item:disabled:hover {
+  border-color: transparent;
+}
