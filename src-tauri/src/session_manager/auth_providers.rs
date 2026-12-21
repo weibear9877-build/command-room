@@ -191,12 +191,14 @@ impl SessionManager {
     {
       let _ = uuid;
     }
+    crate::fp_browser::close_auth_window(uuid);
   }
 
   pub(super) fn clear_pending_hark_login(&self, uuid: &str) {
     if let Ok(mut state) = self.hark_login_state.lock() {
       state.nonces.retain(|_, pending| pending.uuid != uuid);
     }
+    crate::fp_browser::close_auth_window(uuid);
   }
 
   pub(super) async fn apply_cue_token_and_verify(
@@ -431,6 +433,8 @@ impl SessionManager {
         Err(err) => Err(err),
       }
     };
+    // v11：授权回调已到达（无论成功失败），关闭内嵌的协议授权指纹浏览器窗口。
+    crate::fp_browser::close_auth_window(&target_uuid);
     #[cfg(desktop)]
     platform::focus_main_window(app);
 
@@ -464,6 +468,7 @@ impl SessionManager {
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    crate::fp_browser::close_auth_window(&uuid);
     #[cfg(any(desktop, target_os = "android"))]
     {
       let mut state = self.cue_login_state.lock().unwrap();
@@ -533,6 +538,7 @@ impl SessionManager {
             .await
           {
             Ok(_) => {
+              crate::fp_browser::close_auth_window(&uuid);
               let snap = {
                 let mut locked = self.inner.lock().await;
                 if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
@@ -580,6 +586,7 @@ impl SessionManager {
         .await
       {
         Ok(_) => {
+          crate::fp_browser::close_auth_window(&uuid);
           #[cfg(desktop)]
           {
             let snap = {
@@ -629,6 +636,7 @@ impl SessionManager {
   }
 
   pub(super) async fn finish_hark_oauth_error(&self, app: &AppHandle, uuid: &str, msg: String) {
+    crate::fp_browser::close_auth_window(uuid);
     let snap = {
       let mut locked = self.inner.lock().await;
       if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid) {
@@ -729,7 +737,7 @@ impl SessionManager {
     }
 
     let res = self
-      .open_account_external_browser(uuid, browser_url, None)
+      .open_account_auth_browser(app, uuid, browser_url, None)
       .await;
     if let Err(err) = res {
       self.hark_login_state.lock().unwrap().nonces.remove(&nonce);
@@ -752,8 +760,7 @@ impl SessionManager {
       .ok_or_else(|| "Hark 授权已失效，请返回登录页重试".to_string())?;
     #[cfg(desktop)]
     {
-      let _ = app;
-      self.open_account_external_browser(&uuid, url, None).await?;
+      self.open_account_auth_browser(app, &uuid, url, None).await?;
     }
     #[cfg(target_os = "android")]
     platform::mobile::open_auth_tab(app, &url).await?;
@@ -777,6 +784,7 @@ impl SessionManager {
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    crate::fp_browser::close_auth_window(&uuid);
     {
       let mut state = self.hark_login_state.lock().unwrap();
       state.nonces.retain(|_, pending| pending.uuid != uuid);
@@ -908,6 +916,61 @@ impl SessionManager {
     .map_err(|e| format!("拉起指纹浏览器失败: {e}"))?
   }
 
+  /// v11：在「内嵌贴靠」的按账号独立指纹浏览器中打开登录授权页（Cue / Hark / Dot / Gemini 等
+  /// 协议账号外部授权）。Windows 上由 fp_browser::open_auth_window 用该账号的
+  /// 独立资料目录 account-<uuid> + 指纹种子 + 代理拉起 `--app` 授权窗口并登记为
+  /// `auth:<uuid>` 授权实例，前端授权等待页把它内嵌到「代理池 + FP #种子号 + 换新指纹 + 弹出大窗」
+  /// 顶栏下方；未安装指纹内核时回退到 v10 的独立外部窗口/系统浏览器路径。
+  #[cfg(desktop)]
+  pub(super) async fn open_account_auth_browser(
+    &self,
+    app: &AppHandle,
+    uuid: &str,
+    url: String,
+    profile_dir_override: Option<&std::path::Path>,
+  ) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+      let (profile_dir, proxy_url) = {
+        let locked = self.inner.lock().await;
+        let proxy = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.uuid == uuid)
+          .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten());
+        let dir = profile_dir_override
+          .map(|p| p.to_path_buf())
+          .unwrap_or_else(|| locked.app_data_dir.join("profiles").join(uuid));
+        (dir, proxy)
+      };
+      let app_owned = app.clone();
+      let uuid_owned = uuid.to_string();
+      let url_owned = url.clone();
+      let opened = tokio::task::spawn_blocking(move || {
+        crate::fp_browser::open_auth_window(
+          &app_owned,
+          &uuid_owned,
+          &url_owned,
+          Some(profile_dir.as_path()),
+          proxy_url.as_ref(),
+        )
+      })
+      .await
+      .map_err(|e| format!("拉起授权指纹浏览器失败: {e}"))?;
+      match opened {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(err) => return Err(err),
+      }
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+    self
+      .open_account_external_browser(uuid, url, profile_dir_override)
+      .await
+  }
+
   pub async fn start_cue_browser_login(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -962,7 +1025,7 @@ impl SessionManager {
       }
       #[cfg(desktop)]
       let open_res: Result<(), String> = self
-        .open_account_external_browser(&uuid, auth_url.clone(), None)
+        .open_account_auth_browser(app, &uuid, auth_url.clone(), None)
         .await;
       #[cfg(target_os = "android")]
       let open_res = platform::mobile::open_auth_tab(app, &auth_url).await;
@@ -1003,6 +1066,7 @@ impl SessionManager {
               None
             }
           };
+          crate::fp_browser::close_auth_window(&uuid_bg);
           if let Some(snap) = snap {
             mgr_bg.emit_snapshot(&app_bg, &snap);
           }
@@ -2643,6 +2707,8 @@ impl SessionManager {
         }
       }
     }
+    drop(guard);
+    crate::fp_browser::close_auth_window(uuid);
   }
 
   pub(super) fn take_all_pending_dot_oauth(&self) {
@@ -2661,6 +2727,7 @@ impl SessionManager {
     creds: crate::protocol_dot::DotOAuthCredentials,
     notice_msg: &str,
   ) -> Result<ManagerSnapshot, String> {
+    crate::fp_browser::close_auth_window(uuid);
     let key = AccountKey {
       provider_id: ProviderId::dot(),
       uuid: uuid.to_string(),
@@ -2857,6 +2924,7 @@ impl SessionManager {
               drop(locked);
               mgr_task.emit_snapshot(&app_task, &s);
             }
+            crate::fp_browser::close_auth_window(&uuid_task);
             break;
           }
           res = listener.accept() => res,
@@ -2922,6 +2990,7 @@ impl SessionManager {
             drop(locked);
             mgr_task.emit_snapshot(&app_task, &s);
           }
+          crate::fp_browser::close_auth_window(&uuid_task);
           break;
         }
 
@@ -3011,7 +3080,7 @@ impl SessionManager {
     {
       let open_url = auth_url.clone();
       self
-        .open_account_external_browser(&uuid, open_url, None)
+        .open_account_auth_browser(app, &uuid, open_url, None)
         .await?;
     }
     #[cfg(mobile)]
@@ -3110,10 +3179,16 @@ impl SessionManager {
       .gemini_browser_pending
       .lock()
       .unwrap_or_else(|e| e.into_inner());
+    let mut cancelled_uuid: Option<String> = None;
     if let Some(mut pending) = guard.take() {
+      cancelled_uuid = Some(pending.uuid.clone());
       if let Some(tx) = pending.cancel_tx.take() {
         let _ = tx.send(());
       }
+    }
+    drop(guard);
+    if let Some(u) = cancelled_uuid {
+      crate::fp_browser::close_auth_window(&u);
     }
   }
 
@@ -3129,6 +3204,8 @@ impl SessionManager {
         }
       }
     }
+    drop(guard);
+    crate::fp_browser::close_auth_window(uuid);
   }
 
   pub async fn start_gemini_browser_login(
@@ -3179,7 +3256,7 @@ impl SessionManager {
       if bridge_tab_id.is_none() {
         let open_url = login_url.clone();
         self
-          .open_account_external_browser(&uuid, open_url, Some(profile_dir.as_path()))
+          .open_account_auth_browser(app, &uuid, open_url, Some(profile_dir.as_path()))
           .await?;
       }
 
@@ -3242,6 +3319,7 @@ impl SessionManager {
                   locked.notice = Some("等待系统浏览器 Gemini 登录超时，请重新点击登录或手动粘贴 Cookie".to_string());
                   Self::snapshot_from_locked(&locked)
                 };
+                crate::fp_browser::close_auth_window(&uuid_task);
                 mgr_task.emit_snapshot(&app_task, &snap_timeout);
                 break;
               }
@@ -3292,6 +3370,7 @@ impl SessionManager {
                         locked.notice = Some(err);
                         Self::snapshot_from_locked(&locked)
                       };
+                      crate::fp_browser::close_auth_window(&uuid_task);
                       mgr_task.emit_snapshot(&app_task, &snap_err);
                       break;
                     }
@@ -3342,6 +3421,7 @@ impl SessionManager {
                       locked.notice = Some("已从系统浏览器自动导入 Gemini 登录凭据".to_string());
                       Self::snapshot_from_locked(&locked)
                     };
+                    crate::fp_browser::close_auth_window(&uuid_task);
                     mgr_task.emit_snapshot(&app_task, &imported_snap);
                     break;
                   }
@@ -3360,6 +3440,7 @@ impl SessionManager {
                       }
                       Self::snapshot_from_locked(&locked)
                     };
+                    crate::fp_browser::close_auth_window(&uuid_task);
                     mgr_task.emit_snapshot(&app_task, &snap_fail);
                     break;
                   }
@@ -3381,6 +3462,7 @@ impl SessionManager {
                       locked.notice = Some(format!("Gemini 自动回填 Cookie 失败: {err}"));
                       Self::snapshot_from_locked(&locked)
                     };
+                    crate::fp_browser::close_auth_window(&uuid_task);
                     mgr_task.emit_snapshot(&app_task, &snap_err);
                     break;
                   }
