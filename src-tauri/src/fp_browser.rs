@@ -112,8 +112,26 @@ mod stub {
     _view_w: f64,
     _view_h: f64,
     _slots: Vec<(String, Option<(f64, f64, f64, f64)>)>,
+    _single: Option<(String, Option<(f64, f64, f64, f64)>)>,
   ) {
   }
+  pub fn set_auth_view(
+    _uuid: &str,
+    _visible: bool,
+    _rect: Option<(f64, f64, f64, f64)>,
+    _view: (f64, f64),
+  ) {
+  }
+  pub fn open_auth_window(
+    _app: &tauri::AppHandle,
+    _uuid: &str,
+    _url: &str,
+    _profile_dir: Option<&std::path::Path>,
+    _proxy_url: Option<&url::Url>,
+  ) -> Result<bool, String> {
+    Ok(false)
+  }
+  pub fn close_auth_window(_uuid: &str) {}
   pub fn open_url_with_kernel(
     _url: &str,
     _account_uuid: Option<&str>,
@@ -146,6 +164,13 @@ mod stub {
 
 #[cfg(not(windows))]
 pub use stub::*;
+
+/// 协议账号（Cue/Hark/Dot/Gemini 等）外部 OAuth 授权窗口在指纹浏览器状态表里的实例键：
+/// `auth:<uuid>`。授权窗口使用该账号独立的资料目录 `account-<uuid>`、指纹种子与代理，
+/// 与账号网页主窗口（键为 `<uuid>`）互不干扰，并由前端 `set_fp_auth_view` 提供的矩形内嵌贴靠。
+pub fn auth_instance_key(uuid: &str) -> String {
+  format!("auth:{}", uuid.trim())
+}
 
 #[cfg(not(windows))]
 #[allow(dead_code)]
@@ -427,6 +452,8 @@ mod imp {
     last_applied_rect: Option<(i32, i32, i32, i32)>,
     /// 是否处于「弹出独立大窗」状态：为 true 时暂停贴靠控制并恢复标准窗口边框/标题栏。
     detached: bool,
+    /// v11：下一轮询帧强制执行一次完整的重新贴靠（重新剥样式 + 重设裁剪区域 + SWP_FRAMECHANGED）。
+    force_resync: bool,
     /// 拉起时使用的代理 URL 字符串（弹出大窗被关闭后自动收回贴靠重拉起时复用）。
     proxy_url: Option<String>,
     /// 拉起时的入口 URL（弹出大窗被关闭后自动收回贴靠重拉起时复用）。
@@ -438,6 +465,14 @@ mod imp {
   struct SplitSlot {
     uuid: String,
     rect: (f64, f64, f64, f64),
+  }
+
+  /// 协议账号外部 OAuth 授权窗口的前端可视矩形（CSS 像素）与所属视口尺寸。
+  #[derive(Clone, Copy, Default)]
+  struct AuthViewState {
+    visible: bool,
+    rect: Option<(f64, f64, f64, f64)>,
+    view: (f64, f64),
   }
 
   struct SharedState {
@@ -457,6 +492,14 @@ mod imp {
     split_view: (f64, f64),
     /// 当前分屏中每个可见格子的账号 uuid 与其 CSS 像素矩形。
     split_slots: Vec<SplitSlot>,
+    /// v11：前端实测的「单窗」可视矩形（CSS 像素，相对视口左上角）与所属账号 uuid。
+    /// 前端在每次 render / resize / 模式切换 / 收回贴靠 / 最大化还原 / DPI 变化时立即上报，
+    /// 作为单窗贴靠的唯一权威几何（不再依赖 left_pane_width*zoom 推算，避免切换后漂移）。
+    single_slot: Option<(String, (f64, f64, f64, f64))>,
+    /// 前端是否已上报过至少一次舞台布局；未上报前单窗退回 note_view_state 的 rect。
+    layout_reported: bool,
+    /// 协议账号外部 OAuth 授权窗口的前端舞台矩形，按账号 uuid 索引。
+    auth_views: HashMap<String, AuthViewState>,
   }
 
   /// 贴靠轮询间隔（约 30fps，拖动/缩放更跟手）。
@@ -482,6 +525,9 @@ mod imp {
         split_mode: 1,
         split_view: (0.0, 0.0),
         split_slots: Vec::new(),
+        single_slot: None,
+        layout_reported: false,
+        auth_views: HashMap::new(),
       })
     })
   }
@@ -594,6 +640,7 @@ mod imp {
     view_w: f64,
     view_h: f64,
     slots: Vec<(String, Option<(f64, f64, f64, f64)>)>,
+    single: Option<(String, Option<(f64, f64, f64, f64)>)>,
   ) {
     let mut st = lock_state();
     st.split_mode = match mode {
@@ -621,20 +668,103 @@ mod imp {
         })
       })
       .collect();
+    // v11：单窗可视矩形（前端实测 .wx-webview-mount-hole）；None 表示当前无单窗舞台（弹窗覆盖等）应隐藏。
+    st.single_slot = single.and_then(|(uuid, rect)| {
+      let clean = uuid.trim();
+      if clean.is_empty() {
+        return None;
+      }
+      let (x, y, w, h) = rect?;
+      if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+      }
+      if w <= 1.0 || h <= 1.0 {
+        return None;
+      }
+      Some((clean.to_string(), (x, y, w, h)))
+    });
+    st.layout_reported = true;
+  }
+
+  /// v11：协议账号外部 OAuth 授权窗口的前端舞台矩形（CSS 像素）。
+  /// 由前端在授权等待页面每次 render / resize / 切换账号时上报；visible=false 时隐藏该授权窗口。
+  pub fn set_auth_view(
+    uuid: &str,
+    visible: bool,
+    rect: Option<(f64, f64, f64, f64)>,
+    view: (f64, f64),
+  ) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    let mut st = lock_state();
+    let prev = st.auth_views.get(clean).copied().unwrap_or_default();
+    let vw = if view.0.is_finite() && view.0 > 1.0 { view.0 } else { prev.view.0 };
+    let vh = if view.1.is_finite() && view.1 > 1.0 { view.1 } else { prev.view.1 };
+    let valid_rect = rect.filter(|(x, y, w, h)| {
+      x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && *w > 1.0 && *h > 1.0
+    });
+    st.auth_views.insert(
+      clean.to_string(),
+      AuthViewState {
+        visible: visible && valid_rect.is_some(),
+        rect: valid_rect,
+        view: (vw, vh),
+      },
+    );
+  }
+
+  /// v11：把 CSS 像素矩形（相对前端视口）换算为主窗口客户区内的物理像素矩形。
+  /// 左/右、上/下边各自独立取整，保证相邻分屏格之间与滚动条边沿都不重叠、不留缝。
+  fn css_rect_to_phys(
+    rect: (f64, f64, f64, f64),
+    view: (f64, f64),
+    cw: i32,
+    ch: i32,
+  ) -> Option<(i32, i32, i32, i32)> {
+    let (sx, sy, sw, sh) = rect;
+    if !sx.is_finite()
+      || !sy.is_finite()
+      || !sw.is_finite()
+      || !sh.is_finite()
+      || view.0 <= 1.0
+      || view.1 <= 1.0
+      || cw <= 1
+      || ch <= 1
+    {
+      return None;
+    }
+    let x0 = ((sx / view.0) * cw as f64).round() as i32;
+    let x1 = (((sx + sw) / view.0) * cw as f64).round() as i32;
+    let y0 = ((sy / view.1) * ch as f64).round() as i32;
+    let y1 = (((sy + sh) / view.1) * ch as f64).round() as i32;
+    if x0 < 0 || y0 < 0 || x0 >= cw || y0 >= ch {
+      return None;
+    }
+    let w = (x1 - x0).max(1).min(cw - x0);
+    let h = (y1 - y0).max(1).min(ch - y0);
+    if w <= 1 || h <= 1 {
+      None
+    } else {
+      Some((x0, y0, w, h))
+    }
   }
 
   pub fn note_view_state(uuid: &str, visible: bool, rect: Option<(i32, i32, i32, i32)>) {
     let mut st = lock_state();
     // 切号时（另一个账号变为可见）自动把处于「弹出大窗」的旧账号收回贴靠。
+    // 协议授权窗口（auth:<uuid>）由前端授权页面单独控制显隐，不在此处被连带收回。
     if visible {
       for (other_uuid, other) in st.accounts.iter_mut() {
-        if other_uuid != uuid && other.detached {
+        if !other_uuid.starts_with("auth:") && other_uuid != uuid && other.detached {
           other.detached = false;
           other.detached_applied = false;
           other.framed = false;
           other.owner_set = false;
           other.last_applied_rect = None;
           other.clip_applied = None;
+          other.force_resync = true;
         }
       }
     }
@@ -665,6 +795,7 @@ mod imp {
       st
         .accounts
         .iter()
+        .filter(|(_, i)| i.cdp_port != 0)
         .map(|(u, i)| (u.clone(), i.cdp_port, i.target_id.clone(), i.script_id.clone()))
         .collect()
     };
@@ -710,6 +841,9 @@ mod imp {
 
   pub fn close_account(uuid: &str) {
     let mut st = lock_state();
+    if uuid.starts_with("auth:") {
+      st.auth_views.remove(uuid.trim_start_matches("auth:"));
+    }
     if let Some(mut inst) = st.accounts.remove(uuid) {
       if inst.hwnd != 0 && inst.shown {
         unsafe {
@@ -721,12 +855,18 @@ mod imp {
     }
   }
 
+  /// v11：关闭指定账号的协议外部授权窗口（Cue/Hark/Dot/Gemini 授权完成、取消或超时时调用）。
+  pub fn close_auth_window(uuid: &str) {
+    close_account(&crate::fp_browser::auth_instance_key(uuid));
+  }
+
   pub fn close_all() {
     let mut st = lock_state();
     for (_, mut inst) in st.accounts.drain() {
       let _ = inst.child.kill();
       let _ = inst.child.wait();
     }
+    st.auth_views.clear();
     if let Ok(mut t) = dock_targets().lock() {
       t.clear();
     }
@@ -810,6 +950,116 @@ mod imp {
       }
     }
     std::env::temp_dir().join("fingerprint-chromium-external")
+  }
+
+  /// v11：协议账号（Cue/Hark/Dot/Gemini 等）外部 OAuth 授权窗口。
+  /// 保持同一账号的「3 独立」：账号 UUID + 独立资料目录 `account-<uuid>` + 独立指纹种子与代理；
+  /// 用 Chromium `--app=<url>` 纯网页 App 模式拉起（无标签栏/地址栏），登记为可贴靠的授权实例
+  /// （键 `auth:<uuid>`），由前端 `set_fp_auth_view` 上报的授权舞台矩形内嵌到右侧顶栏下方；
+  /// 未上报矩形前窗口停在屏幕外并保持隐藏（不会弹成独立窗口盖住主界面）。
+  /// 未安装指纹内核时返回 Ok(false)，由调用方回退系统浏览器。
+  pub fn open_auth_window(
+    app: &AppHandle,
+    uuid: &str,
+    url: &str,
+    profile_dir: Option<&Path>,
+    proxy_url: Option<&url::Url>,
+  ) -> Result<bool, String> {
+    let clean_uuid = uuid.trim();
+    let clean_url = url.trim();
+    if clean_uuid.is_empty() || clean_url.is_empty() {
+      return Ok(false);
+    }
+    let Some(chrome) = resolve_chrome(Path::new("")) else {
+      return Ok(false);
+    };
+    let seed = match profile_dir {
+      Some(pd) => resolve_seed(clean_uuid, pd),
+      None => seed_for_uuid(clean_uuid),
+    };
+    let external_dir = external_kernel_profile_root().join(format!("account-{clean_uuid}"));
+    std::fs::create_dir_all(&external_dir)
+      .map_err(|e| format!("创建外部指纹浏览器资料目录失败: {e}"))?;
+    let key = crate::fp_browser::auth_instance_key(clean_uuid);
+    // 同一账号已有旧授权窗口时先关闭，避免同资料目录重复拉起冲突。
+    close_account(&key);
+    let mut cmd = Command::new(&chrome);
+    if let Some(parent) = chrome.parent() {
+      cmd.current_dir(parent);
+    }
+    cmd.arg(format!("--user-data-dir={}", external_dir.display()));
+    cmd.arg(format!("--fingerprint={seed}"));
+    cmd.arg("--fingerprint-platform=windows");
+    cmd.arg("--no-first-run");
+    cmd.arg("--no-default-browser-check");
+    cmd.arg("--disable-sync");
+    cmd.arg("--hide-crash-restore-bubble");
+    cmd.arg("--disable-crash-reporter");
+    cmd.arg("--disable-breakpad");
+    cmd.arg("--window-size=1280,860");
+    cmd.arg("--window-position=-30000,-30000");
+    if let Some(proxy) = proxy_url {
+      let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)
+        .unwrap_or_else(|_| proxy.clone());
+      let formatted = crate::platform::format_account_proxy(&effective);
+      if !formatted.is_empty() {
+        cmd.arg(format!("--proxy-server={formatted}"));
+      }
+    }
+    cmd.arg(format!("--app={clean_url}"));
+    let child = cmd
+      .spawn()
+      .map_err(|e| format!("启动授权指纹浏览器失败: {e}"))?;
+    let pid = child.id();
+    crate::platform::assign_child_to_kill_on_close_job(&child);
+    let main_hwnd = app
+      .get_window("main")
+      .and_then(|w| w.hwnd().ok())
+      .map(|h| h.0 as isize)
+      .unwrap_or(0);
+    {
+      let mut st = lock_state();
+      if main_hwnd != 0 {
+        st.main_hwnd = main_hwnd;
+      }
+      st.app = Some(app.clone());
+      let want_detached = st.pending_detached.remove(&key).unwrap_or(false);
+      st.accounts.insert(
+        key,
+        AccountInstance {
+          child,
+          pid,
+          hwnd: 0,
+          owner_set: false,
+          framed: false,
+          shown: false,
+          clip_applied: None,
+          detached_applied: false,
+          view: ViewState::default(),
+          cdp_port: 0,
+          target_id: None,
+          script_id: None,
+          provider_id: String::new(),
+          profile_dir: profile_dir.map(|p| p.to_path_buf()).unwrap_or_default(),
+          last_visible_at: Instant::now(),
+          last_cookie_check_at: Instant::now(),
+          cookie_fingerprint: String::new(),
+          cookie_sync_inflight: false,
+          last_applied_rect: None,
+          detached: want_detached,
+          force_resync: true,
+          proxy_url: proxy_url.map(|p| p.to_string()),
+          entry_url: clean_url.to_string(),
+        },
+      );
+    }
+    ensure_poller();
+    if main_hwnd != 0 {
+      let _ = app.run_on_main_thread(move || {
+        install_main_subclass(main_hwnd);
+      });
+    }
+    Ok(true)
   }
 
   pub fn should_show_fp_active_notice() -> bool {
@@ -1748,6 +1998,7 @@ mod imp {
       st.pending_detached.insert(uuid.to_string(), detached);
       return Ok(detached);
     }
+    let app_opt = st.app.clone();
     let Some(inst) = st.accounts.get_mut(uuid) else {
       return Ok(detached);
     };
@@ -1760,12 +2011,22 @@ mod imp {
     inst.owner_set = false;
     inst.last_applied_rect = None;
     inst.clip_applied = None;
+    // v11：无论弹出还是收回，下一帧强制完整重贴（重新剥掉 WS_CAPTION/WS_THICKFRAME 等系统边框、
+    // 重设 DWM 圆角与 SetWindowRgn 物理裁剪并带 SWP_FRAMECHANGED）。
+    inst.force_resync = true;
     if inst.hwnd != 0 {
       let hwnd = inst.hwnd as Hwnd;
       if detached {
         pop_out_chrome_window(hwnd, true);
         inst.shown = true;
         inst.detached_applied = true;
+      }
+    }
+    drop(st);
+    // 收回贴靠时通知前端立即重新测量单窗可视矩形（.wx-webview-mount-hole）并同步回来。
+    if !detached {
+      if let Some(app) = app_opt {
+        let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": uuid }));
       }
     }
     Ok(detached)
@@ -1800,6 +2061,9 @@ mod imp {
     use rand::Rng;
     let old_seed = resolve_seed(uuid, profile_dir);
     close_account(uuid);
+    // v11：若该账号还有协议外部授权窗口（account-<uuid> 资料目录），换新指纹时一并关闭，
+    // 之后重新拉起授权页即使用新种子。
+    close_auth_window(uuid);
     let fp_profile = profile_dir.join("fp-chromium");
     for rel in [
       "Default/Cache",
@@ -1867,50 +2131,52 @@ mod imp {
           let main = st.main_hwnd;
           let main_ok = main != 0
             && unsafe { IsWindowVisible(main as Hwnd) != 0 && IsIconic(main as Hwnd) == 0 };
+          // 主窗口客户区当前物理尺寸（用于把前端 CSS 像素矩形等比换算为物理像素）。
+          let (cw, ch) = if main != 0 {
+            unsafe {
+              let mut rc = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+              };
+              if GetClientRect(main as Hwnd, &mut rc) != 0 {
+                (rc.right - rc.left, rc.bottom - rc.top)
+              } else {
+                (0, 0)
+              }
+            }
+          } else {
+            (0, 0)
+          };
           // 多开分屏：把每个格子相对视口的 CSS 像素矩形按主窗口客户区实际物理尺寸等比例换算，
-          // 让每个非 detached 的账号实例都能精确贴靠在自己的格子里（切回单窗时 split_rects=None，
-          // 只显示主账号的单窗矩形，其余实例自动隐藏）。
+          // 让每个非 detached 的账号实例都能精确贴靠在自己的格子里。
           let split_mode = st.split_mode;
           let split_view = st.split_view;
           let split_slots = st.split_slots.clone();
+          let layout_reported = st.layout_reported;
+          let single_slot = st.single_slot.clone();
+          let auth_views = st.auth_views.clone();
           let split_rects: Option<HashMap<String, (i32, i32, i32, i32)>> =
-            if split_mode > 1 && split_view.0 > 1.0 && split_view.1 > 1.0 && main != 0 {
-              let (cw, ch) = unsafe {
-                let mut rc = Rect {
-                  left: 0,
-                  top: 0,
-                  right: 0,
-                  bottom: 0,
-                };
-                if GetClientRect(main as Hwnd, &mut rc) != 0 {
-                  (rc.right - rc.left, rc.bottom - rc.top)
-                } else {
-                  (0, 0)
+            if split_mode > 1 && split_view.0 > 1.0 && split_view.1 > 1.0 && cw > 1 && ch > 1 {
+              let mut map: HashMap<String, (i32, i32, i32, i32)> = HashMap::new();
+              for slot in &split_slots {
+                if let Some(phys) = css_rect_to_phys(slot.rect, split_view, cw, ch) {
+                  map.insert(slot.uuid.clone(), phys);
                 }
-              };
-              if cw > 1 && ch > 1 {
-                let mut map: HashMap<String, (i32, i32, i32, i32)> = HashMap::new();
-                for slot in &split_slots {
-                  let (sx, sy, sw, sh) = slot.rect;
-                  let px = ((sx / split_view.0) * cw as f64).round() as i32;
-                  let py = ((sy / split_view.1) * ch as f64).round() as i32;
-                  let pw = ((sw / split_view.0) * cw as f64).round() as i32;
-                  let ph = ((sh / split_view.1) * ch as f64).round() as i32;
-                  if pw > 1
-                    && ph > 1
-                    && px >= 0
-                    && py >= 0
-                    && px < cw
-                    && py < ch
-                  {
-                    let clamped_w = pw.min(cw - px).max(1);
-                    let clamped_h = ph.min(ch - py).max(1);
-                    map.insert(slot.uuid.clone(), (px, py, clamped_w, clamped_h));
-                  }
-                }
-                Some(map)
-              } else {
-                None
+              }
+              Some(map)
+            } else {
+              None
+            };
+          // v11：单窗模式以「前端实测 .wx-webview-mount-hole 并随布局一起上报的 single_slot」为唯一权威。
+          // 模式切换 / 收回贴靠 / 最大化还原 / Resize / DPI 变化时前端立即重测上报，因此不会出现
+          // 左裁右留白或残留标题条。
+          let single_phys: Option<(String, (i32, i32, i32, i32))> =
+            if split_mode == 1 && layout_reported && split_view.0 > 1.0 && split_view.1 > 1.0 {
+              match &single_slot {
+                Some((u, r)) => css_rect_to_phys(*r, split_view, cw, ch).map(|p| (u.clone(), p)),
+                None => None,
               }
             } else {
               None
@@ -1922,28 +2188,45 @@ mod imp {
               exited.push(uuid.clone());
               continue;
             }
-            // 当前生效的贴靠矩形：分屏模式取分屏格矩形，否则取单窗 note_view_state 的可见矩形。
-            let effective_rect: Option<(i32, i32, i32, i32)> = match &split_rects {
-              Some(map) => map.get(uuid).copied(),
-              None => {
-                if inst.view.visible {
-                  inst.view.rect
-                } else {
-                  None
-                }
+            let is_auth = uuid.starts_with("auth:");
+            // 当前生效的贴靠矩形：
+            // - 协议授权窗口：始终取前端授权舞台矩形（不受单窗/分屏切换影响）；
+            // - 分屏模式：取对应格子矩形；
+            // - 单窗模式：已上报布局后只显示绑定在 .wx-webview-mount-hole 上的那个账号，否则退回旧 rect。
+            let effective_rect: Option<(i32, i32, i32, i32)> = if is_auth {
+              let acc_uuid = uuid.trim_start_matches("auth:");
+              match auth_views.get(acc_uuid) {
+                Some(av) if av.visible => av
+                  .rect
+                  .and_then(|r| css_rect_to_phys(r, av.view, cw, ch)),
+                _ => None,
               }
+            } else if split_mode > 1 {
+              split_rects.as_ref().and_then(|m| m.get(uuid).copied())
+            } else if layout_reported {
+              single_phys
+                .as_ref()
+                .and_then(|(u, p)| if u == uuid { Some(*p) } else { None })
+            } else if inst.view.visible {
+              inst.view.rect
+            } else {
+              None
             };
             let visible_now = effective_rect.is_some() && main_ok;
             if !inst.detached {
               if visible_now {
                 inst.last_visible_at = now;
-              } else if inst.last_visible_at.elapsed() >= Duration::from_secs(FP_IDLE_SLEEP_SECS) {
+              } else if !is_auth
+                && inst.last_visible_at.elapsed() >= Duration::from_secs(FP_IDLE_SLEEP_SECS)
+              {
                 // 后台不可见过久：自动休眠，结束 chrome.exe 释放内存（资料目录与 Cookie 保留）。
+                // 协议授权窗口不参与自动休眠，由授权完成/取消/超时关闭。
                 sleeping.push(uuid.clone());
                 continue;
               }
             }
-            if !inst.cookie_sync_inflight
+            if inst.cdp_port != 0
+              && !inst.cookie_sync_inflight
               && inst.last_cookie_check_at.elapsed()
                 >= Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS)
             {
@@ -1996,8 +2279,11 @@ mod imp {
                   // WS_EX_TOOLWINDOW（不进任务栏），以 GWLP_HWNDPARENT=主窗口 作为 owned window（保留独立输入队列/IME，
                   // 网页内可正常打字）；即使 Chromium 重置样式后也能立即重新锁回。
                   let redocked = dock_chrome_owner(hwnd, main as Hwnd);
-                  if redocked || !inst.framed {
-                    // 首次贴靠（或从「弹出大窗」收回）时关掉 Win11 圆角与四周阴影，像内嵌 WebView 一样贴平。
+                  let force_frame = inst.force_resync;
+                  if redocked || !inst.framed || force_frame {
+                    // 首次贴靠、从「弹出大窗」收回或强制重贴时：重新剥掉系统标题栏/边框（已由
+                    // dock_chrome_owner 清掉 WS_CAPTION/WS_THICKFRAME 等），并关掉 Win11 圆角/阴影，
+                    // 再以 SWP_FRAMECHANGED 让新样式立刻生效。
                     apply_dwm_docked(hwnd);
                   }
                   inst.owner_set = true;
@@ -2008,7 +2294,7 @@ mod imp {
                   // 屏幕物理坐标：外扩 inset（左/右/下）并整体上移 clip_top，让窗口把 --app 顶部
                   // `- □ ×` 标题条与四周描边都画在可见区域之外；再用 SetWindowRgn
                   // 精确裁剪到 (inset, clip_top) ~ (rw+inset, rh+clip_top)，使可见网页内容恰好等于
-                  // 主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（单窗或分屏格的纯可视矩形）。
+                  // 主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（单窗、分屏格或授权舞台的纯可视矩形）。
                   let target = (
                     ox + rx - inset,
                     oy + ry - clip_top,
@@ -2016,20 +2302,13 @@ mod imp {
                     rh + clip_top + inset,
                   );
                   let region_key = (inset, clip_top, rw, rh);
-                  let region_changed = if inst.clip_applied != Some(region_key) {
-                    let ok = apply_dock_region(hwnd, clip_top, inset, rw, rh);
-                    if ok {
-                      inst.clip_applied = Some(region_key);
-                    }
-                    ok
-                  } else {
-                    false
-                  };
+                  let need_region = inst.clip_applied != Some(region_key) || redocked || force_frame;
                   // 位置/尺寸未变且已显示：把缓存矩形交给主窗口子类化零延迟跟随使用后跳过 Win32 重绘。
                   if inst.shown
                     && inst.last_applied_rect == Some(target)
                     && !redocked
-                    && !region_changed
+                    && !need_region
+                    && !force_frame
                   {
                     to_dock_targets.push(DockTarget {
                       hwnd: inst.hwnd,
@@ -2046,7 +2325,13 @@ mod imp {
                   // 仅在显示状态、位置或尺寸实际变化时才调用 SetWindowPos。
                   // 不传 SWP_NOZORDER + 传入 HWND_TOP(NULL)：作为主窗口的 owned window 保持在主窗口之上，
                   // 不会被底板 WebView2 盖住。
-                  let flags = SWP_NOACTIVATE | if inst.shown { 0 } else { SWP_SHOWWINDOW };
+                  let mut flags = SWP_NOACTIVATE;
+                  if !inst.shown {
+                    flags |= SWP_SHOWWINDOW;
+                  }
+                  if redocked || force_frame {
+                    flags |= SWP_FRAMECHANGED;
+                  }
                   unsafe {
                     SetWindowPos(
                       hwnd,
@@ -2058,6 +2343,14 @@ mod imp {
                       flags,
                     );
                   }
+                  // 裁剪区域放在定位/改尺寸之后重新套一次：确保窗口尺寸变化后区域与可见区完全一致，
+                  // 且收回贴靠瞬间旧边框/标题条就被裁掉。
+                  if need_region {
+                    if apply_dock_region(hwnd, clip_top, inset, rw, rh) {
+                      inst.clip_applied = Some(region_key);
+                    }
+                  }
+                  inst.force_resync = false;
                   inst.last_applied_rect = Some(target);
                   if !inst.shown {
                     unsafe {
@@ -2093,6 +2386,11 @@ mod imp {
             if let Some(mut inst) = st.accounts.remove(&uuid) {
               let _ = inst.child.kill();
               let _ = inst.child.wait();
+              // 协议授权窗口退出（完成/失败/被关）：清掉它的前端矩形记录，不自动重拉。
+              if uuid.starts_with("auth:") {
+                st.auth_views.remove(uuid.trim_start_matches("auth:"));
+                continue;
+              }
               // detached=true 的账号被用户手动点大窗 × 关闭导致进程退出：自动收回贴靠并重新拉起。
               // （休眠释放 / close_all / close_account 都会先把实例从 accounts 移除，不会走到这里。）
               if inst.detached {
@@ -2881,6 +3179,7 @@ mod imp {
           cookie_sync_inflight: false,
           last_applied_rect: None,
           detached: want_detached,
+          force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
           entry_url: entry_url.to_string(),
         },

@@ -3390,18 +3390,26 @@ pub struct FpAccountStateInfo {
 async fn get_fp_account_state(
   mgr: State<'_, Arc<SessionManager>>,
   uuid: String,
+  auth: Option<bool>,
 ) -> Result<FpAccountStateInfo, String> {
   let clean = uuid.trim().to_string();
   if clean.is_empty() {
     return Err("缺少账号 UUID".to_string());
   }
   let profile_dir = mgr.app_data_dir().await.join("profiles").join(&clean);
+  // v11：auth=true 时查询该账号协议外部授权窗口（键 auth:<uuid>）的弹出/运行状态，
+  // 指纹种子仍读同一账号资料目录的 .fp_seed_override，与账号网页显示一致。
+  let running_key = if auth.unwrap_or(false) {
+    fp_browser::auth_instance_key(&clean)
+  } else {
+    clean.clone()
+  };
   Ok(FpAccountStateInfo {
     uuid: clean.clone(),
     seed: fp_browser::resolve_seed(&clean, &profile_dir),
     custom_seed: fp_browser::read_seed_override(&profile_dir).is_some(),
-    detached: fp_browser::is_detached(&clean),
-    running: fp_browser::is_running(&clean),
+    detached: fp_browser::is_detached(&running_key),
+    running: fp_browser::is_running(&running_key),
   })
 }
 
@@ -3411,6 +3419,7 @@ async fn rotate_fp_seed(
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
   uuid: String,
+  auth_only: Option<bool>,
 ) -> Result<u32, String> {
   let clean = uuid.trim().to_string();
   if clean.is_empty() {
@@ -3418,6 +3427,11 @@ async fn rotate_fp_seed(
   }
   let profile_dir = mgr.app_data_dir().await.join("profiles").join(&clean);
   let new_seed = fp_browser::rotate_seed(&clean, &profile_dir)?;
+  // v11：协议授权页顶栏的「换新指纹」只换种子并关闭旧授权窗口，不重载账号本身；
+  // 前端随后重新调用对应的授权登录命令，就会以新种子重开内嵌授权窗口。
+  if auth_only.unwrap_or(false) {
+    return Ok(new_seed);
+  }
   let mgr_arc = mgr.inner().clone();
   match mgr_arc.reload_account(&app, &provider_id, &clean).await {
     Ok(_) => Ok(new_seed),
@@ -3435,6 +3449,7 @@ async fn set_fp_detached(
   uuid: String,
   provider_id: Option<String>,
   detached: bool,
+  auth: Option<bool>,
 ) -> Result<bool, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以切换指纹窗口模式".to_string());
@@ -3442,6 +3457,11 @@ async fn set_fp_detached(
   let clean = uuid.trim().to_string();
   if clean.is_empty() {
     return Err("缺少账号 UUID".to_string());
+  }
+  // v11：协议账号外部授权窗口（键 auth:<uuid>）的弹出/收回贴靠。
+  if auth.unwrap_or(false) {
+    let key = fp_browser::auth_instance_key(&clean);
+    return fp_browser::set_detached(&key, detached);
   }
   if fp_browser::is_running(&clean) {
     return fp_browser::set_detached(&clean, detached);
@@ -3489,6 +3509,11 @@ async fn set_fp_split_layout(
   view_w: f64,
   view_h: f64,
   slots: Vec<FpSplitSlotArg>,
+  single_uuid: Option<String>,
+  single_x: Option<f64>,
+  single_y: Option<f64>,
+  single_width: Option<f64>,
+  single_height: Option<f64>,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以切换分屏布局".to_string());
@@ -3504,7 +3529,50 @@ async fn set_fp_split_layout(
       (s.uuid.trim().to_string(), rect)
     })
     .collect();
-  fp_browser::set_split_layout(mode, view_w, view_h, converted);
+  // v11：单窗可视矩形（.wx-webview-mount-hole 实测，CSS 像素）随同一份布局一起上报，
+  // 与分屏模式切换原子生效，避免两条命令竞态造成贴靠矩形滞后。
+  let single = single_uuid.and_then(|u| {
+    let clean = u.trim().to_string();
+    if clean.is_empty() {
+      return None;
+    }
+    let rect = match (single_x, single_y, single_width, single_height) {
+      (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
+      _ => None,
+    };
+    Some((clean, rect))
+  });
+  fp_browser::set_split_layout(mode, view_w, view_h, converted, single);
+  Ok(())
+}
+
+/// v11：协议账号（Cue/Hark/Dot/Gemini 等）外部 OAuth 授权窗口的前端舞台矩形（CSS 像素）。
+/// 前端授权等待页面每次 render / resize / 切换账号时调用；visible=false 时隐藏该授权窗口。
+#[tauri::command]
+async fn set_fp_auth_view(
+  webview: tauri::Webview,
+  uuid: String,
+  visible: bool,
+  x: Option<f64>,
+  y: Option<f64>,
+  width: Option<f64>,
+  height: Option<f64>,
+  view_w: Option<f64>,
+  view_h: Option<f64>,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以同步授权窗口位置".to_string());
+  }
+  let rect = match (x, y, width, height) {
+    (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
+    _ => None,
+  };
+  fp_browser::set_auth_view(
+    uuid.trim(),
+    visible,
+    rect,
+    (view_w.unwrap_or(0.0), view_h.unwrap_or(0.0)),
+  );
   Ok(())
 }
 
@@ -4219,6 +4287,7 @@ pub fn run() {
       rotate_fp_seed,
       set_fp_detached,
       set_fp_split_layout,
+      set_fp_auth_view,
       ensure_fp_account_running,
       sleep_fp_account,
     ])
