@@ -3286,6 +3286,14 @@ impl SessionManager {
       .any(|k| *k != *key && Self::proxy_group_for_key(locked, k) == target_group)
   }
 
+  /// v22：该账号是否当前钉在右侧舞台活跃视图（单窗正在展示的账号，或 2/4 分屏任意一格，
+  /// 含被选号浮层/弹窗暂时遮挡的格）。这类账号的 fingerprint-chromium 窗口正在屏上展示，
+  /// 关闭其 warm_pool 条目会连带杀掉 chrome.exe 导致白板，所以一律视为活跃、永不自动回收。
+  #[allow(dead_code)]
+  fn fp_stage_pinned(key: &AccountKey) -> bool {
+    crate::fp_browser::is_account_pinned_on_stage(&key.uuid)
+  }
+
   #[cfg(desktop)]
   fn evict_same_proxy_group_warm_entries(
     app: &AppHandle,
@@ -3303,6 +3311,7 @@ impl SessionManager {
           && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
           && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
           && !needs_auth_members.contains(*k)
+          && !Self::fp_stage_pinned(k)
       })
       .cloned()
       .collect();
@@ -3332,6 +3341,7 @@ impl SessionManager {
             && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
             && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
             && !needs_auth_members.contains(*k)
+            && !Self::fp_stage_pinned(k)
         })
         .min_by_key(|(_, entry)| (entry.last_used_ms, entry.view_instance_id))
         .map(|(k, _)| k.clone());
@@ -3370,6 +3380,7 @@ impl SessionManager {
               && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
               && !needs_auth_members.contains(*k)
+              && !Self::fp_stage_pinned(k)
           })
           .map(|(k, entry)| (k.clone(), entry.last_used_ms))
           .collect();
@@ -3418,6 +3429,7 @@ impl SessionManager {
               && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
               && !needs_auth_members.contains(*k)
+              && !Self::fp_stage_pinned(k)
           })
           .map(|(k, entry)| (k.clone(), entry.last_used_ms))
           .collect();
@@ -3463,6 +3475,7 @@ impl SessionManager {
               && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
               && !needs_auth_members.contains(*k)
+              && !Self::fp_stage_pinned(k)
           })
           .map(|(k, entry)| {
             (
@@ -3505,6 +3518,7 @@ impl SessionManager {
               && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(&key)
               && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == &key)
               && locked.in_flight_group_members.get(&key).copied().unwrap_or(0) == 0
+              && !Self::fp_stage_pinned(&key)
           })
         };
         if !still_idle {

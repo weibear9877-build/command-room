@@ -2631,27 +2631,26 @@ impl SessionManager {
     Ok(())
   }
 
-  /// 分屏多开：确保指定账号的 fingerprint-chromium 正在运行（不改变当前主账号 active slot）。
-  /// 右侧 2 分屏 / 4 宫格中把左侧账号填入格子时调用；页面视区矩形由 `set_fp_split_layout` 统一同步。
+  /// 分屏多开 / 切回网页模式：确保指定账号的 fingerprint-chromium 正在运行且已显示。
+  /// - `single_screen = false`（分屏格）：保持 v16/v21 行为——始终带 CDP（自适应缩放需要），
+  ///   已有无 CDP 实例时先休眠再重启；
+  /// - `single_screen = true`（单屏切回网页模式）：宽屏单屏保持零 CDP（避开 Cloudflare Turnstile），
+  ///   仅窗宽 < 1000 或已认证且开启自动审批时带 CDP；策略不符的旧实例先干净重启；
+  ///   v22 会在后台冷启动进行中时先短暂等待避免重复拉起互相 kill，并在复用已有实例时强制重贴显示。
   #[cfg(windows)]
   pub async fn ensure_fp_account_running(
-    &self,
+    self: &Arc<Self>,
     app: &AppHandle,
     raw_provider: &str,
     raw_uuid: &str,
+    single_screen: bool,
   ) -> Result<bool, String> {
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    if crate::fp_browser::is_running(&uuid) {
-      // v16：若该实例是为普通单屏启动的（未开 CDP 调试端口），放进分屏格时先结束再以带 CDP 的方式重启，
-      // 以便下发自适应缩放脚本；已带 CDP 的实例直接复用。
-      if crate::fp_browser::has_cdp(&uuid) {
-        return Ok(true);
-      }
-      let _ = crate::fp_browser::sleep_account(&uuid);
-    }
-    let (profile_dir, entry_url, proxy_url, auto_approve) = {
+    let split_now = crate::fp_browser::split_mode() > 1;
+    let single_mode = single_screen && !split_now;
+    let (profile_dir, entry_url, proxy_url, auto_approve_setting, is_authed) = {
       let locked = self.inner.lock().await;
       let Some(acc) = locked
         .store
@@ -2668,7 +2667,7 @@ impl SessionManager {
         return Err("该服务尚未开放应用内嵌".to_string());
       }
       if Self::uses_native_direct_stage(acc) {
-        return Err("该账号使用原生协议对话，无需在分屏中打开网页".to_string());
+        return Err("该账号当前处于原生协议对话模式，无需打开网页窗口".to_string());
       }
       let proxy = Self::resolve_account_effective_proxy(&locked.store, acc)
         .ok()
@@ -2678,8 +2677,68 @@ impl SessionManager {
         spec.info.entry_url.clone(),
         proxy,
         self.auto_approve.load(Ordering::SeqCst),
+        acc.auth_state == AuthState::Authenticated,
       )
     };
+    let auto_approve_for_page = if single_mode {
+      auto_approve_setting && is_authed
+    } else {
+      auto_approve_setting
+    };
+    let single_narrow = app
+      .get_window("main")
+      .and_then(|w| {
+        let size = w.inner_size().ok()?;
+        let scale = w.scale_factor().unwrap_or(1.0);
+        Some((size.width as f64 / scale.max(0.5)) < 1000.0)
+      })
+      .unwrap_or(false);
+    let want_enable_cdp = if single_mode { single_narrow } else { true };
+    let want_use_cdp = want_enable_cdp || auto_approve_for_page;
+    if crate::fp_browser::is_running(&uuid) {
+      let has_cdp = crate::fp_browser::has_cdp(&uuid);
+      if single_mode {
+        if has_cdp == want_use_cdp {
+          crate::fp_browser::resync_account(&uuid);
+          self.recompute_desktop_bounds(app).await;
+          return Ok(true);
+        }
+        // CDP 策略不符（例如宽屏单屏旧实例带 CDP）：干净重启。
+        let _ = crate::fp_browser::sleep_account(&uuid);
+      } else if has_cdp {
+        // 分屏格已带 CDP：直接复用并强制重贴显示。
+        crate::fp_browser::resync_account(&uuid);
+        self.recompute_desktop_bounds(app).await;
+        return Ok(true);
+      } else {
+        let _ = crate::fp_browser::sleep_account(&uuid);
+      }
+    } else {
+      // v22：backend switch_account_internal 可能刚在后台冷启动该账号（attach 任务尚未拉起 chrome.exe）：
+      // 最多等 2.5 秒；如果它已拉起且 CDP 策略一致就直接复用并强制重贴，避免重复拉起互相 kill。
+      let mut appeared = false;
+      for _ in 0..25 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if crate::fp_browser::is_running(&uuid) {
+          appeared = true;
+          break;
+        }
+      }
+      if appeared {
+        let has_cdp = crate::fp_browser::has_cdp(&uuid);
+        let compatible = if single_mode {
+          has_cdp == want_use_cdp
+        } else {
+          has_cdp
+        };
+        if compatible {
+          crate::fp_browser::resync_account(&uuid);
+          self.recompute_desktop_bounds(app).await;
+          return Ok(true);
+        }
+        let _ = crate::fp_browser::sleep_account(&uuid);
+      }
+    }
     let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) else {
       return Err("未检测到 fingerprint-chromium 指纹内核，请先安装指纹内核".to_string());
     };
@@ -2695,11 +2754,13 @@ impl SessionManager {
       url.as_str(),
       &[],
       &chrome,
-      auto_approve,
-      // v16：分屏格里的网页需要 CDP 下发自适应缩放，所以在分屏场景启动时开启 CDP 调试端口。
-      true,
+      auto_approve_for_page,
+      want_enable_cdp,
     )
-    .await?;
+    .await
+    .map_err(|e| format!("拉起指纹浏览器失败：{e}"))?;
+    self.recompute_desktop_bounds(app).await;
+    let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": uuid }));
     Ok(true)
   }
 
@@ -2709,6 +2770,7 @@ impl SessionManager {
     _app: &AppHandle,
     _raw_provider: &str,
     _raw_uuid: &str,
+    _single_screen: bool,
   ) -> Result<bool, String> {
     Ok(false)
   }
@@ -2721,7 +2783,11 @@ impl SessionManager {
     key: &AccountKey,
     view_instance_id: u64,
   ) {
-    if crate::fp_browser::is_external(&key.uuid) {
+    // v22：若实例已在运行（例如切回网页模式 / 切回该账号时它还在但被隐藏或未对齐），
+    // 不再直接 return（那会导致舞台空白），而是强制重贴并重算布局让它立即显示。
+    if crate::fp_browser::is_running(&key.uuid) {
+      crate::fp_browser::resync_account(&key.uuid);
+      self.recompute_desktop_bounds(app).await;
       return;
     }
     let (profile_dir, entry_url, proxy_url, webview_label, auto_approve) = {

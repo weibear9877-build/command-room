@@ -2744,6 +2744,24 @@ impl SessionManager {
           drop(locked);
           return self.refresh_lightweight_account_status(app, key, true).await;
         }
+        // v22：走内核指纹浏览器（fingerprint-chromium）的账号刷新绝不再「删 warm_pool + hide_foreground_slot + 重建
+        // 底板 WebView2」——那会让 fp_browser 与 active_slot 脱节导致刷新后白板；改由 fp_browser 在当前 chrome.exe
+        // 实例上 CDP Page.reload 或零 CDP 时干净重启，warm_pool / active_slot 原封不动。
+        #[cfg(windows)]
+        if crate::fp_browser::resolve_chrome(&locked.app_data_dir.join("profiles").join(&uuid)).is_some()
+        {
+          locked.account_page_errors.remove(&key);
+          locked.prewarm_failed.remove(&key);
+          let alias = acc.alias.clone();
+          drop(locked);
+          crate::fp_browser::reload_fp_account(app, &uuid).await?;
+          let mut after = self.inner.lock().await;
+          after.notice = Some(format!("已刷新账号页面（{alias}）"));
+          let snap = Self::snapshot_from_locked(&after);
+          drop(after);
+          self.emit_snapshot(app, &snap);
+          return Ok(snap);
+        }
         if locked.cue_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.cue_browser_waiting_uuid = None;
         }
