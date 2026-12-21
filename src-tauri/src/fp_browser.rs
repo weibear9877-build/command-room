@@ -122,6 +122,10 @@ mod stub {
     _single: Option<(String, Option<(f64, f64, f64, f64)>)>,
   ) {
   }
+  /// v19：非 Windows 平台没有分屏贴靠窗口，恒为单窗模式。
+  pub fn split_mode() -> u32 {
+    1
+  }
   pub fn set_auth_view(
     _uuid: &str,
     _visible: bool,
@@ -214,9 +218,25 @@ mod imp {
   type Hwnd = *mut c_void;
   type Bool = i32;
   type WndEnumProc = Option<unsafe extern "system" fn(Hwnd, isize) -> Bool>;
+  type WineventProc =
+    Option<unsafe extern "system" fn(*mut c_void, u32, Hwnd, i32, i32, u32, u32)>;
 
   #[link(name = "user32")]
   extern "system" {
+    /// v19：WinEvent 钩子（EVENT_OBJECT_SHOW）在 Chrome 窗口第一次显示时同步回调，立即隐藏。
+    fn SetWinEventHook(
+      event_min: u32,
+      event_max: u32,
+      hmod_win_event_proc: *mut c_void,
+      pfn_win_event_proc: WineventProc,
+      id_process: u32,
+      id_thread: u32,
+      dw_flags: u32,
+    ) -> *mut c_void;
+    fn UnhookWinEvent(hook: *mut c_void) -> Bool;
+    fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, filter_min: u32, filter_max: u32) -> Bool;
+    fn TranslateMessage(msg: *const Msg) -> Bool;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
     fn IsWindowVisible(hwnd: Hwnd) -> Bool;
     fn IsIconic(hwnd: Hwnd) -> Bool;
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> Bool;
@@ -253,6 +273,17 @@ mod imp {
     top: i32,
     right: i32,
     bottom: i32,
+  }
+
+  /// Win32 MSG（只用于 WinEvent 钩子线程的消息泵，不读取字段内容）。
+  #[repr(C)]
+  struct Msg {
+    hwnd: Hwnd,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
   }
 
   // ---------- Win32 原始 FFI（comctl32：主窗口子类化，拖动/缩放时同步毫秒级跟随） ----------
@@ -455,6 +486,7 @@ mod imp {
   const GWL_STYLE: i32 = -16;
   const GWL_EXSTYLE: i32 = -20;
   const GWLP_HWNDPARENT: i32 = -8;
+  const WS_VISIBLE: isize = 0x1000_0000;
   const WS_POPUP: isize = 0x8000_0000;
   const WS_CHILD: isize = 0x4000_0000;
   const WS_CLIPSIBLINGS: isize = 0x0400_0000;
@@ -491,6 +523,11 @@ mod imp {
       cb_attribute: u32,
     ) -> i32;
   }
+  const EVENT_OBJECT_SHOW: u32 = 0x8002;
+  const OBJID_WINDOW: i32 = 0;
+  const CHILDID_SELF: i32 = 0;
+  const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+  const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
   const SW_HIDE: i32 = 0;
   const SW_SHOWNORMAL: i32 = 1;
   const SW_SHOWNOACTIVATE: i32 = 4;
@@ -760,6 +797,13 @@ mod imp {
     lock_state().accounts.contains_key(uuid)
   }
 
+  /// v19：当前前端上报的舞台布局模式（1 = 单窗，2 = 两分屏，4 = 四宫格）。
+  /// 供 session_manager 的 WebView2 布局判断：只要处于分屏或内核指纹模式，
+  /// 所有账号底板 WebView2 必须绝对隐藏，绝不能盖住分屏顶栏与空位卡片。
+  pub fn split_mode() -> u32 {
+    lock_state().split_mode
+  }
+
   /// 更新右侧多开分屏布局：mode = 1 单窗 / 2 二分屏 / 4 四宫格；
   /// view_w/view_h 为前端 CSS 视口宽高；slots 为每个可见格子的 (uuid, 相对视口左上角的 CSS 像素矩形)，
   /// 轮询线程会按主窗口客户区实际物理尺寸等比例换算后，让每个账号的 fingerprint-chromium 实例
@@ -998,6 +1042,7 @@ mod imp {
       st.auth_views.remove(uuid.trim_start_matches("auth:"));
     }
     if let Some(mut inst) = st.accounts.remove(uuid) {
+      disarm_launch_hide(inst.pid);
       if inst.hwnd != 0 && inst.shown {
         unsafe {
           ShowWindow(inst.hwnd as Hwnd, SW_HIDE);
@@ -1016,6 +1061,7 @@ mod imp {
   pub fn close_all() {
     let mut st = lock_state();
     for (_, mut inst) in st.accounts.drain() {
+      disarm_launch_hide(inst.pid);
       let _ = inst.child.kill();
       let _ = inst.child.wait();
     }
@@ -1164,6 +1210,8 @@ mod imp {
       .spawn()
       .map_err(|e| format!("启动授权指纹浏览器失败: {e}"))?;
     let pid = child.id();
+    // v19：授权窗口同样先屏蔽 Shell 自显，等贴靠定位完成后才显示。
+    arm_launch_hide(pid);
     crate::platform::assign_child_to_kill_on_close_job(&child);
     let main_hwnd = app
       .get_window("main")
@@ -1211,6 +1259,7 @@ mod imp {
           fit_script_id: None,
           content_insets: None,
           crop_settle_until: None,
+          show_fail_count: 0,
           taskbar_removed: false,
         },
       );
@@ -1772,6 +1821,7 @@ mod imp {
   struct FindWindowData {
     pid: u32,
     hwnd: isize,
+    best_area: i64,
   }
 
   unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, lparam: isize) -> Bool {
@@ -1787,15 +1837,39 @@ mod imp {
       return 1;
     }
     let class = String::from_utf16_lossy(&buf[..n as usize]);
-    if class == "Chrome_WidgetWin_1" && IsWindowVisible(hwnd) != 0 {
+    if class != "Chrome_WidgetWin_1" {
+      return 1;
+    }
+    // v19：不再要求 IsWindowVisible——窗口在 EVENT_OBJECT_SHOW 时已被钩子隐藏，仍必须能被找到；
+    // 按面积取最大的顶层 Chrome_WidgetWin_1（即主浏览器窗口，忽略 0x0 的辅助窗口）。
+    let mut rc = Rect {
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+    };
+    if GetWindowRect(hwnd, &mut rc) == 0 {
+      return 1;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w < 120 || h < 80 {
+      return 1;
+    }
+    let area = (w as i64) * (h as i64);
+    if area > data.best_area {
+      data.best_area = area;
       data.hwnd = hwnd as isize;
-      return 0;
     }
     1
   }
 
   fn find_chrome_window(pid: u32) -> isize {
-    let mut data = FindWindowData { pid, hwnd: 0 };
+    let mut data = FindWindowData {
+      pid,
+      hwnd: 0,
+      best_area: 0,
+    };
     unsafe {
       EnumWindows(
         Some(enum_windows_proc),
@@ -1920,7 +1994,9 @@ mod imp {
 
   unsafe extern "system" fn enum_chrome_content_proc(hwnd: Hwnd, lparam: isize) -> Bool {
     let data = &mut *(lparam as *mut ChildFindData);
-    if IsWindowVisible(hwnd) == 0 {
+    // v19：浏览器主窗口在贴靠完成前保持隐藏，IsWindowVisible 对子窗口会返回 0；
+    // 这里只检查内容子窗口自身的 WS_VISIBLE 位，隐藏状态下也能实测内容区偏移。
+    if (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE) == 0 {
       return 1;
     }
     let mut buf = [0u16; 96];
@@ -2435,9 +2511,20 @@ mod imp {
     if inst.hwnd != 0 {
       let hwnd = inst.hwnd as Hwnd;
       if detached {
+        disarm_launch_hide(inst.pid);
         pop_out_chrome_window(hwnd, true);
         inst.shown = true;
         inst.detached_applied = true;
+      } else {
+        // v19：收回贴靠时先隐藏（避免剥回 WS_POPUP + 裁剪过程中露出带标题栏的大窗），
+        // 交由轮询线程按「隐藏 → 剥框 → 实测裁剪 → 区域校验 → 显示」流程重新贴回。
+        if inst.shown {
+          unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+          }
+        }
+        inst.shown = false;
+        arm_launch_hide_window(inst.pid, inst.hwnd);
       }
     }
     drop(st);
@@ -2457,6 +2544,7 @@ mod imp {
     let Some(mut inst) = st.accounts.remove(uuid) else {
       return Ok(false);
     };
+    disarm_launch_hide(inst.pid);
     if inst.hwnd != 0 && inst.shown {
       unsafe {
         ShowWindow(inst.hwnd as Hwnd, SW_HIDE);
@@ -2517,6 +2605,155 @@ mod imp {
       &format!("已换新指纹（{uuid}）：FP #{old_seed} → FP #{new_seed}，已清理缓存"),
     );
     Ok(new_seed)
+  }
+
+  /// v19：启动屏蔽表 pid -> 已捕获的 Chrome 顶层窗口句柄（0 = 尚未出现）。
+  /// 新拉起的 chrome.exe 会先自己显示带标题栏/标签栏/地址栏的普通大窗；这里用
+  /// WinEvent 钩子在 EVENT_OBJECT_SHOW 的第一时间（通常在第一帧绘制前）把窗口隐藏
+  /// 并记下 HWND，轮询线程完成 WS_POPUP 剥框 + 实测裁剪 + SetWindowRgn 校验后才允许显示。
+  static LAUNCH_HIDE_PIDS: OnceLock<Mutex<HashMap<u32, isize>>> = OnceLock::new();
+
+  fn launch_hide_map() -> &'static Mutex<HashMap<u32, isize>> {
+    LAUNCH_HIDE_PIDS.get_or_init(|| Mutex::new(HashMap::new()))
+  }
+
+  /// 新拉起进程前登记 pid：在它完成贴靠前，所有来自该进程的 Chrome_WidgetWin_1 显示事件都会被立即隐藏。
+  fn arm_launch_hide(pid: u32) {
+    if pid == 0 {
+      return;
+    }
+    if let Ok(mut m) = launch_hide_map().lock() {
+      m.insert(pid, 0);
+    }
+    ensure_launch_hide_hook();
+  }
+
+  /// 解除某个 pid 的启动屏蔽（贴靠校验通过、准备由我们 ShowWindow 之前，或弹出大窗 / 进程结束时）。
+  fn disarm_launch_hide(pid: u32) {
+    if pid == 0 {
+      return;
+    }
+    if let Ok(mut m) = launch_hide_map().lock() {
+      m.remove(&pid);
+    }
+  }
+
+  /// v19：为已存在的窗口重新上屏蔽（只针对该 HWND，不会误伤 Chrome 自己的菜单/弹窗窗口）。
+  fn arm_launch_hide_window(pid: u32, hwnd: isize) {
+    if pid == 0 || hwnd == 0 {
+      return;
+    }
+    if let Ok(mut m) = launch_hide_map().lock() {
+      m.insert(pid, hwnd);
+    }
+    ensure_launch_hide_hook();
+  }
+
+  /// 钩子捕获到的窗口句柄（隐藏状态下也能拿到）。
+  fn take_launch_hwnd(pid: u32) -> isize {
+    launch_hide_map()
+      .lock()
+      .ok()
+      .and_then(|m| m.get(&pid).copied())
+      .unwrap_or(0)
+  }
+
+  fn is_chrome_widget_class(hwnd: Hwnd) -> bool {
+    let mut buf = [0u16; 96];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "Chrome_WidgetWin_1"
+  }
+
+  unsafe extern "system" fn launch_hide_win_event_proc(
+    _hook: *mut c_void,
+    event: u32,
+    hwnd: Hwnd,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+  ) {
+    if event != EVENT_OBJECT_SHOW || id_object != OBJID_WINDOW || id_child != CHILDID_SELF {
+      return;
+    }
+    if hwnd.is_null() {
+      return;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 {
+      return;
+    }
+    let recorded = launch_hide_map()
+      .lock()
+      .ok()
+      .and_then(|m| m.get(&pid).copied());
+    let Some(recorded) = recorded else {
+      return;
+    };
+    // recorded == 0 表示新进程刚拉起、尚未捕获主窗口（接受第一个 Chrome_WidgetWin_1）；
+    // 否则只屏蔽已登记的那个窗口，不误伤 Chrome 自身的菜单/弹窗窗口。
+    if recorded != 0 && recorded != hwnd as isize {
+      return;
+    }
+    if !is_chrome_widget_class(hwnd) {
+      return;
+    }
+    // 忽略过小的辅助/弹窗窗口（主浏览器窗口尺寸远大于此）。
+    {
+      let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      if GetWindowRect(hwnd, &mut rc) == 0 {
+        return;
+      }
+      if (rc.right - rc.left) < 120 || (rc.bottom - rc.top) < 80 {
+        return;
+      }
+    }
+    // 先隐藏，再登记句柄；回调在钩子线程里同步执行，一般赶在第一帧绘制之前。
+    ShowWindow(hwnd, SW_HIDE);
+    if let Ok(mut m) = launch_hide_map().lock() {
+      if let Some(slot) = m.get_mut(&pid) {
+        *slot = hwnd as isize;
+      }
+    }
+  }
+
+  /// 启动一次后台钩子线程：全局监听 EVENT_OBJECT_SHOW（只对已 arm 的 pid 生效）。
+  fn ensure_launch_hide_hook() {
+    static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+    if HOOK_STARTED.swap(true, Ordering::SeqCst) {
+      return;
+    }
+    let _ = std::thread::Builder::new()
+      .name("diehao-fp-launch-hide".to_string())
+      .spawn(|| {
+        unsafe {
+          let hook = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            std::ptr::null_mut(),
+            Some(launch_hide_win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+          );
+          if hook.is_null() {
+            HOOK_STARTED.store(false, Ordering::SeqCst);
+            return;
+          }
+          let mut msg: Msg = std::mem::zeroed();
+          while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+          }
+          UnhookWinEvent(hook);
+        }
+      });
   }
 
   fn ensure_poller() {
@@ -2745,6 +2982,8 @@ mod imp {
             }
             if inst.hwnd != 0 && unsafe { IsWindow(inst.hwnd as Hwnd) } == 0 {
               // v14：Chromium 重建顶层窗口（句柄失效）时重新枚举，避免对已销毁句柄持续操作。
+              // v19：新窗口同样先经过「显示前屏蔽」，防止重建后的未裁剪窗口闪现。
+              arm_launch_hide(inst.pid);
               inst.hwnd = 0;
               inst.shown = false;
               inst.owner_set = false;
@@ -2755,7 +2994,11 @@ mod imp {
               inst.force_resync = true;
             }
             if inst.hwnd == 0 {
-              let found = find_chrome_window(inst.pid);
+              // v19：优先取 WinEvent 钩子已隐藏并记下的句柄；没有时再用枚举（兼容隐藏窗口）。
+              let mut found = take_launch_hwnd(inst.pid);
+              if found == 0 {
+                found = find_chrome_window(inst.pid);
+              }
               if found != 0 {
                 inst.hwnd = found;
                 inst.owner_set = false;
@@ -2766,20 +3009,33 @@ mod imp {
                 inst.clip_applied = None;
                 inst.content_insets = None;
                 inst.detached_applied = false;
+                // v19：发现窗口的第一时间先隐藏，绝不让 Chrome 自显的完整大窗盖住指挥室。
+                unsafe {
+                  ShowWindow(found as Hwnd, SW_HIDE);
+                }
               }
             }
             if inst.hwnd == 0 {
               continue;
             }
             let hwnd = inst.hwnd as Hwnd;
-            if inst.hwnd == 0 || (!inst.shown && effective_rect.is_some()) {
+            if inst.hwnd == 0
+              || (!inst.shown && effective_rect.is_some())
+              || inst
+                .crop_settle_until
+                .map(|t| now < t)
+                .unwrap_or(false)
+            {
               // v17：还没找到窗口或首次贴靠之前，以 8ms 高频轮询尽快完成隐藏→摆位→裁剪→显示，减少闪跳。
+              // v19：刚剥成 WS_POPUP / 刚显示后的 crop 稳定期同样保持 8ms 高频，及时重套被重置的裁剪区。
               fast_next = true;
             }
             if inst.detached {
               // 弹出独立大窗：暂停贴靠控制（不移动、不隐藏、也不参与自动休眠）；
               // 若是刚以 detached 模式重新拉起的新实例，首次找到窗口时立即应用弹出大窗样式并居中显示。
               if !inst.detached_applied {
+                // v19：弹出大窗模式解除启动屏蔽，由 pop_out_chrome_window 自己显示。
+                disarm_launch_hide(inst.pid);
                 pop_out_chrome_window(hwnd, true);
                 // v17：弹出大窗后把窗口重新挂回任务栏（与贴靠时的 DeleteTab 对应）。
                 let _ = taskbar_tab_action(hwnd, true);
@@ -2800,6 +3056,12 @@ mod imp {
                   // 每帧核对 owned top-level 贴靠状态：确保 chrome.exe 主窗口是 WS_POPUP（无 WS_CHILD、无标题栏）、
                   // WS_EX_TOOLWINDOW（不进任务栏），以 GWLP_HWNDPARENT=主窗口 作为 owned window（保留独立输入队列/IME，
                   // 网页内可正常打字）；即使 Chromium 重置样式后也能立即重新锁回。
+                  // v19：在由我们完成裁剪并显示之前，任何时刻 Chrome 自己显出来都立即藏回去。
+                  if !inst.shown {
+                    unsafe {
+                      ShowWindow(hwnd, SW_HIDE);
+                    }
+                  }
                   let redocked = dock_chrome_owner(hwnd, main as Hwnd);
                   if redocked || !inst.framed || inst.force_resync {
                     // 首次贴靠、从「弹出大窗」收回或强制重贴时：关掉 Win11 圆角/阴影，
@@ -2808,10 +3070,23 @@ mod imp {
                     if redocked {
                       inst.clip_applied = None;
                       // v18：窗口刚从普通边框样式剥成 WS_POPUP，Chrome 客户区布局会变化，
-                      // 清掉旧裁剪偏移并在接下来约 600ms 内持续重测，直到稳定在实测值。
+                      // 清掉旧裁剪偏移并在接下来约 700ms 内持续重测，直到稳定在实测值。
                       inst.content_insets = None;
                     }
-                    inst.crop_settle_until = Some(now + Duration::from_millis(600));
+                    inst.crop_settle_until = Some(now + Duration::from_millis(700));
+                    // v19：刚剥成 WS_POPUP 时窗口仍隐藏，先跳过这一帧，等 Chrome 处理完
+                    // 样式变化（重排客户区/内容子窗口）后下一帧（8ms 高频）再实测 crop 并显示；
+                    // 若 700ms 内样式持续被重置则不再等待，避免永远隐藏。
+                    if redocked
+                      && !inst.shown
+                      && inst
+                        .last_pos_attempt
+                        .map(|t| t.elapsed() < Duration::from_millis(700))
+                        .unwrap_or(false)
+                    {
+                      fast_next = true;
+                      continue;
+                    }
                   }
                   inst.owner_set = true;
                   inst.framed = true;
@@ -2844,13 +3119,12 @@ mod imp {
                         inst.content_insets = Some(fb);
                         fb
                       } else {
-                        if inst.shown {
-                          unsafe {
-                            ShowWindow(hwnd, SW_HIDE);
-                          }
-                          inst.shown = false;
-                          inst.last_applied_rect = None;
+                        // v19：无论之前是否由我们显示过，都确保 Chrome 窗口处于隐藏状态。
+                        unsafe {
+                          ShowWindow(hwnd, SW_HIDE);
                         }
+                        inst.shown = false;
+                        inst.last_applied_rect = None;
                         fast_next = true;
                         continue;
                       }
@@ -2885,9 +3159,7 @@ mod imp {
                       if !redocked && inst.shown {
                         flags |= SWP_NOZORDER;
                       }
-                      if !inst.shown {
-                        flags |= SWP_SHOWWINDOW;
-                      }
+                      // v19：定位阶段不再带 SWP_SHOWWINDOW —— 先保持隐藏，裁剪校验通过后才单独显示。
                       unsafe {
                         SetWindowPos(
                           hwnd,
@@ -2902,22 +3174,50 @@ mod imp {
                       // 定位/改尺寸之后再套一次：防止 Chromium 处理 WM_SIZE 时把窗口区域重置。
                       let region_ok = apply_dock_region(hwnd, crop, rw, rh);
                       inst.clip_applied = if region_ok { Some(region_key) } else { None };
-                      inst.last_applied_rect = Some(target);
                       inst.last_pos_attempt = Some(Instant::now());
-                      inst.force_resync = false;
                       if !inst.shown {
-                        unsafe {
-                          ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        // v19：SetWindowRgn → SetWindowPos → 再补 SetWindowRgn 后，
+                        // 校验窗口外框位置与裁剪区域都完全生效，才 ShowWindow(SW_SHOWNOACTIVATE)。
+                        let verified = region_ok
+                          && window_region_matches(hwnd, crop, rw, rh)
+                          && window_outer_rect_ok(hwnd, target);
+                        // 兑底：极端情况下校验连续失败（例如系统改写了返回码），
+                        // 只要裁剪区域本身已套上，最多等 40 帧（约 0.3s）也必须显示，绝不永远隐藏。
+                        let give_up_verify = !verified && region_ok && inst.show_fail_count >= 40;
+                        if verified || give_up_verify {
+                          if give_up_verify {
+                            crate::observability::log_event(
+                              "INFO",
+                              "fp",
+                              &format!("贴靠校验多次未通过，已直接按已验证裁剪区显示（{uuid}）"),
+                            );
+                          }
+                          inst.show_fail_count = 0;
+                          disarm_launch_hide(inst.pid);
+                          unsafe {
+                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                          }
+                          inst.shown = true;
+                          inst.last_applied_rect = Some(target);
+                          inst.force_resync = false;
+                          crate::observability::log_event(
+                            "INFO",
+                            "fp",
+                            &format!(
+                              "贴靠定位（{uuid}，mode={split_mode}）：hole=({rx},{ry},{rw}x{rh}) 外框=({},{},{}x{}) crop=(l{},t{},r{},b{}) origin=({ox},{oy}) dpi={dpi}",
+                              target.0, target.1, target.2, target.3, crop.l, crop.t, crop.r, crop.b
+                            ),
+                          );
+                        } else {
+                          // 区域/位置校验没过：继续隐藏并立刻重试，绝不以错位/未裁剪状态显示。
+                          inst.show_fail_count = inst.show_fail_count.saturating_add(1);
+                          inst.clip_applied = None;
+                          inst.last_applied_rect = None;
+                          fast_next = true;
                         }
-                        inst.shown = true;
-                        crate::observability::log_event(
-                          "INFO",
-                          "fp",
-                          &format!(
-                            "贴靠定位（{uuid}，mode={split_mode}）：hole=({rx},{ry},{rw}x{rh}) 外框=({},{},{}x{}) crop=(l{},t{},r{},b{}) origin=({ox},{oy}) dpi={dpi}",
-                            target.0, target.1, target.2, target.3, crop.l, crop.t, crop.r, crop.b
-                          ),
-                        );
+                      } else {
+                        inst.last_applied_rect = Some(target);
+                        inst.force_resync = false;
                       }
                     } else {
                       // 节流期内：不动位置，但仍保证裁剪区域不丢。
@@ -2966,6 +3266,8 @@ mod imp {
               inst.shown = false;
               inst.last_applied_rect = None;
               inst.last_pos_attempt = None;
+              // v19：隐藏后重新上启动屏蔽，防止 Chrome 自己再显出来。
+              arm_launch_hide_window(inst.pid, inst.hwnd);
             }
           }
           if let Ok(mut t) = dock_targets().lock() {
@@ -2973,6 +3275,7 @@ mod imp {
           }
           for uuid in exited {
             if let Some(mut inst) = st.accounts.remove(&uuid) {
+              disarm_launch_hide(inst.pid);
               let _ = inst.child.kill();
               let _ = inst.child.wait();
               // 协议授权窗口退出（完成/失败/被关）：清掉它的前端矩形记录，不自动重拉。
@@ -2995,6 +3298,7 @@ mod imp {
           }
           for uuid in sleeping {
             if let Some(mut inst) = st.accounts.remove(&uuid) {
+              disarm_launch_hide(inst.pid);
               if inst.hwnd != 0 && inst.shown {
                 unsafe {
                   ShowWindow(inst.hwnd as Hwnd, SW_HIDE);
@@ -4004,6 +4308,9 @@ mod imp {
       .spawn()
       .map_err(|e| format!("启动 fingerprint-chromium 失败: {e}"))?;
     let pid = child.id();
+    // v19：Chrome 普通窗口一露头就由 WinEvent 钩子隐藏并登记 HWND，
+    // 轮询线程完成 WS_POPUP 剥框 + 实测裁剪 + 区域校验后才允许显示（根治跳大窗）。
+    arm_launch_hide(pid);
     // 把 chrome.exe 挂到主进程创建的 Job Object（KILL_ON_JOB_CLOSE）：
     // 哪怕主程序崩溃/被任务管理器强杀，系统也会自动结束外部 chrome.exe，避免残留。
     crate::platform::assign_child_to_kill_on_close_job(&child);
@@ -4060,6 +4367,7 @@ mod imp {
           fit_script_id: None,
           content_insets: None,
           crop_settle_until: None,
+          show_fail_count: 0,
           taskbar_removed: false,
         },
       );
