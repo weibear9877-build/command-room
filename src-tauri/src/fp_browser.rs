@@ -9,9 +9,11 @@
 //!    然后把它去边框，用 `SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main)` 设为「主窗口拥有的顶层窗口」
 //!    （owned top-level window，不设 WS_CHILD、不调用跨进程 SetParent，保留 chrome.exe 独立键盘与
 //!    中文输入法焦点），再按指挥室右侧栏 WebView2 的客户区矩形/可见性实时贴靠覆盖：
-//!    v15 起不再上移裁剪 `- □ ×` 标题条（实测 148 内核剥掉 WS_CAPTION 后窗口顶部就是网页内容第 0 px，
-//!    上移偏移只会让网页盖住分屏顶栏与灰边框），而是让窗口精确贴合 `(ox+rx, oy+ry, rw, rh)`；
-//!    仅保留 `SetWindowRgn(0, 0, rw, rh)` 裁剪 Chromium 最小尺寸造成的右侧/底部溢出。
+//!    v16 恢复 v14 验证过的方案：窗口外框按 `(ox+rx-inset, oy+ry-clip_top)` 定位并外扩
+//!    `(rw+2*inset, rh+clip_top+inset)`，再用 `SetWindowRgn` 严格裁剪出 `(inset, clip_top)~(inset+rw, clip_top+rh)`——
+//!    把 Chromium 自绘的 `- □ ×` 标题条（顶部 `clip_top = 34 逻辑 px`）与四周黑/灰描边（`inset = 6 逻辑 px`）
+//!    全部裁出可见区域，使可见网页内容恰好等于前端实测的 `.wx-split-hole` / `.wx-webview-mount-hole` 矩形，
+//!    既不会盖住 40px 分屏顶栏，也不会露出标题条和黑边；同时保留 `GetWindowRgnBox` 每帧核对与补裁。
 //!    主窗口拖动、缩放、切号、弹窗遮挡都会跟随，且物理上无法单独拖离。
 //! 2. 若本机没有放置 `fingerprint-chromium`，调用方（webview_lifecycle.rs）
 //!    回退到「按账号 UUID 注入独立指纹的 WebView2」模式（`build_fingerprint_spoof_init_js`），
@@ -792,8 +794,10 @@ mod imp {
       // scale_factor 换算，是主窗口客户区的「物理像素」矩形。
       // v9 起 chrome.exe 窗口为 owned top-level window（不设 WS_CHILD、不 SetParent），
       // SetWindowPos 使用屏幕物理坐标：由轮询线程用 ClientToScreen(main, 0,0) 取主窗口客户区
-      // 屏幕原点 (ox, oy)，v15 起精确定位到 (ox + rx, oy + ry, rw, rh)（clip_top = inset = 0），
-      // 并用 SetWindowRgn(0, 0, rw, rh) 只裁掉 Chromium 最小尺寸导致的右侧/底部溢出。
+      // 屏幕原点 (ox, oy)，v16 起恢复 v14 的裁剪贴靠：外框定位到 (ox+rx-inset, oy+ry-clip_top) 并外扩，
+      // 再由 SetWindowRgn 裁出 (inset, clip_top)~(inset+rw, clip_top+rh)，使可见网页内容恰好等于 hole 矩形。
+      // （v15 把 clip_top/inset 设成 0 后 Chrome 自带的 - □ × 标题条与黑边重新露出，且窗口整体偏高约 40px
+      //  盖住了分屏格 40px 顶栏；真机上只有「上移外扩 + SetWindowRgn 裁剪」这一组合能让顶栏 100% 露出且无黑边。）
       inst.view = ViewState { visible, rect };
       if visible {
         inst.last_visible_at = Instant::now();
@@ -1735,23 +1739,23 @@ mod imp {
     }
   }
 
-  /// 贴靠裁剪参数（逻辑像素按主窗口 DPI 换算为物理像素）。
-  /// v15 彻底取消上移偏移与左右/下外扩：
-  /// - v14 真机照片实证：Windows 11 + Chromium 148 在 `dock_chrome_owner` 剥掉 `WS_CAPTION | WS_THICKFRAME`
-  ///   后，窗口顶部 y=0 就是网页内容（没有 `- □ ×` 标题条），而且跨进程 GPU/DirectComposition 窗口上
-  ///   上移 clip_top 并未被 SetWindowRgn 裁掉，导致网页内容直接盖住 `.wx-split-pane-head` 与 `.wx-split-cell`
-  ///   2px 灰边框（2 分屏照片里两格顶栏和边框完全消失）。
-  /// - 因此 clip_top = 0、inset = 0：Chrome 窗口从 `(ox + rx, oy + ry)` 开始、宽高 `(rw, rh)`，
-  ///   物理上永远不可能越过 `.wx-split-hole` / `.wx-webview-mount-hole` 的边界，格子顶栏与边框 100% 露出。
-  /// - 保留 `SetWindowRgn(0, 0, rw, rh)`：4 分屏下 Chromium 最小宽度可能大于 rw，用它裁掉右/下的溢出部分，
-  ///   防止相邻格子互相重叠。
-  fn dock_clip_metrics(_dpi: u32) -> (i32, i32) {
-    (0, 0)
+  /// 贴靠裁剪参数（逻辑像素按主窗口 DPI 换算为物理像素），v16 恢复 v14 真机验证过的取值：
+  /// - clip_top：物理裁掉 Chromium 在窗口顶部自绘的 `- □ ×` 标题条（34 逻辑像素）；
+  /// - inset：窗口左/右/下各外扩 6 逻辑像素并连同外扩一起裁掉，把 Chromium 窗口自带的
+  ///   黑/灰描边完全裁出可见区域之外，使可见网页内容四边严丝合缝贴着 hole（与格子顶栏左右对齐）。
+  /// 说明：v15 曾把两者设为 0（完全不裁剪）试图避免盖住顶栏，但真机实测反而露出了 Chrome 标题条
+  /// （Will："多出黑边了 问题严重了"）且窗口整体仍偏上约 40px 盖住分屏格顶栏；v14 真机照片（4 分屏）
+  /// 证明 34/6 + SetWindowRgn 裁剪组合下顶栏完整露出、无标题条、无黑边，故 v16 原样恢复并保留全部防跳窗保护。
+  fn dock_clip_metrics(dpi: u32) -> (i32, i32) {
+    let scale = (dpi.max(96) as f64) / 96.0;
+    let clip_top = (34.0 * scale).round() as i32;
+    let inset = (6.0 * scale).round().max(1.0) as i32;
+    (clip_top, inset)
   }
 
-  /// 实际提交给 SetWindowPos 的外框宽高 = hole + 裁剪偏置（v15 起偏置为 0，即精确等于 hole 宽高）。
-  /// 真机实测：只要这个尺寸不被撑大，Chromium 就会老老实实按此尺寸显示；Chromium 自行撑大时只接受
-  /// 左/上对齐，超出 hole 的右/下部分交给 SetWindowRgn(0, 0, rw, rh) 裁掉。
+  /// v13/v14/v16：实际提交给 SetWindowPos 的外框宽高 = hole + 四周裁剪偏置。
+  /// 真机实测：只要这个尺寸不被撑大，Chromium 就会按此尺寸显示（网页视口≈ hole + 2×inset），
+  /// 超出 hole 的 6px 左右描边与顶部 34px 标题条全部交给 SetWindowRgn 裁掉。
   /// v12 曾把它硬撑到 640×480，结果既让 Chromium 与轮询线程反复拉扯（窗口乱跳、裁剪区域被清），
   /// 又让网页视口比格子宽出很多造成右/下被切——v14 起恢复精确尺寸。
   fn dock_outer_size(rw: i32, rh: i32, clip_top: i32, inset: i32) -> (i32, i32) {
@@ -1777,8 +1781,7 @@ mod imp {
     }
   }
 
-  /// 当前窗口区域是否正好是期望的 (inset, clip_top) ~ (inset + hole_w, clip_top + hole_h)
-  /// （v15 起 inset = clip_top = 0，即 (0, 0) ~ (hole_w, hole_h)）。
+  /// 当前窗口区域是否正好是期望的 (inset, clip_top) ~ (inset + hole_w, clip_top + hole_h)。
   /// v14：改用 GetWindowRgnBox 直接读取（不创建/释放 GDI 对象），每帧开销极低。
   /// 返回值：0 = ERROR，1 = NULLREGION（窗口没有裁剪区域 = 整窗可见），2 = 单矩形，3 = 复杂区域。
   fn window_region_matches(hwnd: Hwnd, clip_top: i32, inset: i32, hole_w: i32, hole_h: i32) -> bool {
@@ -1799,8 +1802,9 @@ mod imp {
     }
   }
 
-  /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留 (inset, clip_top) ~ (rw+inset, rh+clip_top)；
-  /// v15 起为 (0, 0) ~ (rw, rh)，只裁剪 Chromium 最小尺寸撑出 hole 的右/下溢出部分。
+  /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留 (inset, clip_top) ~ (rw+inset, rh+clip_top)，
+  /// 被裁掉的顶部标题条与四周描边既不可见也不可点（鼠标事件穿透），彻底杜绝单独拖动；
+  /// 同时裁掉 4 分屏下 Chromium 最小宽度撑出 hole 的右/下溢出部分。
   fn apply_dock_region(hwnd: Hwnd, clip_top: i32, inset: i32, rw: i32, rh: i32) -> bool {
     unsafe {
       let rgn = CreateRectRgn(inset, clip_top, rw + inset, rh + clip_top);
@@ -2235,6 +2239,7 @@ mod imp {
           Option<String>,
           Option<(i32, i32)>,
           Option<String>,
+          Option<(i32, i32)>,
         )> = Vec::new();
         let app_opt: Option<AppHandle>;
         {
@@ -2338,6 +2343,9 @@ mod imp {
             // 装得下就保持 1:1 铺满格子；装不下才 z = clamp(hole / 自然宽度, 0.42, 1.0) 缩放，
             // 并强制 scrollLeft=0 / overflow-x hidden，绝不把页面往左/往右滚出切字。
             // 目标尺寸变化 ≤ 3 CSS px 视为没变，不重复下发（避免页面反复重排闪烁）。
+            // v16（Turnstile）：普通宽屏单窗（hole ≥ 760 CSS px）不连接 CDP、不注入缩放脚本，
+            // 只有分屏格（split_mode > 1）或窄屏单窗（hole < 760）才下发自适应缩放。
+            let mut fit_required = false;
             let desired_viewport: Option<(i32, i32)> = if !inst.detached
               && !is_auth
               && visible_now
@@ -2347,6 +2355,7 @@ mod imp {
                 let scale_dpi = (dpi.max(96) as f64) / 96.0;
                 let hole_css_w = ((rw as f64) / scale_dpi).round().max(2.0) as i32;
                 let hole_css_h = ((rh as f64) / scale_dpi).round().max(2.0) as i32;
+                fit_required = split_mode > 1 || hole_css_w < 760;
                 Some((hole_css_w, hole_css_h))
               } else {
                 None
@@ -2360,20 +2369,29 @@ mod imp {
               _ => true,
             };
             if inst.cdp_port != 0 && viewport_changed && !inst.viewport_inflight {
-              let retry_ok = inst
-                .viewport_last_attempt
-                .map(|t| t.elapsed() >= Duration::from_millis(1200))
-                .unwrap_or(true);
-              if retry_ok {
-                inst.viewport_inflight = true;
-                inst.viewport_last_attempt = Some(Instant::now());
-                viewport_updates.push((
-                  uuid.clone(),
-                  inst.cdp_port,
-                  inst.target_id.clone(),
-                  desired_viewport,
-                  inst.fit_script_id.clone(),
-                ));
+              // 宽屏单窗且当前没有任何缩放脚本：无需 CDP 接触，直接记为已适配。
+              if desired_viewport.is_some() && !fit_required && inst.fit_script_id.is_none() {
+                inst.viewport_applied = desired_viewport;
+              } else {
+                let retry_ok = inst
+                  .viewport_last_attempt
+                  .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                  .unwrap_or(true);
+                if retry_ok {
+                  inst.viewport_inflight = true;
+                  inst.viewport_last_attempt = Some(Instant::now());
+                  // 宽屏单窗但之前注入过缩放脚本：下发 None 清除脚本与 zoom（恢复 1:1）；
+                  // 分屏格 / 窄屏单窗：下发当前 hole 尺寸。
+                  let send_fit = if fit_required { desired_viewport } else { None };
+                  viewport_updates.push((
+                    uuid.clone(),
+                    inst.cdp_port,
+                    inst.target_id.clone(),
+                    send_fit,
+                    inst.fit_script_id.clone(),
+                    desired_viewport,
+                  ));
+                }
               }
             }
             if !inst.detached {
@@ -2467,10 +2485,12 @@ mod imp {
 
                   let (ox, oy, dpi) = main_client_origin_and_dpi(main as Hwnd);
                   let (clip_top, inset) = dock_clip_metrics(dpi);
-                  // v15：干净地取消 clip_top / inset 偏移，Chrome 窗口精确贴合主窗口客户区内的
-                  // (ox+rx, oy+ry, rw, rh)（单窗、分屏格或授权舞台的纯可视矩形），
-                  // 物理上不可能向上/向左盖住格子顶栏与灰边框；SetWindowRgn(0, 0, rw, rh) 只负责
-                  // 裁掉 Chromium 最小尺寸造成的右/下溢出，防止相邻格子互相重叠。
+                  // v16：恢复 v14 真机验证过的「外扩 + 上移 + SetWindowRgn 严格裁剪」：
+                  // 窗口外框定位到 (ox+rx-inset, oy+ry-clip_top)、大小 (rw+2*inset, rh+clip_top+inset)，
+                  // 再用 SetWindowRgn 裁出 (inset, clip_top)~(inset+rw, clip_top+rh)，
+                  // 使可见网页内容恰好等于主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（单窗、分屏格或授权舞台的
+                  // 纯可视矩形）：既 100% 露出 40px 分屏顶栏、不盖边框，又不露出 Chrome 自带的 `- □ ×`
+                  // 标题条与四周黑边；4 分屏下超出 hole 的最小尺寸溢出也一并被裁掉。
                   let (outer_w, outer_h) = dock_outer_size(rw, rh, clip_top, inset);
                   let target = (ox + rx - inset, oy + ry - clip_top, outer_w, outer_h);
                   let region_key = (inset, clip_top, rw, rh);
@@ -2528,6 +2548,15 @@ mod imp {
                           ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         }
                         inst.shown = true;
+                        // v16：首次贴靠时记一条几何日志，方便真机排查「顶栏遮挡 / 偏移」时核对坐标。
+                        crate::observability::log_event(
+                          "INFO",
+                          "fp",
+                          &format!(
+                            "贴靠定位（{uuid}，mode={split_mode}）：hole=({rx},{ry},{rw}x{rh}) 外框=({},{},{}x{}) clip_top={clip_top} inset={inset} origin=({ox},{oy}) dpi={dpi}",
+                            target.0, target.1, target.2, target.3
+                          ),
+                        );
                       }
                     } else {
                       // 节流期内：不动位置，但仍保证裁剪区域不丢（防止 Chrome 露出一帧顶栏）。
@@ -2617,15 +2646,17 @@ mod imp {
           }
         }
         // v13：异步下发 CDP 等比缩放适配（拆到状态锁外，避免阻塞 33ms 轮询）。
-        for (uuid, port, target_id, viewport, old_script_id) in viewport_updates {
+        for (uuid, port, target_id, fit_viewport, old_script_id, mark_viewport) in viewport_updates
+        {
           tauri::async_runtime::spawn(async move {
             let (ok, new_script_id) =
-              cdp_apply_fit(port, target_id.as_deref(), viewport, old_script_id).await;
+              cdp_apply_fit(port, target_id.as_deref(), fit_viewport, old_script_id).await;
             let mut st = lock_state();
             if let Some(inst) = st.accounts.get_mut(&uuid) {
               inst.viewport_inflight = false;
               if ok {
-                inst.viewport_applied = viewport;
+                // 记下「本帧期望尺寸」（宽屏单窗清除脚本时 fit_viewport 为 None，但 mark_viewport 仍为当前尺寸）。
+                inst.viewport_applied = mark_viewport;
                 inst.fit_script_id = new_script_id;
               }
             }
@@ -2859,7 +2890,9 @@ mod imp {
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
       .await
       .ok()?;
-    let _ = cdp_call(&mut ws, 1, "Page.enable", serde_json::json!({})).await;
+    // v16：绝不调用 Runtime.enable（Cloudflare Turnstile 会通过 Error.stack 检测 CDP Runtime.enable）；
+    // Page.addScriptToEvaluateOnNewDocument / Runtime.evaluate 等命令无需 Page.enable 即可执行，
+    // 因此这里不调用 Page.enable，也不开启任何事件域，用完立即短连接关闭。
     if let Some(old) = old_script_id {
       let _ = cdp_call(
         &mut ws,
@@ -2992,7 +3025,7 @@ mod imp {
     let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url.as_str()).await else {
       return (false, old_script_id);
     };
-    let _ = cdp_call(&mut ws, 1, "Page.enable", serde_json::json!({})).await;
+    // v16：不调用 Page.enable / Runtime.enable，只发必要的单次命令，用完立即关闭 WebSocket（短连接）。
     // 清掉 v12 可能残留的 deviceMetrics 覆盖（若从旧版热更新过来）。
     let _ = cdp_call(
       &mut ws,
@@ -3053,6 +3086,10 @@ mod imp {
     (ok, new_id)
   }
 
+  /// v16：只在确实需要时做一次短连接 CDP 引导（写入待同步 Cookie / 开启自动审批）；
+  /// 普通启动（无需写 Cookie、自动审批关闭）直接以 `--app=<entry_url>` 打开，完全不碰 CDP，
+  /// 不调用 `Page.enable` / `Network.enable` / `Runtime.enable`，避免被 Cloudflare Turnstile 判为自动化。
+  /// `navigate`：仅当窗口以 `--app=data:text/html,` 空白页启动（需要先写 Cookie 再跳转）时为 true。
   async fn cdp_bootstrap(
     port: u16,
     entry_url: &str,
@@ -3060,6 +3097,8 @@ mod imp {
     profile_dir: &Path,
     marker_value: Option<String>,
     uuid: &str,
+    navigate: bool,
+    inject_auto_approve: bool,
   ) {
     let Ok(client) = reqwest::Client::builder()
       .no_proxy()
@@ -3135,7 +3174,7 @@ mod imp {
       return;
     };
     let target_id: Option<String> = target_id_for_ws.clone();
-    let _ = cdp_call(&mut ws, 1, "Network.enable", serde_json::json!({})).await;
+    // v16：不调用 Network.enable / Page.enable（Network.setCookies 等命令无需 enable 即可用）。
     let mut injected = cookie_values.is_empty();
     if !cookie_values.is_empty() {
       match cdp_call(
@@ -3178,45 +3217,54 @@ mod imp {
         }
       }
     }
-    let _ = cdp_call(&mut ws, 3, "Page.enable", serde_json::json!({})).await;
-    // 自动审批：读取当前开关（以最近一次为用户准），注入每个新文档，并让当前首屏立即生效。
-    let auto_approve_now = lock_state().auto_approve_enabled;
-    let init_js = crate::session_manager::build_fp_auto_approve_init_script(auto_approve_now);
-    let script_id = match cdp_call(
-      &mut ws,
-      4,
-      "Page.addScriptToEvaluateOnNewDocument",
-      serde_json::json!({ "source": init_js.clone() }),
-    )
-    .await
-    {
-      Ok(res) => res
-        .get("identifier")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string()),
-      Err(_) => None,
-    };
-    let _ = cdp_call(
-      &mut ws,
-      5,
-      "Runtime.evaluate",
-      serde_json::json!({ "expression": init_js, "returnByValue": false }),
-    )
-    .await;
-    if let Some(sid) = script_id.clone() {
+    // v16：自动审批脚本只在开关开启时才注入（关闭时彻底不往页面里塞任何脚本/全局变量，
+    // 避免干扰 Hark 登录页的 Cloudflare Turnstile 校验）。
+    let mut script_id: Option<String> = None;
+    if inject_auto_approve {
+      let auto_approve_now = lock_state().auto_approve_enabled;
+      if auto_approve_now {
+        let init_js = crate::session_manager::build_fp_auto_approve_init_script(true);
+        script_id = match cdp_call(
+          &mut ws,
+          4,
+          "Page.addScriptToEvaluateOnNewDocument",
+          serde_json::json!({ "source": init_js.clone() }),
+        )
+        .await
+        {
+          Ok(res) => res
+            .get("identifier")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+          Err(_) => None,
+        };
+        let _ = cdp_call(
+          &mut ws,
+          5,
+          "Runtime.evaluate",
+          serde_json::json!({ "expression": init_js, "returnByValue": false }),
+        )
+        .await;
+      }
+    }
+    if target_id.is_some() || script_id.is_some() {
       let mut st = lock_state();
       if let Some(inst) = st.accounts.get_mut(uuid) {
         inst.target_id = target_id.clone();
-        inst.script_id = Some(sid);
+        if let Some(sid) = script_id.clone() {
+          inst.script_id = Some(sid);
+        }
       }
     }
-    let _ = cdp_call(
-      &mut ws,
-      6,
-      "Page.navigate",
-      serde_json::json!({ "url": entry_url }),
-    )
-    .await;
+    if navigate {
+      let _ = cdp_call(
+        &mut ws,
+        6,
+        "Page.navigate",
+        serde_json::json!({ "url": entry_url }),
+      )
+      .await;
+    }
     let _ = ws.close(None).await;
     if injected {
       if let Some(marker) = marker_value {
@@ -3476,12 +3524,31 @@ mod imp {
         cmd.arg(format!("--proxy-server={formatted}"));
       }
     }
-    // 主贴靠模式使用 Chromium `--app=data:text/html,` 纯网页 App 模式启动：
-    // （about:blank 会被 Chromium 忽略 --app 而退回多标签普通浏览器；data: URL 是有效地址，
-    //  可真正启用无标签栏、无地址栏、无右上角工具栏/按钮的纯网页 App 窗口）
-    // 随后由 CDP cdp_bootstrap 的 Page.navigate 跳到 entry_url。
+    // 先算好需要注入的 Cookie（首次同步到独立资料目录；已同步过则为空）。
+    let cookie_values: Vec<serde_json::Value> = cookies.iter().filter_map(cookie_to_cdp).collect();
+    let cookie_fingerprint = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
+    let marker_path = fp_profile.join(".diehao_cookie_sync");
+    let already_synced = std::fs::read_to_string(&marker_path)
+      .ok()
+      .map(|s| s.trim().to_string())
+      == Some(cookie_fingerprint.clone());
+    let inject_values = if already_synced { Vec::new() } else { cookie_values };
+    let marker_value = if already_synced {
+      None
+    } else {
+      Some(cookie_fingerprint)
+    };
+    let need_cookie_inject = !inject_values.is_empty();
+    // v16：
+    // - 需要写 Cookie 时：用 `--app=data:text/html,` 空白页启动，由短连接 CDP 写入 Cookie 后 Page.navigate 到 entry_url；
+    // - 普通启动（无需写 Cookie）：直接用 `--app=<entry_url>` 打开，完全不建 CDP 会话、不注入任何脚本，
+    //   最大限度减少 Cloudflare Turnstile 等风控能看到的自动化痕迹（登录页首次打开零 CDP 接触）。
     // （仅影响主贴靠模式；外部弹窗 open_url_with_kernel 保持普通 --new-window。）
-    cmd.arg("--app=data:text/html,");
+    if need_cookie_inject {
+      cmd.arg("--app=data:text/html,");
+    } else {
+      cmd.arg(format!("--app={}", entry_url.trim()));
+    }
 
     let child = cmd
       .spawn()
@@ -3496,20 +3563,6 @@ mod imp {
       .and_then(|w| w.hwnd().ok())
       .map(|h| h.0 as isize)
       .unwrap_or(0);
-
-    let cookie_values: Vec<serde_json::Value> = cookies.iter().filter_map(cookie_to_cdp).collect();
-    let cookie_fingerprint = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
-    let marker_path = fp_profile.join(".diehao_cookie_sync");
-    let already_synced = std::fs::read_to_string(&marker_path)
-      .ok()
-      .map(|s| s.trim().to_string())
-      == Some(cookie_fingerprint.clone());
-    let inject_values = if already_synced { Vec::new() } else { cookie_values };
-    let marker_value = if already_synced {
-      None
-    } else {
-      Some(cookie_fingerprint)
-    };
 
     let initial_cookie_fp = cookie_specs_fingerprint(&filter_cookies_for_provider(cookies, provider_id));
 
@@ -3567,20 +3620,25 @@ mod imp {
       });
     }
 
-    let entry_owned = entry_url.to_string();
-    let profile_owned = fp_profile.clone();
-    let uuid_owned = uuid.to_string();
-    tauri::async_runtime::spawn(async move {
-      cdp_bootstrap(
-        port,
-        &entry_owned,
-        inject_values,
-        &profile_owned,
-        marker_value,
-        &uuid_owned,
-      )
-      .await;
-    });
+    // v16：只在需要写 Cookie 或开启自动审批时才做一次短连接 CDP 引导；否则完全不接触 CDP。
+    if need_cookie_inject || auto_approve {
+      let entry_owned = entry_url.to_string();
+      let profile_owned = fp_profile.clone();
+      let uuid_owned = uuid.to_string();
+      tauri::async_runtime::spawn(async move {
+        cdp_bootstrap(
+          port,
+          &entry_owned,
+          inject_values,
+          &profile_owned,
+          marker_value,
+          &uuid_owned,
+          need_cookie_inject,
+          true,
+        )
+        .await;
+      });
+    }
 
     Ok(())
   }
