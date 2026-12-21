@@ -3,7 +3,7 @@
   "productName": "指挥室",
   "mainBinaryName": "指挥室",
   "version": "0.9.5",
-  "identifier": "com.ldjx.accountmanager",
+  "identifier": "com.commandroom.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",

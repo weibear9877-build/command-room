@@ -173,7 +173,7 @@ const APP_COMMANDS: &[&str] = &[
 ];
 
 fn inject_local_build_env() {
-  const KEYS: &[&str] = &["DIEHAO_SERVER_URL", "DIEHAO_PRO_PUBLIC_KEY_B64", "MAAM_RELAY_URL"];
+  const KEYS: &[&str] = &["COMMAND_ROOM_SERVER_URL", "COMMAND_ROOM_PRO_PUBLIC_KEY_B64", "MAAM_RELAY_URL"];
   for key in KEYS {
     println!("cargo:rerun-if-env-changed={key}");
   }
@@ -238,7 +238,7 @@ fn main() {
       .expect("failed to execute the mobile sing-box build");
     assert!(status.success(), "failed to build mobile sing-box");
     println!("cargo:rustc-link-search=native={out_dir}");
-    println!("cargo:rustc-link-lib=static=diehao_sing_box");
+    println!("cargo:rustc-link-lib=static=commandroom_sing_box");
     println!("cargo:rustc-link-lib=framework=CoreFoundation");
     println!("cargo:rustc-link-lib=framework=Security");
     println!("cargo:rustc-link-lib=framework=SystemConfiguration");
