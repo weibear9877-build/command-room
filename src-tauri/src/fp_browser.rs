@@ -461,6 +461,12 @@ mod imp {
     proxy_url: Option<String>,
     /// 拉起时的入口 URL（弹出大窗被关闭后自动收回贴靠重拉起时复用）。
     entry_url: String,
+    /// v12：当前通过 CDP 模拟的页面可视区尺寸（CSS px，含左侧 inset 补偿）；None = 未覆盖（原生窗口视口 / 弹出大窗）。
+    viewport_applied: Option<(i32, i32)>,
+    /// v12：是否有一个 CDP 视口适配任务正在进行（避免每帧重复下发）。
+    viewport_inflight: bool,
+    /// v12：上一次尝试下发视口适配的时间（失败时节流重试，避免 33ms 刷请求）。
+    viewport_last_attempt: Option<Instant>,
   }
 
   /// 右侧多开分屏中的一个格子（CSS 像素矩形，相对于前端视口左上角）。
@@ -1053,6 +1059,9 @@ mod imp {
           force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
           entry_url: clean_url.to_string(),
+          viewport_applied: None,
+          viewport_inflight: false,
+          viewport_last_attempt: None,
         },
       );
     }
@@ -1719,6 +1728,12 @@ mod imp {
   /// - clip_top：物理裁掉 Chromium `--app` 顶部自绘的 `- □ ×` 标题条（34 逻辑像素，约 32~34px）；
   /// - inset：窗口左/右/下各外扩的像素数（6 逻辑像素），连同外扩像素一起裁掉，
   ///   把 `--app` 窗口自带的浅灰描边完全裁出可见区域之外，网页内容四边严丝合缝。
+  fn inset_css_f(dpi: u32) -> i32 {
+    let (_, inset) = dock_clip_metrics(dpi);
+    let scale_dpi = (dpi.max(96) as f64) / 96.0;
+    (inset as f64 / scale_dpi).round() as i32
+  }
+
   fn dock_clip_metrics(dpi: u32) -> (i32, i32) {
     let scale = (dpi.max(96) as f64) / 96.0;
     let clip_top = (34.0 * scale).round() as i32;
@@ -2187,6 +2202,14 @@ mod imp {
         let mut to_dock_targets: Vec<DockTarget> = Vec::new();
         let mut relaunch_detached: Vec<(String, String, PathBuf, Option<String>, String)> =
           Vec::new();
+        let mut viewport_updates: Vec<(
+          String,
+          u16,
+          Option<String>,
+          Option<(i32, i32)>,
+          f64,
+          f64,
+        )> = Vec::new();
         let app_opt: Option<AppHandle>;
         {
           let mut st = lock_state();
@@ -2283,6 +2306,57 @@ mod imp {
               None
             };
             let visible_now = effective_rect.is_some() && main_ok;
+            // v12：单窗 / 2分屏 / 4分屏统一做视口适配。
+            // Chromium 窗口有最小宽度（约 500px），分屏格或拉窄后的单屏比它窄时，仅靠 SetWindowRgn 裁掉
+            // 右侧只会露出网页左上角；这里让网页视口本身等于 hole 的实际大小（1:1，不缩放失真），
+            // 页面按格子宽高重新排版完整显示。宽度补偿左侧 inset 裁剪（多留 inset_css 宽），
+            // 保证右边缘既不切字也不留白。弹出大窗 / 隐藏时下发 None 清除覆盖、恢复 1:1。
+            let desired_viewport: Option<(i32, i32)> = if !inst.detached
+              && !is_auth
+              && visible_now
+            {
+              if let Some((_, _, rw, rh)) = effective_rect {
+                let (_, _, dpi) = main_client_origin_and_dpi(main as Hwnd);
+                let scale_dpi = (dpi.max(96) as f64) / 96.0;
+                let (_, inset) = dock_clip_metrics(dpi);
+                let inset_css = (inset as f64 / scale_dpi).round() as i32;
+                let hole_css_w = ((rw as f64) / scale_dpi).round().max(2.0) as i32;
+                let hole_css_h = ((rh as f64) / scale_dpi).round().max(2.0) as i32;
+                Some((hole_css_w + inset_css.max(0), hole_css_h))
+              } else {
+                None
+              }
+            } else {
+              None
+            };
+            if inst.cdp_port != 0 && inst.viewport_applied != desired_viewport && !inst.viewport_inflight {
+              let retry_ok = inst
+                .viewport_last_attempt
+                .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                .unwrap_or(true);
+              if retry_ok {
+                let (_, _, dpi) = main_client_origin_and_dpi(main as Hwnd);
+                let dpi_scale = (dpi.max(96) as f64) / 96.0;
+                let dpr = dpi_scale;
+                let fallback_scale = if let Some((_, _, rw, _rh)) = effective_rect {
+                  let actual_css_w = ((rw as f64) / dpi_scale).max(520.0);
+                  let hole_css_w = ((rw as f64) / dpi_scale) - (inset_css_f(dpi) as f64);
+                  (hole_css_w / actual_css_w).clamp(0.45, 1.0)
+                } else {
+                  1.0
+                };
+                inst.viewport_inflight = true;
+                inst.viewport_last_attempt = Some(Instant::now());
+                viewport_updates.push((
+                  uuid.clone(),
+                  inst.cdp_port,
+                  inst.target_id.clone(),
+                  desired_viewport,
+                  dpr,
+                  fallback_scale,
+                ));
+              }
+            }
             if !inst.detached {
               if visible_now {
                 inst.last_visible_at = now;
@@ -2493,6 +2567,20 @@ mod imp {
               );
             }
           }
+        }
+        // v12：异步下发 CDP 视口适配（拆到状态锁外，避免阻塞 33ms 轮询）。
+        for (uuid, port, target_id, viewport, dpr, fallback_scale) in viewport_updates {
+          tauri::async_runtime::spawn(async move {
+            let ok = cdp_apply_viewport(port, target_id.as_deref(), viewport, dpr, fallback_scale)
+              .await;
+            let mut st = lock_state();
+            if let Some(inst) = st.accounts.get_mut(&uuid) {
+              inst.viewport_inflight = false;
+              if ok {
+                inst.viewport_applied = viewport;
+              }
+            }
+          });
         }
         // 弹出大窗被用户关闭：自动收回贴靠（detached 复位为 false）并重新拉起该账号 fingerprint-chromium，
         // 同时通知前端顶栏按钮恢复为「弹出大窗」。
@@ -2757,6 +2845,96 @@ mod imp {
     .await;
     let _ = ws.close(None).await;
     Some((target_id, script_id))
+  }
+
+  /// v12：通过本地 CDP 让网页视口适配到分屏格 / 单窗可视区的实际大小。
+  /// - Some((w, h))：Emulation.setDeviceMetricsOverride 仅覆盖视口的 width/height，
+  ///   deviceScaleFactor 传真实 DPI 比例（保持 devicePixelRatio 不变），**不传 screenWidth/screenHeight**，
+  ///   因此不会改动 screen.* 等指纹字段；页面按格子实际宽度重新排版（不切字、不留白）。
+  ///   若该版本不支持则回退到页面内 CSS transform: scale(s) 等比缩进。
+  /// - None：清除覆盖（弹出大窗 / 隐藏 / 切回原生），恢复 1:1。
+  async fn cdp_apply_viewport(
+    port: u16,
+    preferred_target: Option<&str>,
+    viewport: Option<(i32, i32)>,
+    dpr: f64,
+    fallback_scale: f64,
+  ) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+      .no_proxy()
+      .timeout(Duration::from_millis(1200))
+      .build()
+    else {
+      return false;
+    };
+    let Some((_target, ws_url)) = cdp_pick_page(&client, port, preferred_target).await else {
+      return false;
+    };
+    let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url.as_str()).await else {
+      return false;
+    };
+    let reset_js = "(() => { try { const de = document.documentElement; if (de) { de.style.transform = ''; de.style.transformOrigin = ''; de.style.zoom = ''; } } catch (_) {} })()";
+    let ok = if let Some((w, h)) = viewport {
+      let res = cdp_call(
+        &mut ws,
+        1,
+        "Emulation.setDeviceMetricsOverride",
+        serde_json::json!({
+          "width": w.max(1),
+          "height": h.max(1),
+          "deviceScaleFactor": if dpr.is_finite() && dpr > 0.1 { dpr } else { 1.0 },
+          "mobile": false
+        }),
+      )
+      .await;
+      if res.is_ok() {
+        let _ = cdp_call(
+          &mut ws,
+          2,
+          "Runtime.evaluate",
+          serde_json::json!({ "expression": reset_js, "returnByValue": false }),
+        )
+        .await;
+        true
+      } else {
+        // 回退：页面内 CSS transform 等比缩放（不覆盖 screen.* 等指纹字段）。
+        let scale = if fallback_scale.is_finite() {
+          fallback_scale.clamp(0.45, 1.0)
+        } else {
+          1.0
+        };
+        let js = format!(
+          "(() => {{ try {{ const de = document.documentElement; if (!de) return; de.style.transformOrigin = '0 0'; de.style.transform = 'scale({scale:.4})'; de.style.zoom = ''; }} catch (_) {{}} }})()"
+        );
+        cdp_call(
+          &mut ws,
+          2,
+          "Runtime.evaluate",
+          serde_json::json!({ "expression": js, "returnByValue": false }),
+        )
+        .await
+        .is_ok()
+      }
+    } else {
+      let cleared = cdp_call(
+        &mut ws,
+        1,
+        "Emulation.clearDeviceMetricsOverride",
+        serde_json::json!({}),
+      )
+      .await
+      .is_ok();
+      let _ = cdp_call(
+        &mut ws,
+        2,
+        "Runtime.evaluate",
+        serde_json::json!({ "expression": reset_js, "returnByValue": false }),
+      )
+      .await;
+      cleared
+    };
+    let _ = ws.close(None).await;
+    ok
   }
 
   async fn cdp_bootstrap(
@@ -3255,6 +3433,9 @@ mod imp {
           force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
           entry_url: entry_url.to_string(),
+          viewport_applied: None,
+          viewport_inflight: false,
+          viewport_last_attempt: None,
         },
       );
     }

@@ -3608,6 +3608,7 @@ async fn window_control(
   app: AppHandle,
   webview: tauri::Webview,
   action: String,
+  direction: Option<String>,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以控制主窗口".to_string());
@@ -3620,6 +3621,22 @@ async fn window_control(
     match action.as_str() {
       "start_dragging" => {
         win.start_dragging().map_err(|e| format!("窗口拖拽失败: {e}"))?;
+      }
+      "start_resize" => {
+        use tauri_runtime::ResizeDirection;
+        let dir = match direction.as_deref().unwrap_or("") {
+          "n" => ResizeDirection::North,
+          "s" => ResizeDirection::South,
+          "e" => ResizeDirection::East,
+          "w" => ResizeDirection::West,
+          "ne" => ResizeDirection::NorthEast,
+          "nw" => ResizeDirection::NorthWest,
+          "se" => ResizeDirection::SouthEast,
+          "sw" => ResizeDirection::SouthWest,
+          _ => return Ok(()),
+        };
+        win.start_resize_dragging(dir)
+          .map_err(|e| format!("窗口缩放失败: {e}"))?;
       }
       "minimize" => {
         win.minimize().map_err(|e| format!("最小化失败: {e}"))?;
@@ -3639,7 +3656,7 @@ async fn window_control(
     }
   }
   #[cfg(not(desktop))]
-  let _ = (app, action);
+  let _ = (app, action, direction);
   Ok(())
 }
 
