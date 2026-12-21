@@ -3111,12 +3111,13 @@ impl SessionManager {
     };
 
     let had_startup_candidate = candidate.is_some();
-    if let Some(key) = candidate {
-      let _ = self.switch_account_internal(app, key, true).await;
-    } else {
-      let snap = self.get_snapshot().await;
-      self.emit_snapshot(app, &snap);
-    }
+    // v17（Will：「启动的时候不要跳那么多网页」/「一个不允许」）：
+    // 启动时不再自动恢复/拉起上次的账号网页窗口（也不后台预热其他账号），
+    // 只把上次的服务标记为选中，所有 fingerprint-chromium 窗口等用户点具体账号或分屏选号时再按需启动。
+    let _ = candidate;
+    let snap = self.get_snapshot().await;
+    self.emit_snapshot(app, &snap);
+    let _ = had_startup_candidate;
 
     let mgr_prewarm = Arc::clone(self);
     let app_prewarm = app.clone();

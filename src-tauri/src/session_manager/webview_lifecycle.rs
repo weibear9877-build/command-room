@@ -2359,8 +2359,9 @@ impl SessionManager {
           .await
           .unwrap_or_default();
         // v16：普通宽屏单屏不开启 CDP（避免触发 Cloudflare Turnstile 等风控）；
-        // 仅当主窗口较窄（CSS 宽 < 1000px，右侧 hole 可能 < 760 需要缩小时）才启用 CDP；
-        // 自动审批开启或需要写入 Cookie 时 launch_account_page 内部也会自动启用。
+        // 仅当主窗口较窄（CSS 宽 < 1000px，右侧 hole 可能 < 760 需要缩小时）才启用 CDP。
+        // v17：自动审批脚本只在「已登录」的账号页面才注入（登录页/人机验证页绝不带 CDP，
+        // 即使设置里开了「自动审批权限请求」也不把 --remote-debugging-port 带到登录页）。
         let single_narrow = app
           .get_window("main")
           .and_then(|w| {
@@ -2369,6 +2370,16 @@ impl SessionManager {
             Some((size.width as f64 / scale.max(0.5)) < 1000.0)
           })
           .unwrap_or(false);
+        let auto_approve_for_page = {
+          let locked = self.inner.lock().await;
+          let authed = locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            .is_some_and(|a| a.auth_state == AuthState::Authenticated);
+          self.auto_approve.load(Ordering::SeqCst) && authed
+        };
         crate::fp_browser::launch_account_page(
           app,
           &key.uuid,
@@ -2378,7 +2389,7 @@ impl SessionManager {
           entry_url.as_str(),
           &cookies,
           &chrome,
-          self.auto_approve.load(Ordering::SeqCst),
+          auto_approve_for_page,
           single_narrow,
         )
         .await?;
@@ -2411,18 +2422,30 @@ impl SessionManager {
         });
         return Ok(());
       }
-      if crate::fp_browser::should_show_webview_fallback_notice() {
+      // v17：删除「协议/网页失败自动回退 WebView2」——未检测到 fingerprint-chromium 内核时，
+      // 绝不偷偷把底板 WebView2 导航到目标网站（那等于退回共用环境、丢掉独立指纹）。
+      // 改为明确报错提示：底板 WebView2 锁在 about:blank，等下载/修复内核后再打开。
+      if webview
+        .url()
+        .ok()
+        .is_some_and(|u| u.as_str() != "about:blank")
+      {
+        if let Ok(blank) = Url::parse("about:blank") {
+          let _ = webview.navigate(blank);
+        }
+      }
+      {
         let mut locked = self.inner.lock().await;
         if Self::is_view_instance_valid(&locked, key, view_instance_id) {
           locked.notice = Some(
-            "未检测到 fingerprint-chromium：已使用按账号 UUID 隔离指纹的 WebView2 模式（已注入独立指纹，绝不裸跑共用指纹）；把 fingerprint-chromium 的 chrome.exe 放到程序目录 fingerprint-chromium\\chrome.exe 即可启用内核级指纹"
-              .to_string(),
+            "未检测到 fingerprint-chromium 指纹内核（或内核启动失败）：已不再自动回退 WebView2，请点左下角指纹按钮下载/修复内核后重试".to_string(),
           );
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
           self.emit_snapshot(app, &snap);
         }
       }
+      return Ok(());
     }
 
     platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
@@ -3454,6 +3477,15 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_handle = app.clone();
     Box::pin(async move {
+      // v17（Will：「启动的时候不要跳那么多网页」/「一个不允许」）：
+      // Windows 上取消一切后台自动预热/预拉 fingerprint-chromium 网页窗口——
+      // 启动、切号、定时器都不会再自动拉起后台账号的 chrome.exe；
+      // 只在用户点击具体账号或分屏选号时按需启动（switch_account_internal / ensure_fp_account_running）。
+      #[cfg(windows)]
+      {
+        let _ = (&mgr, &app_handle);
+        return;
+      }
       let next_cold = {
         let locked = mgr.inner.lock().await;
         let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
