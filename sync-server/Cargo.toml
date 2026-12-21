@@ -1,9 +1,9 @@
 [package]
-name = "diehao-sync-server"
+name = "command-room-sync-server"
 version = "0.6.1"
 edition = "2021"
 rust-version = "1.89"
-description = "Self-hosted zero-knowledge sync server for Diehao (Multi-Agent Account Manager)"
+description = "Self-hosted zero-knowledge sync server for Command Room (Multi-Agent Account Manager)"
 
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }

@@ -8,14 +8,14 @@ RUN touch src/lib.rs src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 10001 -m diehao \
-    && mkdir -p /data && chown -R diehao:diehao /data
-COPY --from=builder /app/target/release/diehao-sync-server /usr/local/bin/diehao-sync-server
-USER diehao
+    && useradd -r -u 10001 -m commandroom \
+    && mkdir -p /data && chown -R commandroom:commandroom /data
+COPY --from=builder /app/target/release/command-room-sync-server /usr/local/bin/command-room-sync-server
+USER commandroom
 WORKDIR /data
 ENV BIND_ADDR=0.0.0.0:8787
 ENV DATA_DIR=/data
 ENV ALLOW_REGISTER=first_only
 EXPOSE 8787
 VOLUME ["/data"]
-CMD ["/usr/local/bin/diehao-sync-server"]
+CMD ["/usr/local/bin/command-room-sync-server"]
