@@ -3623,20 +3623,23 @@ async fn window_control(
         win.start_dragging().map_err(|e| format!("窗口拖拽失败: {e}"))?;
       }
       "start_resize" => {
-        use tauri_runtime::ResizeDirection;
-        let dir = match direction.as_deref().unwrap_or("") {
-          "n" => ResizeDirection::North,
-          "s" => ResizeDirection::South,
-          "e" => ResizeDirection::East,
-          "w" => ResizeDirection::West,
-          "ne" => ResizeDirection::NorthEast,
-          "nw" => ResizeDirection::NorthWest,
-          "se" => ResizeDirection::SouthEast,
-          "sw" => ResizeDirection::SouthWest,
-          _ => return Ok(()),
-        };
-        win.start_resize_dragging(dir)
-          .map_err(|e| format!("窗口缩放失败: {e}"))?;
+        #[cfg(target_os = "windows")]
+        {
+          use tauri_runtime::ResizeDirection;
+          let dir = match direction.as_deref().unwrap_or("") {
+            "n" => ResizeDirection::North,
+            "s" => ResizeDirection::South,
+            "e" => ResizeDirection::East,
+            "w" => ResizeDirection::West,
+            "ne" => ResizeDirection::NorthEast,
+            "nw" => ResizeDirection::NorthWest,
+            "se" => ResizeDirection::SouthEast,
+            "sw" => ResizeDirection::SouthWest,
+            _ => return Ok(()),
+          };
+          win.start_resize_dragging(dir)
+            .map_err(|e| format!("窗口缩放失败: {e}"))?;
+        }
       }
       "minimize" => {
         win.minimize().map_err(|e| format!("最小化失败: {e}"))?;
