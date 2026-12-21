@@ -223,8 +223,10 @@ mod imp {
     fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn SetWindowRgn(hwnd: Hwnd, hrgn: Hrgn, b_redraw: Bool) -> i32;
+    fn GetWindowRgn(hwnd: Hwnd, hrgn: Hrgn) -> i32;
     fn IsWindow(hwnd: Hwnd) -> Bool;
     fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
+    fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
   }
 
   type Hrgn = *mut c_void;
@@ -261,6 +263,7 @@ mod imp {
   #[link(name = "gdi32")]
   extern "system" {
     fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> Hrgn;
+    fn GetRgnBox(hrgn: Hrgn, lprc: *mut Rect) -> i32;
     fn DeleteObject(ho: Hrgn) -> Bool;
   }
 
@@ -1723,6 +1726,74 @@ mod imp {
     (clip_top, inset)
   }
 
+  /// Chromium 顶层窗口的最小窗口尺寸（逻辑像素，约 640×480）。
+  /// v12：分屏格比 Chromium 最小宽度窄时，绝不能请求比最小尺寸更小的外框——否则 Chromium
+  /// 会在收到 WM_SIZE 后自行改写窗口尺寸/重设窗口区域，导致 SetWindowRgn 裁剪丢失、窗口溢出
+  /// 相邻格并盖住格子顶栏。改为把「外框」撑到最小尺寸，再用 SetWindowRgn 严格裁到 hole 大小。
+  const DOCK_MIN_OUTER_W_LOGICAL: f64 = 640.0;
+  const DOCK_MIN_OUTER_H_LOGICAL: f64 = 480.0;
+
+  /// 计算实际提交给 SetWindowPos 的外框宽高：大于等于 Chromium 最小尺寸，且大于等于
+  /// 裁剪所需的 (hole + 偏移)；多余部分全部被 SetWindowRgn 裁掉，不会溢出。
+  fn dock_outer_size(rw: i32, rh: i32, clip_top: i32, inset: i32, dpi: u32) -> (i32, i32) {
+    let scale = (dpi.max(96) as f64) / 96.0;
+    let min_w = (DOCK_MIN_OUTER_W_LOGICAL * scale).round() as i32;
+    let min_h = (DOCK_MIN_OUTER_H_LOGICAL * scale).round() as i32;
+    let w = (rw + inset * 2).max(min_w);
+    let h = (rh + clip_top + inset).max(min_h);
+    (w, h)
+  }
+
+  /// 当前 chrome.exe 窗口外框矩形是否与期望完全一致（每帧核对，Chromium 自行改尺寸时立即纠正）。
+  fn window_outer_rect_matches(hwnd: Hwnd, target: (i32, i32, i32, i32)) -> bool {
+    unsafe {
+      let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      if GetWindowRect(hwnd, &mut rc) == 0 {
+        return false;
+      }
+      rc.left == target.0
+        && rc.top == target.1
+        && (rc.right - rc.left) == target.2
+        && (rc.bottom - rc.top) == target.3
+    }
+  }
+
+  /// 当前窗口区域是否正好是期望的 (inset, clip_top) ~ (inset + hole_w, clip_top + hole_h)。
+  /// v12：每帧核对；Chromium 在窗口尺寸变化/重绘后可能把窗口区域清空或改回整窗，
+  /// 一旦发现丢失就立即重新 SetWindowRgn，确保 chrome 1 像素都不溢出分屏格。
+  fn window_region_matches(hwnd: Hwnd, clip_top: i32, inset: i32, hole_w: i32, hole_h: i32) -> bool {
+    unsafe {
+      let scratch = CreateRectRgn(0, 0, 0, 0);
+      if scratch.is_null() {
+        return false;
+      }
+      let kind = GetWindowRgn(hwnd, scratch);
+      let mut ok = false;
+      // GetWindowRgn: 0 = ERROR, 1 = NULLREGION（无裁剪区域 = 整窗可见）
+      if kind > 1 {
+        let mut rc = Rect {
+          left: 0,
+          top: 0,
+          right: 0,
+          bottom: 0,
+        };
+        if GetRgnBox(scratch, &mut rc) != 0 {
+          ok = rc.left == inset
+            && rc.top == clip_top
+            && rc.right == inset + hole_w
+            && rc.bottom == clip_top + hole_h;
+        }
+      }
+      let _ = DeleteObject(scratch);
+      ok
+    }
+  }
+
   /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留 (inset, clip_top) ~ (rw+inset, rh+clip_top)，
   /// 被裁掉的顶部标题条与四周描边既不可见也不可点（鼠标事件穿透），彻底杜绝单独拖动。
   fn apply_dock_region(hwnd: Hwnd, clip_top: i32, inset: i32, rw: i32, rh: i32) -> bool {
@@ -1756,10 +1827,11 @@ mod imp {
     hwnd: isize,
     rx: i32,
     ry: i32,
-    rw: i32,
-    rh: i32,
     clip_top: i32,
     inset: i32,
+    /// v12：实际 SetWindowPos 的外框宽高（≥ Chromium 最小尺寸，超出部分由窗口区域裁掉）。
+    ww: i32,
+    hh: i32,
   }
 
   static DOCK_TARGETS: OnceLock<Mutex<Vec<DockTarget>>> = OnceLock::new();
@@ -1792,15 +1864,13 @@ mod imp {
         }
         let x = pt.x + t.rx - t.inset;
         let y = pt.y + t.ry - t.clip_top;
-        let w = t.rw + t.inset * 2;
-        let h = t.rh + t.clip_top + t.inset;
         SetWindowPos(
           t.hwnd as Hwnd,
           std::ptr::null_mut(),
           x,
           y,
-          w,
-          h,
+          t.ww,
+          t.hh,
           SWP_NOACTIVATE,
         );
       }
@@ -2293,31 +2363,32 @@ mod imp {
                   let (clip_top, inset) = dock_clip_metrics(dpi);
                   // 屏幕物理坐标：外扩 inset（左/右/下）并整体上移 clip_top，让窗口把 --app 顶部
                   // `- □ ×` 标题条与四周描边都画在可见区域之外；再用 SetWindowRgn
-                  // 精确裁剪到 (inset, clip_top) ~ (rw+inset, rh+clip_top)，使可见网页内容恰好等于
+                  // 严格裁剪到 (inset, clip_top) ~ (inset+rw, clip_top+rh)，使可见网页内容恰好等于
                   // 主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（单窗、分屏格或授权舞台的纯可视矩形）。
-                  let target = (
-                    ox + rx - inset,
-                    oy + ry - clip_top,
-                    rw + inset * 2,
-                    rh + clip_top + inset,
-                  );
+                  // v12：如果分屏格比 Chromium 最小窗口宽度窄，外框先撑到 Chromium 最小尺寸
+                  // （否则 Chromium 会自行改写尺寸并重置窗口区域），超出部分由窗口区域物理裁掉。
+                  let (outer_w, outer_h) = dock_outer_size(rw, rh, clip_top, inset, dpi);
+                  let target = (ox + rx - inset, oy + ry - clip_top, outer_w, outer_h);
                   let region_key = (inset, clip_top, rw, rh);
                   let need_region = inst.clip_applied != Some(region_key) || redocked || force_frame;
-                  // 位置/尺寸未变且已显示：把缓存矩形交给主窗口子类化零延迟跟随使用后跳过 Win32 重绘。
-                  if inst.shown
+                  // v12：每帧核对实际外框位置与窗口区域——Chromium 尺寸变化/重绘后丢失裁剪区域时立即重套，
+                  // 保证 Chrome 窗口绝不溢出分屏格，也绝不向上盖住格子顶栏。
+                  let rect_matches = inst.shown
                     && inst.last_applied_rect == Some(target)
                     && !redocked
-                    && !need_region
                     && !force_frame
-                  {
+                    && window_outer_rect_matches(hwnd, target);
+                  let region_matches = !need_region
+                    && window_region_matches(hwnd, clip_top, inset, rw, rh);
+                  if rect_matches && region_matches {
                     to_dock_targets.push(DockTarget {
                       hwnd: inst.hwnd,
                       rx,
                       ry,
-                      rw,
-                      rh,
                       clip_top,
                       inset,
+                      ww: outer_w,
+                      hh: outer_h,
                     });
                     continue;
                   }
@@ -2332,20 +2403,22 @@ mod imp {
                   if redocked || force_frame {
                     flags |= SWP_FRAMECHANGED;
                   }
-                  unsafe {
-                    SetWindowPos(
-                      hwnd,
-                      std::ptr::null_mut(),
-                      target.0,
-                      target.1,
-                      target.2,
-                      target.3,
-                      flags,
-                    );
+                  if !rect_matches {
+                    unsafe {
+                      SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        target.0,
+                        target.1,
+                        target.2,
+                        target.3,
+                        flags,
+                      );
+                    }
                   }
                   // 裁剪区域放在定位/改尺寸之后重新套一次：确保窗口尺寸变化后区域与可见区完全一致，
                   // 且收回贴靠瞬间旧边框/标题条就被裁掉。
-                  if need_region {
+                  if need_region || !region_matches {
                     if apply_dock_region(hwnd, clip_top, inset, rw, rh) {
                       inst.clip_applied = Some(region_key);
                     }
@@ -2362,10 +2435,10 @@ mod imp {
                     hwnd: inst.hwnd,
                     rx,
                     ry,
-                    rw,
-                    rh,
                     clip_top,
                     inset,
+                    ww: outer_w,
+                    hh: outer_h,
                   });
                   continue;
                 }
