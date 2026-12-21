@@ -79,7 +79,6 @@ import type {
   BrowserBridgeStatus,
   BrowserBridgeUpdateResponse,
   CachedMediaPayload,
-  CommunityQrInfo,
   ComputerUseApprovalMode,
   CueDirectChatRecord,
   CustomProviderRecord,
@@ -718,7 +717,6 @@ type ModalMode =
       error?: string;
     }
   | { kind: "update" }
-  | { kind: "community"; loading: boolean; data: CommunityQrInfo | null; error?: string }
   | { kind: "thanks"; loading: boolean; data: SpecialThanksInfo | null; error?: string }
   | { kind: "sponsor" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
@@ -2102,7 +2100,6 @@ const ICON_PANEL_RIGHT_OPEN = `<svg width="15" height="15" viewBox="0 0 24 24" f
 const ICON_PANEL_RIGHT_CLOSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="15" y1="3" x2="15" y2="21"/><polyline points="10 9 13 12 10 15"/></svg>`;
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
-const ICON_COMMUNITY = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v7h-6"/></svg>`;
 const ICON_SPONSOR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-4.5-9.2-8.5C1 9.1 2.7 5 6.5 5c2.2 0 4 1.2 5.5 3 1.5-1.8 3.3-3 5.5-3C21.3 5 23 9.1 21.2 12.5 19 16.5 12 21 12 21z"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
@@ -2955,8 +2952,10 @@ function syncFpSplitLayoutToBackend(immediate = false): void {
     if (!snapshot || snapshot.platform !== "windows") return;
     const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
     const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
-    // 弹窗、扩展页、选号浮层打开时隐藏所有贴靠中的指纹窗口（它们由系统窗口层绘制，DOM 遮不住）。
-    const blocked = fpStageOverlayHidden() || (fpSplitMode > 1 && fpSplitPickerSlot >= 0);
+    // 弹窗、扩展页打开时隐藏所有贴靠中的指纹窗口（它们由系统窗口层绘制，DOM 遮不住）。
+    // v21：分屏选号浮层只隐藏正在选号的那一格，其余格保持正常显示。
+    const blocked = fpStageOverlayHidden();
+    const pickerSlot = fpSplitMode > 1 && fpSplitPickerSlot >= 0 ? fpSplitPickerSlot : -1;
     let singleSlot: { uuid: string; x: number; y: number; width: number; height: number } | null = null;
     const slots: Array<{
       uuid: string;
@@ -2973,6 +2972,7 @@ function syncFpSplitLayoutToBackend(immediate = false): void {
           const holes = document.querySelectorAll<HTMLElement>("[data-fp-slot-hole]");
           holes.forEach((el) => {
             const idx = Number(el.dataset.fpSlotHole);
+            if (idx === pickerSlot) return;
             const parsed = parseFpSplitSlotKey(fpSplitSlots[idx] || "");
             if (!parsed) return;
             const r = el.getBoundingClientRect();
@@ -3001,7 +3001,7 @@ function syncFpSplitLayoutToBackend(immediate = false): void {
     const singlePart = singleSlot
       ? `${singleSlot.uuid}:${singleSlot.x.toFixed(1)},${singleSlot.y.toFixed(1)},${singleSlot.width.toFixed(1)},${singleSlot.height.toFixed(1)}`
       : "none";
-    const key = `${fpSplitMode}|${blocked ? "blocked" : "open"}|${vw.toFixed(1)}|${vh.toFixed(1)}|${singlePart}|${rectParts.join(";")}`;
+    const key = `${fpSplitMode}|${blocked ? "blocked" : "open"}|${pickerSlot}|${vw.toFixed(1)}|${vh.toFixed(1)}|${singlePart}|${rectParts.join(";")}`;
     if (lastSyncedFpSplitKey === key) return;
     lastSyncedFpSplitKey = key;
     void invoke("set_fp_split_layout", {
@@ -3154,7 +3154,9 @@ async function activateFpSplitAccount(providerId: string, uuid: string): Promise
     syncFpSplitLayoutToBackend(true);
     return;
   }
-  let target = fpSplitActiveSlot;
+  // v21：优先填入第一个空槽，绝不顶掉已经开着的格；只有全部满格时才替换当前激活格。
+  const emptyIdx = fpSplitSlots.findIndex((s) => !s);
+  let target = emptyIdx >= 0 ? emptyIdx : fpSplitActiveSlot;
   if (!(target >= 0 && target < fpSplitSlots.length)) target = 0;
   await placeFpSplitAccount(target, providerId, uuid);
 }
@@ -4142,6 +4144,9 @@ let modalOverlayScrollTop = 0;
 let groupMemberPickerScrollTop = 0;
 let modalCardScrollTop = 0;
 let lastRenderedModalKind: ModalMode["kind"] = "none";
+// v21：最近一次整页 render 时的快照 JSON 与视图模式，用于跳过无变化的空转重绘。
+let lastRenderedSnapshotJson = "";
+let lastRenderedViewMode = "";
 let modalInnerScrollTops: Record<string, number> = {};
 const MODAL_INNER_SCROLL_SELECTORS = [
   ".group-member-picker",
@@ -4735,22 +4740,6 @@ function renderGroupAvatarGrid(
   return `<div class="wx-group-grid count-${members.length} ${sizeClass}">${cells}</div>`;
 }
 
-async function openCommunityModal(force = false): Promise<void> {
-  await setModal({ kind: "community", loading: true, data: null });
-  try {
-    const data = await invoke<CommunityQrInfo>("get_community_qr", { force });
-    if (modal.kind === "community") {
-      modal = { kind: "community", loading: false, data };
-      rerenderPreservingScroll();
-    }
-  } catch (err) {
-    if (modal.kind === "community") {
-      modal = { kind: "community", loading: false, data: null, error: String(err) };
-      rerenderPreservingScroll();
-    }
-  }
-}
-
 async function openSpecialThanksModal(force = false): Promise<void> {
   await setModal({ kind: "thanks", loading: true, data: null });
   try {
@@ -5245,9 +5234,6 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
                </button>`
             : ""
         }
-        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
-          ${ICON_COMMUNITY}
-        </button>
         <button id="fp-kernel-btn" class="wx-rail-util-btn ${fpKernelInstalled === true && !fpKernelNeedsUpgrade ? "kernel-installed" : fpKernelInstalled === false ? "kernel-missing" : fpKernelInstalled === true && fpKernelNeedsUpgrade ? "kernel-needs-upgrade" : ""}" title="${tHtml("指纹内核状态 / 下载")}" type="button" ${fpKernelBusy ? "disabled" : ""}>
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg>
           <span id="fp-kernel-dot" class="fp-kernel-dot" aria-hidden="true"></span>
@@ -9039,7 +9025,12 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     }
   } finally {
     updateState.checking = false;
-    if (!silent || updateState.result?.hasUpdate || modal.kind === "update") {
+    // v21：静默检查更新发现新版本时，若正打开其他弹窗（尤其设置弹窗）不整页重绘，避免打断/闪屏。
+    if (
+      !silent ||
+      modal.kind === "update" ||
+      (updateState.result?.hasUpdate && modal.kind === "none")
+    ) {
       rerenderPreservingScroll();
     }
   }
@@ -9470,7 +9461,6 @@ function renderUpdateModal(): string {
         ${bodyHtml}
         <div class="modal-footer">
           <button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>
-          <button id="update-community-btn" class="btn" type="button">${tHtml("交流群")}</button>
           ${pageBtn}
           ${primaryBtn}
         </div>
@@ -9517,66 +9507,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "update") {
     return renderUpdateModal();
-  }
-  if (modal.kind === "community") {
-    const info = modal.data;
-    const qqQrSrc = info?.qrDataUrl || "/community-qr.jpg";
-    const wechatQrSrc = info?.wechatQrDataUrl || "/community-wechat-qr.jpg";
-    const qqQr2Src = info?.qr2DataUrl || "/community-qr-2.jpg";
-    const wechatQr2Src = info?.wechatQr2DataUrl || "/community-wechat-qr-2.jpg";
-    const groupNumber = info?.wechatId || "1134249277";
-    const groupNumber2 = info?.qqGroup2 || "1130656944";
-    const telegramUrl = info?.telegramUrl || "https://t.me/+MvesIGdQFGxiODk9";
-    const qrBody = modal.loading
-      ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取最新交流群二维码…")}</span></div>`
-      : `
-        <div class="community-qr-grid">
-          <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("QQ 交流 2群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(qqQr2Src)}" alt="${tHtml("QQ 交流 2群")}" class="community-qr-img" /></div>
-          </div>
-          <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("微信交流 2群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(wechatQr2Src)}" alt="${tHtml("微信交流 2群")}" class="community-qr-img" /></div>
-          </div>
-          <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("QQ 交流 1群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(qqQrSrc)}" alt="${tHtml("QQ 交流 1群")}" class="community-qr-img" /></div>
-          </div>
-          <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("微信交流 1群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(wechatQrSrc)}" alt="${tHtml("微信交流 1群")}" class="community-qr-img" /></div>
-          </div>
-        </div>
-      `;
-
-    return `
-      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card community-modal-card">
-          <div class="modal-title">${escapeHtml(t(info?.title || "加入「指挥室」AI交流群"))}</div>
-          <div class="modal-desc">${escapeHtml(t(info?.subtitle || "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法"))}</div>
-          <div class="community-qr-stage">${qrBody}</div>
-          <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "1群已满可加2群：QQ 2群 1130656944 / 1群 1134249277，或扫码加入微信群 / Telegram 群组。"))}</div>
-          <div class="community-wechat-row">
-            <span>${tHtml("QQ 2群：")}<code>${escapeHtml(groupNumber2)}</code></span>
-            <button class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber2)}" type="button">${tHtml("复制群号")}</button>
-            <span>${tHtml("QQ 1群：")}<code>${escapeHtml(groupNumber)}</code></span>
-            <button id="community-copy-wechat-btn" class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber)}" type="button">${tHtml("复制群号")}</button>
-          </div>
-          <div class="community-wechat-row">
-            <span>${tHtml("Telegram 群组：")}</span>
-            <button id="community-open-telegram-btn" class="btn mini-test-btn" data-telegram-url="${escapeHtml(telegramUrl)}" type="button">${tHtml("打开 Telegram 群")}</button>
-            <button id="community-copy-telegram-btn" class="btn mini-test-btn" data-copy-telegram="${escapeHtml(telegramUrl)}" type="button">${tHtml("复制链接")}</button>
-          </div>
-          ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
-          <div class="modal-footer">
-            <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/weibear9877-build/command-room/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
-            <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
-          </div>
-        </div>
-      </div>
-    `;
   }
   if (modal.kind === "sponsor") {
     return `
@@ -10164,7 +10094,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="sync-section-title">${tHtml("WebDAV 私有云配置")}</div>
             <div class="modal-hint">${tHtml("支持坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV，所有数据均在本机 AES-256-GCM 端到端加密后上传。")}</div>
             ${providerTabsHtml}
-            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("WebDAV 地址（如 https://dav.jianguoyun.com/dav/diehao/）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("WebDAV 地址（如 https://dav.jianguoyun.com/dav/command-room/）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
             <div class="sync-inline-row">
               <input id="sync-webdav-user" class="modal-input" maxlength="128" placeholder="${tHtml("用户名 / 邮箱")}" value="${escapeHtml(modal.webdavUserDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
               <input id="sync-webdav-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("应用密码")}" value="${escapeHtml(modal.webdavPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
@@ -13254,7 +13184,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { label: state.cloudAccount?.loggedIn ? t("管理指挥室账号与设备") : t("登录 / 注册指挥室账号"), tag: t("账号"), action: "open-account" },
       { label: t("打开外观与毛玻璃设置"), tag: t("设置"), action: "open-appearance" },
       { label: t("切换浅色 / 深色主题"), tag: t("主题"), action: "cycle-theme" },
-      { label: t("加入 AI 交流群"), tag: t("社区"), action: "open-community" },
       { label: t("Token 赞助支持"), tag: t("赞赏"), action: "open-sponsor" },
     ];
     for (const qc of quickCmds) {
@@ -14537,14 +14466,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <span class="me-cell-label">${tHtml("检查更新")}</span>
             </span>
             ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="community-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_COMMUNITY}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("AI 交流群")}</span>
-              <span class="me-cell-sub">${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}</span>
-            </span>
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="sponsor-btn" class="me-cell" type="button">
@@ -18150,6 +18071,8 @@ function render(): void {
   restoreScrollPosition();
   lastRenderedModalKind = modal.kind;
   shouldAnimateModal = false;
+  lastRenderedViewMode = viewMode;
+  lastRenderedSnapshotJson = JSON.stringify(snapshot);
   if (
     activeQuotaHoverKey &&
     snapshot &&
@@ -20027,11 +19950,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerenderPreservingScroll();
   });
 
-  document.querySelector("#community-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "none") return;
-    void openCommunityModal(false);
-  });
-
   document.querySelector("#sponsor-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
     void setModal({ kind: "sponsor" });
@@ -20488,16 +20406,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await openSyncModal({ tab: "file", includeFullConfig: true });
   });
 
-  document.querySelector("#update-community-btn")?.addEventListener("click", () => {
-    void openCommunityModal(false);
-  });
-
-  document.querySelector("#community-refresh-btn")?.addEventListener("click", () => {
-    if (modal.kind === "community" && !modal.loading) {
-      void openCommunityModal(true);
-    }
-  });
-
   document.querySelector("#topbar-thanks-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
     void openSpecialThanksModal(false);
@@ -20511,32 +20419,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#thanks-open-sponsor-btn")?.addEventListener("click", () => {
     void setModal({ kind: "sponsor" });
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-copy-wechat]").forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
-      const target = ev.currentTarget as HTMLButtonElement;
-      const wechatId = target.dataset.copyWechat ?? "";
-      void copyTextWithFlash(wechatId, target, t("已复制群号"));
-    });
-  });
-
-  document.querySelector("#community-copy-telegram-btn")?.addEventListener("click", (ev) => {
-    const btn = ev.currentTarget as HTMLButtonElement;
-    const telegramUrl = btn.dataset.copyTelegram ?? "";
-    void copyTextWithFlash(telegramUrl, btn, t("已复制链接"));
-  });
-
-  document.querySelector("#community-open-telegram-btn")?.addEventListener("click", async (ev) => {
-    const url = (ev.currentTarget as HTMLButtonElement).dataset.telegramUrl;
-    if (!url) return;
-    await invoke("open_external_url", { url }).catch(() => {});
-  });
-
-  document.querySelector("#community-open-github-btn")?.addEventListener("click", async (ev) => {
-    const url = (ev.currentTarget as HTMLButtonElement).dataset.githubUrl;
-    if (!url) return;
-    await invoke("open_external_url", { url }).catch(() => {});
   });
 
   // v13：主窗口拖动改为「文档级事件委托 + 统一判定」，不再给每个 [data-wx-drag] 元素逐个绑 mousedown：
@@ -27698,7 +27580,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const jsonSnippet = JSON.stringify(
       {
         mcpServers: {
-          "diehao-desktop": {
+          "command-room-desktop": {
             type: "http",
             url: endpoint,
             headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -29457,8 +29339,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         await openSettingsModal("appearance");
       } else if (act === "cycle-theme") {
         cycleThemeMode();
-      } else if (act === "open-community") {
-        await openCommunityModal(false);
       } else if (act === "open-sponsor") {
         await setModal({ kind: "sponsor" });
       } else if (act && snapshot && !isMobilePlatform(snapshot.platform)) {
@@ -29590,12 +29470,46 @@ const INPUT_FORM_MODAL_KINDS: ReadonlySet<ModalMode["kind"]> = new Set([
   "note-editor",
 ]);
 
+/** v21：设置弹窗实际渲染用到的快照字段签名。
+ *  只有这些字段真的变化时才重建设置弹窗；后台 Cookie 同步 / 账号状态轮询等
+ *  无关快照刷新会被直接吞掉（只更新 snapshot，不销毁重建 .modal-card），
+ *  彻底消除设置界面在后台刷新时整页重绘导致的闪屏。 */
+function settingsModalVisualSignature(s: ManagerSnapshot): string {
+  return JSON.stringify([
+    s.settings,
+    s.platform,
+    s.globalShortcutActive,
+    s.globalShortcutError ?? "",
+    s.protocolCaptureEnabled ?? false,
+    s.proxyPools ?? [],
+    (s.providers ?? []).map((p) => [p.id, p.enabled, p.name]),
+    (s.accounts ?? []).map((a) => [
+      a.providerId,
+      a.uuid,
+      a.alias,
+      a.authState,
+      Boolean(a.lightweightChat),
+    ]),
+    externalAgentsModalVisualSignature(s),
+  ]);
+}
+
 function shouldDeferStateChangedWhileModalOpen(
   prevSnapshot: ManagerSnapshot | null,
   nextSnapshot: ManagerSnapshot
 ): boolean {
   if (suppressStateChangedRenderDuringSetModal) return true;
   if (modal.kind === "none") return false;
+  if (
+    modal.kind === "settings" &&
+    !modal.saving &&
+    !modal.bridgeSaving &&
+    !modal.imSaving &&
+    prevSnapshot &&
+    settingsModalVisualSignature(prevSnapshot) === settingsModalVisualSignature(nextSnapshot)
+  ) {
+    return true;
+  }
   if (
     modal.kind === "group" &&
     !modal.saving &&
@@ -29795,6 +29709,21 @@ async function bootstrap(): Promise<void> {
     if (!isSnapshotNewerOrEqual(nextSnapshot)) {
       return;
     }
+    // v21：后台状态轮询 / Cookie 同步经常推送与当前界面完全一致的快照，
+    // 内容没有变化时直接跳过整页 render()，避免空转重绘导致界面卡顿或闪烁。
+    if (
+      prevSnapshot &&
+      modal.kind === "none" &&
+      !imeComposing &&
+      !optimisticSwitching &&
+      !hasActiveExtensionModal() &&
+      viewMode === lastRenderedViewMode &&
+      lastRenderedSnapshotJson !== "" &&
+      JSON.stringify(nextSnapshot) === lastRenderedSnapshotJson
+    ) {
+      acceptSnapshot(nextSnapshot);
+      return;
+    }
     if (imeComposing) {
       const ae = document.activeElement;
       if (!ae || (ae.tagName !== "INPUT" && ae.tagName !== "TEXTAREA")) {
@@ -29903,7 +29832,8 @@ async function bootstrap(): Promise<void> {
       listen<DownloadNoticeEvent>("download-event", (event) => {
     downloadToast = event.payload;
     clearDownloadToastTimer();
-    rerenderPreservingScroll();
+    // v21：设置弹窗打开时不因后台下载事件整页重建（防闪屏）；其余场景照常弹出下载提示。
+    if (modal.kind !== "settings") rerenderPreservingScroll();
     scheduleDownloadToastDismiss();
       }),
       3000,

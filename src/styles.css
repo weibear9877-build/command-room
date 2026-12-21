@@ -12257,6 +12257,12 @@ body.wx-col-resizing * {
   overflow: hidden;
 }
 
+/* v21：设置弹窗跳过整层入场淡入，避免打开/刷新时整层闪烁 */
+.wx-desktop > .inline-modal:has(.settings-modal-card),
+.wx-desktop > .inline-modal:has(.settings-modal-card) .settings-modal-card {
+  animation: none !important;
+}
+
 .settings-tabs {
   display: flex;
   align-items: center;
