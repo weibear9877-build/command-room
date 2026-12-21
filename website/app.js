@@ -235,7 +235,7 @@
       copy: "复制",
       copied: "已复制",
       faq_kicker: "常见问题与社群",
-      faq_title: "常见问题与交流群",
+      faq_title: "常见问题",
       faq_1_q: "叠号使用什么账号？收费吗？",
       faq_1_a:
         "叠号完全开源免费（Apache-2.0），你在叠号中登录自己的各平台 AI 服务账号或配置自有 API Key，订阅与额度由对应服务提供。",
@@ -247,9 +247,9 @@
         "支持。iOS 与 Android 均已内置原生 sing-box 引擎，可导入机场订阅、单账号绑定独立节点或配置 HTTP / HTTPS / SOCKS5 代理。",
       faq_4_q: "如何自建零知识跨端实时同步？",
       faq_4_a:
-        "支持 Docker 一键运行 ghcr.io/ldjx7/diehao-sync-server:latest，或点击上方按钮一键部署到 Cloudflare Workers；也支持局域网扫码直传与 WebDAV。",
+        "支持 Docker 一键运行 ghcr.io/weibear9877-build/command-room-sync-server:latest，或点击上方按钮一键部署到 Cloudflare Workers；也支持局域网扫码直传与 WebDAV。",
       faq_5_q: "遇到 Bug 或想许愿新平台怎么反馈？",
-      faq_5_a: "欢迎加入右侧交流群反馈，或在 GitHub Issues 提交版本号、系统信息与复现步骤。",
+      faq_5_a: "欢迎在 GitHub Issues 提交版本号、系统信息与复现步骤。",
       comm_title: "交流群",
       comm_desc: "问题反馈 · 许愿新平台适配 · 交流多账号与智能体玩法",
       comm_x_desc: "关注作者动态、版本预告与新功能分享",
@@ -267,7 +267,7 @@
     },
     en: {
       skip: "Skip to content",
-      brand: "Diehao",
+      brand: "Command Room",
       nav_showcase: "Preview",
       nav_capabilities: "Features",
       nav_guide: "Guide",
@@ -279,7 +279,7 @@
       hero_title_2: "Orchestrated in One Window.",
       hero_desc:
         "OS-native container isolation for every AI account with live quota failover, multi-AI group chats, built-in brain, local & remote Computer Use, bidirectional MCP bridge, and zero-knowledge sync.",
-      hero_cta_primary: "Download Diehao",
+      hero_cta_primary: "Download Command Room",
       hero_cta_guide: "Visual Guide",
       hero_cta_source: "Source Code →",
       metric_platforms: "macOS · Win · Mobile",
@@ -351,7 +351,7 @@
       sec_4_d:
         "Apache-2.0 licensed with transparent GitHub Actions builds across all four platforms and SHA-256 verified in-app updates.",
       dl_kicker: "Get Started",
-      dl_title: "Download Diehao for every platform",
+      dl_title: "Download Command Room for every platform",
       dl_sub: "In-place upgrades preserve all accounts and sessions. Recommended build is highlighted automatically.",
       dl_releases: "All Releases →",
       dl_rec: "For You",
@@ -368,7 +368,7 @@
       dl_ext_btn: "Download Extension ZIP",
       dl_cf_btn: "Deploy CF Sync Worker",
       tip_mac_q: "macOS says the app is damaged or unverified?",
-      tip_mac_a: "Move Diehao.app into /Applications first, then clear the quarantine attribute since builds are not Apple-notarized:",
+      tip_mac_a: "Move Command Room.app into /Applications first, then clear the quarantine attribute since builds are not Apple-notarized:",
       tip_win_q: "Windows SmartScreen or iOS sideloading notes",
       tip_win_a:
         "On Windows SmartScreen click More info → Run anyway (WebView2 runtime required, built into Win11). On iOS sideload via Sideloadly / SideStore / AltStore and trust the profile in Settings.",
@@ -376,9 +376,9 @@
       copied: "Copied",
       faq_kicker: "FAQ & Community",
       faq_title: "Questions & Community",
-      faq_1_q: "What accounts does Diehao use? Is it free?",
+      faq_1_q: "What accounts does Command Room use? Is it free?",
       faq_1_a:
-        "Diehao is 100% free and open source (Apache-2.0). Sign in with your own AI service accounts or API keys; quotas come from your providers.",
+        "Command Room is 100% free and open source (Apache-2.0). Sign in with your own AI service accounts or API keys; quotas come from your providers.",
       faq_2_q: "Can I use Computer Use without configuring Built-in Brain?",
       faq_2_a:
         "Yes. Once enabled, Muse, Hark, and Cue can invoke desktop automation tools directly without requiring an external LLM API key.",
@@ -387,9 +387,9 @@
         "Yes. Both iOS and Android embed native sing-box for Clash/Base64 subscriptions, per-account nodes, and HTTP / HTTPS / SOCKS5 proxies.",
       faq_4_q: "How do I self-host zero-knowledge realtime sync?",
       faq_4_a:
-        "Run ghcr.io/ldjx7/diehao-sync-server:latest via Docker or click Deploy CF Sync Worker above. LAN QR and WebDAV are also built in.",
+        "Run ghcr.io/weibear9877-build/command-room-sync-server:latest via Docker or click Deploy CF Sync Worker above. LAN QR and WebDAV are also built in.",
       faq_5_q: "Where can I report bugs or request new platforms?",
-      faq_5_a: "Join the community groups on the right or open an issue on GitHub with your version, OS, and repro steps.",
+      faq_5_a: "Open an issue on GitHub with your version, OS, and repro steps.",
       comm_title: "Community",
       comm_desc: "Feedback · Platform requests · Multi-agent workflows",
       comm_x_desc: "Follow updates, release previews & tips",
@@ -466,7 +466,7 @@
   function applyTheme(theme) {
     if (theme === "dark" || theme === "light") {
       document.documentElement.setAttribute("data-theme", theme);
-      safeStorageSet("diehao-theme", theme);
+      safeStorageSet("command_room-theme", theme);
     }
   }
 
@@ -574,11 +574,11 @@
 
   function applyLanguage(lang) {
     currentLang = lang === "en" ? "en" : "zh";
-    safeStorageSet("diehao-lang", currentLang);
+    safeStorageSet("command_room-lang", currentLang);
     document.documentElement.lang = currentLang === "en" ? "en" : "zh-CN";
     document.title =
       currentLang === "en"
-        ? "Diehao · Multi-Agent Account Manager"
+        ? "Command Room · Multi-Agent Account Manager"
         : "叠号 · AI 多账号与智能体协作工作台";
 
     const dict = I18N[currentLang];
@@ -665,10 +665,10 @@
   }
 
   function init() {
-    const savedTheme = safeStorageGet("diehao-theme");
+    const savedTheme = safeStorageGet("command_room-theme");
     if (savedTheme) applyTheme(savedTheme);
 
-    const savedLang = safeStorageGet("diehao-lang");
+    const savedLang = safeStorageGet("command_room-lang");
     if (savedLang) {
       currentLang = savedLang === "en" ? "en" : "zh";
     } else if (navigator.language && !navigator.language.toLowerCase().startsWith("zh")) {

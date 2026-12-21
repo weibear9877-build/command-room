@@ -28,9 +28,9 @@ socks5://user-session-{session}:pass@us.example.com:1000
 socks5://user-session-{rand}:pass@us.example.com:1000
 http://127.0.0.1:17891-17895`;
 
-  const DOCKER_SYNC_CMD = `docker run -d --name diehao-sync \\
-  -p 8787:8787 -v diehao_sync:/data \\
-  ghcr.io/ldjx7/diehao-sync-server:latest`;
+  const DOCKER_SYNC_CMD = `docker run -d --name command-room-sync \\
+  -p 8787:8787 -v command_room_sync:/data \\
+  ghcr.io/weibear9877-build/command-room-sync-server:latest`;
 
   const MCP_EXAMPLE = `Local MCP Server Endpoint:
 http://127.0.0.1:<PORT>/mcp
@@ -123,7 +123,7 @@ npx -y @playwright/mcp@latest`;
         title: "Chapter 1 · Account Isolation, Login & Preferences",
         subtitle: "First-run setup, OS-native containers, ChatGPT Dot / Xiaodou protocols, Cookie import & settings",
         overview:
-          "Diehao assigns every account its own OS-native storage container (UUID WKWebsiteDataStore on macOS/iOS, isolated WebView2 folders on Windows, MULTI_PROFILE on Android) so cookies and sessions never collide.",
+          "Command Room assigns every account its own OS-native storage container (UUID WKWebsiteDataStore on macOS/iOS, isolated WebView2 folders on Windows, MULTI_PROFILE on Android) so cookies and sessions never collide.",
         tags: ["Muse · Meta", "Hark", "Cue · Manus", "Xiaodou", "ChatGPT · Dot", "Instinct", "Grok Bot", "Custom Sites"],
         sections: [
           {
@@ -131,9 +131,9 @@ npx -y @playwright/mcp@latest`;
             num: "1.1",
             title: "Installation, Isolated Accounts & Live Quota Dashboard",
             subtitle: "Three-pane workspace, custom provider ordering, and protocol ↔ WebView switching",
-            summary: "Launch Diehao to access the three-pane workspace: provider sidebar, isolated account/group list with live quotas, and the active conversation or web view.",
+            summary: "Launch Command Room to access the three-pane workspace: provider sidebar, isolated account/group list with live quotas, and the active conversation or web view.",
             bullets: [
-              ["macOS First-Run Note:", "Drag Diehao.app into /Applications before opening. If Gatekeeper flags the unnotarized build, run the xattr command below."],
+              ["macOS First-Run Note:", "Drag Command Room.app into /Applications before opening. If Gatekeeper flags the unnotarized build, run the xattr command below."],
               ["Add Isolated Accounts:", "Select any provider (Muse, Hark, Cue, Instinct, Grok Bot, etc.) and click + Add to launch a clean login container."],
               ["Lightweight Chat ↔ WebView:", "Protocol accounts default to fast lightweight messaging; switch to the embedded WebView anytime you need full web UI."],
               ["Quota Failover & Sorting:", "View live remaining quotas per row with automatic failover on exhaustion, and reorder providers freely."],
@@ -416,7 +416,7 @@ npx -y @playwright/mcp@latest`;
             num: "3.3",
             title: "Clash Verge Multi-Port Script & Per-Account Binding",
             subtitle: "Map multiple local HTTP ports and verify each account's exit IP",
-            summary: "Expose 17891–17895 in Clash Verge and bind each port to a distinct Diehao account.",
+            summary: "Expose 17891–17895 in Clash Verge and bind each port to a distinct Command Room account.",
             bullets: [
               ["Step 1 · Script:", "In Clash Verge → Profiles → right-click Global Extend Script → Edit File and paste the script below."],
               ["Step 2 · Pick Nodes:", "Under Proxies, pick a distinct node for each generated account group."],
@@ -726,7 +726,7 @@ npx -y @playwright/mcp@latest`;
         title: "Chapter 6 · Browser Companion, IM Channels & Notebook",
         subtitle: "Chrome/Edge sidebar Q&A & page automation, WeChat iLink / QQ Bot remote chat & Markdown memory",
         overview:
-          "Extend Diehao into your browser sidebar and IM apps while capturing long-term knowledge inside an AI-accessible Markdown notebook.",
+          "Extend Command Room into your browser sidebar and IM apps while capturing long-term knowledge inside an AI-accessible Markdown notebook.",
         tags: ["Chrome / Edge Extension", "Auto Hot-Update", "Web Automation", "WeChat iLink", "QQ Bot", "AI Global Notebook"],
         sections: [
           {
@@ -734,11 +734,11 @@ npx -y @playwright/mcp@latest`;
             num: "6.1",
             title: "Chrome / Edge Browser Companion Extension",
             subtitle: "127.0.0.1 pairing, sidebar Q&A, step-by-step web automation & auto hot-updates",
-            summary: "Enable the local bridge in Desktop Settings → Extensions & Channels to use any Diehao account directly in your browser sidebar.",
+            summary: "Enable the local bridge in Desktop Settings → Extensions & Channels to use any Command Room account directly in your browser sidebar.",
             bullets: [
               ["Step 1 · Enable Bridge:", "Click Apply & Enable to generate a local port and pairing key on 127.0.0.1."],
               ["Step 2 · Load Unpacked:", "Click Prepare Extension Folder, open chrome://extensions with Developer Mode on, and drag browser-extension onto the page."],
-              ["Step 3 · Sidebar Q&A & Automation:", "Enter the port and key to ask any account with page content/screenshots, save replies to Notebook, or run step-by-step page automation (passwords, payments, and deletions require confirmation). Hot-updates automatically when Diehao upgrades."],
+              ["Step 3 · Sidebar Q&A & Automation:", "Enter the port and key to ask any account with page content/screenshots, save replies to Notebook, or run step-by-step page automation (passwords, payments, and deletions require confirmation). Hot-updates automatically when Command Room upgrades."],
             ],
             code: { label: "Browser Extensions URL", text: "chrome://extensions" },
           },
@@ -798,7 +798,7 @@ npx -y @playwright/mcp@latest`;
     },
     en: {
       skip: "Skip to content",
-      brand: "Diehao",
+      brand: "Command Room",
       guide_badge: "Visual Guide",
       nav_home: "Home",
       nav_c1: "Accounts",
@@ -808,7 +808,7 @@ npx -y @playwright/mcp@latest`;
       nav_c5: "Brain & MCP",
       nav_c6: "Ecosystem",
       nav_download_btn: "Download",
-      doc_kicker: "Diehao v0.7.0 Complete Handbook · Illustrated Walkthrough",
+      doc_kicker: "Command Room v0.7.0 Complete Handbook · Illustrated Walkthrough",
       back_home: "← Back to Home",
       doc_title: "Complete Features & Illustrated Guide",
       doc_desc:
@@ -845,7 +845,7 @@ npx -y @playwright/mcp@latest`;
   function applyTheme(theme) {
     if (theme === "dark" || theme === "light") {
       document.documentElement.setAttribute("data-theme", theme);
-      safeStorageSet("diehao-theme", theme);
+      safeStorageSet("command_room-theme", theme);
     }
   }
 
@@ -1145,11 +1145,11 @@ npx -y @playwright/mcp@latest`;
 
   function applyLanguage(lang) {
     currentLang = lang === "en" ? "en" : "zh";
-    safeStorageSet("diehao-lang", currentLang);
+    safeStorageSet("command_room-lang", currentLang);
     document.documentElement.lang = currentLang === "en" ? "en" : "zh-CN";
     document.title =
       currentLang === "en"
-        ? "Complete Features & Illustrated Guide · Diehao"
+        ? "Complete Features & Illustrated Guide · Command Room"
         : "功能介绍与图文使用教程 · 叠号";
 
     const dict = I18N[currentLang];
@@ -1165,10 +1165,10 @@ npx -y @playwright/mcp@latest`;
   }
 
   function init() {
-    const savedTheme = safeStorageGet("diehao-theme");
+    const savedTheme = safeStorageGet("command_room-theme");
     if (savedTheme) applyTheme(savedTheme);
 
-    const savedLang = safeStorageGet("diehao-lang");
+    const savedLang = safeStorageGet("command_room-lang");
     if (savedLang) {
       currentLang = savedLang === "en" ? "en" : "zh";
     } else if (navigator.language && !navigator.language.toLowerCase().startsWith("zh")) {

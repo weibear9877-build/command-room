@@ -161,22 +161,6 @@
               </li>
             </ul>
 
-            <div class="hero-social" aria-label="社交与交流入口">
-              <a class="social-pill social-pill-x glass-chip" href="https://x.com/ldjx_7" target="_blank" rel="noreferrer">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
-                  <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
-                </svg>
-                <span class="mono">@ldjx_7</span>
-              </a>
-              <a class="social-pill glass-chip" href="https://t.me/+MvesIGdQFGxiODk9" target="_blank" rel="noreferrer">
-                <span>Telegram</span>
-                <span aria-hidden="true">↗</span>
-              </a>
-              <a class="social-pill glass-chip" href="#faq">
-                <span data-i18n="hero_social_group">QQ / 微信交流群</span>
-                <span aria-hidden="true">↓</span>
-              </a>
-            </div>
           </div>
 
           <div class="hero-stage reveal" style="--delay: 100ms">
@@ -604,8 +588,8 @@
       <section class="section community-faq-section" id="faq" aria-labelledby="faq-section-title">
         <div class="wrap">
           <div class="section-head reveal">
-            <p class="kicker" data-i18n="faq_kicker">常见问题与社群</p>
-            <h2 id="faq-section-title" data-i18n="faq_title">常见问题与交流群</h2>
+            <p class="kicker" data-i18n="faq_kicker">常见问题</p>
+            <h2 id="faq-section-title" data-i18n="faq_title">常见问题</h2>
           </div>
 
           <div class="community-faq-grid">
@@ -628,98 +612,16 @@
 
                 <details class="faq-item glass-panel">
                   <summary data-i18n="faq_4_q">如何自建零知识跨端实时同步？</summary>
-                  <p data-i18n="faq_4_a">支持 Docker 一键运行 ghcr.io/ldjx7/diehao-sync-server:latest，或点击上方按钮一键部署到 Cloudflare Workers；也支持局域网扫码直传与 WebDAV。</p>
+                  <p data-i18n="faq_4_a">支持 Docker 一键运行 ghcr.io/weibear9877-build/command-room-sync-server:latest，或点击上方按钮一键部署到 Cloudflare Workers；也支持局域网扫码直传与 WebDAV。</p>
                 </details>
 
                 <details class="faq-item glass-panel">
                   <summary data-i18n="faq_5_q">遇到 Bug 或想许愿新平台怎么反馈？</summary>
-                  <p data-i18n="faq_5_a">欢迎加入右侧交流群反馈，或在 GitHub Issues 提交版本号、系统信息与复现步骤。</p>
+                  <p data-i18n="faq_5_a">欢迎在 GitHub Issues 提交版本号、系统信息与复现步骤。</p>
                 </details>
               </div>
             </div>
 
-            <aside class="community-col reveal" style="--delay: 80ms" aria-labelledby="community-title">
-              <div class="community-card glass-panel">
-                <div class="community-card-head">
-                  <h3 id="community-title" data-i18n="comm_title">交流群</h3>
-                  <span class="community-pill mono">Open Source</span>
-                </div>
-                <p class="community-desc" data-i18n="comm_desc">问题反馈 · 许愿新平台适配 · 交流多账号与智能体玩法</p>
-
-                <a class="x-spotlight" href="https://x.com/ldjx_7" target="_blank" rel="noreferrer">
-                  <span class="x-icon" aria-hidden="true">
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
-                      <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
-                    </svg>
-                  </span>
-                  <span class="x-meta">
-                    <strong>X · <span class="mono">@ldjx_7</span></strong>
-                    <small data-i18n="comm_x_desc">关注作者动态、版本预告与新功能分享</small>
-                  </span>
-                  <span class="x-arrow" aria-hidden="true">↗</span>
-                </a>
-
-                <div class="group-rows">
-                  <div class="group-row glass-subcard">
-                    <div class="group-row-info">
-                      <strong data-i18n="comm_qq2">QQ 交流 2群</strong>
-                      <button class="qq-copy mono" type="button" data-copy-text="1130656944" title="点击复制群号">
-                        1130656944
-                      </button>
-                    </div>
-                    <button class="qr-toggle-btn" type="button" data-qr-toggle="qq2" aria-expanded="false" data-i18n="comm_show_qr">
-                      查看二维码
-                    </button>
-                  </div>
-
-                  <div class="group-row glass-subcard">
-                    <div class="group-row-info">
-                      <strong data-i18n="comm_wechat2">微信交流 2群</strong>
-                      <small data-i18n="comm_wechat2_tip">扫码入微信2群</small>
-                    </div>
-                    <button class="qr-toggle-btn" type="button" data-qr-toggle="wechat2" aria-expanded="false" data-i18n="comm_show_qr">
-                      查看二维码
-                    </button>
-                  </div>
-
-                  <div class="group-row glass-subcard">
-                    <div class="group-row-info">
-                      <strong data-i18n="comm_qq">QQ 交流 1群</strong>
-                      <button class="qq-copy mono" type="button" data-copy-text="1134249277" title="点击复制群号">
-                        1134249277
-                      </button>
-                    </div>
-                    <button class="qr-toggle-btn" type="button" data-qr-toggle="qq" aria-expanded="false" data-i18n="comm_show_qr">
-                      查看二维码
-                    </button>
-                  </div>
-
-                  <div class="group-row glass-subcard">
-                    <div class="group-row-info">
-                      <strong data-i18n="comm_wechat">微信交流 1群</strong>
-                      <small data-i18n="comm_wechat_tip">扫码加好友拉群</small>
-                    </div>
-                    <button class="qr-toggle-btn" type="button" data-qr-toggle="wechat" aria-expanded="false" data-i18n="comm_show_qr">
-                      查看二维码
-                    </button>
-                  </div>
-                </div>
-
-                <div class="qr-drawer glass-subcard" id="qr-drawer" hidden>
-                  <div class="qr-drawer-head">
-                    <strong id="qr-drawer-title"></strong>
-                    <button class="qr-close-btn" id="qr-drawer-close" type="button" aria-label="关闭二维码">×</button>
-                  </div>
-                  <img id="qr-drawer-img" src="" width="200" height="200" alt="" />
-                </div>
-
-                <div class="community-links">
-                  <a class="btn btn-glass" href="https://t.me/+MvesIGdQFGxiODk9" target="_blank" rel="noreferrer">Telegram</a>
-                  <a class="btn btn-glass" href="https://github.com/ldjx7/multi-agent-account-manager/discussions" target="_blank" rel="noreferrer">Discussions</a>
-                  <a class="btn btn-glass" href="https://linux.do/" target="_blank" rel="noreferrer">LINUX DO</a>
-                </div>
-              </div>
-            </aside>
           </div>
         </div>
       </section>
