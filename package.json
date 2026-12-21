@@ -2,7 +2,7 @@
   "name": "multi-agent-account-manager",
   "private": true,
   "version": "0.9.5",
-  "homepage": "https://diehao.ldjx7.qzz.io",
+  "homepage": "https://github.com/weibear9877-build/command-room",
   "type": "module",
   "scripts": {
     "dev": "vite",

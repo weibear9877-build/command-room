@@ -2,27 +2,11 @@
 
 **简体中文** | [English](README.en.md)
 
-[![Website](https://img.shields.io/badge/Website-diehao.ldjx7.qzz.io-1556e8?style=flat-square)](https://diehao.ldjx7.qzz.io)
-[![X](https://img.shields.io/badge/X-@ldjx__7-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/ldjx_7)
 [![Release](https://img.shields.io/github/v/release/ldjx7/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/ldjx7/multi-agent-account-manager/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](#下载与安装)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
-[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
-
-> **官网**：[https://diehao.ldjx7.qzz.io](https://diehao.ldjx7.qzz.io) ｜ **X**：[@ldjx_7](https://x.com/ldjx_7) ｜ **Telegram**：[加入交流群](https://t.me/+MvesIGdQFGxiODk9) ｜ **QQ 群**：**`1134249277`**
 
 [支持服务](#支持服务与核心特性) · [使用说明](#核心功能使用说明) · [电脑操控与 MCP](#10-内置大脑与本地--远程电脑操控computer-use) · [界面预览](#界面预览) · [下载与安装](#下载与安装) · [本地开发](#本地开发)
-
-## 加入交流群
-
-<p>
-  <img src="public/community-qr-2.jpg" alt="指挥室 QQ 交流 2群二维码" width="180" />
-  <img src="public/community-wechat-qr-2.jpg" alt="指挥室微信交流 2群二维码" width="180" />
-  <img src="public/community-qr.jpg" alt="指挥室 QQ 交流 1群二维码" width="180" />
-  <img src="public/community-wechat-qr.jpg" alt="指挥室微信交流 1群二维码" width="180" />
-</p>
-
-> 问题反馈 · 许愿新 AI 平台适配 · 交流多账号与智能体玩法｜QQ 2群 **`1130656944`** · QQ 1群 **`1134249277`** · 微信扫码入群 · [Telegram](https://t.me/+MvesIGdQFGxiODk9) · [X (`@ldjx_7`)](https://x.com/ldjx_7)
 
 ## Token 赞助
 
@@ -94,7 +78,7 @@
   - **支持按账号勾选同步/导出** 与独立 **「包含账号代理与代理池配置」** 开关（默认关闭，跨设备推荐关闭），可一并增量合并 **代理池与全局笔记本**。
   - **局域网直传扫码**：自动过滤代理 TUN / 虚拟网卡并识别真实物理局域网 IP，使用 `AES-256-GCM` 端到端加密，3 分钟或最多 3 次拉取后自动关闭；iOS / Android 支持原生相机扫码一键拉取合并。
   - **可选 Cloudflare 零知识加密中转通道（默认关闭）**：跨网或开启代理不便局域网直连时可手动开启（默认接入 `https://sync.ldjx7.qzz.io`，也可自建 [`relay-worker/`](relay-worker)）；本地生成一次性 256-bit 密钥且仅含于二维码/同步串中，服务端仅暂存密文、3 分钟或拉取后立即销毁。
-  - **自建实时同步服务 & WebDAV 无感同步**：支持部署自己的 **Docker 同步镜像**（`ghcr.io/ldjx7/diehao-sync-server:latest`，[`sync-server/`](sync-server)）或 **Cloudflare Workers 一键部署**（[`sync-server-cf/`](sync-server-cf)，[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)），实现 WebSocket 毫秒级实时收发群聊/单聊/笔记与端到端加密媒体互通；也保留 **WebDAV**（坚果云/Nextcloud/AList/NAS）加密自动同步、3 秒变更自动推送、切回前台自动恢复及 `maam-cloud-cfg://` 配置二维码一键绑定。
+  - **自建实时同步服务 & WebDAV 无感同步**：支持部署自己的 **Docker 同步镜像**（`ghcr.io/weibear9877-build/command-room-sync-server:latest`，[`sync-server/`](sync-server)）或 **Cloudflare Workers 一键部署**（[`sync-server-cf/`](sync-server-cf)，[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)），实现 WebSocket 毫秒级实时收发群聊/单聊/笔记与端到端加密媒体互通；也保留 **WebDAV**（坚果云/Nextcloud/AList/NAS）加密自动同步、3 秒变更自动推送、切回前台自动恢复及 `maam-cloud-cfg://` 配置二维码一键绑定。
   - **`.maam` 加密备份文件**：支持导出与导入账号配置、代理、时区、群聊及隔离容器 Cookie 登录态；落盘采用只增不删的增量合并，保留本地已有数据。
 - **同代理防限流、保活上限与检测频控（桌面端）**：
   - 支持「同代理仅保活当前账号」、自定义 **「后台保活窗口上限」（`2–24`）**、**「后台空闲自动回收」（分钟）** 与「后台静默保活 / 额度检测间隔」（`0–120` 分钟，设为 `0` 仅手动刷新）。
@@ -260,7 +244,7 @@
    - 切换至 **「云端自动同步」** 标签页选择 **「自建同步服务」**（推荐，支持 WebSocket 毫秒级实时推拉与图片/视频/文件密文传输）或 **「WebDAV」**，输入至少 4 位端到端加密口令即可同步；支持生成 `maam-cloud-cfg://` 配置二维码跨设备一键绑定。
    - 自建部署（零知识，服务端仅存 AES-256-GCM 密文）：
      - **Cloudflare Workers 一键部署**：[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)（部署后可在控制台环境变量调整 `ALLOW_REGISTER` / `INVITE_CODE` 并绑定自定义域名）。
-     - **Docker 一键启动**：镜像 `ghcr.io/ldjx7/diehao-sync-server:latest`，在 [`sync-server/`](sync-server) 目录运行 `docker compose up -d`。
+     - **Docker 一键启动**：镜像 `ghcr.io/weibear9877-build/command-room-sync-server:latest`，在 [`sync-server/`](sync-server) 目录运行 `docker compose up -d`。
 5. **`.maam` 加密备份文件**：
    - 切换至 **「加密备份文件」** 标签页，设置口令即可导出/导入 `.maam` 加密包，落盘按只增不删原则合并，保留接收端已有数据（支持包含代理、代理池与全局笔记本）。
 

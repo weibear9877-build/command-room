@@ -1,32 +1,16 @@
-# Multi-Agent Account Manager (Diehao)
+# Command Room (Multi-Agent Account Manager)
 
 [简体中文](README.md) | **English**
 
-[![Website](https://img.shields.io/badge/Website-diehao.ldjx7.qzz.io-1556e8?style=flat-square)](https://diehao.ldjx7.qzz.io)
-[![X](https://img.shields.io/badge/X-@ldjx__7-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/ldjx_7)
 [![Release](https://img.shields.io/github/v/release/ldjx7/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/ldjx7/multi-agent-account-manager/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](#download--installation)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
-[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
-
-> **Website**: [https://diehao.ldjx7.qzz.io](https://diehao.ldjx7.qzz.io) | **X**: [@ldjx_7](https://x.com/ldjx_7) | **Telegram**: [Join Group](https://t.me/+MvesIGdQFGxiODk9) | **QQ Group**: **`1134249277`**
 
 [Features](#supported-services--key-features) · [Usage Guide](#core-usage-guide) · [Computer Use & MCP](#10-built-in-brain--localremote-computer-use) · [Screenshots](#screenshots) · [Download](#download--installation) · [Development](#local-development)
 
-## Join the Community
-
-<p>
-  <img src="public/community-qr-2.jpg" alt="QQ Group 2 QR Code" width="180" />
-  <img src="public/community-wechat-qr-2.jpg" alt="WeChat Group 2 QR Code" width="180" />
-  <img src="public/community-qr.jpg" alt="QQ Group 1 QR Code" width="180" />
-  <img src="public/community-wechat-qr.jpg" alt="WeChat Group 1 QR Code" width="180" />
-</p>
-
-> Bug reports, feature requests, and multi-account workflows | QQ Group 2: **`1130656944`** · Group 1: **`1134249277`** | WeChat QR above | [Telegram](https://t.me/+MvesIGdQFGxiODk9) | [X (`@ldjx_7`)](https://x.com/ldjx_7)
-
 ## Token Sponsor
 
-If Diehao saves you time, feel free to sponsor a few AI tokens ☕ (free & open source, completely optional!).
+If Command Room saves you time, feel free to sponsor a few AI tokens ☕ (free & open source, completely optional!).
 
 <p>
   <img src="public/sponsor-wechat.jpg" alt="WeChat Pay QR Code" width="180" />
@@ -59,7 +43,7 @@ A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, mult
   - Desktop exposes **10 native Computer Use tools** (accessibility UI tree, screenshot capture, mouse, keyboard, clipboard, app launcher, file read/write, shell execution, browser control, and sending local files back to chat), usable by **Muse / Hark / Cue as well as the Built-in Brain**.
   - Built-in **3-tier safety approval** (auto GUI + confirm Shell/file write, always ask, or auto with app blocklist), foreground app blocklist, per-run max step limit, and emergency stop shortcut **`Cmd/Ctrl+Shift+Esc`**; supports **end-to-end encrypted remote computer control** from synced phones or desktops via Self-Hosted Realtime Sync.
 - **Bidirectional MCP Bridge (Local MCP Server + External MCP Clients)**:
-  - **Local MCP Server**: Expose Diehao's desktop control tools on `127.0.0.1` via authenticated HTTP JSON-RPC 2.0 (`/mcp`), with one-click config copy for **Claude Code / Codex** (governed by your Computer Use approval policy).
+  - **Local MCP Server**: Expose Command Room's desktop control tools on `127.0.0.1` via authenticated HTTP JSON-RPC 2.0 (`/mcp`), with one-click config copy for **Claude Code / Codex** (governed by your Computer Use approval policy).
   - **External MCP Clients**: Connect external **Stdio** or **HTTP (JSON / SSE + optional Bearer Token)** MCP servers (presets for Playwright, Desktop Filesystem, HTTP MCP) with one-click tool discovery for the Built-in Brain.
 - **OS-Level Multi-Account Container Isolation**: Separate UUID `WKWebsiteDataStore` on macOS & iOS (iOS 17+), isolated WebView2 `UserDataFolder` on Windows, and isolated WebView `MULTI_PROFILE` on Android.
 - **Native Lightweight Chat & Direct Protocol Channels (All Platforms)**:
@@ -69,10 +53,10 @@ A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, mult
   - **Xiaodou / ChatGPT Dot**: Full native protocol channels (Dot includes `/backend-api/wham/usage` real-time quota sync) with lightweight messaging and on-demand WebView switching.
   - **Lightweight Chat Cards (One-Click Switch for Hark / Muse)**: Toggle native lightweight chat from the ⚡ icon on an account row or in **Account Settings** (or batch-switch all Hark/Muse accounts in Settings) to save RAM and switch instantly across dozens of accounts; switch back to **WebView** anytime for interactive verification.
 - **Chrome / Edge Browser Companion Extension (Desktop)**:
-  - Built-in Chromium extension (`v0.2.7`) letting you query any Diehao account directly from Chrome's side panel, attach page text/tabs/screenshots, or run multi-step browser automation (enforces manual approval before password/payment/delete/submit actions, with a live takeover overlay).
-  - **Settings → Integrations** includes **Prepare & Open Extension Folder** for drag-and-drop installation, auto hot-reload when Diehao updates, silent `/health` probing, and full English / Chinese localization.
+  - Built-in Chromium extension (`v0.2.7`) letting you query any Command Room account directly from Chrome's side panel, attach page text/tabs/screenshots, or run multi-step browser automation (enforces manual approval before password/payment/delete/submit actions, with a live takeover overlay).
+  - **Settings → Integrations** includes **Prepare & Open Extension Folder** for drag-and-drop installation, auto hot-reload when Command Room updates, silent `/health` probing, and full English / Chinese localization.
 - **External IM Channels — WeChat iLink & QQ Bot (Desktop)**:
-  - Connect **WeChat (QR binding)** or a **QQ Bot (`AppID` / `AppSecret`)** to message any Diehao direct account or group chat remotely from WeChat or QQ.
+  - Connect **WeChat (QR binding)** or a **QQ Bot (`AppID` / `AppSecret`)** to message any Command Room direct account or group chat remotely from WeChat or QQ.
   - Supports sender allowlists (with one-click allow from recent senders) and **Smart Summary** or **All Member Replies** push modes.
 - **Global Notebook with AI Read/Write (All Platforms)**:
   - Built-in encrypted-syncable **Markdown Global Notebook** supporting create, edit, pin, tags, Markdown preview, `.md` export, one-click **Save to notebook** on any AI reply, and inserting notes into chats.
@@ -86,7 +70,7 @@ A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, mult
   - Select specific accounts to sync/export and toggle **Include account proxy and pool settings** (off by default); syncs accounts, login cookies, groups, **proxy pools**, and **Global Notebook** notes.
   - **LAN QR Direct Sync**: Auto-filters TUN/virtual adapters to detect the physical LAN IP with `AES-256-GCM` encryption (auto-expires after 3 minutes or 3 pulls; iOS/Android native camera QR scan).
   - **Optional Cloudflare Encrypted Relay (Off by Default)**: Enable cross-network relay via `https://sync.ldjx7.qzz.io` or self-host [`relay-worker/`](relay-worker); one-time 256-bit key stays strictly in the QR/URI `#fragment`.
-  - **Self-Hosted Realtime Sync & WebDAV**: Deploy your own zero-knowledge sync backend via **Docker** (`ghcr.io/ldjx7/diehao-sync-server:latest`, [`sync-server/`](sync-server)) or **Cloudflare Workers** ([`sync-server-cf/`](sync-server-cf), [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)) for millisecond WebSocket realtime sync of groups, direct chats, notes, and encrypted media; **WebDAV** auto-sync, 3-second post-change push, foreground recovery pull, and `maam-cloud-cfg://` quick-bind QR codes are also supported.
+  - **Self-Hosted Realtime Sync & WebDAV**: Deploy your own zero-knowledge sync backend via **Docker** (`ghcr.io/weibear9877-build/command-room-sync-server:latest`, [`sync-server/`](sync-server)) or **Cloudflare Workers** ([`sync-server-cf/`](sync-server-cf), [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)) for millisecond WebSocket realtime sync of groups, direct chats, notes, and encrypted media; **WebDAV** auto-sync, 3-second post-change push, foreground recovery pull, and `maam-cloud-cfg://` quick-bind QR codes are also supported.
   - **`.maam` Encrypted Backup Files**: Non-destructive incremental merge export/import.
 - **Keep-Alive Controls, Quota Polling & Cross-Platform Dynamic Proxy Pools (with Embedded Mobile sing-box)**:
   - Customize **Max keep-alive WebViews (`2–24`)**, **Idle background reclaim timeout**, **Background keep-alive / quota polling interval (`0–120` min)**, and **Keep only the active account alive per proxy**.
@@ -171,7 +155,7 @@ For Muse/Meta or services where embedded OAuth is blocked, click **+ Add → Imp
 
 ### 7. Multi-Device Encrypted Sync (Desktop ↔ iOS / Android)
 
-1. Choose **LAN QR Sync** (default, physical LAN auto-detected, `AES-256-GCM`), **Cloudflare Zero-Knowledge Relay** (off by default; 256-bit key never leaves QR `#fragment`), **Cloud Auto-Sync** (**Self-Hosted Realtime Sync** via `ghcr.io/ldjx7/diehao-sync-server:latest` or Cloudflare Workers [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf), plus **WebDAV** and `maam-cloud-cfg://` quick-bind QR), or **`.maam` Encrypted Backup Files**.
+1. Choose **LAN QR Sync** (default, physical LAN auto-detected, `AES-256-GCM`), **Cloudflare Zero-Knowledge Relay** (off by default; 256-bit key never leaves QR `#fragment`), **Cloud Auto-Sync** (**Self-Hosted Realtime Sync** via `ghcr.io/weibear9877-build/command-room-sync-server:latest` or Cloudflare Workers [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf), plus **WebDAV** and `maam-cloud-cfg://` quick-bind QR), or **`.maam` Encrypted Backup Files**.
 2. Optionally toggle **Include proxy & proxy pool settings**; syncs accounts, cookies, groups, proxy pools, and notes incrementally.
 
 ### 8. Chrome / Edge Browser Companion Extension (Desktop)
@@ -179,7 +163,7 @@ For Muse/Meta or services where embedded OAuth is blocked, click **+ Add → Imp
 1. Go to **Settings → Integrations**, click **Apply & Enable** to start the `127.0.0.1` bridge and generate a pair token.
 2. Click **Prepare & Open Extension Folder** to reveal `browser-extension` (or extract `account-manager-browser-extension.zip` from Releases).
 3. Open `chrome://extensions` in Chrome or Edge, enable **Developer mode**, and drag the `browser-extension` folder onto the page (or use **Load unpacked**).
-4. Open the extension side panel, enter the **Port** and **Pair Token**, and start chatting with your Diehao accounts or running browser automation tasks. Future updates reload automatically when idle.
+4. Open the extension side panel, enter the **Port** and **Pair Token**, and start chatting with your Command Room accounts or running browser automation tasks. Future updates reload automatically when idle.
 
 ### 9. External IM Channels & Global Notebook
 
@@ -202,7 +186,7 @@ For Muse/Meta or services where embedded OAuth is blocked, click **+ Add → Imp
 Manage both directions under Desktop **Brain → MCP Tools**:
 
 1. **Local MCP Server (For Claude Code / Codex)**:
-   - Enable the `127.0.0.1` HTTP JSON-RPC 2.0 MCP endpoint (`/mcp`, protocol `2024-11-05`) with custom port and Bearer Token authentication, and click **Copy Claude / Codex Config** to expose Diehao's desktop tools to external coding agents under your Computer Use approval rules.
+   - Enable the `127.0.0.1` HTTP JSON-RPC 2.0 MCP endpoint (`/mcp`, protocol `2024-11-05`) with custom port and Bearer Token authentication, and click **Copy Claude / Codex Config** to expose Command Room's desktop tools to external coding agents under your Computer Use approval rules.
 2. **External MCP Clients (For Built-in Brain)**:
    - Connect **Stdio** or **HTTP (JSON / SSE + optional Bearer Token)** MCP servers (presets for **Playwright Browser**, **Desktop Filesystem**, and **HTTP MCP**), test & discover tools in one click, and let the Built-in Brain invoke them automatically.
 
