@@ -8254,6 +8254,15 @@ body,
   font-weight: 500;
 }
 
+/* v15：左侧会话列表副标题——当前正显示在右侧屏幕（单屏/分屏格）的账号显示绿字「● 已打开」 */
+.wx-chat-preview.opened {
+  color: #07c160;
+  font-weight: 500;
+}
+:root[data-theme="dark"] .wx-chat-preview.opened {
+  color: #4ade80;
+}
+
 .wx-chat-row.is-limited .wx-chat-name,
 .wx-contact-row.is-limited .wx-contact-name {
   opacity: 0.78;
@@ -15726,10 +15735,6 @@ body.wx-split-dragging {
   overflow: hidden;
   background: var(--wx-card-bg);
 }
-.wx-split-cell.active {
-  border-color: var(--wx-accent);
-  box-shadow: 0 0 0 1px var(--wx-accent);
-}
 .wx-split-cell-bar {
   flex: 0 0 30px;
   height: 30px;
@@ -15886,7 +15891,8 @@ body.wx-split-dragging {
   position: relative;
   min-width: 0;
   min-height: 0;
-  border: 2px solid color-mix(in srgb, var(--wx-text-sub) 34%, var(--wx-border));
+  /* v15：不要深灰粗线条也不要选中蓝框，统一极浅 1px 细边框（保留柔和圆角与 8px 格子间距） */
+  border: 1px solid var(--wx-border, rgba(15, 23, 42, 0.08));
   border-radius: 10px;
   background: var(--wx-card-bg);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
@@ -15895,11 +15901,20 @@ body.wx-split-dragging {
   container-name: splitpane;
 }
 .wx-desktop .wx-split-cell.has-account {
-  border-color: color-mix(in srgb, var(--wx-text-sub) 42%, var(--wx-border));
+  border-color: var(--wx-border, rgba(15, 23, 42, 0.08));
 }
-.wx-desktop .wx-split-cell.active {
-  border-color: var(--wx-accent);
-  box-shadow: 0 0 0 1px var(--wx-accent);
+/* v15：去掉分屏格选中变蓝（.wx-split-cell.active 的蓝框/蓝阴影）——所有分屏格统一保持简洁灰色边框；
+   同时去掉分屏格与格子顶栏元素的蓝色 :focus 外轮廓。 */
+.wx-split-cell:focus,
+.wx-split-cell:focus-visible,
+.wx-split-pane-head:focus,
+.wx-split-pane-head:focus-visible,
+.wx-split-pane-head .wx-split-cell-btn:focus,
+.wx-split-pane-head .wx-split-cell-btn:focus-visible,
+.wx-split-hole:focus,
+.wx-split-hole:focus-visible {
+  outline: none !important;
+  box-shadow: none;
 }
 /* v13：分屏格顶栏统一为单屏顶栏样式：固定 40px 单行、绿点 + 序号 + 账号名 + 服务标签 + 代理胶囊
    + FP # 蓝底胶囊 + 右侧统一圆角按钮组（wx-hdr-btn）；不折行、不被 Chrome 窗口遮挡。 */
@@ -16075,21 +16090,33 @@ body.wx-split-dragging {
 .wx-desktop .wx-split-cell-empty-btn:hover {
   background: color-mix(in srgb, var(--wx-accent) 18%, transparent);
 }
+/* v15：选号弹窗改为纯实底不透明背景（玻璃主题下 --wx-card-bg 是半透明的，会把底下的空位文字透出来），
+   并提高层级；同时弹窗打开时隐藏底层空位提示，绝不透字。 */
 .wx-desktop .wx-split-picker {
   position: absolute;
   left: 6px;
   right: 6px;
   top: 44px;
   bottom: 6px;
-  z-index: 6;
+  z-index: 20;
+  opacity: 1;
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  background: var(--wx-card-bg);
-  border: 1px solid var(--wx-border);
+  background: #ffffff;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid rgba(0, 0, 0, 0.1);
   border-radius: 8px;
   box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24);
+}
+:root[data-theme="dark"] .wx-desktop .wx-split-picker {
+  background: #1c2130;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+.wx-desktop .wx-split-cell:has(.wx-split-picker) .wx-split-cell-empty {
+  visibility: hidden;
 }
 .wx-desktop .wx-split-picker-head {
   display: flex;
@@ -16100,7 +16127,12 @@ body.wx-split-dragging {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--wx-text);
-  border-bottom: 1px solid var(--wx-border);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  flex: 0 0 auto;
+}
+:root[data-theme="dark"] .wx-desktop .wx-split-picker-head,
+:root[data-theme="dark"] .wx-desktop .wx-split-picker-sub {
+  border-bottom-color: rgba(255, 255, 255, 0.1);
 }
 .wx-desktop .wx-split-picker-close {
   width: 24px;
@@ -16122,7 +16154,8 @@ body.wx-split-dragging {
   padding: 6px 10px;
   font-size: 11px;
   color: var(--wx-text-sub);
-  border-bottom: 1px solid var(--wx-border);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  flex: 0 0 auto;
 }
 .wx-desktop .wx-split-picker-list {
   flex: 1;
@@ -16139,13 +16172,17 @@ body.wx-split-dragging {
   gap: 6px;
   padding: 7px 8px;
   border-radius: 6px;
-  border: 1px solid transparent;
-  background: var(--wx-input-bg);
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  background: #f4f5f7;
   color: var(--wx-text);
   font-size: 12px;
   cursor: pointer;
   text-align: left;
   min-width: 0;
+}
+:root[data-theme="dark"] .wx-desktop .wx-split-pick-item {
+  background: #262c3b;
+  border-color: rgba(255, 255, 255, 0.08);
 }
 .wx-desktop .wx-split-pick-item:hover {
   border-color: var(--wx-accent);
@@ -16346,6 +16383,103 @@ body.wx-split-dragging {
 }
 .wx-auth-hole {
   flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+}
+
+/* v15：分屏格内原生协议账号（Cue / Hark 协议 / Dot / Gemini / 小豆协议）——纯 DOM 铺满格子 */
+.wx-desktop .wx-split-native-body {
+  position: relative;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--wx-stage-bg);
+}
+.wx-desktop .wx-split-native-body > .group-chat-stage,
+.wx-desktop .wx-split-native-body > .cue-direct-stage {
+  flex: 1 1 0%;
+  height: auto;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+  background: var(--wx-stage-bg);
+}
+.wx-desktop .wx-split-native-chat .group-messages {
+  padding: 10px 10px 4px;
+  gap: 8px;
+}
+.wx-desktop .wx-split-native-chat .group-msg-avatar {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+}
+.wx-desktop .wx-split-native-chat .group-msg-name {
+  display: none;
+}
+.wx-desktop .wx-split-native-chat .group-bubble {
+  max-width: 94%;
+  font-size: 13px;
+}
+.wx-desktop .wx-split-native-chat .group-composer {
+  padding: 6px 8px 8px;
+  gap: 4px;
+}
+.wx-desktop .wx-split-native-chat .group-input-row {
+  gap: 4px;
+}
+.wx-desktop .wx-split-native-chat .group-chat-input {
+  font-size: 13px;
+}
+.wx-desktop .wx-split-native-login {
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+.wx-split-native-login-inner {
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+.wx-split-native-login-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--wx-text);
+}
+.wx-split-native-login-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--wx-text-sub);
+}
+.wx-split-auth-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  color: var(--wx-text-sub);
+  background: var(--wx-header-bg);
+  border-bottom: 1px solid var(--wx-border);
+}
+.wx-split-auth-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wx-desktop .wx-split-auth-hole {
+  flex: 1 1 0%;
   min-width: 0;
   min-height: 0;
   background: transparent;

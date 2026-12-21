@@ -1708,6 +1708,8 @@ let cueTokenDraft = "";
 let cueStageError = "";
 let cueShowTokenPaste = false;
 let cueDirectSending = false;
+// v15：分屏格内原生协议账号的短操作防重入（按 provider:uuid）
+const fpSplitActionBusy = new Set<string>();
 let dotCallbackDraft = "";
 let dotShowManualPaste = false;
 let geminiCookieDraft = "";
@@ -2906,6 +2908,24 @@ function fpSplitAccountKey(acc: { providerId: string; uuid: string }): string {
   return `${acc.providerId}:${acc.uuid}`;
 }
 
+/** v15：该账号当前是否正在右侧屏幕显示——
+ *  - Windows 2/4 分屏：出现在任意一个可见分屏格中（网页账号或 Cue 等原生协议账号均可）；
+ *  - 单屏：正是当前激活并展示在右侧舞台的账号（非群聊、非扩展页）。 */
+function isAccountShownOnRightStage(state: ManagerSnapshot, acc: AccountRecord): boolean {
+  if (state.platform === "windows" && fpSplitMode > 1 && viewMode !== "groups") {
+    const key = fpSplitAccountKey(acc);
+    for (let i = 0; i < fpSplitMode; i++) {
+      const parsed = parseFpSplitSlotKey(fpSplitSlots[i] || "");
+      if (parsed && fpSplitAccountKey(parsed) === key) return true;
+    }
+    return false;
+  }
+  if (viewMode !== "provider") return false;
+  if (!isSameKey(state.activeAccount, acc)) return false;
+  if (findDesktopExtensionTab(desktopTab)) return false;
+  return true;
+}
+
 loadFpSplitLayout();
 
 // ---------- v11：指纹浏览器舞台几何同步（单窗 / 分屏 / 协议授权窗口） ----------
@@ -2915,9 +2935,8 @@ let fpSplitPickerSlot = -1;
 const fpAuthDetachedByUuid = new Map<string, boolean>();
 // 普通账号/分屏格「弹出大窗」状态缓存（格子顶栏按钮文案）
 const fpDetachedByUuid = new Map<string, boolean>();
-// 最近一次上报给后端的协议授权舞台矩形键与账号
-let lastFpAuthViewKey = "";
-let lastFpAuthViewUuid: string | null = null;
+// v15：支持同时上报多个协议授权洞（单屏授权舞台 + 分屏格内嵌授权窗口），uuid -> 最近矩形键
+const lastFpAuthViewKeys = new Map<string, string>();
 
 /** 弹窗/扩展页/侧栏收起等覆盖层是否遮住了右侧舞台（与 syncDesktopOverlayActive 保持一致）。 */
 function fpStageOverlayHidden(): boolean {
@@ -3024,49 +3043,58 @@ function forceFpLayoutResync(): void {
   });
 }
 
-/** v11：把协议账号外部授权窗口（Cue/Hark/Dot/Gemini）内嵌到授权舞台的实测矩形上报给后端。 */
+/** v11：把协议账号外部授权窗口（Cue/Hark/Dot/Gemini）内嵌到授权舞台的实测矩形上报给后端。
+ *  v15：支持多个 `.wx-auth-hole[data-fp-auth-uuid]`（单屏授权舞台 + 2/4 分屏格内的独立授权窗口），
+ *  逐个按 uuid 上报并隐藏已不存在的授权窗口。 */
 function syncFpAuthView(force = false): void {
   if (!snapshot || snapshot.platform !== "windows") return;
-  const hole =
-    fpStageOverlayHidden()
-      ? null
-      : document.querySelector<HTMLElement>(".wx-auth-hole[data-fp-auth-uuid]");
-  const uuid = hole && hole.dataset.fpAuthUuid ? hole.dataset.fpAuthUuid : "";
-  if (!uuid) {
-    if (lastFpAuthViewUuid) {
-      const prev = lastFpAuthViewUuid;
-      lastFpAuthViewUuid = null;
-      lastFpAuthViewKey = "";
-      void invoke("set_fp_auth_view", { uuid: prev, visible: false }).catch(() => {});
-    }
-    return;
-  }
-  const r = hole!.getBoundingClientRect();
   const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
   const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
-  if (r.width <= 1 || r.height <= 1 || vw <= 1 || vh <= 1) return;
-  const key = `${uuid}|${r.left.toFixed(1)},${r.top.toFixed(1)},${r.width.toFixed(1)},${r.height.toFixed(1)}|${vw.toFixed(1)}x${vh.toFixed(1)}`;
-  if (!force && key === lastFpAuthViewKey && lastFpAuthViewUuid === uuid) return;
-  if (lastFpAuthViewUuid && lastFpAuthViewUuid !== uuid) {
-    void invoke("set_fp_auth_view", { uuid: lastFpAuthViewUuid, visible: false }).catch(() => {});
+  const seen = new Set<string>();
+  const holes = fpStageOverlayHidden()
+    ? []
+    : Array.from(document.querySelectorAll<HTMLElement>(".wx-auth-hole[data-fp-auth-uuid]"));
+  for (const hole of holes) {
+    const uuid = hole.dataset.fpAuthUuid || "";
+    if (!uuid || seen.has(uuid)) continue;
+    const r = hole.getBoundingClientRect();
+    if (r.width <= 1 || r.height <= 1 || vw <= 1 || vh <= 1) {
+      // 布局尚未就绪：保持上次状态，不隐藏也不上报。
+      seen.add(uuid);
+      continue;
+    }
+    seen.add(uuid);
+    const key = `${r.left.toFixed(1)},${r.top.toFixed(1)},${r.width.toFixed(1)},${r.height.toFixed(1)}|${vw.toFixed(1)}x${vh.toFixed(1)}`;
+    if (!force && lastFpAuthViewKeys.get(uuid) === key) continue;
+    lastFpAuthViewKeys.set(uuid, key);
+    void invoke("set_fp_auth_view", {
+      uuid,
+      visible: true,
+      x: r.left,
+      y: r.top,
+      width: r.width,
+      height: r.height,
+      viewW: vw,
+      viewH: vh,
+    }).catch(() => {});
   }
-  lastFpAuthViewKey = key;
-  lastFpAuthViewUuid = uuid;
-  void invoke("set_fp_auth_view", {
-    uuid,
-    visible: true,
-    x: r.left,
-    y: r.top,
-    width: r.width,
-    height: r.height,
-    viewW: vw,
-    viewH: vh,
-  }).catch(() => {});
+  for (const uuid of Array.from(lastFpAuthViewKeys.keys())) {
+    if (!seen.has(uuid)) {
+      lastFpAuthViewKeys.delete(uuid);
+      void invoke("set_fp_auth_view", { uuid, visible: false }).catch(() => {});
+    }
+  }
 }
 
 async function ensureFpSplitSlotRunning(slotKey: string): Promise<void> {
   const parsed = parseFpSplitSlotKey(slotKey);
   if (!parsed || !snapshot || snapshot.platform !== "windows") return;
+  // v15：Cue / Hark 协议 / Dot / Gemini / 小豆协议等原生协议账号在分屏格里是纯 DOM 界面，
+  // 不需要也不应该拉起 fingerprint-chromium。
+  const acc = snapshot.accounts.find(
+    (a) => a.providerId === parsed.providerId && a.uuid === parsed.uuid
+  );
+  if (acc && usesNativeDirectStage(acc)) return;
   try {
     await invoke<boolean>("ensure_fp_account_running", {
       providerId: parsed.providerId,
@@ -3100,8 +3128,14 @@ async function placeFpSplitAccount(slotIdx: number, providerId: string, uuid: st
   lastSyncedFpSplitKey = "";
   saveFpSplitLayout();
   render();
-  await ensureFpSplitSlotRunning(key);
-  await refreshFpAccountUi(uuid);
+  // v15：仅在格内是网页账号时才拉起/刷新指纹浏览器；原生协议账号（Cue 等）在格内直接渲染原生界面。
+  const placedAcc = snapshot?.accounts.find(
+    (a) => a.providerId === providerId && a.uuid === uuid
+  );
+  if (!placedAcc || !usesNativeDirectStage(placedAcc)) {
+    await ensureFpSplitSlotRunning(key);
+    await refreshFpAccountUi(uuid);
+  }
   syncFpSplitLayoutToBackend(true);
 }
 
@@ -5658,19 +5692,18 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const id = `acc:${acc.providerId}:${acc.uuid}`;
     const pinned = desktopPinnedIds.has(id);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
-    let preview = lightweight ? t("⚡ 轻量原生对话") : t("网页隔离会话");
+    // v15：删掉「网页隔离会话」这类固定副标题；异常状态优先显示，否则正在右侧屏幕显示的账号
+    // 显示绿字「● 已打开」，未显示的留空。
+    const shownOnRight = isAccountShownOnRightStage(state, acc);
+    let preview = "";
+    let previewOpened = false;
     if (presence.state === "offline") {
       preview = pageError ? tBackend(pageError) : t("登录态失效，请重登");
     } else if (presence.state === "limited" && !lastDirect) {
       preview = t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "");
-    } else if (lastDirect) {
-      preview = lastDirect.content.trim()
-        ? `${lastDirect.role === "user" ? t("我: ") : ""}${lastDirect.content.trim()}`
-        : t("[附件 {0}]", lastDirect.media?.length ?? 1);
-    } else if (!sidebarQuota && acc.quotaText) {
-      preview = tBackend(acc.quotaText);
-    } else if (sidebarQuota) {
-      preview = lightweight ? t("点击开始对话") : t("点击打开会话");
+    } else if (shownOnRight) {
+      preview = t("● 已打开");
+      previewOpened = true;
     }
     const latestDirectTs = latestMessageTimestamp(directChat?.messages);
     const timeMs = latestDirectTs || acc.createdAtMs;
@@ -5702,7 +5735,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
-              <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
+              <span class="wx-chat-preview ${previewOpened ? "opened" : presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
               <span class="wx-chat-sub-ops">
                 <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
                 <button class="wx-chat-del-btn ${presence.state === "offline" ? "always-show" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>
@@ -6674,49 +6707,45 @@ function fpAccountRouteLabel(state: ManagerSnapshot, acc: AccountRecord): string
 }
 
 function isFpSplitEmbeddableAccount(state: ManagerSnapshot, acc: AccountRecord): boolean {
-  if (usesNativeDirectStage(acc)) return false;
+  // v15：网页账号与 Cue / Hark 协议 / Dot / Gemini / 小豆协议等原生协议账号都可以放入分屏格。
   const prov = state.providers.find((p) => p.id === acc.providerId);
   if (prov && prov.enabled === false) return false;
   return true;
 }
 
 function renderFpSplitAccountPicker(state: ManagerSnapshot, slotIdx: number): string {
-  const embeddable = state.accounts.filter((a) => isFpSplitEmbeddableAccount(state, a));
-  const nativeOnly = state.accounts.filter((a) => !isFpSplitEmbeddableAccount(state, a));
-  const renderRow = (acc: AccountRecord, usable: boolean): string => {
+  const candidates = state.accounts.filter((a) => isFpSplitEmbeddableAccount(state, a));
+  const renderRow = (acc: AccountRecord): string => {
     const prov = state.providers.find((p) => p.id === acc.providerId);
     const key = `${acc.providerId}:${acc.uuid}`;
     const occupiedIdx = fpSplitSlots.indexOf(key);
-    const occupiedTag = !usable
-      ? `<span class="wx-split-pick-tag">${tHtml("协议账号 · 无网页")}</span>`
-      : occupiedIdx >= 0 && occupiedIdx !== slotIdx
+    const occupiedTag =
+      occupiedIdx >= 0 && occupiedIdx !== slotIdx
         ? `<span class="wx-split-pick-tag">${tHtml("已在第 {0} 格", occupiedIdx + 1)}</span>`
         : occupiedIdx === slotIdx
           ? `<span class="wx-split-pick-tag current">${tHtml("当前格")}</span>`
           : "";
+    const isNative = usesNativeDirectStage(acc);
     return `
-        <button class="wx-split-pick-item ${occupiedIdx === slotIdx ? "selected" : ""} ${usable ? "" : "is-disabled"}" type="button"
-          ${usable ? "" : "disabled"}
-          ${usable ? `data-fp-split-pick-uuid="${escapeHtml(acc.uuid)}" data-fp-split-pick-provider="${escapeHtml(acc.providerId)}" data-fp-split-pick-slot="${slotIdx}"` : ""}>
+        <button class="wx-split-pick-item ${occupiedIdx === slotIdx ? "selected" : ""}" type="button"
+          data-fp-split-pick-uuid="${escapeHtml(acc.uuid)}" data-fp-split-pick-provider="${escapeHtml(acc.providerId)}" data-fp-split-pick-slot="${slotIdx}">
           <span class="wx-split-pick-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
-          ${prov ? `<span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>` : ""}
+          ${prov ? `<span class="wx-brand-tag ${isNative ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${isNative ? t(" · 协议") : t(" · 网页")}</span>` : ""}
           <span class="wx-split-pick-route">${escapeHtml(fpAccountRouteLabel(state, acc))}</span>
           ${occupiedTag}
         </button>
       `;
   };
-  const rows =
-    embeddable.map((a) => renderRow(a, true)).join("") +
-    nativeOnly.map((a) => renderRow(a, false)).join("");
+  const rows = candidates.map((a) => renderRow(a)).join("");
   return `
     <div class="wx-split-picker" data-fp-split-picker-slot="${slotIdx}">
       <div class="wx-split-picker-head">
         <span>${tHtml("选择要放入第 {0} 格的账号", slotIdx + 1)}</span>
         <button class="wx-split-picker-close" data-fp-split-picker-close="${slotIdx}" type="button" title="${tHtml("关闭")}" aria-label="${tHtml("关闭")}">×</button>
       </div>
-      <div class="wx-split-picker-sub">${tHtml("也可以直接点左侧网页账号填入当前格（协议账号无网页，不支持分屏）")}</div>
+      <div class="wx-split-picker-sub">${tHtml("网页账号与 Cue 等协议账号都可以放入分屏格；也可以直接点左侧账号填入当前格")}</div>
       <div class="wx-split-picker-list">
-        ${rows || `<div class="wx-split-picker-empty">${tHtml("没有可放入分屏的网页账号")}</div>`}
+        ${rows || `<div class="wx-split-picker-empty">${tHtml("没有可放入分屏的账号")}</div>`}
       </div>
     </div>
   `;
@@ -6741,8 +6770,18 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
     const alias = acc ? localizeAccountAlias(acc.alias) : t("空位");
     const routeLabel = acc ? fpAccountRouteLabel(state, acc) : "";
     const providerShort = prov ? localizeProviderShortName(prov) : "";
+    // v15：Cue / Hark 协议 / Dot / Gemini / 小豆协议等原生协议账号也可以放入分屏格——
+    // 此时格内是纯 DOM 的原生协议聊天/登录界面，不再创建 .wx-split-hole 也不拉起 fingerprint-chromium。
+    const isNative = Boolean(acc && usesNativeDirectStage(acc));
+    const authWaitKind = acc && isNative ? resolveFpAuthWaitKind(state, acc) : null;
     const barActions = acc
-      ? `<span class="wx-split-cell-actions">
+      ? isNative
+        ? `<span class="wx-split-cell-actions">
+          <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 更换该格绑定的账号")}">${tHtml("选号")}</button>
+          ${authWaitKind ? `<button class="wx-hdr-btn wx-split-cell-btn" data-fp-split-native-auth-open="${i}" type="button" title="${tHtml("打开授权选项 / 粘贴 Token")}">${tHtml("授权选项")}</button>` : ""}
+          <button class="wx-hdr-btn icon-only wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("× 清空该格")}">×</button>
+        </span>`
+        : `<span class="wx-split-cell-actions">
           <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 更换该格绑定的账号")}">${tHtml("选号")}</button>
           <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-rotate="${i}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
           <button class="wx-hdr-btn wx-split-cell-btn ${detached ? "active" : ""}" data-fp-detach-uuid="${escapeHtml(acc.uuid)}" data-fp-slot-detach="${i}" data-provider-id="${escapeHtml(acc.providerId)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠该格")}">${detached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
@@ -6754,25 +6793,34 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
           <button class="wx-hdr-btn wx-split-cell-btn primary" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 选择要放入该格的账号")}">${tHtml("＋ 选号")}</button>
         </span>`;
     const bodyHtml = acc
-      ? `<div class="wx-split-hole" data-fp-slot-hole="${i}"></div>`
+      ? isNative
+        ? renderFpSplitNativeCell(state, prov, acc, i, authWaitKind)
+        : `<div class="wx-split-hole" data-fp-slot-hole="${i}"></div>`
       : `<div class="wx-split-cell-empty" data-fp-slot-select="${i}" data-fp-slot-pick="${i}">
           <div class="wx-split-cell-empty-inner">
             <div class="wx-split-cell-empty-title">${active ? tHtml("第 {0} 格 · 当前激活格", i + 1) : tHtml("第 {0} 格 · 空位", i + 1)}</div>
-            <div class="wx-split-cell-empty-desc">${tHtml("点下方「＋ 选号」在格内选账号，或直接点左侧网页账号填入本格")}</div>
+            <div class="wx-split-cell-empty-desc">${tHtml("点下方「＋ 选号」在格内选账号，或直接点左侧账号填入本格")}</div>
             <button class="wx-split-cell-empty-btn" data-fp-slot-pick="${i}" type="button">${tHtml("＋ 选号")}</button>
           </div>
         </div>`;
     // v13：分屏格顶栏统一沿用单屏顶栏样式（绿点 + 序号 + 账号名 + 服务标签 + 代理胶囊 + FP # 蓝底胶囊 + 右侧统一圆角按钮组），
     // 不再显示「网页隔离」徽章；所有内容单行对齐、不折行。
+    // v15：协议账号顶栏显示「服务名 · 协议」，不显示 FP # / 指纹按钮，只保留「选号 + × 清空该格」。
     cells.push(`
       <div class="wx-split-cell ${active ? "active" : ""} ${acc ? "has-account" : "empty"}" data-fp-slot-index="${i}">
         <div class="wx-split-cell-bar wx-split-pane-head" data-fp-slot-select="${i}">
           ${acc && presence ? `<span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>` : ""}
           <span class="wx-split-cell-index">${i + 1}</span>
           <span class="wx-split-cell-name" title="${acc ? escapeHtml(alias) : ""}">${escapeHtml(alias)}</span>
-          ${acc && prov ? `<span class="wx-brand-tag">${escapeHtml(providerShort)}</span>` : ""}
+          ${
+            acc && prov
+              ? isNative
+                ? `<span class="wx-brand-tag proto">${escapeHtml(providerShort)} · ${tHtml("协议")}</span>`
+                : `<span class="wx-brand-tag">${escapeHtml(providerShort)}</span>`
+              : ""
+          }
           ${acc ? `<span class="wx-stage-route-pill wx-split-cell-route" title="${escapeHtml(routeLabel)}">${escapeHtml(routeLabel)}</span>` : ""}
-          ${acc ? `<span class="wx-stage-fp-pill wx-split-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>` : ""}
+          ${acc && !isNative ? `<span class="wx-stage-fp-pill wx-split-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>` : ""}
           ${barActions}
         </div>
         ${bodyHtml}
@@ -6781,6 +6829,367 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
     `);
   }
   return `<div class="wx-split-grid mode-${count}">${cells.join("")}</div>`;
+}
+
+/** v15：分屏格里原生协议账号（Cue / Hark 协议 / Dot / Gemini / 小豆协议）的格内内容——
+ *  - 授权等待中：格内嵌该账号独立的指纹授权窗口（.wx-auth-hole，由 syncFpAuthView 上报后端贴靠）；
+ *  - 未登录 / 登录失效：格内显示登录卡，点「登录 / 授权」打开既有授权弹窗完成登录；
+ *  - 已登录：复用原生协议聊天舞台（renderNativeDirectStageCard，不渲染它自己的顶栏），
+ *    纯 DOM 铺满格子，消息、输入框、发送/停止等操作均按本格账号独立绑定。 */
+function renderFpSplitNativeCell(
+  state: ManagerSnapshot,
+  prov: ProviderInfo | undefined,
+  acc: AccountRecord,
+  slotIdx: number,
+  authWaitKind: FpAuthWaitKind | null
+): string {
+  const providerShort = prov ? localizeProviderShortName(prov) : acc.providerId;
+  const baseAttrs = `data-fp-split-native-uuid="${escapeHtml(acc.uuid)}" data-fp-split-native-provider="${escapeHtml(acc.providerId)}" data-fp-slot-index="${slotIdx}"`;
+  if (authWaitKind) {
+    return `
+      <div class="wx-split-native-body wx-split-native-auth" ${baseAttrs}>
+        <div class="wx-split-auth-bar">
+          <span class="wx-split-auth-status"><span class="avatar-spinner"></span><span>${tHtml("正在等待 {0} 浏览器授权登录…", providerShort)}</span></span>
+          <button class="wx-hdr-btn wx-split-cell-btn" data-fp-split-native-auth-open="${slotIdx}" type="button">${tHtml("授权选项")}</button>
+        </div>
+        <div class="wx-auth-hole wx-split-auth-hole" data-fp-auth-uuid="${escapeHtml(acc.uuid)}"></div>
+      </div>
+    `;
+  }
+  if (acc.authState !== "authenticated") {
+    return `
+      <div class="wx-split-native-body wx-split-native-login" ${baseAttrs}>
+        <div class="wx-split-native-login-inner">
+          <div class="wx-split-native-login-title">${escapeHtml(providerShort)} · ${tHtml("协议账号待登录")}</div>
+          <div class="wx-split-native-login-desc">${tHtml("该协议账号尚未登录或登录态已失效。点击下方按钮完成授权登录后，即可在本格直接对话（不影响其他格子）。")}</div>
+          <button class="btn primary" data-fp-split-native-auth-open="${slotIdx}" type="button">${tHtml("登录 / 授权")}</button>
+        </div>
+      </div>
+    `;
+  }
+  if (!prov) {
+    return `<div class="wx-split-native-body" ${baseAttrs}></div>`;
+  }
+  return `
+    <div class="wx-split-native-body wx-split-native-chat-body" ${baseAttrs}>
+      ${renderNativeDirectStageCard(state, prov, acc, false, { slotIdx })}
+    </div>
+  `;
+}
+
+/** v15：分屏格内原生协议账号（Cue / Hark 协议 / Dot / Gemini / 小豆协议）的事件绑定。
+ *  每个格子只按自己的 data-fp-split-native-provider / uuid 作用，发消息、停止、授权等互不影响其他格子；
+ *  登录 / 授权选项复用现有 cue-auth 弹窗。 */
+function bindFpSplitNativeCellEvents(state: ManagerSnapshot): void {
+  // 格内登录卡与顶栏「授权选项」共用：打开现有授权弹窗完成登录、粘贴 Token、取消等待等。
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-fp-split-native-auth-open]")
+    .forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const idx = Number(btn.dataset.fpSplitNativeAuthOpen);
+        if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
+        const parsed = parseFpSplitSlotKey(fpSplitSlots[idx] || "");
+        if (!parsed) return;
+        void setModal({
+          kind: "cue-auth",
+          providerId: parsed.providerId as ProviderId,
+          uuid: parsed.uuid,
+        });
+      });
+    });
+
+  const runSplitAction = async (busyKey: string, fn: () => Promise<void>) => {
+    if (fpSplitActionBusy.has(busyKey)) return;
+    fpSplitActionBusy.add(busyKey);
+    cueStageError = "";
+    try {
+      await fn();
+    } catch (err) {
+      cueStageError = String(err);
+    } finally {
+      fpSplitActionBusy.delete(busyKey);
+      render();
+    }
+  };
+
+  const findChat = (providerId: string, uuid: string) =>
+    (snapshot?.cueDirectChats ?? []).find(
+      (c) => (c.providerId ?? "cue") === providerId && c.accountUuid === uuid
+    );
+
+  document
+    .querySelectorAll<HTMLElement>(".wx-split-native-body[data-fp-split-native-uuid]")
+    .forEach((cell) => {
+      const uuid = cell.dataset.fpSplitNativeUuid || "";
+      const providerId = cell.dataset.fpSplitNativeProvider || "";
+      if (!uuid || !providerId) return;
+      const acc = state.accounts.find(
+        (a) => a.providerId === providerId && a.uuid === uuid
+      );
+      const chatRoot = cell.querySelector<HTMLElement>(".wx-split-native-chat");
+      if (!acc || !chatRoot) return;
+      const draftKey = `${providerId}:${uuid}`;
+      const busyKey = draftKey;
+      const input = chatRoot.querySelector<HTMLTextAreaElement>("textarea.group-chat-input");
+
+      const submit = async () => {
+        if (cueDirectSending || chatRoot.querySelector("[data-fp-split-stop]")) return;
+        const baseText = (cueDirectDrafts[draftKey] ?? input?.value ?? "").trim();
+        const files = directAttachedFiles[draftKey] ?? [];
+        if (!baseText && files.length === 0) return;
+        const uploadAllAsBinary = providerId === "muse";
+        const textFiles = uploadAllAsBinary
+          ? []
+          : files.filter((f) => !f.isBinary && f.textContent != null);
+        const binFiles = uploadAllAsBinary
+          ? files.filter(
+              (f) => f.dataBase64 != null || f.textContent != null || Boolean(f.localPath)
+            )
+          : files.filter(
+              (f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath))
+            );
+        const attachBlock = textFiles
+          .map((f) => {
+            const ext = f.name.includes(".")
+              ? f.name.split(".").pop()?.toLowerCase() ?? "text"
+              : "text";
+            return `${t("[附件: {0}]", f.name)}\n\`\`\`${ext}\n${(f.textContent ?? "").trimEnd()}\n\`\`\``;
+          })
+          .join("\n\n");
+        const text = [baseText, attachBlock].filter(Boolean).join("\n\n");
+        const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
+        const directScrollKey = `direct:${providerId}:${uuid}`;
+        cueDirectSending = true;
+        cueStageError = "";
+        forceChatScrollBottomKeys.add(directScrollKey);
+        render();
+        try {
+          snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
+            providerId,
+            uuid,
+            content: text,
+            attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+          });
+          forceChatScrollBottomKeys.add(directScrollKey);
+          cueDirectDrafts[draftKey] = "";
+          directAttachedFiles[draftKey] = [];
+        } catch (err) {
+          cueStageError = String(err);
+        } finally {
+          cueDirectSending = false;
+          render();
+        }
+      };
+
+      autoResizeComposerTextarea(input);
+      input?.addEventListener("input", () => {
+        cueDirectDrafts[draftKey] = input.value;
+        autoResizeComposerTextarea(input);
+      });
+      input?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !isImeComposingKeyEvent(e)) {
+          e.preventDefault();
+          void submit();
+        }
+      });
+      chatRoot
+        .querySelector<HTMLButtonElement>("[data-fp-split-send]")
+        ?.addEventListener("click", () => void submit());
+      chatRoot
+        .querySelector<HTMLButtonElement>("[data-fp-split-stop]")
+        ?.addEventListener("click", (ev) => {
+          const msgId = (ev.currentTarget as HTMLButtonElement).dataset.stopMsgId ?? "";
+          if (!msgId) return;
+          void runSplitAction(busyKey, async () => {
+            snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
+              providerId,
+              uuid,
+              msgId,
+            });
+          });
+        });
+      chatRoot
+        .querySelector<HTMLButtonElement>("[data-fp-split-attach]")
+        ?.addEventListener("click", () => {
+          void (async () => {
+            const current = [...(directAttachedFiles[draftKey] ?? [])];
+            const remaining = 6 - current.length;
+            if (remaining <= 0) {
+              cueStageError = t("单次最多附加 6 个文件");
+              render();
+              return;
+            }
+            try {
+              const picked = await invoke<PickedLocalAttachment[]>(
+                "pick_local_attachment_files",
+                { maxCount: remaining }
+              );
+              if (!picked || picked.length === 0) return;
+              for (const item of picked) {
+                if (current.length >= 6) break;
+                current.push({
+                  name: item.name,
+                  mimeType: item.mimeType,
+                  size: item.size,
+                  isBinary: item.isBinary,
+                  textContent: item.textContent,
+                  dataBase64: item.dataBase64,
+                  previewDataUrl: item.previewDataUrl,
+                  localPath: item.localPath,
+                });
+              }
+              directAttachedFiles[draftKey] = current;
+            } catch (err) {
+              cueStageError = String(err);
+            }
+            render();
+          })();
+        });
+      chatRoot
+        .querySelectorAll<HTMLButtonElement>("[data-fp-split-remove-attach-idx]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const idx = Number(btn.dataset.fpSplitRemoveAttachIdx ?? "-1");
+            const arr = directAttachedFiles[draftKey] ?? [];
+            if (idx >= 0 && idx < arr.length) {
+              arr.splice(idx, 1);
+              directAttachedFiles[draftKey] = arr;
+              render();
+            }
+          });
+        });
+      chatRoot
+        .querySelectorAll<HTMLButtonElement>("[data-copy-direct-msg-id]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const chat = findChat(providerId, uuid);
+            const msg = chat?.messages.find((m) => m.id === btn.dataset.copyDirectMsgId);
+            if (msg?.content) void copyTextWithFlash(msg.content, btn);
+          });
+        });
+      chatRoot
+        .querySelectorAll<HTMLButtonElement>("[data-save-note-direct-id]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const mid = btn.dataset.saveNoteDirectId;
+            const chat = findChat(providerId, uuid);
+            const msg = chat?.messages.find((m) => m.id === mid);
+            if (!msg?.content?.trim()) return;
+            const firstLine = msg.content
+              .trim()
+              .split(/\r?\n/)[0]
+              .replace(/^#+\s*/, "")
+              .slice(0, 36);
+            const displayName = localizeAccountAlias(acc.alias);
+            void runSplitAction(busyKey, async () => {
+              snapshot = await invoke<ManagerSnapshot>("upsert_note", {
+                id: null,
+                title: firstLine || displayName,
+                content: msg.content.trim(),
+                tags: [providerId],
+                pinned: false,
+                sourceLabel: displayName,
+              });
+              if (snapshot) snapshot.notice = t("已收藏到笔记本");
+            });
+          });
+        });
+      chatRoot
+        .querySelectorAll<HTMLButtonElement>("[data-resend-direct-msg-id]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (cueDirectSending) return;
+            const mid = btn.dataset.resendDirectMsgId;
+            const chat = findChat(providerId, uuid);
+            const msg = chat?.messages.find((m) => m.id === mid);
+            if (!msg) return;
+            const directScrollKey = `direct:${providerId}:${uuid}`;
+            cueDirectSending = true;
+            cueStageError = "";
+            forceChatScrollBottomKeys.add(directScrollKey);
+            render();
+            void (async () => {
+              try {
+                const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
+                if (!msg.content.trim() && uploadAttachments.length === 0) return;
+                snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
+                  providerId,
+                  uuid,
+                  content: msg.content,
+                  attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+                });
+                forceChatScrollBottomKeys.add(directScrollKey);
+              } catch (err) {
+                cueStageError = String(err);
+              } finally {
+                cueDirectSending = false;
+                render();
+              }
+            })();
+          });
+        });
+      chatRoot
+        .querySelectorAll<HTMLButtonElement>("[data-direct-cancel-msg-id]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const msgId = btn.dataset.directCancelMsgId ?? "";
+            if (!msgId) return;
+            void runSplitAction(busyKey, async () => {
+              snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
+                providerId,
+                uuid,
+                msgId,
+              });
+            });
+          });
+        });
+      chatRoot
+        .querySelectorAll<HTMLButtonElement>("[data-direct-retry-msg-id]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const msgId = btn.dataset.directRetryMsgId ?? "";
+            if (!msgId) return;
+            void runSplitAction(busyKey, async () => {
+              snapshot = await invoke<ManagerSnapshot>("retry_direct_message", {
+                providerId,
+                uuid,
+                msgId,
+              });
+            });
+          });
+        });
+      chatRoot
+        .querySelectorAll<HTMLButtonElement>("[data-approve-msg-id]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const msgId = btn.dataset.approveMsgId ?? "";
+            const decision = btn.dataset.approveDecision ?? "";
+            if (!msgId || !decision) return;
+            void runSplitAction(busyKey, async () => {
+              snapshot = await invoke<ManagerSnapshot>("resolve_direct_approval", {
+                providerId,
+                uuid,
+                msgId,
+                decision,
+              });
+            });
+          });
+        });
+      chatRoot
+        .querySelectorAll<HTMLButtonElement>(".direct-switch-webview-btn")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            void runSplitAction(busyKey, async () => {
+              snapshot = await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
+                providerId,
+                uuid,
+                enabled: false,
+              });
+            });
+          });
+        });
+    });
 }
 
 type FpAuthWaitKind = "cue" | "hark" | "dot" | "gemini";
@@ -13507,25 +13916,18 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     const pageError = findAccountPageError(state, acc);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
     const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
-    let preview = lightweight ? t("⚡ 轻量原生对话") : t("网页隔离会话");
+    // v15：删掉「网页隔离会话」这类固定副标题；异常状态优先显示，否则正在右侧屏幕显示的账号
+    // 显示绿字「● 已打开」，未显示的留空。
+    const shownOnRight = isAccountShownOnRightStage(state, acc);
+    let preview = "";
+    let previewOpened = false;
     if (presence.state === "offline") {
       preview = pageError ? tBackend(pageError) : t("登录态失效，请重登");
     } else if (presence.state === "limited" && !lastMsg) {
       preview = t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "");
-    } else if (lastMsg) {
-      preview =
-        lastMsg.role === "user"
-          ? t("我: {0}", lastMsg.content)
-          : lastMsg.content.trim() ||
-            (lastMsg.media && lastMsg.media.length > 0
-              ? t("[附件 {0}]", lastMsg.media.length)
-              : lastMsg.status === "error"
-                ? t("[失败] {0}", lastMsg.error ? tBackend(lastMsg.error) : t("发送失败"))
-                : t("正在回复…"));
-    } else if (!sidebarQuota && acc.quotaText) {
-      preview = tBackend(acc.quotaText);
-    } else if (sidebarQuota) {
-      preview = lightweight ? t("点击开始对话") : t("点击打开会话");
+    } else if (shownOnRight) {
+      preview = t("● 已打开");
+      previewOpened = true;
     }
 
     const latestDirectTs = latestMessageTimestamp(directChat?.messages);
@@ -13558,7 +13960,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
-              <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
+              <span class="wx-chat-preview ${previewOpened ? "opened" : presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
               <span class="wx-chat-sub-ops">
                 <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
                 ${
@@ -14544,7 +14946,18 @@ async function loadHistory(button: HTMLButtonElement): Promise<void> {
   }
 }
 
-function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): string {
+type DirectShellSplitCell = { slotIdx: number };
+
+function renderDirectChatShell(
+  state: ManagerSnapshot,
+  cfg: DirectShellConfig,
+  splitCell?: DirectShellSplitCell
+): string {
+  const splitSlotIdx = splitCell ? splitCell.slotIdx : -1;
+  const isSplitCell = splitSlotIdx >= 0;
+  // v15：分屏格内的同屏多份聊天界面用带格子前缀的 id，避免多个格子 DOM id 重复；
+  // 单屏/弹窗仍为空串（保持原有 id 不变）。
+  const idp = isSplitCell ? `fps${splitSlotIdx}-` : "";
   const directChat: CueDirectChatRecord | undefined = (state.cueDirectChats ?? []).find(
     (c) => (c.providerId ?? "cue") === cfg.providerId && c.accountUuid === cfg.uuid
   );
@@ -14694,17 +15107,22 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
             .join("");
 
   const canNewTopic = allMessages.length > 0 || Boolean(directChat?.threadUrl);
-  const wrapTag = cfg.isModal ? "div" : "main";
+  const wrapTag = cfg.isModal || isSplitCell ? "div" : "main";
   const wrapClass = cfg.isModal
     ? "modal-card cue-stage-modal cue-direct-modal"
-    : "group-chat-stage cue-direct-stage";
-  const attachTrayHtml = renderComposerAttachTray(attached, "data-remove-attach-idx");
+    : isSplitCell
+      ? "group-chat-stage cue-direct-stage wx-split-native-chat"
+      : "group-chat-stage cue-direct-stage";
+  const attachTrayHtml = isSplitCell
+    ? renderComposerAttachTray(attached, "data-fp-split-remove-attach-idx")
+    : renderComposerAttachTray(attached, "data-remove-attach-idx");
   const attachTitle = isMobile
     ? t("附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）")
     : t("附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）");
-  const inputPlaceholder = isMobile
-    ? t("给 {0} 发消息…", cfg.displayName)
-    : t("给 {0} 发消息（支持图片/文件拖入或粘贴，Enter 发送，Shift+Enter 换行）", cfg.displayName);
+  const inputPlaceholder =
+    isMobile || isSplitCell
+      ? t("给 {0} 发消息…", cfg.displayName)
+      : t("给 {0} 发消息（支持图片/文件拖入或粘贴，Enter 发送，Shift+Enter 换行）", cfg.displayName);
 
   const archivedTopics: DirectChatTopic[] = directChat?.archivedTopics ?? [];
   const hasTopics = archivedTopics.length > 0;
@@ -14741,8 +15159,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       `
       : "";
 
-  const headerHtml =
-    !isMobile && !cfg.isModal
+  const headerHtml = isSplitCell
+    ? ""
+    : !isMobile && !cfg.isModal
       ? `
       <div class="group-chat-header cue-direct-header wx-direct-header" data-wx-drag="1">
         <div class="cue-direct-identity wx-direct-ident" data-wx-drag="1">
@@ -14789,15 +15208,15 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       `;
 
   return `
-    <${wrapTag} class="${wrapClass}" data-direct-provider="${escapeHtml(cfg.providerId)}" data-cue-uuid="${escapeHtml(cfg.uuid)}">
+    <${wrapTag} class="${wrapClass}" data-direct-provider="${escapeHtml(cfg.providerId)}" data-cue-uuid="${escapeHtml(cfg.uuid)}" ${isSplitCell ? `data-fp-split-native-chat="${splitSlotIdx}"` : ""}>
       ${headerHtml}
       ${cfg.cueAgentBarHtml ?? ""}
       ${
-        directSearchOpen
+        !isSplitCell && directSearchOpen
           ? `<div class="chat-search-bar">
-              <input id="direct-search-input" class="chat-search-input" placeholder="${tHtml("搜索当前对话消息内容…")}" value="${escapeHtml(directSearchQuery)}" />
+              <input id="${idp}direct-search-input" class="chat-search-input" placeholder="${tHtml("搜索当前对话消息内容…")}" value="${escapeHtml(directSearchQuery)}" />
               ${q ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", page.visible, page.total)}</span>` : ""}
-              <button id="direct-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
+              <button id="${idp}direct-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
             </div>`
           : ""
       }
@@ -14805,16 +15224,21 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
       <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
-        <input id="direct-file-input" type="file" multiple hidden />
-        <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
+        ${isSplitCell ? "" : `<input id="direct-file-input" type="file" multiple hidden />`}
+        <div id="${idp}direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
         <div class="group-input-row">
+          ${
+            isSplitCell
+              ? `<button class="btn direct-attach-btn" data-fp-split-attach="${splitSlotIdx}" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>`
+              : `
           <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入 Prompt 模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
-          <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
+          <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>`
+          }
           <div class="composer-input-box">
             ${attachTrayHtml}
             <textarea
-              id="cue-direct-input"
+              id="${idp}cue-direct-input"
               class="group-chat-input"
               rows="1"
               placeholder="${escapeHtml(inputPlaceholder)}"
@@ -14822,8 +15246,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           </div>
           ${
             hasBusyMsg
-              ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}">${tHtml("停止")}</button>`
-              : `<button id="cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
+              ? `<button id="${idp}cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}" ${isSplitCell ? `data-fp-split-stop="${splitSlotIdx}"` : ""}>${tHtml("停止")}</button>`
+              : `<button id="${idp}cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""} ${isSplitCell ? `data-fp-split-send="${splitSlotIdx}"` : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
           }
         </div>
       </div>
@@ -14904,7 +15328,8 @@ function renderNativeDirectStageCard(
   state: ManagerSnapshot,
   provider: ProviderInfo,
   acc: AccountRecord,
-  isModal: boolean
+  isModal: boolean,
+  splitCell?: DirectShellSplitCell
 ): string {
   const isCue = acc.providerId === "cue";
   const isXiaodou = acc.providerId === "xiaodou";
@@ -15129,7 +15554,9 @@ function renderNativeDirectStageCard(
       `
       : "";
 
-    return renderDirectChatShell(state, {
+    return renderDirectChatShell(
+      state,
+      {
       providerId: acc.providerId,
       uuid: acc.uuid,
       displayName: localizeAccountAlias(acc.alias),
@@ -15140,10 +15567,12 @@ function renderNativeDirectStageCard(
       modeSegHtml,
       quotaPillHtml,
       limitBannerHtml,
-      cueAgentBarHtml,
+      // v15：分屏格内空间紧凑且自带 40px 顶栏，不渲染角色栏/Tab 抽屉；其余聊天区与输入框照常工作。
+      cueAgentBarHtml: splitCell ? "" : cueAgentBarHtml,
       extraHeaderActionsHtml: extraActions,
-      drawerHtml:
-        isCue && cueShowTokenPaste
+      drawerHtml: splitCell
+        ? ""
+        : isCue && cueShowTokenPaste
           ? `<div class="cue-direct-drawer">${pasteSection}</div>`
           : isDot && dotShowManualPaste
             ? `<div class="cue-direct-drawer">${dotPasteSection}</div>`
@@ -15175,7 +15604,9 @@ function renderNativeDirectStageCard(
               : isGemini
                 ? `<button id="gemini-logout-btn" class="btn danger-outline" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出")}</button>`
                 : "",
-    });
+      },
+      splitCell
+    );
   }
 
   if (isGemini) {
@@ -17388,6 +17819,8 @@ function render(): void {
     "sync-file-import-pass",
     ...collectExtensionPreservedInputIds(),
   ]);
+  // v15：分屏格内原生协议聊天输入框重渲染时同样保留焦点与光标位置
+  for (let i = 0; i < 4; i++) preservedInputIds.add(`fps${i}-cue-direct-input`);
   const accountInputSelection =
     (focusedInput instanceof HTMLInputElement || focusedInput instanceof HTMLTextAreaElement) &&
     (preservedInputIds.has(focusedInput.id) || focusedInput.id.startsWith("group-approval-input-"))
@@ -18364,13 +18797,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       splitStageShown &&
       splitTargetAcc
     ) {
-      if (usesNativeDirectStage(splitTargetAcc)) {
-        // 协议账号没有可内嵌网页（例如 Cue 原生协议），不能放进分屏格；提醒并保持分屏视图。
-        showInlineNotice(
-          t("「{0}」是原生协议账号（无网页），不能放进分屏格；请在左侧切到网页账号", localizeAccountAlias(splitTargetAcc.alias))
-        );
-        return;
-      }
+      // v15：网页账号与 Cue 等原生协议账号都可以直接填入当前分屏格。
       await activateFpSplitAccount(targetPid, uuid);
       return;
     }
@@ -19649,7 +20076,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
                 a.uuid === state.activeAccount!.uuid
             )
           : undefined;
-        if (activeAcc && !usesNativeDirectStage(activeAcc)) {
+        // v15：当前激活账号不论是网页账号还是 Cue 等原生协议账号，都自动填入第一个空位格。
+        if (activeAcc) {
           const key = fpSplitAccountKey(activeAcc);
           if (!fpSplitSlots.includes(key)) {
             const target = fpSplitSlots.findIndex((s) => !s);
@@ -23969,6 +24397,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const activeCueUuid = activeDirectTarget.uuid;
     const activeDirectPid = activeDirectTarget.providerId;
     const activeDraftKey = `${activeDirectPid}:${activeCueUuid}`;
+    // v15：分屏格内的原生协议聊天由 bindFpSplitNativeCellEvents 按格子独立绑定；
+    // 单屏/授权弹窗这里的数据属性选择器排除分屏格内部元素，避免把格内按钮二次绑定到单屏激活账号。
+    const directScopeAll = <T extends HTMLElement>(selector: string): T[] =>
+      Array.from(document.querySelectorAll<T>(selector)).filter(
+        (el) => !el.closest(".wx-split-native-body")
+      );
     const runCueStageAction = async (fn: () => Promise<void>) => {
       if (cueStageBusy) return;
       cueStageBusy = true;
@@ -24019,7 +24453,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       );
     });
-    document.querySelectorAll<HTMLButtonElement>("[data-copy-direct-msg-id]").forEach((btn) => {
+    directScopeAll<HTMLButtonElement>("[data-copy-direct-msg-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const mid = btn.dataset.copyDirectMsgId;
         const chat = (state.cueDirectChats ?? []).find(
@@ -24031,7 +24465,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       });
     });
-    document.querySelectorAll<HTMLButtonElement>("[data-save-note-direct-id]").forEach((btn) => {
+    directScopeAll<HTMLButtonElement>("[data-save-note-direct-id]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const mid = btn.dataset.saveNoteDirectId;
         const chat = (state.cueDirectChats ?? []).find(
@@ -24061,7 +24495,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       });
     });
-    document.querySelectorAll<HTMLButtonElement>("[data-resend-direct-msg-id]").forEach((btn) => {
+    directScopeAll<HTMLButtonElement>("[data-resend-direct-msg-id]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         if (cueDirectSending) return;
         const mid = btn.dataset.resendDirectMsgId;
@@ -24212,7 +24646,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#direct-switch-webview-btn")?.addEventListener("click", () => {
       void switchBackToWebView();
     });
-    document.querySelectorAll<HTMLButtonElement>(".direct-switch-webview-btn").forEach((btn) => {
+    directScopeAll<HTMLButtonElement>(".direct-switch-webview-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         void switchBackToWebView();
       });
@@ -24232,12 +24666,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const msgId = (ev.currentTarget as HTMLButtonElement).dataset.stopMsgId ?? "";
       cancelDirectMsg(msgId);
     });
-    document.querySelectorAll<HTMLButtonElement>("[data-direct-cancel-msg-id]").forEach((btn) => {
+    directScopeAll<HTMLButtonElement>("[data-direct-cancel-msg-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         cancelDirectMsg(btn.dataset.directCancelMsgId ?? "");
       });
     });
-    document.querySelectorAll<HTMLButtonElement>("[data-direct-retry-msg-id]").forEach((btn) => {
+    directScopeAll<HTMLButtonElement>("[data-direct-retry-msg-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const msgId = btn.dataset.directRetryMsgId ?? "";
         if (!msgId) return;
@@ -24250,7 +24684,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
       });
     });
-    document.querySelectorAll<HTMLButtonElement>("[data-approve-msg-id]").forEach((btn) => {
+    directScopeAll<HTMLButtonElement>("[data-approve-msg-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const msgId = btn.dataset.approveMsgId ?? "";
         const decision = btn.dataset.approveDecision ?? "";
@@ -24358,7 +24792,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-    document.querySelectorAll<HTMLButtonElement>("[data-select-cue-agent]").forEach((btn) => {
+    directScopeAll<HTMLButtonElement>("[data-select-cue-agent]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const agentUid = btn.dataset.selectCueAgent;
         if (!agentUid) return;
@@ -24371,7 +24805,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-    document.querySelectorAll<HTMLButtonElement>("[data-delete-cue-role]").forEach((btn) => {
+    directScopeAll<HTMLButtonElement>("[data-delete-cue-role]").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         const roleId = btn.dataset.deleteCueRole;
@@ -24728,6 +25162,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
   }
+
+  // v15：分屏格内原生协议账号（Cue / Hark 协议 / Dot / Gemini / 小豆协议）的独立事件绑定。
+  bindFpSplitNativeCellEvents(state);
 
   ensureXiaodouQrLifecycle(activeDirectTarget);
 
