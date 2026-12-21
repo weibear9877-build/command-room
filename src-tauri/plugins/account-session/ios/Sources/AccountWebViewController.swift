@@ -661,7 +661,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     let cleanup = {
       timer?.invalidate()
-      wv?.configuration.userContentController.removeScriptMessageHandler(forName: "diehaoDesktop")
+      wv?.configuration.userContentController.removeScriptMessageHandler(forName: "commandRoomDesktop")
       wv?.configuration.userContentController.removeScriptMessageHandler(forName: "maamDownload")
       for entry in pendingDownloads {
         if #available(iOS 14.5, *), let wk = entry.download as? WKDownload {
@@ -843,7 +843,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     cancelAllDownloads()
     pendingDismiss = false
     probeTimer?.invalidate()
-    mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "diehaoDesktop")
+    mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "commandRoomDesktop")
     mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "maamDownload")
     mainWebView?.removeFromSuperview()
     mainWebView = nil
@@ -899,7 +899,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     } else {
       config.preferences.javaScriptEnabled = true
     }
-    config.userContentController.add(WeakScriptMessageProxy(self), name: "diehaoDesktop")
+    config.userContentController.add(WeakScriptMessageProxy(self), name: "commandRoomDesktop")
     config.userContentController.add(WeakScriptMessageProxy(self), name: "maamDownload")
     config.userContentController.addUserScript(
       WKUserScript(source: Self.hookInitScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -1088,7 +1088,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     ]
     let payloadData = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
     let payloadStr = String(data: payloadData, encoding: .utf8) ?? "{}"
-    let js = "window.__diehaoOnDesktopResult && window.__diehaoOnDesktopResult((\(reqArrStr))[0], \(payloadStr));"
+    let js = "window.__commandRoomOnDesktopResult && window.__commandRoomOnDesktopResult((\(reqArrStr))[0], \(payloadStr));"
     mainWebView?.evaluateJavaScript(js, completionHandler: nil)
   }
 
@@ -1097,7 +1097,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       handleJsDownloadMessage(message.body, webView: message.webView)
       return
     }
-    guard message.name == "diehaoDesktop" else { return }
+    guard message.name == "commandRoomDesktop" else { return }
     guard let bodyStr = message.body as? String,
           let data = bodyStr.data(using: .utf8),
           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
