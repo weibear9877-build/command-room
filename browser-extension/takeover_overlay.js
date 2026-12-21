@@ -1,7 +1,7 @@
 (() => {
-  if (window.__diehaoOverlay) return;
+  if (window.__commandRoomOverlay) return;
 
-  const HOST_ID = "__diehao_takeover_host";
+  const HOST_ID = "__commandRoom_takeover_host";
   let shadowRoot = null;
   let hostEl = null;
 
@@ -153,7 +153,7 @@
           ? "AI paused — take over directly in the page"
           : "已暂停 AI，你可直接操作页面"
         : isEn
-        ? "Diehao AI controlling page…"
+        ? "Command Room AI controlling page…"
         : "叠号 AI 正在操控…");
     takeBtn.textContent = isEn ? "Take Over" : "人工接管";
     resBtn.textContent = isEn ? "Hand Back to AI" : "交还 AI 继续";
@@ -173,5 +173,5 @@
     }
   }
 
-  window.__diehaoOverlay = { show, hide };
+  window.__commandRoomOverlay = { show, hide };
 })();

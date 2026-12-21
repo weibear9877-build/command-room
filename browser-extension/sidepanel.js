@@ -75,7 +75,7 @@ const I18N = {
     updateRetryBtn: "重试",
   },
   en: {
-    brand: "Diehao Companion",
+    brand: "Command Room Companion",
     connected: "Connected",
     connecting: "Connecting",
     authenticating: "Auth...",
@@ -83,16 +83,16 @@ const I18N = {
     auth_failed: "Bad Token",
     port: "Local Port",
     token: "Pair Token",
-    tokenPlaceholder: "Paste token from Diehao settings",
+    tokenPlaceholder: "Paste token from Command Room settings",
     saveReconnect: "Save & Reconnect",
-    cfgHint: "Enable Chrome Companion in Diehao Desktop Settings and copy the pair token.",
-    noAccounts: "No signed-in accounts available in Diehao",
-    connectFirst: "Configure and connect to Diehao Desktop first...",
+    cfgHint: "Enable Chrome Companion in Command Room Desktop Settings and copy the pair token.",
+    noAccounts: "No signed-in accounts available in Command Room",
+    connectFirst: "Configure and connect to Command Room Desktop first...",
     modeChat: "Page Chat",
     modeAgent: "Auto Agent",
     includePage: "Page Text",
     includeShot: "Screenshot",
-    emptyTitle: "Control Chrome with Any Account in Diehao",
+    emptyTitle: "Control Chrome with Any Account in Command Room",
     emptyDesc: "Supports Muse, Hark, Cue, ChatGPT Dot, Xiaodou and Custom API/CLI with isolated sessions and proxies.",
     inputPlaceholderChat: "Ask about this page (Enter to send, Shift+Enter for newline)",
     inputPlaceholderAgent: "Describe the browser task to automate (Enter to start)",
@@ -151,7 +151,7 @@ const I18N = {
   },
 };
 
-const RELOAD_SNAPSHOT_KEY = "diehao_reload_snapshot";
+const RELOAD_SNAPSHOT_KEY = "command_room_reload_snapshot";
 
 let lang = (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
 let mode = "chat";
@@ -373,7 +373,7 @@ function renderAccounts() {
   } else if (list[0]) {
     selectedKey = `${list[0].providerId}::${list[0].uuid}`;
     select.value = selectedKey;
-    void chrome.storage.local.set({ diehao_selected_account: selectedKey });
+    void chrome.storage.local.set({ command_room_selected_account: selectedKey });
   }
 }
 
@@ -692,7 +692,7 @@ function updateActiveAssistantMessage(task) {
 
 function setMode(nextMode) {
   mode = nextMode === "agent" ? "agent" : "chat";
-  void chrome.storage.local.set({ diehao_panel_mode: mode });
+  void chrome.storage.local.set({ command_room_panel_mode: mode });
   $("#mode-chat-btn").classList.toggle("active", mode === "chat");
   $("#mode-agent-btn").classList.toggle("active", mode === "agent");
   $("#wrap-include-page").classList.toggle("hidden", mode === "agent");
@@ -794,7 +794,7 @@ $("#settings-toggle-btn").addEventListener("click", () => {
 
 $("#lang-btn").addEventListener("click", () => {
   lang = lang === "zh" ? "en" : "zh";
-  void chrome.storage.local.set({ diehao_panel_lang: lang });
+  void chrome.storage.local.set({ command_room_panel_lang: lang });
   applyLanguage();
 });
 
@@ -814,7 +814,7 @@ $("#cfg-save-btn").addEventListener("click", async () => {
 
 $("#account-select").addEventListener("change", (ev) => {
   selectedKey = ev.target.value || "";
-  void chrome.storage.local.set({ diehao_selected_account: selectedKey });
+  void chrome.storage.local.set({ command_room_selected_account: selectedKey });
 });
 
 $("#mode-chat-btn").addEventListener("click", () => setMode("chat"));
@@ -914,19 +914,19 @@ $("#prompt-input").addEventListener("keydown", (ev) => {
 
 async function bootstrap() {
   const saved = await chrome.storage.local.get([
-    "diehao_panel_lang",
-    "diehao_selected_account",
-    "diehao_panel_mode",
+    "command_room_panel_lang",
+    "command_room_selected_account",
+    "command_room_panel_mode",
     RELOAD_SNAPSHOT_KEY,
   ]);
-  if (saved?.diehao_panel_lang === "zh" || saved?.diehao_panel_lang === "en") {
-    lang = saved.diehao_panel_lang;
+  if (saved?.command_room_panel_lang === "zh" || saved?.command_room_panel_lang === "en") {
+    lang = saved.command_room_panel_lang;
   }
-  if (typeof saved?.diehao_selected_account === "string") {
-    selectedKey = saved.diehao_selected_account;
+  if (typeof saved?.command_room_selected_account === "string") {
+    selectedKey = saved.command_room_selected_account;
   }
-  if (saved?.diehao_panel_mode === "agent" || saved?.diehao_panel_mode === "chat") {
-    setMode(saved.diehao_panel_mode);
+  if (saved?.command_room_panel_mode === "agent" || saved?.command_room_panel_mode === "chat") {
+    setMode(saved.command_room_panel_mode);
   }
   const snap = saved?.[RELOAD_SNAPSHOT_KEY];
   if (snap && typeof snap === "object" && Date.now() - Number(snap.ts || 0) <= 5 * 60 * 1000) {
