@@ -570,6 +570,8 @@ mod imp {
     /// v17：Chrome 网页内容子窗口相对窗口外框的裁剪偏移 (left, top, right, bottom)，
     /// 由子窗口 Chrome_RenderWidgetHostHWND 实测得到（自动适应任意 DPI / 地址栏高度）。
     content_insets: Option<DockCrop>,
+    /// v18：剥成 WS_POPUP 后的短时间内持续重测裁剪偏移（等 Chrome 按新窗口样式完成重排）。
+    crop_settle_until: Option<Instant>,
     /// v17：是否已经把该窗口从任务栏移除（ITaskbarList::DeleteTab）。
     taskbar_removed: bool,
   }
@@ -1208,6 +1210,7 @@ mod imp {
           viewport_last_attempt: None,
           fit_script_id: None,
           content_insets: None,
+          crop_settle_until: None,
           taskbar_removed: false,
         },
       );
@@ -1871,20 +1874,32 @@ mod imp {
     }
   }
 
-  /// v17：贴靠裁剪的备用值（只有找不到 Chrome 内容子窗口时才用）。
-  /// 现在 fingerprint-chromium 以「普通窗口」启动（带标签栏+工具栏，和双击打开一致），
-  /// 平时裁剪偏移都是从 Chrome 网页内容子窗口 Chrome_RenderWidgetHostHWND 的实测矩形算出，
-  /// 这里只按 100% / 125% / 150% 缩放估算一个常见偏移（顶部约 96 逻辑 px，左右下 8 逻辑 px）。
+  /// v18：贴靠裁剪的备用值（只有找不到 Chrome 内容子窗口时才用）。
+  /// fingerprint-chromium 以「普通窗口」启动（顶部是标签栏 + 地址栏，约 88 逻辑 px），
+  /// 贴靠时剥成 WS_POPUP 后不再有系统外框/隐形边框，所以左右下偏移为 0。
+  /// 平时裁剪偏移都来自 Chrome 网页内容子窗口 Chrome_RenderWidgetHostHWND 的实测矩形，
+  /// 这里只按 100% / 125% / 150% 缩放估算一个兜底值，找到子窗口后会立即切换成实测 crop。
   fn dock_fallback_crop(dpi: u32) -> DockCrop {
     let scale = (dpi.max(96) as f64) / 96.0;
-    let top = (96.0 * scale).round() as i32;
-    let inset = (8.0 * scale).round().max(1.0) as i32;
+    let top = (88.0 * scale).round().max(1.0) as i32;
     DockCrop {
-      l: inset,
+      l: 0,
       t: top,
-      r: inset,
-      b: inset,
+      r: 0,
+      b: 0,
     }
+  }
+
+  /// 新拉起的 Chrome 普通窗口（尚未剥成 WS_POPUP）外框四周约有 8 逻辑 px 隐形边框，
+  /// 仅用于估算初始摆放位置提示，让首次拉起时网页内容尽量贴近 hole。
+  fn launch_hint_crop(dpi: u32) -> DockCrop {
+    let scale = (dpi.max(96) as f64) / 96.0;
+    let mut c = dock_fallback_crop(dpi);
+    let inset = (8.0 * scale).round().max(1.0) as i32;
+    c.l = inset;
+    c.r = inset;
+    c.b = inset;
+    c
   }
 
   /// 贴靠裁剪偏移：Chrome 网页内容子窗口（Chrome_RenderWidgetHostHWND）相对窗口外框的四边距离。
@@ -2241,12 +2256,12 @@ mod imp {
   }
 
   /// 非 detached 贴靠状态下把外部 chrome.exe 主窗口设为「主窗口拥有的顶层窗口」：
-  /// - v17：**保留 Chrome 原生窗口样式**（WS_CAPTION / WS_THICKFRAME 等不再剥掉）——
-  ///   这样页面里的 `window.outerWidth/outerHeight` 与直接双击打开的 Chrome 完全一致
-  ///   （Cloudflare Turnstile 会把 `outer == inner` 的无边框窗口当成无头/内嵌特征）；
-  ///   标签栏/工具栏/标题栏/边框会由 SetWindowRgn 裁到可见区之外，既看不见也点不到；
-  /// - 扩展样式：去掉 `WS_EX_APPWINDOW`、加上 `WS_EX_TOOLWINDOW`（不在任务栏 / 悬停缩略图 /
-  ///   Alt+Tab 里出现独立 Chrome 窗口），并另外用 ITaskbarList::DeleteTab 确认从任务栏移除；
+  /// - v18：**贴靠时恢复剥掉 WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+  ///   WS_SYSMENU 并设 WS_POPUP**——Windows 11 DWM 对带 WS_CAPTION / WS_THICKFRAME 的窗口会无视
+  ///   SetWindowRgn，只有 WS_POPUP 才会 100% 按裁剪区域执行，从而把半透明标签栏、红 ×、`□□`
+  ///   和右侧溢出彻底切掉；启动参数仍是普通 Chrome 窗口（Turnstile 人机验证可正常通过）；
+  /// - 扩展样式：去掉 `WS_EX_APPWINDOW` 等系统边框、加上 `WS_EX_TOOLWINDOW`（不在任务栏 /
+  ///   悬停缩略图 / Alt+Tab 里出现独立 Chrome 窗口），并另外用 ITaskbarList::DeleteTab 确认从任务栏移除；
   /// - 用 `GWLP_HWNDPARENT = main` 设为 owned top-level window（不设 WS_CHILD、不 SetParent），
   ///   保留 chrome.exe 独立键盘队列与中文输入法焦点；
   /// - 返回 true 表示本次发生了样式或 owner 变化（调用方需要重新应用 DWM 贴靠属性与裁剪区域）。
@@ -2255,8 +2270,30 @@ mod imp {
       return false;
     }
     unsafe {
+      // 样式是 32 位值：按 u32 归一化，避免 WS_POPUP(0x80000000) 符号扩展后比较不一致。
+      let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
+      let docked = (style
+        & !(WS_CHILD
+          | WS_CAPTION
+          | WS_THICKFRAME
+          | WS_MINIMIZEBOX
+          | WS_MAXIMIZEBOX
+          | WS_SYSMENU
+          | WS_BORDER
+          | WS_DLGFRAME))
+        | WS_POPUP;
+      let style_changed = docked != style;
+      if style_changed {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, docked);
+      }
       let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
-      let docked_ex = (ex_style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+      let docked_ex = (ex_style
+        & !(WS_EX_WINDOWEDGE
+          | WS_EX_CLIENTEDGE
+          | WS_EX_DLGMODALFRAME
+          | WS_EX_STATICEDGE
+          | WS_EX_APPWINDOW))
+        | WS_EX_TOOLWINDOW;
       let ex_changed = docked_ex != ex_style;
       if ex_changed {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, docked_ex);
@@ -2266,7 +2303,7 @@ mod imp {
       if owner_changed {
         SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main as isize);
       }
-      if ex_changed || owner_changed {
+      if style_changed || ex_changed || owner_changed {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -2277,20 +2314,40 @@ mod imp {
           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
       }
-      ex_changed || owner_changed
+      style_changed || ex_changed || owner_changed
     }
   }
 
   /// 恢复 Chrome 标准顶层窗口（用于「弹出独立大窗」）：
   /// - 清除贴靠裁剪区域 (`SetWindowRgn(hwnd, NULL, 1)`)，取消 owner（`GWLP_HWNDPARENT = 0`）；
+  /// - v18：恢复 `WS_OVERLAPPEDWINDOW`（WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX |
+  ///   WS_MAXIMIZEBOX | WS_SYSMENU）与原生标题栏/边框，让大窗可正常拖动、缩放并带地址栏；
   /// - 扩展样式去掉 WS_EX_TOOLWINDOW、恢复 WS_EX_APPWINDOW，并用 ITaskbarList::AddTab 重新挂回任务栏；
   /// - 恢复 DWM 默认圆角/阴影/窗口边。
   fn restore_chrome_frame(hwnd: Hwnd) {
     unsafe {
       clear_dock_region(hwnd);
+      let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
+      let framed = ((style & !(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN)) & !WS_POPUP)
+        | WS_POPUP
+        | WS_CAPTION
+        | WS_THICKFRAME
+        | WS_MINIMIZEBOX
+        | WS_MAXIMIZEBOX
+        | WS_SYSMENU;
+      let style_changed = framed != style;
+      if style_changed {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, framed);
+      }
       let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
       // 弹出为独立大窗时恢复为普通应用窗口（重新出现在任务栏），去掉工具窗口标记。
-      let restored_ex = (ex_style & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+      let restored_ex = (ex_style
+        & !(WS_EX_TOOLWINDOW
+          | WS_EX_WINDOWEDGE
+          | WS_EX_CLIENTEDGE
+          | WS_EX_DLGMODALFRAME
+          | WS_EX_STATICEDGE))
+        | WS_EX_APPWINDOW;
       let ex_changed = restored_ex != ex_style;
       if ex_changed {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restored_ex);
@@ -2299,7 +2356,7 @@ mod imp {
       if owner_changed {
         SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
       }
-      if ex_changed || owner_changed {
+      if style_changed || ex_changed || owner_changed {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -2750,16 +2807,24 @@ mod imp {
                     apply_dwm_docked(hwnd);
                     if redocked {
                       inst.clip_applied = None;
+                      // v18：窗口刚从普通边框样式剥成 WS_POPUP，Chrome 客户区布局会变化，
+                      // 清掉旧裁剪偏移并在接下来约 600ms 内持续重测，直到稳定在实测值。
+                      inst.content_insets = None;
                     }
+                    inst.crop_settle_until = Some(now + Duration::from_millis(600));
                   }
                   inst.owner_set = true;
                   inst.framed = true;
 
                   let (ox, oy, dpi) = main_client_origin_and_dpi(main as Hwnd);
-                  // v17：裁剪偏移优先用 Chrome 网页内容子窗口的实测矩形（自适应任意 DPI/工具栏高度）；
+                  // v18：裁剪偏移用 Chrome 网页内容子窗口的实测矩形（自适应任意 DPI/工具栏高度）；
                   // 找不到子窗口时（例如窗口刚创建尚未布局）先保持隐藏，不盲猜坐标。
                   let mut crop_opt = inst.content_insets;
-                  if crop_opt.is_none() || inst.force_resync {
+                  let crop_settling = inst
+                    .crop_settle_until
+                    .map(|t| now < t)
+                    .unwrap_or(false);
+                  if crop_opt.is_none() || inst.force_resync || crop_settling {
                     if let Some(c) = measure_chrome_content_crop(hwnd) {
                       crop_opt = Some(c);
                       inst.content_insets = Some(c);
@@ -3831,7 +3896,7 @@ mod imp {
     };
     let (rx, ry, rw, rh) = hole?;
     let (ox, oy, dpi) = main_client_origin_and_dpi(main as Hwnd);
-    let crop = dock_fallback_crop(dpi);
+    let crop = launch_hint_crop(dpi);
     Some(dock_target_for(ox, oy, (rx, ry, rw, rh), crop))
   }
 
@@ -3994,6 +4059,7 @@ mod imp {
           viewport_last_attempt: None,
           fit_script_id: None,
           content_insets: None,
+          crop_settle_until: None,
           taskbar_removed: false,
         },
       );
