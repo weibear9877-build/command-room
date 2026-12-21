@@ -1,4 +1,4 @@
-name = "diehao-sync-server"
+name = "command-room-sync-server"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 

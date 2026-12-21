@@ -1,5 +1,5 @@
 {
-  "name": "diehao-sync-server-cf",
+  "name": "command-room-sync-server-cf",
   "version": "0.6.1",
   "private": true,
   "type": "module",
