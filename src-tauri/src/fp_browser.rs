@@ -93,6 +93,9 @@ mod stub {
   pub fn is_running(_uuid: &str) -> bool {
     false
   }
+  pub fn has_cdp(_uuid: &str) -> bool {
+    false
+  }
   pub fn set_detached(_uuid: &str, _detached: bool) -> Result<bool, String> {
     Err("仅 Windows 支持指纹浏览器窗口模式切换".to_string())
   }
@@ -188,6 +191,7 @@ pub async fn launch_account_page(
   _cookies: &[crate::platform::ImportedCookieSpec],
   _chrome: &std::path::Path,
   _auto_approve: bool,
+  _enable_cdp: bool,
 ) -> Result<(), String> {
   Err("仅 Windows 支持外调 fingerprint-chromium".to_string())
 }
@@ -644,6 +648,15 @@ mod imp {
     } else {
       true
     }
+  }
+
+  /// v16：该账号当前运行的指纹浏览器是否带 CDP 调试端口（分屏/自动审批/注入 Cookie 时为 true）。
+  pub fn has_cdp(uuid: &str) -> bool {
+    lock_state()
+      .accounts
+      .get(uuid)
+      .map(|inst| inst.cdp_port != 0)
+      .unwrap_or(false)
   }
 
   pub fn is_external(uuid: &str) -> bool {
@@ -2680,6 +2693,8 @@ mod imp {
                 st.pending_detached.insert(uuid.clone(), false);
               }
               let auto = lock_state().auto_approve_enabled;
+              // v16：重新拉起时若当前处于分屏模式则启用 CDP（需要网页缩放适配），否则不带调试端口。
+              let relaunch_split = lock_state().split_mode > 1;
               if launch_account_page(
                 &app_c,
                 &uuid,
@@ -2690,6 +2705,7 @@ mod imp {
                 &[],
                 &chrome,
                 auto,
+                relaunch_split,
               )
               .await
               .is_ok()
@@ -3440,6 +3456,10 @@ mod imp {
     let Some((app, port, provider_id, profile_dir, target_id, expected_fp)) = info else {
       return;
     };
+    // v16：未开启 CDP 调试端口的实例（普通单屏网页）不做 CDP 回写，避免任何 CDP 连接。
+    if port == 0 {
+      return;
+    }
     let fut = async {
       let Ok(specs) = cdp_fetch_cookies(port, target_id.as_deref()).await else {
         return;
@@ -3484,11 +3504,38 @@ mod imp {
     cookies: &[ImportedCookieSpec],
     chrome: &Path,
     auto_approve: bool,
+    enable_cdp: bool,
   ) -> Result<(), String> {
     let fp_profile = profile_dir.join("fp-chromium");
     std::fs::create_dir_all(&fp_profile)
       .map_err(|e| format!("创建 fingerprint-chromium 独立资料目录失败: {e}"))?;
-    let port = free_port().ok_or_else(|| "无法分配本地调试端口".to_string())?;
+    // 先算好需要注入的 Cookie（首次同步到独立资料目录；已同步过则为空）。
+    let cookie_values: Vec<serde_json::Value> = cookies.iter().filter_map(cookie_to_cdp).collect();
+    let cookie_fingerprint = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
+    let marker_path = fp_profile.join(".diehao_cookie_sync");
+    let already_synced = std::fs::read_to_string(&marker_path)
+      .ok()
+      .map(|s| s.trim().to_string())
+      == Some(cookie_fingerprint.clone());
+    let inject_values = if already_synced { Vec::new() } else { cookie_values };
+    let marker_value = if already_synced {
+      None
+    } else {
+      Some(cookie_fingerprint)
+    };
+    let need_cookie_inject = !inject_values.is_empty();
+    // v16（Cloudflare Turnstile）：是否在启动参数里开启 CDP 调试端口 —— 只在确实需要时才开：
+    //   - 调用方明确要求（分屏格需要网页自适应缩放适配）；
+    //   - 开启自动审批（需要注入审批脚本）；
+    //   - 需要写入待同步 Cookie。
+    // 普通单屏网页（如 Hark 登录页）不开 `--remote-debugging-port`、不建立任何 CDP 连接，
+    // 页面端看不到任何调试/自动化痕迹（真机实测：内核直接打开 Hark 登录页不跳 Cloudflare 人机验证）。
+    let use_cdp = enable_cdp || auto_approve || need_cookie_inject;
+    let port = if use_cdp {
+      free_port().ok_or_else(|| "无法分配本地调试端口".to_string())?
+    } else {
+      0
+    };
     let seed = resolve_seed(uuid, profile_dir);
 
     // 同一账号如已有旧的指纹浏览器进程，先结束再以最新资料重启
@@ -3502,8 +3549,10 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", fp_profile.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
-    cmd.arg(format!("--remote-debugging-port={port}"));
-    cmd.arg("--remote-allow-origins=*");
+    if use_cdp {
+      cmd.arg(format!("--remote-debugging-port={port}"));
+      cmd.arg("--remote-allow-origins=*");
+    }
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
@@ -3524,21 +3573,6 @@ mod imp {
         cmd.arg(format!("--proxy-server={formatted}"));
       }
     }
-    // 先算好需要注入的 Cookie（首次同步到独立资料目录；已同步过则为空）。
-    let cookie_values: Vec<serde_json::Value> = cookies.iter().filter_map(cookie_to_cdp).collect();
-    let cookie_fingerprint = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
-    let marker_path = fp_profile.join(".diehao_cookie_sync");
-    let already_synced = std::fs::read_to_string(&marker_path)
-      .ok()
-      .map(|s| s.trim().to_string())
-      == Some(cookie_fingerprint.clone());
-    let inject_values = if already_synced { Vec::new() } else { cookie_values };
-    let marker_value = if already_synced {
-      None
-    } else {
-      Some(cookie_fingerprint)
-    };
-    let need_cookie_inject = !inject_values.is_empty();
     // v16：
     // - 需要写 Cookie 时：用 `--app=data:text/html,` 空白页启动，由短连接 CDP 写入 Cookie 后 Page.navigate 到 entry_url；
     // - 普通启动（无需写 Cookie）：直接用 `--app=<entry_url>` 打开，完全不建 CDP 会话、不注入任何脚本，
@@ -3621,7 +3655,7 @@ mod imp {
     }
 
     // v16：只在需要写 Cookie 或开启自动审批时才做一次短连接 CDP 引导；否则完全不接触 CDP。
-    if need_cookie_inject || auto_approve {
+    if use_cdp && (need_cookie_inject || auto_approve) {
       let entry_owned = entry_url.to_string();
       let profile_owned = fp_profile.clone();
       let uuid_owned = uuid.to_string();
