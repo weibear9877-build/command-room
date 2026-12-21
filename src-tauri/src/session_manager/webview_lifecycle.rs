@@ -2358,6 +2358,17 @@ impl SessionManager {
         let cookies = platform::read_windows_cookie_specs(webview, Vec::new())
           .await
           .unwrap_or_default();
+        // v16：普通宽屏单屏不开启 CDP（避免触发 Cloudflare Turnstile 等风控）；
+        // 仅当主窗口较窄（CSS 宽 < 1000px，右侧 hole 可能 < 760 需要缩小时）才启用 CDP；
+        // 自动审批开启或需要写入 Cookie 时 launch_account_page 内部也会自动启用。
+        let single_narrow = app
+          .get_window("main")
+          .and_then(|w| {
+            let size = w.inner_size().ok()?;
+            let scale = w.scale_factor();
+            Some((size.width as f64 / scale.max(0.5)) < 1000.0)
+          })
+          .unwrap_or(false);
         crate::fp_browser::launch_account_page(
           app,
           &key.uuid,
@@ -2368,6 +2379,7 @@ impl SessionManager {
           &cookies,
           &chrome,
           self.auto_approve.load(Ordering::SeqCst),
+          single_narrow,
         )
         .await?;
         if crate::fp_browser::should_show_fp_active_notice() {
@@ -2609,7 +2621,12 @@ impl SessionManager {
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     if crate::fp_browser::is_running(&uuid) {
-      return Ok(true);
+      // v16：若该实例是为普通单屏启动的（未开 CDP 调试端口），放进分屏格时先结束再以带 CDP 的方式重启，
+      // 以便下发自适应缩放脚本；已带 CDP 的实例直接复用。
+      if crate::fp_browser::has_cdp(&uuid) {
+        return Ok(true);
+      }
+      let _ = crate::fp_browser::sleep_account(&uuid);
     }
     let (profile_dir, entry_url, proxy_url, auto_approve) = {
       let locked = self.inner.lock().await;
@@ -2656,6 +2673,8 @@ impl SessionManager {
       &[],
       &chrome,
       auto_approve,
+      // v16：分屏格里的网页需要 CDP 下发自适应缩放，所以在分屏场景启动时开启 CDP 调试端口。
+      true,
     )
     .await?;
     Ok(true)
@@ -2736,6 +2755,15 @@ impl SessionManager {
     let Ok(url) = Url::parse(&entry_url) else {
       return;
     };
+    // v16：单屏重新拉起同理——仅窗口较窄时开启 CDP，宽屏单屏不带调试端口。
+    let single_narrow = app
+      .get_window("main")
+      .and_then(|w| {
+        let size = w.inner_size().ok()?;
+        let scale = w.scale_factor();
+        Some((size.width as f64 / scale.max(0.5)) < 1000.0)
+      })
+      .unwrap_or(false);
     if crate::fp_browser::launch_account_page(
       app,
       &key.uuid,
@@ -2746,6 +2774,7 @@ impl SessionManager {
       &cookies,
       &chrome,
       auto_approve,
+      single_narrow,
     )
     .await
     .is_ok()
