@@ -461,12 +461,14 @@ mod imp {
     proxy_url: Option<String>,
     /// 拉起时的入口 URL（弹出大窗被关闭后自动收回贴靠重拉起时复用）。
     entry_url: String,
-    /// v12：当前通过 CDP 模拟的页面可视区尺寸（CSS px，含左侧 inset 补偿）；None = 未覆盖（原生窗口视口 / 弹出大窗）。
+    /// v13：当前已应用的网页等比适配目标 hole 尺寸（CSS px）。None = 未缩放（1:1 原生视口 / 弹出大窗）。
     viewport_applied: Option<(i32, i32)>,
-    /// v12：是否有一个 CDP 视口适配任务正在进行（避免每帧重复下发）。
+    /// v13：是否有一个 CDP 等比适配任务正在进行（避免每帧重复下发）。
     viewport_inflight: bool,
-    /// v12：上一次尝试下发视口适配的时间（失败时节流重试，避免 33ms 刷请求）。
+    /// v13：上一次尝试下发适配的时间（失败时节流重试，避免 33ms 刷请求）。
     viewport_last_attempt: Option<Instant>,
+    /// v13：已注册的「新文档自动应用 root zoom」脚本 identifier（导航后仍生效）。
+    fit_script_id: Option<String>,
   }
 
   /// 右侧多开分屏中的一个格子（CSS 像素矩形，相对于前端视口左上角）。
@@ -1062,6 +1064,7 @@ mod imp {
           viewport_applied: None,
           viewport_inflight: false,
           viewport_last_attempt: None,
+          fit_script_id: None,
         },
       );
     }
@@ -1728,12 +1731,6 @@ mod imp {
   /// - clip_top：物理裁掉 Chromium `--app` 顶部自绘的 `- □ ×` 标题条（34 逻辑像素，约 32~34px）；
   /// - inset：窗口左/右/下各外扩的像素数（6 逻辑像素），连同外扩像素一起裁掉，
   ///   把 `--app` 窗口自带的浅灰描边完全裁出可见区域之外，网页内容四边严丝合缝。
-  fn inset_css_f(dpi: u32) -> i32 {
-    let (_, inset) = dock_clip_metrics(dpi);
-    let scale_dpi = (dpi.max(96) as f64) / 96.0;
-    (inset as f64 / scale_dpi).round() as i32
-  }
-
   fn dock_clip_metrics(dpi: u32) -> (i32, i32) {
     let scale = (dpi.max(96) as f64) / 96.0;
     let clip_top = (34.0 * scale).round() as i32;
@@ -1741,26 +1738,17 @@ mod imp {
     (clip_top, inset)
   }
 
-  /// Chromium 顶层窗口的最小窗口尺寸（逻辑像素，约 640×480）。
-  /// v12：分屏格比 Chromium 最小宽度窄时，绝不能请求比最小尺寸更小的外框——否则 Chromium
-  /// 会在收到 WM_SIZE 后自行改写窗口尺寸/重设窗口区域，导致 SetWindowRgn 裁剪丢失、窗口溢出
-  /// 相邻格并盖住格子顶栏。改为把「外框」撑到最小尺寸，再用 SetWindowRgn 严格裁到 hole 大小。
-  const DOCK_MIN_OUTER_W_LOGICAL: f64 = 640.0;
-  const DOCK_MIN_OUTER_H_LOGICAL: f64 = 480.0;
-
-  /// 计算实际提交给 SetWindowPos 的外框宽高：大于等于 Chromium 最小尺寸，且大于等于
-  /// 裁剪所需的 (hole + 偏移)；多余部分全部被 SetWindowRgn 裁掉，不会溢出。
-  fn dock_outer_size(rw: i32, rh: i32, clip_top: i32, inset: i32, dpi: u32) -> (i32, i32) {
-    let scale = (dpi.max(96) as f64) / 96.0;
-    let min_w = (DOCK_MIN_OUTER_W_LOGICAL * scale).round() as i32;
-    let min_h = (DOCK_MIN_OUTER_H_LOGICAL * scale).round() as i32;
-    let w = (rw + inset * 2).max(min_w);
-    let h = (rh + clip_top + inset).max(min_h);
-    (w, h)
+  /// v13：实际提交给 SetWindowPos 的外框宽高 = hole + 四周裁剪偏置（不再人为撑大到 640×480）。
+  /// v12 撑大外框反而触发了 Chromium 对窗口尺寸/窗口区域的反复重设（SetWindowRgn 裁剪被清掉，
+  /// Chrome 窗口向上盖住了 34px 的格子顶栏）。v13 恢复 v9–v11 已被真机验证的精确外框；
+  /// 即使 Chromium 自行把外框改大，下面的 window_outer_rect_ok 也会接受“≥ 所需大小”，
+  /// 只保证左上角对齐，超出部分交给 SetWindowRgn 严格裁掉，避免与 Chromium 对抗。
+  fn dock_outer_size(rw: i32, rh: i32, clip_top: i32, inset: i32) -> (i32, i32) {
+    (rw + inset * 2, rh + clip_top + inset)
   }
 
-  /// 当前 chrome.exe 窗口外框矩形是否与期望完全一致（每帧核对，Chromium 自行改尺寸时立即纠正）。
-  fn window_outer_rect_matches(hwnd: Hwnd, target: (i32, i32, i32, i32)) -> bool {
+  /// 当前 chrome.exe 窗口外框是否满足期望：左上角严格一致，且宽高不小于所需（允许 Chromium 自行增大）。
+  fn window_outer_rect_ok(hwnd: Hwnd, target: (i32, i32, i32, i32)) -> bool {
     unsafe {
       let mut rc = Rect {
         left: 0,
@@ -1773,8 +1761,8 @@ mod imp {
       }
       rc.left == target.0
         && rc.top == target.1
-        && (rc.right - rc.left) == target.2
-        && (rc.bottom - rc.top) == target.3
+        && (rc.right - rc.left) >= target.2
+        && (rc.bottom - rc.top) >= target.3
     }
   }
 
@@ -2207,8 +2195,7 @@ mod imp {
           u16,
           Option<String>,
           Option<(i32, i32)>,
-          f64,
-          f64,
+          Option<String>,
         )> = Vec::new();
         let app_opt: Option<AppHandle>;
         {
@@ -2306,11 +2293,12 @@ mod imp {
               None
             };
             let visible_now = effective_rect.is_some() && main_ok;
-            // v12：单窗 / 2分屏 / 4分屏统一做视口适配。
-            // Chromium 窗口有最小宽度（约 500px），分屏格或拉窄后的单屏比它窄时，仅靠 SetWindowRgn 裁掉
-            // 右侧只会露出网页左上角；这里让网页视口本身等于 hole 的实际大小（1:1，不缩放失真），
-            // 页面按格子宽高重新排版完整显示。宽度补偿左侧 inset 裁剪（多留 inset_css 宽），
-            // 保证右边缘既不切字也不留白。弹出大窗 / 隐藏时下发 None 清除覆盖、恢复 1:1。
+            // v13：单窗 / 2分屏 / 4分屏统一做「桌面基准 760px + 等比缩放」适配。
+            // v12 的 Emulation.setDeviceMetricsOverride 在真实窗口里会把页面渲染成错位/截断，
+            // v13 改为对页面根元素设置 CSS zoom（z = clamp(hole_css_w / 760, 0.42, 1.0)）：
+            // 布局宽度变为 760 CSS 后再等比缩进格子，Hark 的 600px 卡片 / BrowserLeaks 的
+            // body min-width:640px 都能完整显示、不切字不溢出；不动 screen.* / DPR 指纹。
+            // hole 宽度 ≥ 760（单屏宽裕）时 z=1，清除缩放恢复 1:1；弹出大窗 / 隐藏时下发 None 清除。
             let desired_viewport: Option<(i32, i32)> = if !inst.detached
               && !is_auth
               && visible_now
@@ -2318,33 +2306,24 @@ mod imp {
               if let Some((_, _, rw, rh)) = effective_rect {
                 let (_, _, dpi) = main_client_origin_and_dpi(main as Hwnd);
                 let scale_dpi = (dpi.max(96) as f64) / 96.0;
-                let (_, inset) = dock_clip_metrics(dpi);
-                let inset_css = (inset as f64 / scale_dpi).round() as i32;
                 let hole_css_w = ((rw as f64) / scale_dpi).round().max(2.0) as i32;
                 let hole_css_h = ((rh as f64) / scale_dpi).round().max(2.0) as i32;
-                Some((hole_css_w + inset_css.max(0), hole_css_h))
+                Some((hole_css_w, hole_css_h))
               } else {
                 None
               }
             } else {
               None
             };
-            if inst.cdp_port != 0 && inst.viewport_applied != desired_viewport && !inst.viewport_inflight {
+            if inst.cdp_port != 0
+              && inst.viewport_applied != desired_viewport
+              && !inst.viewport_inflight
+            {
               let retry_ok = inst
                 .viewport_last_attempt
                 .map(|t| t.elapsed() >= Duration::from_millis(1200))
                 .unwrap_or(true);
               if retry_ok {
-                let (_, _, dpi) = main_client_origin_and_dpi(main as Hwnd);
-                let dpi_scale = (dpi.max(96) as f64) / 96.0;
-                let dpr = dpi_scale;
-                let fallback_scale = if let Some((_, _, rw, _rh)) = effective_rect {
-                  let actual_css_w = ((rw as f64) / dpi_scale).max(520.0);
-                  let hole_css_w = ((rw as f64) / dpi_scale) - (inset_css_f(dpi) as f64);
-                  (hole_css_w / actual_css_w).clamp(0.45, 1.0)
-                } else {
-                  1.0
-                };
                 inst.viewport_inflight = true;
                 inst.viewport_last_attempt = Some(Instant::now());
                 viewport_updates.push((
@@ -2352,8 +2331,7 @@ mod imp {
                   inst.cdp_port,
                   inst.target_id.clone(),
                   desired_viewport,
-                  dpr,
-                  fallback_scale,
+                  inst.fit_script_id.clone(),
                 ));
               }
             }
@@ -2439,19 +2417,17 @@ mod imp {
                   // `- □ ×` 标题条与四周描边都画在可见区域之外；再用 SetWindowRgn
                   // 严格裁剪到 (inset, clip_top) ~ (inset+rw, clip_top+rh)，使可见网页内容恰好等于
                   // 主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（单窗、分屏格或授权舞台的纯可视矩形）。
-                  // v12：如果分屏格比 Chromium 最小窗口宽度窄，外框先撑到 Chromium 最小尺寸
-                  // （否则 Chromium 会自行改写尺寸并重置窗口区域），超出部分由窗口区域物理裁掉。
-                  let (outer_w, outer_h) = dock_outer_size(rw, rh, clip_top, inset, dpi);
+                  let (outer_w, outer_h) = dock_outer_size(rw, rh, clip_top, inset);
                   let target = (ox + rx - inset, oy + ry - clip_top, outer_w, outer_h);
                   let region_key = (inset, clip_top, rw, rh);
                   let need_region = inst.clip_applied != Some(region_key) || redocked || force_frame;
-                  // v12：每帧核对实际外框位置与窗口区域——Chromium 尺寸变化/重绘后丢失裁剪区域时立即重套，
-                  // 保证 Chrome 窗口绝不溢出分屏格，也绝不向上盖住格子顶栏。
+                  // v13：每帧核对左上角与最小尺寸、以及窗口区域。Chromium 自行把外框改大时接受（只裁不抢），
+                  // 一旦裁剪区域丢失立即重套，保证 Chrome 永远不溢出、不向上盖住格子顶栏。
                   let rect_matches = inst.shown
                     && inst.last_applied_rect == Some(target)
                     && !redocked
                     && !force_frame
-                    && window_outer_rect_matches(hwnd, target);
+                    && window_outer_rect_ok(hwnd, target);
                   let region_matches = !need_region
                     && window_region_matches(hwnd, clip_top, inset, rw, rh);
                   if rect_matches && region_matches {
@@ -2568,16 +2544,17 @@ mod imp {
             }
           }
         }
-        // v12：异步下发 CDP 视口适配（拆到状态锁外，避免阻塞 33ms 轮询）。
-        for (uuid, port, target_id, viewport, dpr, fallback_scale) in viewport_updates {
+        // v13：异步下发 CDP 等比缩放适配（拆到状态锁外，避免阻塞 33ms 轮询）。
+        for (uuid, port, target_id, viewport, old_script_id) in viewport_updates {
           tauri::async_runtime::spawn(async move {
-            let ok = cdp_apply_viewport(port, target_id.as_deref(), viewport, dpr, fallback_scale)
-              .await;
+            let (ok, new_script_id) =
+              cdp_apply_fit(port, target_id.as_deref(), viewport, old_script_id).await;
             let mut st = lock_state();
             if let Some(inst) = st.accounts.get_mut(&uuid) {
               inst.viewport_inflight = false;
               if ok {
                 inst.viewport_applied = viewport;
+                inst.fit_script_id = new_script_id;
               }
             }
           });
@@ -2847,94 +2824,123 @@ mod imp {
     Some((target_id, script_id))
   }
 
-  /// v12：通过本地 CDP 让网页视口适配到分屏格 / 单窗可视区的实际大小。
-  /// - Some((w, h))：Emulation.setDeviceMetricsOverride 仅覆盖视口的 width/height，
-  ///   deviceScaleFactor 传真实 DPI 比例（保持 devicePixelRatio 不变），**不传 screenWidth/screenHeight**，
-  ///   因此不会改动 screen.* 等指纹字段；页面按格子实际宽度重新排版（不切字、不留白）。
-  ///   若该版本不支持则回退到页面内 CSS transform: scale(s) 等比缩进。
-  /// - None：清除覆盖（弹出大窗 / 隐藏 / 切回原生），恢复 1:1。
-  async fn cdp_apply_viewport(
+  /// v13：网页等比适配基准宽度（CSS px）。hole 宽度 < 760 时按 hole/760 等比缩小根元素。
+  const FIT_BASE_W_CSS: f64 = 760.0;
+  const FIT_MIN_SCALE: f64 = 0.42;
+
+  fn fit_scale_for_hole(hole_css_w: i32) -> f64 {
+    let raw = (hole_css_w as f64) / FIT_BASE_W_CSS;
+    if !raw.is_finite() {
+      return 1.0;
+    }
+    raw.clamp(FIT_MIN_SCALE, 1.0)
+  }
+
+  /// 清除网页上的缩放/旧版 transform 覆盖（恢复 1:1）。
+  fn fit_reset_js() -> &'static str {
+    "(() => { try { const de = document.documentElement; if (de) { de.style.removeProperty('zoom'); de.style.transform = ''; de.style.transformOrigin = ''; } window.__wxFitZoom = 1; } catch (_) {} })()"
+  }
+
+  /// 生成「对根元素设置 CSS zoom」脚本；设置 zoom 后布局宽度 = 窗口宽 / z，
+  /// 页面按桌面宽度（约 760CSS）排版再整体等比缩进格子，不切字、不横向溢出。
+  /// 不触碰 screen.* / devicePixelRatio 等指纹字段。
+  fn fit_zoom_js(z: f64) -> String {
+    if z >= 0.999 {
+      return fit_reset_js().to_string();
+    }
+    format!(
+      "(() => {{ const z = {z:.5}; window.__wxFitZoom = z; const apply = () => {{ try {{ const de = document.documentElement; if (de) de.style.setProperty('zoom', String(z), 'important'); }} catch (_) {{}} }}; apply(); try {{ if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply, {{ once: true }}); window.addEventListener('load', apply, {{ once: true }}); }} catch (_) {{}} }})()"
+    )
+  }
+
+  /// v13：通过本地 CDP 对页面根元素应用 / 清除「桌面基准 + 等比缩放」。
+  /// - Some((hole_w, hole_h))：z = clamp(hole_w / 760, 0.42, 1.0)。
+  ///   z < 1 时立即 Runtime.evaluate 设置 document.documentElement.style.zoom，
+  ///   并用 Page.addScriptToEvaluateOnNewDocument 注册，保证之后新加载/跳转的文档同样生效；
+  ///   z = 1 时移除旧注册脚本并清除 zoom（恢复 1:1）。
+  /// - None：弹出大窗 / 隐藏 / 切回原生，移除脚本并清除 zoom。
+  /// 返回 (是否成功, 新的新文档脚本 identifier)。
+  async fn cdp_apply_fit(
     port: u16,
     preferred_target: Option<&str>,
-    viewport: Option<(i32, i32)>,
-    dpr: f64,
-    fallback_scale: f64,
-  ) -> bool {
+    fit: Option<(i32, i32)>,
+    old_script_id: Option<String>,
+  ) -> (bool, Option<String>) {
     let Ok(client) = reqwest::Client::builder()
       .no_proxy()
       .timeout(Duration::from_millis(1200))
       .build()
     else {
-      return false;
+      return (false, old_script_id);
     };
     let Some((_target, ws_url)) = cdp_pick_page(&client, port, preferred_target).await else {
-      return false;
+      return (false, old_script_id);
     };
     let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url.as_str()).await else {
-      return false;
+      return (false, old_script_id);
     };
-    let reset_js = "(() => { try { const de = document.documentElement; if (de) { de.style.transform = ''; de.style.transformOrigin = ''; de.style.zoom = ''; } } catch (_) {} })()";
-    let ok = if let Some((w, h)) = viewport {
-      let res = cdp_call(
+    let _ = cdp_call(&mut ws, 1, "Page.enable", serde_json::json!({})).await;
+    // 清掉 v12 可能残留的 deviceMetrics 覆盖（若从旧版热更新过来）。
+    let _ = cdp_call(
+      &mut ws,
+      2,
+      "Emulation.clearDeviceMetricsOverride",
+      serde_json::json!({}),
+    )
+    .await;
+    if let Some(old) = old_script_id {
+      let _ = cdp_call(
         &mut ws,
-        1,
-        "Emulation.setDeviceMetricsOverride",
-        serde_json::json!({
-          "width": w.max(1),
-          "height": h.max(1),
-          "deviceScaleFactor": if dpr.is_finite() && dpr > 0.1 { dpr } else { 1.0 },
-          "mobile": false
-        }),
+        3,
+        "Page.removeScriptToEvaluateOnNewDocument",
+        serde_json::json!({ "identifier": old }),
       )
       .await;
-      if res.is_ok() {
-        let _ = cdp_call(
+    }
+    let (ok, new_id) = match fit {
+      Some((hole_w, _hole_h)) => {
+        let z = fit_scale_for_hole(hole_w);
+        let js = fit_zoom_js(z);
+        let applied = cdp_call(
           &mut ws,
-          2,
-          "Runtime.evaluate",
-          serde_json::json!({ "expression": reset_js, "returnByValue": false }),
-        )
-        .await;
-        true
-      } else {
-        // 回退：页面内 CSS transform 等比缩放（不覆盖 screen.* 等指纹字段）。
-        let scale = if fallback_scale.is_finite() {
-          fallback_scale.clamp(0.45, 1.0)
-        } else {
-          1.0
-        };
-        let js = format!(
-          "(() => {{ try {{ const de = document.documentElement; if (!de) return; de.style.transformOrigin = '0 0'; de.style.transform = 'scale({scale:.4})'; de.style.zoom = ''; }} catch (_) {{}} }})()"
-        );
-        cdp_call(
-          &mut ws,
-          2,
+          4,
           "Runtime.evaluate",
           serde_json::json!({ "expression": js, "returnByValue": false }),
         )
         .await
-        .is_ok()
+        .is_ok();
+        let mut script_id: Option<String> = None;
+        if z < 0.999 {
+          if let Ok(res) = cdp_call(
+            &mut ws,
+            5,
+            "Page.addScriptToEvaluateOnNewDocument",
+            serde_json::json!({ "source": js }),
+          )
+          .await
+          {
+            script_id = res
+              .get("identifier")
+              .and_then(|v| v.as_str())
+              .map(|s| s.to_string());
+          }
+        }
+        (applied, script_id)
       }
-    } else {
-      let cleared = cdp_call(
-        &mut ws,
-        1,
-        "Emulation.clearDeviceMetricsOverride",
-        serde_json::json!({}),
-      )
-      .await
-      .is_ok();
-      let _ = cdp_call(
-        &mut ws,
-        2,
-        "Runtime.evaluate",
-        serde_json::json!({ "expression": reset_js, "returnByValue": false }),
-      )
-      .await;
-      cleared
+      None => {
+        let reset = cdp_call(
+          &mut ws,
+          4,
+          "Runtime.evaluate",
+          serde_json::json!({ "expression": fit_reset_js(), "returnByValue": false }),
+        )
+        .await
+        .is_ok();
+        (reset, None)
+      }
     };
     let _ = ws.close(None).await;
-    ok
+    (ok, new_id)
   }
 
   async fn cdp_bootstrap(
@@ -3436,6 +3442,7 @@ mod imp {
           viewport_applied: None,
           viewport_inflight: false,
           viewport_last_attempt: None,
+          fit_script_id: None,
         },
       );
     }
