@@ -48,7 +48,7 @@ internal object AndroidDownloads {
                 val imgValues = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, filename)
                     put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Diehao/")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/CommandRoom/")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
                 val imgUri = runCatching {
@@ -99,7 +99,7 @@ internal object AndroidDownloads {
             PackageManager.PERMISSION_GRANTED && Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED
         val usedGallery = publicDownloads && saveToGallery
         val directory = when {
-            usedGallery -> File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Diehao")
+            usedGallery -> File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "CommandRoom")
             publicDownloads -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             else -> context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(context.filesDir, "Download")
         }
