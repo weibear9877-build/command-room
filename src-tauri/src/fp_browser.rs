@@ -3580,7 +3580,7 @@ mod imp {
                         }
                       }
                       // 同步成功后立刻用最新 Cookie 校验协议登录态，让 Hark / Muse 绿点自动亮起。
-                      refresh_auth_after_cookie_sync(&app_task, &mgr, &provider_id, &uuid).await;
+                      refresh_auth_after_cookie_sync(&app_task, &mgr, &provider_id, &uuid);
                     }
                   }
                 }
@@ -4316,7 +4316,7 @@ mod imp {
               inst.cookie_fingerprint = fp;
             }
           }
-          refresh_auth_after_cookie_sync(&app, &mgr, &provider_id, uuid).await;
+          refresh_auth_after_cookie_sync(&app, &mgr, &provider_id, uuid);
         }
       }
     };
@@ -4324,8 +4324,10 @@ mod imp {
   }
 
   /// v22：Cookie 回写成功后，立刻用最新 Cookie 按协议接口校验一次登录态（Hark / Muse），
-  /// 让已登录的绿点与「⚡ 协议 | 网页」切换控件在零 CDP 单屏下也能自动出现。
-  async fn refresh_auth_after_cookie_sync(
+  /// 让已登录的绿点与「协议 | 网页」切换控件在零 CDP 单屏下自动出现。
+  /// 注意：必须通过独立任务（spawn）执行，不能在本 await 链里直接 await——
+  /// 协议校验链路会反向调用 fp_browser::flush_cookie_sync，直接 await 会形成异步递归（E0733）。
+  fn refresh_auth_after_cookie_sync(
     app: &AppHandle,
     mgr: &std::sync::Arc<crate::session_manager::SessionManager>,
     provider_id: &str,
@@ -4341,9 +4343,13 @@ mod imp {
       provider_id: pid,
       uuid: uuid.to_string(),
     };
-    let _ = mgr
-      .refresh_lightweight_account_status(app, key, false)
-      .await;
+    let app = app.clone();
+    let mgr = std::sync::Arc::clone(mgr);
+    tauri::async_runtime::spawn(async move {
+      let _ = mgr
+        .refresh_lightweight_account_status(&app, key, false)
+        .await;
+    });
   }
 
   // ---------- v22：零 CDP 单屏直接从 fp-chromium Cookies SQLite 读取（DPAPI + AES-256-GCM） ----------
