@@ -167,6 +167,7 @@ const APP_COMMANDS: &[&str] = &[
   "rotate_fp_seed",
   "set_fp_detached",
   "set_fp_split_layout",
+  "set_fp_auth_view",
   "ensure_fp_account_running",
   "sleep_fp_account",
 ];
