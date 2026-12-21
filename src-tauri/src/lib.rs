@@ -3509,6 +3509,7 @@ async fn set_fp_split_layout(
   view_w: f64,
   view_h: f64,
   slots: Vec<FpSplitSlotArg>,
+  pinned_uuids: Option<Vec<String>>,
   single_uuid: Option<String>,
   single_x: Option<f64>,
   single_y: Option<f64>,
@@ -3542,7 +3543,14 @@ async fn set_fp_split_layout(
     };
     Some((clean, rect))
   });
-  fp_browser::set_split_layout(mode, view_w, view_h, converted, single);
+  fp_browser::set_split_layout(
+    mode,
+    view_w,
+    view_h,
+    converted,
+    single,
+    pinned_uuids.unwrap_or_default(),
+  );
   Ok(())
 }
 
@@ -3576,7 +3584,8 @@ async fn set_fp_auth_view(
   Ok(())
 }
 
-/// 分屏多开：确保指定账号的 fingerprint-chromium 正在运行（不改变当前主账号的 active slot）。
+/// 分屏多开 / 切回网页模式：确保指定账号的 fingerprint-chromium 正在运行且已显示。
+/// `singleScreen = true` 表示单屏切回网页模式（宽屏单屏保持零 CDP；分屏格调用不传，默认总是带 CDP）。
 #[tauri::command]
 async fn ensure_fp_account_running(
   app: AppHandle,
@@ -3584,6 +3593,7 @@ async fn ensure_fp_account_running(
   webview: tauri::Webview,
   provider_id: String,
   uuid: String,
+  single_screen: Option<bool>,
 ) -> Result<bool, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以拉起分屏指纹浏览器".to_string());
@@ -3594,7 +3604,7 @@ async fn ensure_fp_account_running(
   }
   let mgr_arc = mgr.inner().clone();
   mgr_arc
-    .ensure_fp_account_running(&app, provider_id.trim(), &clean)
+    .ensure_fp_account_running(&app, provider_id.trim(), &clean, single_screen.unwrap_or(false))
     .await
 }
 

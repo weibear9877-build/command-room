@@ -114,17 +114,28 @@ mod stub {
   pub fn close_account(_uuid: &str) {}
   pub fn close_all() {}
   pub async fn flush_cookie_sync(_uuid: &str) {}
+  /// v22：刷新/恢复指定账号的指纹浏览器页面（非 Windows 无实现）。
+  pub async fn reload_fp_account(_app: &tauri::AppHandle, _uuid: &str) -> Result<(), String> {
+    Ok(())
+  }
+  /// v22：让轮询线程强制重新贴靠/显示该账号窗口（非 Windows 无实现）。
+  pub fn resync_account(_uuid: &str) {}
   pub fn set_split_layout(
     _mode: u32,
     _view_w: f64,
     _view_h: f64,
     _slots: Vec<(String, Option<(f64, f64, f64, f64)>)>,
     _single: Option<(String, Option<(f64, f64, f64, f64)>)>,
+    _pinned: Vec<String>,
   ) {
   }
   /// v19：非 Windows 平台没有分屏贴靠窗口，恒为单窗模式。
   pub fn split_mode() -> u32 {
     1
+  }
+  /// v22：该账号当前是否钉在右侧舞台上（非 Windows 无贴靠窗口，恒为 false）。
+  pub fn is_account_pinned_on_stage(_uuid: &str) -> bool {
+    false
   }
   pub fn set_auth_view(
     _uuid: &str,
@@ -199,7 +210,7 @@ pub async fn launch_account_page(
 
 #[cfg(windows)]
 mod imp {
-  use std::collections::HashMap;
+  use std::collections::{HashMap, HashSet};
   use std::ffi::c_void;
   use std::path::{Path, PathBuf};
   use std::process::{Child, Command};
@@ -210,6 +221,9 @@ mod imp {
   use tauri::{AppHandle, Emitter, Manager};
 
   use crate::platform::ImportedCookieSpec;
+  // v22：零 CDP 单屏下只读解密 fp-chromium Cookies SQLite（DPAPI + AES-256-GCM）。
+  use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+  use base64::Engine as _;
 
   // ---------- Win32 原始 FFI（user32，避免额外依赖） ----------
   type Hwnd = *mut c_void;
@@ -522,6 +536,32 @@ mod imp {
       cb_attribute: u32,
     ) -> i32;
   }
+
+  // ---------- v22：Win32 DPAPI（crypt32 / kernel32）用于本地解密 fp-chromium Cookie 主密钥 ----------
+  #[repr(C)]
+  struct DataBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+  }
+
+  #[link(name = "crypt32")]
+  extern "system" {
+    fn CryptUnprotectData(
+      p_data_in: *mut DataBlob,
+      ppsz_data_descr: *mut *mut u16,
+      p_optional_entropy: *mut DataBlob,
+      pv_reserved: *mut c_void,
+      p_prompt_struct: *mut c_void,
+      dw_flags: u32,
+      p_data_out: *mut DataBlob,
+    ) -> i32;
+  }
+
+  #[link(name = "kernel32")]
+  extern "system" {
+    fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+  }
+
   const EVENT_OBJECT_SHOW: u32 = 0x8002;
   const OBJID_WINDOW: i32 = 0;
   const CHILDID_SELF: i32 = 0;
@@ -651,6 +691,9 @@ mod imp {
     split_view: (f64, f64),
     /// 当前分屏中每个可见格子的账号 uuid 与其 CSS 像素矩形。
     split_slots: Vec<SplitSlot>,
+    /// v22：前端当前钉在右侧舞台上的全部账号 uuid（单窗当前账号 + 2/4 分屏所有已占格账号，
+    /// 含被选号浮层/弹窗遮挡暂时不上报矩形的格）。这些账号一律视为活跃、永不被自动休眠回收。
+    pinned_uuids: HashSet<String>,
     /// v11：前端实测的「单窗」可视矩形（CSS 像素，相对视口左上角）与所属账号 uuid。
     /// 前端在每次 render / resize / 模式切换 / 收回贴靠 / 最大化还原 / DPI 变化时立即上报，
     /// 作为单窗贴靠的唯一权威几何（不再依赖 left_pane_width*zoom 推算，避免切换后漂移）。
@@ -686,6 +729,7 @@ mod imp {
         split_mode: 1,
         split_view: (0.0, 0.0),
         split_slots: Vec::new(),
+        pinned_uuids: HashSet::new(),
         single_slot: None,
         layout_reported: false,
         auth_views: HashMap::new(),
@@ -809,6 +853,31 @@ mod imp {
     lock_state().split_mode
   }
 
+  /// v22：判断账号是否钉在本轮右侧舞台上（单窗正在展示的账号，或 2/4 分屏任一格）。
+  /// 这类账号即使某帧因最小化 / 弹窗遮挡 / 选号浮层暂时不可见，也一律视为活跃、永不被自动休眠回收。
+  fn uuid_pinned_on_stage(st: &SharedState, uuid: &str) -> bool {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return false;
+    }
+    if st.pinned_uuids.contains(clean) {
+      return true;
+    }
+    if st.split_mode > 1 {
+      st.split_slots.iter().any(|s| s.uuid == clean)
+    } else {
+      st.single_slot
+        .as_ref()
+        .is_some_and(|(u, _)| u == clean)
+    }
+  }
+
+  /// v22：供 session_manager 的「后台空闲自动回收」查询——在屏活跃账号永不被回收。
+  pub fn is_account_pinned_on_stage(uuid: &str) -> bool {
+    let st = lock_state();
+    uuid_pinned_on_stage(&st, uuid)
+  }
+
   /// 更新右侧多开分屏布局：mode = 1 单窗 / 2 二分屏 / 4 四宫格；
   /// view_w/view_h 为前端 CSS 视口宽高；slots 为每个可见格子的 (uuid, 相对视口左上角的 CSS 像素矩形)，
   /// 轮询线程会按主窗口客户区实际物理尺寸等比例换算后，让每个账号的 fingerprint-chromium 实例
@@ -819,8 +888,15 @@ mod imp {
     view_h: f64,
     slots: Vec<(String, Option<(f64, f64, f64, f64)>)>,
     single: Option<(String, Option<(f64, f64, f64, f64)>)>,
+    pinned: Vec<String>,
   ) {
     let mut st = lock_state();
+    // v22：记录前端上报的在屏活跃账号（单窗当前账号 + 2/4 分屏全部占格账号）。
+    st.pinned_uuids = pinned
+      .into_iter()
+      .map(|u| u.trim().to_string())
+      .filter(|u| !u.is_empty() && !u.starts_with("auth:"))
+      .collect();
     let prev_mode = st.split_mode;
     let prev_view = st.split_view;
     let prev_slots: Vec<(String, (f64, f64, f64, f64))> = st
@@ -2106,10 +2182,37 @@ mod imp {
     }
   }
 
-  /// 当前窗口区域是否正好是期望的 (l, t) ~ (l + hole_w, t + hole_h)。
+  /// v22：贴靠裁剪区右侧/底部再内缩的逻辑像素（按窗口 DPI 换算为物理像素）。
+  /// 真机 2/4 分屏实测每格右侧与底部多出约 1~2px 深色细线（Chrome 内容子窗口右/下边缘外露），
+  /// 只裁右侧与底部、左侧与顶部保持 0 内缩，绝不裁到左侧/顶部内容，也不动滚动条主体。
+  const DOCK_RIGHT_BOTTOM_TRIM_LOGICAL: f64 = 2.0;
+
+  /// 当前窗口 DPI 下右/下边缘需要内缩的物理像素（至少 1px）。
+  fn dock_right_bottom_trim(hwnd: Hwnd) -> i32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    ((DOCK_RIGHT_BOTTOM_TRIM_LOGICAL * dpi as f64) / 96.0)
+      .round()
+      .max(1.0) as i32
+  }
+
+  /// v22：贴靠裁剪区唯一整数坐标公式——apply_dock_region（SetWindowRgn）与 window_region_matches
+  /// （GetWindowRgnBox 比对）必须共同调用本函数，保证两者算出的 (left, top, right, bottom) 逐像素完全一致，
+  /// 绝不可能因差 1px 导致每 33ms/90ms 反复重套 SetWindowRgn 或鬼畜闪烁。
+  fn dock_region_bounds(crop: DockCrop, hole_w: i32, hole_h: i32, trim: i32) -> (i32, i32, i32, i32) {
+    let left = crop.l;
+    let top = crop.t;
+    let right = (left + hole_w - trim).max(left + 1);
+    let bottom = (top + hole_h - trim).max(top + 1);
+    (left, top, right, bottom)
+  }
+
+  /// 当前窗口区域是否正好是期望的 (l, t) ~ (l + hole_w - trim, t + hole_h - trim)。
   /// v14：改用 GetWindowRgnBox 直接读取（不创建/释放 GDI 对象），每帧开销极低。
   /// 返回值：0 = ERROR，1 = NULLREGION（窗口没有裁剪区域 = 整窗可见），2 = 单矩形，3 = 复杂区域。
   fn window_region_matches(hwnd: Hwnd, crop: DockCrop, hole_w: i32, hole_h: i32) -> bool {
+    let trim = dock_right_bottom_trim(hwnd);
+    let (l, t, r, b) = dock_region_bounds(crop, hole_w, hole_h, trim);
     unsafe {
       let mut rc = Rect {
         left: 0,
@@ -2119,20 +2222,23 @@ mod imp {
       };
       let kind = GetWindowRgnBox(hwnd, &mut rc);
       // 我们永远设置的是单个矩形（返回 SIMPLEREGION=2）；无区域/失败（≤ 1）时直接判不匹配。
-      (kind == 2 || kind == 3)
-        && rc.left == crop.l
-        && rc.top == crop.t
-        && rc.right == crop.l + hole_w
-        && rc.bottom == crop.t + hole_h
+      (kind == 2 || kind == 3) && rc.left == l && rc.top == t && rc.right == r && rc.bottom == b
     }
   }
 
-  /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留网页内容所在的 (l, t) ~ (l+rw, t+rh)，
+  /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留网页内容所在的 (l, t) ~ (l+rw-trim, t+rh-trim)，
   /// 被裁掉的标签栏/地址栏/工具栏/标题栏与四周描边既不可见也不可点（鼠标事件穿透），
   /// 彻底杜绝单独拖动；Chromium 最小宽度撑出 hole 的右/下溢出也一并裁掉。
+  /// v22：右侧/底部再内缩 trim 物理像素，干净裁掉内容窗口右/下边缘外露的 1~2px 黑线；
+  /// 若当前区域已与目标区域完全一致则直接返回，不重复 SetWindowRgn(bRedraw=1) 造成闪烁。
   fn apply_dock_region(hwnd: Hwnd, crop: DockCrop, rw: i32, rh: i32) -> bool {
+    if window_region_matches(hwnd, crop, rw, rh) {
+      return true;
+    }
+    let trim = dock_right_bottom_trim(hwnd);
+    let (l, t, r, b) = dock_region_bounds(crop, rw, rh, trim);
     unsafe {
-      let rgn = CreateRectRgn(crop.l, crop.t, crop.l + rw, crop.t + rh);
+      let rgn = CreateRectRgn(l, t, r, b);
       if rgn.is_null() {
         return false;
       }
@@ -2577,6 +2683,20 @@ mod imp {
     Ok(true)
   }
 
+  /// v22：让轮询线程立即对该账号做一次完整重贴（重新校验样式/裁剪区/显示）。
+  /// 用于切回网页模式或刷新后把已有但被隐藏/未对齐的指纹浏览器窗口恢复显示，不杀进程、不碰 CDP。
+  pub fn resync_account(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    let mut st = lock_state();
+    if let Some(inst) = st.accounts.get_mut(clean) {
+      inst.force_resync = true;
+      inst.crop_settle_until = Some(Instant::now() + Duration::from_millis(700));
+    }
+  }
+
   /// 「换新指纹」：关闭该账号运行中的 chrome.exe，清理缓存（保留 Cookie/登录资料），
   /// 生成并持久化新的随机指纹种子（`.fp_seed_override`），返回新种子。
   /// 调用方随后触发该账号页面重新加载即可用新指纹重启。
@@ -2881,6 +3001,19 @@ mod imp {
             RESIZE_RESYNC_AT_MS.store(0, Ordering::SeqCst);
           }
           let suppress_dock = size_drag_now || resize_waiting;
+          // v22：在屏活跃账号（单窗当前账号 + 2/4 分屏全部已占格账号，含被选号浮层/弹窗暂时遮挡的格）
+          // 永不自动休眠回收：即使某帧 visible_now 为假（最小化/遮挡/选号浮层），也持续刷新活跃时间。
+          let pinned_stage_uuids: HashSet<String> = {
+            let mut set = st.pinned_uuids.clone();
+            if st.split_mode > 1 {
+              for slot in &st.split_slots {
+                set.insert(slot.uuid.clone());
+              }
+            } else if let Some((u, _)) = &st.single_slot {
+              set.insert(u.clone());
+            }
+            set
+          };
           let mut exited: Vec<String> = Vec::new();
           for (uuid, inst) in st.accounts.iter_mut() {
             if let Ok(Some(_)) = inst.child.try_wait() {
@@ -2970,7 +3103,9 @@ mod imp {
               }
             }
             if !inst.detached {
-              if visible_now {
+              // v22：只要账号当前处于单窗活跃舞台或任一 2/4 分屏格中（pinned_stage_uuids），
+              // 一律视为活跃、永不自动休眠回收；仅真正不在屏的后台账号才参与 5 分钟空闲休眠。
+              if visible_now || pinned_stage_uuids.contains(uuid.as_str()) {
                 inst.last_visible_at = now;
               } else if !is_auth
                 && inst.last_visible_at.elapsed() >= Duration::from_secs(FP_IDLE_SLEEP_SECS)
@@ -2981,7 +3116,9 @@ mod imp {
                 continue;
               }
             }
-            if inst.cdp_port != 0
+            // v22：零 CDP 单屏（cdp_port == 0）也每 10 秒检查一次：不走 CDP，而是只读拷贝
+            // fp-chromium 的 Cookies SQLite 并在本地解密读取，登录后能自动同步 Cookie 与亮绿点。
+            if (inst.cdp_port != 0 || !is_auth)
               && !inst.cookie_sync_inflight
               && inst.last_cookie_check_at.elapsed()
                 >= Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS)
@@ -3407,9 +3544,14 @@ mod imp {
           for (uuid, port, provider_id, profile_dir, target_id, expected_fp) in to_check {
             let app_task = app.clone();
             tauri::async_runtime::spawn(async move {
-              let specs = match cdp_fetch_cookies(port, target_id.as_deref()).await {
-                Ok(s) => s,
-                Err(_) => Vec::new(),
+              let specs = if port != 0 {
+                match cdp_fetch_cookies(port, target_id.as_deref()).await {
+                  Ok(s) => s,
+                  Err(_) => Vec::new(),
+                }
+              } else {
+                // v22：零 CDP 单屏（宽屏普通窗口没有 --remote-debugging-port）从磁盘只读读取并解密 Cookie。
+                read_fp_chromium_cookies_from_disk(&profile_dir).unwrap_or_default()
               };
               let filtered = filter_cookies_for_provider(&specs, &provider_id);
               if !filtered.is_empty() {
@@ -3431,10 +3573,14 @@ mod imp {
                       .is_ok()
                     {
                       write_cookie_sync_marker(&profile_dir, &filtered);
-                      let mut st = lock_state();
-                      if let Some(inst) = st.accounts.get_mut(&uuid) {
-                        inst.cookie_fingerprint = fp;
+                      {
+                        let mut st = lock_state();
+                        if let Some(inst) = st.accounts.get_mut(&uuid) {
+                          inst.cookie_fingerprint = fp;
+                        }
                       }
+                      // 同步成功后立刻用最新 Cookie 校验协议登录态，让 Hark / Muse 绿点自动亮起。
+                      refresh_auth_after_cookie_sync(&app_task, &mgr, &provider_id, &uuid).await;
                     }
                   }
                 }
@@ -4131,13 +4277,20 @@ mod imp {
     let Some((app, port, provider_id, profile_dir, target_id, expected_fp)) = info else {
       return;
     };
-    // v16：未开启 CDP 调试端口的实例（普通单屏网页）不做 CDP 回写，避免任何 CDP 连接。
-    if port == 0 {
-      return;
-    }
+    // v22：零 CDP 单屏（port == 0）不再直接放弃回写，而是只读拷贝 fp-chromium 的 Cookies SQLite
+    // 并在本地用 DPAPI + AES-256-GCM 解密读取 —— 全程不开启/不连接任何 CDP 调试端口，
+    // 不会给登录页/人机验证带入自动化痕迹；带 CDP 的实例仍走原 CDP 读取。
     let fut = async {
-      let Ok(specs) = cdp_fetch_cookies(port, target_id.as_deref()).await else {
-        return;
+      let specs = if port != 0 {
+        match cdp_fetch_cookies(port, target_id.as_deref()).await {
+          Ok(s) => s,
+          Err(_) => return,
+        }
+      } else {
+        match read_fp_chromium_cookies_from_disk(&profile_dir) {
+          Ok(s) => s,
+          Err(_) => return,
+        }
       };
       let filtered = filter_cookies_for_provider(&specs, &provider_id);
       if filtered.is_empty() {
@@ -4157,14 +4310,413 @@ mod imp {
           .is_ok()
         {
           write_cookie_sync_marker(&profile_dir, &filtered);
-          let mut st = lock_state();
-          if let Some(inst) = st.accounts.get_mut(uuid) {
-            inst.cookie_fingerprint = fp;
+          {
+            let mut st = lock_state();
+            if let Some(inst) = st.accounts.get_mut(uuid) {
+              inst.cookie_fingerprint = fp;
+            }
           }
+          refresh_auth_after_cookie_sync(&app, &mgr, &provider_id, uuid).await;
         }
       }
     };
-    let _ = tokio::time::timeout(Duration::from_millis(2500), fut).await;
+    let _ = tokio::time::timeout(Duration::from_millis(3500), fut).await;
+  }
+
+  /// v22：Cookie 回写成功后，立刻用最新 Cookie 按协议接口校验一次登录态（Hark / Muse），
+  /// 让已登录的绿点与「⚡ 协议 | 网页」切换控件在零 CDP 单屏下也能自动出现。
+  async fn refresh_auth_after_cookie_sync(
+    app: &AppHandle,
+    mgr: &std::sync::Arc<crate::session_manager::SessionManager>,
+    provider_id: &str,
+    uuid: &str,
+  ) {
+    let Some(pid) = crate::providers::ProviderId::parse(provider_id) else {
+      return;
+    };
+    if !pid.is_hark() && !pid.is_muse() {
+      return;
+    }
+    let key = crate::storage::AccountKey {
+      provider_id: pid,
+      uuid: uuid.to_string(),
+    };
+    let _ = mgr
+      .refresh_lightweight_account_status(app, key, false)
+      .await;
+  }
+
+  // ---------- v22：零 CDP 单屏直接从 fp-chromium Cookies SQLite 读取（DPAPI + AES-256-GCM） ----------
+
+  const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+
+  fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
+    let mut input = blob.to_vec();
+    let mut in_blob = DataBlob {
+      cb_data: input.len() as u32,
+      pb_data: input.as_mut_ptr(),
+    };
+    let mut out_blob = DataBlob {
+      cb_data: 0,
+      pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+      CryptUnprotectData(
+        &mut in_blob,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        0,
+        &mut out_blob,
+      )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+      return Err("DPAPI 解密失败".to_string());
+    }
+    let out = unsafe {
+      std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+    };
+    unsafe {
+      let _ = LocalFree(out_blob.pb_data as *mut c_void);
+    }
+    Ok(out)
+  }
+
+  /// 读取 fp-chromium 的 `Local State` -> `os_crypt.encrypted_key`（DPAPI 保护）并解出 32 字节 AES 主密钥。
+  fn load_fp_chromium_master_key(fp_profile: &Path) -> Result<[u8; 32], String> {
+    let raw = std::fs::read_to_string(fp_profile.join("Local State"))
+      .map_err(|e| format!("读取 fp-chromium Local State 失败: {e}"))?;
+    let val: serde_json::Value =
+      serde_json::from_str(&raw).map_err(|e| format!("解析 Local State 失败: {e}"))?;
+    let b64 = val
+      .get("os_crypt")
+      .and_then(|o| o.get("encrypted_key"))
+      .and_then(|v| v.as_str())
+      .ok_or_else(|| "Local State 缺少 os_crypt.encrypted_key".to_string())?;
+    let decoded = base64::engine::general_purpose::STANDARD
+      .decode(b64)
+      .map_err(|e| format!("解码 encrypted_key 失败: {e}"))?;
+    if decoded.len() <= 5 || &decoded[..5] != b"DPAPI" {
+      return Err("encrypted_key 不是 DPAPI 格式".to_string());
+    }
+    let key_vec = dpapi_unprotect(&decoded[5..])?;
+    if key_vec.len() != 32 {
+      return Err("fp-chromium 主密钥长度异常".to_string());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&key_vec);
+    Ok(key)
+  }
+
+  /// 解密单个 Chromium Cookie 密文（v10/v11 前缀 + 12 字节 nonce + AES-256-GCM），
+  /// 并去掉 Chromium 130+ 在明文前附带的 SHA256(host_key) 32 字节前缀。
+  fn decrypt_chromium_cookie_value(
+    key: &[u8; 32],
+    encrypted: &[u8],
+    host_key: &str,
+    db_version: i64,
+  ) -> Option<String> {
+    if encrypted.len() < 3 + 12 + 16 {
+      return None;
+    }
+    if !encrypted.starts_with(b"v10") && !encrypted.starts_with(b"v11") {
+      return None;
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    let nonce = Nonce::from_slice(&encrypted[3..15]);
+    let plain = cipher.decrypt(nonce, &encrypted[15..]).ok()?;
+    let stripped: &[u8] = if plain.len() >= 32 {
+      use sha2::{Digest, Sha256};
+      let expected = Sha256::digest(host_key.as_bytes());
+      if plain[..32] == expected[..] {
+        &plain[32..]
+      } else if db_version >= 24
+        && std::str::from_utf8(&plain).is_err()
+        && std::str::from_utf8(&plain[32..]).is_ok()
+      {
+        &plain[32..]
+      } else {
+        &plain[..]
+      }
+    } else {
+      &plain[..]
+    };
+    String::from_utf8(stripped.to_vec()).ok()
+  }
+
+  fn chrome_us_to_unix_secs(chrome_us: i64) -> i64 {
+    if chrome_us <= 0 {
+      return 0;
+    }
+    let secs = chrome_us / 1_000_000 - CHROME_EPOCH_OFFSET_SECS;
+    if secs > 0 {
+      secs
+    } else {
+      0
+    }
+  }
+
+  fn chromium_db_samesite(v: i64) -> Option<String> {
+    match v {
+      0 => Some("none".to_string()),
+      1 => Some("lax".to_string()),
+      2 => Some("strict".to_string()),
+      _ => None,
+    }
+  }
+
+  /// v22：零 CDP 单屏（宽屏普通窗口，未开 --remote-debugging-port）下读取 fp-chromium 当前 Cookie：
+  /// 把 `fp-chromium/Network/Cookies` 连同 -wal/-shm 只读拷贝到临时目录，用 Local State 的 DPAPI 主密钥
+  /// 解密每条 v10/v11 Cookie，全程不接触 CDP / 调试端口，不会给登录页或 Turnstile 带入自动化痕迹。
+  /// 若遇到 Chrome v20 应用绑定加密（无法用 DPAPI 主密钥解密）则返回空集合，留待后续重试。
+  fn read_fp_chromium_cookies_from_disk(profile_dir: &Path) -> Result<Vec<ImportedCookieSpec>, String> {
+    let fp_profile = profile_dir.join("fp-chromium");
+    // Chromium 默认资料目录为 <user-data-dir>/Default，Cookies 在 Default/Network/Cookies；
+    // 同时兼容少数扁平目录布局。
+    let db_path = [
+      fp_profile.join("Default").join("Network").join("Cookies"),
+      fp_profile.join("Default").join("Cookies"),
+      fp_profile.join("Network").join("Cookies"),
+      fp_profile.join("Cookies"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .ok_or_else(|| "fp-chromium Cookies 数据库尚未生成".to_string())?;
+    let key = load_fp_chromium_master_key(&fp_profile)?;
+    let tmp_dir = std::env::temp_dir().join(format!(
+      "command_room_fp_cookie_db_{}",
+      uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    let dst = tmp_dir.join("Cookies");
+    let read_res = (|| -> Result<Vec<ImportedCookieSpec>, String> {
+      std::fs::copy(&db_path, &dst).map_err(|e| format!("复制 Cookies 数据库失败: {e}"))?;
+      for suffix in ["-wal", "-shm"] {
+        let mut sidecar_os = db_path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar_src = PathBuf::from(sidecar_os);
+        if sidecar_src.is_file() {
+          let mut dst_os = dst.as_os_str().to_os_string();
+          dst_os.push(suffix);
+          let _ = std::fs::copy(&sidecar_src, PathBuf::from(dst_os));
+        }
+      }
+      let conn = rusqlite::Connection::open_with_flags(
+        &dst,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+      )
+      .map_err(|e| format!("打开 Cookies 数据库失败: {e}"))?;
+      let db_version: i64 = conn
+        .query_row("SELECT value FROM meta WHERE key='version'", [], |row| {
+          let raw: String = row.get(0)?;
+          Ok(raw.parse::<i64>().unwrap_or(0))
+        })
+        .unwrap_or(0);
+      let mut stmt = conn
+        .prepare(
+          "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_httponly, is_secure, samesite FROM cookies",
+        )
+        .map_err(|e| format!("查询 Cookies 失败: {e}"))?;
+      struct RawCookieRow {
+        host_key: String,
+        name: String,
+        value: String,
+        encrypted_value: Vec<u8>,
+        path: String,
+        expires_utc: i64,
+        is_httponly: i64,
+        is_secure: i64,
+        samesite: i64,
+      }
+      let rows: Vec<RawCookieRow> = stmt
+        .query_map([], |row| {
+          Ok(RawCookieRow {
+            host_key: row.get(0)?,
+            name: row.get(1)?,
+            value: row.get(2)?,
+            encrypted_value: row.get(3)?,
+            path: row.get(4)?,
+            expires_utc: row.get(5)?,
+            is_httponly: row.get(6)?,
+            is_secure: row.get(7)?,
+            samesite: row.get(8).unwrap_or(-1),
+          })
+        })
+        .map_err(|e| format!("读取 Cookies 失败: {e}"))?
+        .flatten()
+        .collect();
+      let now_secs = (crate::storage::now_ms() / 1000) as i64;
+      let mut specs = Vec::new();
+      for r in rows {
+        let final_value = if !r.value.trim().is_empty() {
+          r.value
+        } else if !r.encrypted_value.is_empty() {
+          match decrypt_chromium_cookie_value(&key, &r.encrypted_value, &r.host_key, db_version) {
+            Some(v) => v,
+            None => continue,
+          }
+        } else {
+          continue;
+        };
+        if final_value.trim().is_empty()
+          || r.name.trim().is_empty()
+          || r.host_key.trim().is_empty()
+        {
+          continue;
+        }
+        let max_age_secs = if r.expires_utc <= 0 {
+          None
+        } else {
+          let exp = chrome_us_to_unix_secs(r.expires_utc);
+          if exp <= now_secs {
+            continue;
+          }
+          Some((exp - now_secs).max(1).min(365 * 86_400))
+        };
+        specs.push(ImportedCookieSpec {
+          name: r.name.trim().to_string(),
+          value: final_value,
+          domain: r.host_key.trim().to_ascii_lowercase(),
+          path: if r.path.trim().is_empty() {
+            "/".to_string()
+          } else {
+            r.path
+          },
+          secure: r.is_secure != 0,
+          http_only: r.is_httponly != 0,
+          same_site: chromium_db_samesite(r.samesite),
+          max_age_secs,
+        });
+      }
+      Ok(specs)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    read_res
+  }
+
+  /// v22：通过已有 CDP 实例发送 Page.reload（不调用 Page.enable / Runtime.enable，短连接即关）。
+  async fn cdp_reload_page(port: u16, preferred_target: Option<&str>) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+      .no_proxy()
+      .timeout(Duration::from_millis(1200))
+      .build()
+      .map_err(|e| format!("创建 CDP 客户端失败: {e}"))?;
+    let (_target_id, ws_url) = cdp_pick_page(&client, port, preferred_target)
+      .await
+      .ok_or_else(|| "CDP 页面不可用".to_string())?;
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
+      .await
+      .map_err(|e| format!("CDP 连接失败: {e}"))?;
+    let res = cdp_call(
+      &mut ws,
+      1,
+      "Page.reload",
+      serde_json::json!({ "ignoreCache": false }),
+    )
+    .await;
+    let _ = ws.close(None).await;
+    res.map(|_| ())
+  }
+
+  /// v22：刷新指定账号的指纹浏览器页面（彻底修复单屏 / 2、4 分屏刷新变白板）。
+  /// - 实例已启用 CDP（2/4 分屏、窄窗单屏、开启自动审批）：直接短连接 CDP 发送 Page.reload，
+  ///   随后置 force_resync 让轮询线程重新对齐裁剪区并确保显示，不杀进程、不动 warm_pool/active_slot；
+  /// - 零 CDP 单屏（宽屏普通窗口）、实例未运行或 CDP 刷新失败：通过 sleep_account 干净结束旧进程并用
+  ///   launch_account_page 重新拉起（保留原 detached 状态与资料目录 Cookie），确保 100% 刷新成功、绝不白板。
+  pub async fn reload_fp_account(app: &AppHandle, uuid: &str) -> Result<(), String> {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return Err("缺少账号 UUID".to_string());
+    }
+    let (running, port, target_id, was_detached) = {
+      let st = lock_state();
+      match st.accounts.get(clean) {
+        Some(inst) => (true, inst.cdp_port, inst.target_id.clone(), inst.detached),
+        None => (false, 0, None, false),
+      }
+    };
+    if running && port != 0 {
+      if cdp_reload_page(port, target_id.as_deref()).await.is_ok() {
+        resync_account(clean);
+        let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": clean }));
+        return Ok(());
+      }
+    }
+    // 需要干净重启：从 SessionManager 获取该账号的 provider / 资料目录 / 代理 / 入口 URL 等启动参数。
+    let mgr = app
+      .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+      .map(|s| s.inner().clone())
+      .ok_or_else(|| "会话管理器不可用".to_string())?;
+    let (provider_id, profile_dir, proxy_url, entry_url, auto_approve_for_page) = {
+      let locked = mgr.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.uuid == clean)
+        .cloned()
+        .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      let spec = crate::providers::resolve_provider(&acc.provider_id)
+        .ok_or_else(|| "未找到对应的服务配置".to_string())?;
+      if !spec.info.enabled {
+        return Err("该服务尚未开放应用内嵌".to_string());
+      }
+      let proxy = crate::session_manager::SessionManager::resolve_account_effective_proxy(
+        &locked.store,
+        &acc,
+      )
+      .ok()
+      .flatten();
+      let auto_approve_for_page = mgr.auto_approve.load(Ordering::SeqCst)
+        && acc.auth_state == crate::storage::AuthState::Authenticated;
+      (
+        acc.provider_id.as_str().to_string(),
+        locked.app_data_dir.join("profiles").join(clean),
+        proxy,
+        spec.info.entry_url.clone(),
+        auto_approve_for_page,
+      )
+    };
+    let chrome = resolve_chrome(&profile_dir).ok_or_else(|| {
+      "未检测到 fingerprint-chromium 指纹内核，请先安装指纹内核".to_string()
+    })?;
+    let url = url::Url::parse(&entry_url).map_err(|e| format!("服务入口地址错误: {e}"))?;
+    let want_detached =
+      was_detached || lock_state().pending_detached.get(clean).copied().unwrap_or(false);
+    if running {
+      let _ = sleep_account(clean);
+    }
+    if want_detached {
+      lock_state().pending_detached.insert(clean.to_string(), true);
+    }
+    let narrow_now = app
+      .get_window("main")
+      .and_then(|w| {
+        let size = w.inner_size().ok()?;
+        let scale = w.scale_factor().unwrap_or(1.0);
+        Some((size.width as f64 / scale.max(0.5)) < 1000.0)
+      })
+      .unwrap_or(false);
+    let split_now = lock_state().split_mode > 1;
+    let enable_cdp = split_now || narrow_now;
+    launch_account_page(
+      app,
+      clean,
+      &provider_id,
+      &profile_dir,
+      proxy_url.as_ref(),
+      url.as_str(),
+      &[],
+      &chrome,
+      auto_approve_for_page,
+      enable_cdp,
+    )
+    .await?;
+    // 新实例由后续轮询按当前前端上报的单窗/分屏矩形贴靠显示；立即重算一次布局并通知前端重测。
+    mgr.recompute_desktop_bounds(app).await;
+    let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": clean }));
+    Ok(())
   }
 
   // ---------- 拉起与登记 ----------
