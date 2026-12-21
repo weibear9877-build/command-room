@@ -88,7 +88,7 @@ pub fn set_prevent_sleep(enabled: bool) {
       if guard.is_none() && enabled {
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
         if std::thread::Builder::new()
-          .name("diehao-sleep-guard".to_string())
+          .name("command-room-sleep-guard".to_string())
           .spawn(move || {
             while let Ok(on) = rx.recv() {
               let flags = if on {
@@ -127,7 +127,7 @@ pub fn set_prevent_sleep(enabled: bool) {
           if let Ok(child) = std::process::Command::new("systemd-inhibit")
             .args([
               "--what=idle:sleep",
-              "--who=Diehao",
+              "--who=Command Room",
               "--why=Prevent sleep enabled",
               "--mode=block",
               "cat",
@@ -4623,7 +4623,7 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
   let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
   let _ = std::fs::create_dir_all(app_data_dir);
 
-  for legacy_name in ["DiehaoRelay.app", "CueLoginRelay.app"] {
+  for legacy_name in ["CommandRoomRelay.app", "CueLoginRelay.app"] {
     let legacy = app_data_dir.join(legacy_name);
     if legacy.exists() {
       let _ = std::process::Command::new(lsreg)
@@ -4679,7 +4679,7 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
   let url_types_json =
     r#"[{"CFBundleURLName":"Cue Auth Callback","CFBundleURLSchemes":["cuedev"]}]"#;
   let plutil_args: [&[&str]; 5] = [
-    &["-replace", "CFBundleIdentifier", "-string", "com.ldjx.accountmanager.cue-relay"],
+    &["-replace", "CFBundleIdentifier", "-string", "com.commandroom.app.cue-relay"],
     &["-replace", "CFBundleName", "-string", "指挥室"],
     &["-replace", "CFBundleDisplayName", "-string", "指挥室"],
     &["-replace", "LSUIElement", "-bool", "true"],

@@ -154,9 +154,6 @@ mod stub {
   pub fn should_show_fp_active_notice() -> bool {
     false
   }
-  pub fn should_show_webview_fallback_notice() -> bool {
-    false
-  }
   pub fn check_kernel_status() -> crate::fp_browser::FpKernelStatus {
     crate::fp_browser::FpKernelStatus {
       installed: false,
@@ -676,7 +673,6 @@ mod imp {
 
   static STATE: OnceLock<Mutex<SharedState>> = OnceLock::new();
   static ACTIVE_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
-  static FALLBACK_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
 
   fn state() -> &'static Mutex<SharedState> {
     STATE.get_or_init(|| {
@@ -705,13 +701,13 @@ mod imp {
   // ---------- 浏览器路径 / 种子 ----------
 
   /// 查找本机 `fingerprint-chromium` 的 chrome.exe：
-  /// 1. 环境变量 `DIEHAO_FP_CHROMIUM`（可直接指向 chrome.exe）
+  /// 1. 环境变量 `COMMAND_ROOM_FP_CHROMIUM`（可直接指向 chrome.exe）
   /// 2. 指挥室程序目录：`fingerprint-chromium\chrome.exe`、`chrome.exe`
   /// 3. 账号数据目录：`<app_data>\fingerprint-chromium\chrome.exe`、`<app_data>\chrome.exe`
   /// 4. `%LOCALAPPDATA%\fingerprint-chromium\chrome.exe`
   /// 5. `C:\Program Files\fingerprint-chromium\chrome.exe`、`C:\fingerprint-chromium\chrome.exe`
   pub fn resolve_chrome(profile_dir: &Path) -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("DIEHAO_FP_CHROMIUM") {
+    if let Ok(raw) = std::env::var("COMMAND_ROOM_FP_CHROMIUM") {
       let p = PathBuf::from(raw.trim().trim_matches('"'));
       if p.is_file() {
         return Some(p);
@@ -1284,10 +1280,6 @@ mod imp {
 
   pub fn should_show_fp_active_notice() -> bool {
     !ACTIVE_NOTICE_SHOWN.swap(true, Ordering::SeqCst)
-  }
-
-  pub fn should_show_webview_fallback_notice() -> bool {
-    !FALLBACK_NOTICE_SHOWN.swap(true, Ordering::SeqCst)
   }
 
   // ---------- 指纹内核检测 / 一键下载安装 ----------
@@ -2755,7 +2747,7 @@ mod imp {
       return;
     }
     let _ = std::thread::Builder::new()
-      .name("diehao-fp-launch-hide".to_string())
+      .name("command-room-fp-launch-hide".to_string())
       .spawn(|| {
         unsafe {
           let hook = SetWinEventHook(
@@ -2789,7 +2781,7 @@ mod imp {
     st.poller_started = true;
     drop(st);
     let _ = std::thread::Builder::new()
-      .name("diehao-fp-sync".to_string())
+      .name("command-room-fp-sync".to_string())
       .spawn(|| {
         // v17：本线程需要 COM（ITaskbarList 从任务栏移除贴靠窗口）。
         unsafe {
@@ -3967,7 +3959,7 @@ mod imp {
     let _ = ws.close(None).await;
     if injected {
       if let Some(marker) = marker_value {
-        let path = profile_dir.join(".diehao_cookie_sync");
+        let path = profile_dir.join(".command_room_cookie_sync");
         let _ = std::fs::write(path, marker);
       }
     }
@@ -4027,13 +4019,13 @@ mod imp {
     fnv_hash(&parts.join("\n"))
   }
 
-  /// 用最新回写的 Cookie 刷新 `.diehao_cookie_sync` 标记，
+  /// 用最新回写的 Cookie 刷新 `.command_room_cookie_sync` 标记，
   /// 使下次拉起该账号指纹浏览器时不会再用旧的 WebView2 Cookie 覆盖回去。
   fn write_cookie_sync_marker(profile_dir: &Path, specs: &[ImportedCookieSpec]) {
     let cookie_values: Vec<serde_json::Value> =
       specs.iter().filter_map(cookie_to_cdp).collect();
     let marker = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
-    let path = profile_dir.join("fp-chromium").join(".diehao_cookie_sync");
+    let path = profile_dir.join("fp-chromium").join(".command_room_cookie_sync");
     let _ = std::fs::write(path, marker);
   }
 
@@ -4247,7 +4239,7 @@ mod imp {
     // 先算好需要注入的 Cookie（首次同步到独立资料目录；已同步过则为空）。
     let cookie_values: Vec<serde_json::Value> = cookies.iter().filter_map(cookie_to_cdp).collect();
     let cookie_fingerprint = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
-    let marker_path = fp_profile.join(".diehao_cookie_sync");
+    let marker_path = fp_profile.join(".command_room_cookie_sync");
     let already_synced = std::fs::read_to_string(&marker_path)
       .ok()
       .map(|s| s.trim().to_string())
@@ -4290,14 +4282,12 @@ mod imp {
     }
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
-    cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
+    // v21：精简非必要启动标记（去掉 --disable-sync / --disable-crash-reporter / --disable-breakpad），
+    // 让桌面账号的指纹浏览器更接近普通 Chromium 的默认启动参数。
     // 不传 --disable-blink-features=AutomationControlled（fingerprint-chromium 已内置反检测），
     // 也不传 --disable-gpu-sandbox（148 稳定版无需此参数，且会被 Chromium 判定为不受支持的
-    // 命令行标记而弹出顶部黄色警告条）；--disable-crash-reporter / --disable-breakpad 不在
-    // Chromium 的坏标记名单中，不会触发黄条。
-    cmd.arg("--disable-crash-reporter");
-    cmd.arg("--disable-breakpad");
+    // 命令行标记而弹出顶部黄色警告条）。
     // v17（Cloudflare Turnstile 对齐）：不再用 `--app=<url>` 启动，而是和普通双击 Chrome 完全一致的
     // 普通浏览器窗口（带标签栏/工具栏/标题栏）。原因：
     //  1) `--app` 窗口（配合剥掉 WS_CAPTION 的 WS_POPUP）会让页面里 `window.outerWidth/outerHeight`

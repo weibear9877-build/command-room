@@ -21,8 +21,8 @@ use tokio_tungstenite::tungstenite::http::{header, HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-const EVENT_SCOPE_DEFAULT: &str = "diehao-self-hosted-v1";
-const RAW_OFFICIAL_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
+const EVENT_SCOPE_DEFAULT: &str = "command-room-self-hosted-v1";
+const RAW_OFFICIAL_SERVER_URL: &str = match option_env!("COMMAND_ROOM_SERVER_URL") {
   Some(v) => v,
   None => "",
 };
@@ -315,7 +315,7 @@ static MOBILE_DEVICE_IDENTITY_CACHE: StdMutex<Option<(String, String)>> = StdMut
 
 fn format_stable_device_id(prefix: &str, seed: &str) -> String {
   let mut hasher = Sha256::new();
-  hasher.update(b"diehao-dev-v1:");
+  hasher.update(b"command-room-dev-v1:");
   hasher.update(prefix.as_bytes());
   hasher.update(b":");
   hasher.update(seed.trim().as_bytes());
@@ -1338,7 +1338,7 @@ mod tests {
     let variants = vec![
       SyncEventPayload::RemoteHostPresence {
         device_id: "dev-mac-1".to_string(),
-        device_name: "Diehao macOS".to_string(),
+        device_name: "Command Room macOS".to_string(),
         platform: "macos".to_string(),
         remote_control_enabled: true,
         hosted_agent_ids: vec!["agent-1".to_string()],
@@ -1409,10 +1409,10 @@ mod tests {
   }
 
   #[test]
-  fn device_name_has_no_diehao_prefix_and_hw_id_is_stable() {
+  fn device_name_has_no_brand_prefix_and_hw_id_is_stable() {
     let name = default_device_name();
     assert!(!name.trim().is_empty());
-    assert!(!name.starts_with("Diehao "));
+    assert!(!name.starts_with("Command Room "));
     if let Some(id1) = stable_hardware_device_id() {
       let id2 = stable_hardware_device_id().expect("second call returns id");
       assert_eq!(id1, id2);

@@ -19,7 +19,7 @@ const RELEASES_PAGE_URL: &str =
 const PRIVATE_BUILD_DISABLE_UPSTREAM: bool = true;
 const PRIVATE_BUILD_UPDATE_DISABLED_MESSAGE: &str =
   "当前为私有定制版「指挥室」，已禁用原版自动更新以防覆盖指纹功能";
-const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
+const RAW_SERVER_URL: &str = match option_env!("COMMAND_ROOM_SERVER_URL") {
   Some(v) => v,
   None => "",
 };

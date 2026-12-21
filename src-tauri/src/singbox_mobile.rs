@@ -20,13 +20,13 @@ type NodeProbe = (String, String, Result<(u64, String), String>);
 
 #[cfg(target_os = "ios")]
 extern "C" {
-  fn DiehaoSingBoxStart(config: *const c_char, error: *mut c_char, capacity: usize) -> usize;
-  fn DiehaoSingBoxStop(handle: usize);
+  fn CommandRoomSingBoxStart(config: *const c_char, error: *mut c_char, capacity: usize) -> usize;
+  fn CommandRoomSingBoxStop(handle: usize);
 }
 
 #[cfg(target_os = "ios")]
 fn engine_api() -> Result<(Start, Stop), String> {
-  Ok((DiehaoSingBoxStart, DiehaoSingBoxStop))
+  Ok((CommandRoomSingBoxStart, CommandRoomSingBoxStop))
 }
 
 #[cfg(target_os = "android")]
@@ -37,11 +37,11 @@ fn engine_api() -> Result<(Start, Stop), String> {
   let (_, start, stop) = API
     .get_or_init(|| unsafe {
       let load_error = |error| format!("加载移动端 sing-box 失败: {error}");
-      let library = Library::new("libdiehao_sing_box.so").map_err(load_error)?;
+      let library = Library::new("libcommandroom_sing_box.so").map_err(load_error)?;
       let start = *library
-        .get::<Start>(b"DiehaoSingBoxStart\0")
+        .get::<Start>(b"CommandRoomSingBoxStart\0")
         .map_err(load_error)?;
-      let stop = *library.get::<Stop>(b"DiehaoSingBoxStop\0").map_err(load_error)?;
+      let stop = *library.get::<Stop>(b"CommandRoomSingBoxStop\0").map_err(load_error)?;
       Ok((library, start, stop))
     })
     .as_ref()

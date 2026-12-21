@@ -2010,8 +2010,8 @@ async fn run_qq_bot_worker(
                     "shard": [0, 1],
                     "properties": {
                       "$os": std::env::consts::OS,
-                      "$browser": "diehao",
-                      "$device": "diehao",
+                      "$browser": "command-room",
+                      "$device": "command-room",
                     }
                   }
                 })

@@ -260,7 +260,7 @@ impl StdioMcpSession {
       "params": {
         "protocolVersion": "2024-11-05",
         "capabilities": {},
-        "clientInfo": { "name": "diehao", "version": env!("CARGO_PKG_VERSION") }
+        "clientInfo": { "name": "command-room", "version": env!("CARGO_PKG_VERSION") }
       }
     });
     let notify_init = json!({
@@ -362,7 +362,7 @@ async fn http_initialize_session(
       "params": {
         "protocolVersion": "2024-11-05",
         "capabilities": {},
-        "clientInfo": { "name": "diehao", "version": env!("CARGO_PKG_VERSION") }
+        "clientInfo": { "name": "command-room", "version": env!("CARGO_PKG_VERSION") }
       }
     }),
     None,
@@ -1057,7 +1057,7 @@ async fn handle_local_mcp_http(
     let _ = write_http_response(
       &mut stream,
       "200 OK",
-      &json!({ "ok": true, "server": "diehao-desktop", "protocol": "mcp-jsonrpc-2.0" }).to_string(),
+      &json!({ "ok": true, "server": "command-room-desktop", "protocol": "mcp-jsonrpc-2.0" }).to_string(),
     )
     .await;
     return Ok(());
@@ -1091,7 +1091,7 @@ async fn handle_local_mcp_http(
       "result": {
         "protocolVersion": "2024-11-05",
         "capabilities": { "tools": {} },
-        "serverInfo": { "name": "diehao-desktop", "version": env!("CARGO_PKG_VERSION") }
+        "serverInfo": { "name": "command-room-desktop", "version": env!("CARGO_PKG_VERSION") }
       }
     }),
     "tools/list" => json!({

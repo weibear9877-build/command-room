@@ -236,9 +236,9 @@ pub fn build_desktop_control_prompt_with_hosts(
   format!(
     "[电脑控制协议]\n\
 {host_section}\n\
-重要：严禁只口头回复「我来看看/我来查一下」就结束！只要用户要求查看或操作电脑，必须在本次回复中直接输出 ```diehao-desktop 代码块，否则指挥室不会执行任何工具。\n\
+重要：严禁只口头回复「我来看看/我来查一下」就结束！只要用户要求查看或操作电脑，必须在本次回复中直接输出 ```command-room-desktop 代码块，否则指挥室不会执行任何工具。\n\
 查看目录或读写文件优先使用 desktop_file，仅在必要时使用与目标系统匹配的 desktop_shell。\n\
-你已连接用户授权的「指挥室桌面控制器」，仅当用户明确要求查看或操作电脑时使用。如需调用工具，请在回复中输出一个或多个 ```diehao-desktop 代码块（每块内为 JSON，支持对象或对象数组），系统会自动执行并把结果/截图回传给你继续完成任务；普通问答请勿输出该代码块。\n\
+你已连接用户授权的「指挥室桌面控制器」，仅当用户明确要求查看或操作电脑时使用。如需调用工具，请在回复中输出一个或多个 ```command-room-desktop 代码块（每块内为 JSON，支持对象或对象数组），系统会自动执行并把结果/截图回传给你继续完成任务；普通问答请勿输出该代码块。\n\
 非侵入优先原则：\n\
 - 能用后台工具（desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard、desktop_send_file）完成时，优先后台完成，尽量不抢占用户当前窗口焦点、鼠标和键盘。\n\
 - 严禁通过截屏、鼠标或键盘去操作「指挥室」自身聊天窗口！需要将电脑文件/图片发回当前对话（或手机端）时，直接调用 desktop_send_file(path=\"...\")。\n\
@@ -247,7 +247,7 @@ pub fn build_desktop_control_prompt_with_hosts(
 - 用户的当前消息即明确指令（无需因截图中出现指挥室聊天窗口而二次索要确认）。若消息附带 [本地附件文件路径]，表示用户发送的图片/文件已保存在这些绝对路径。\n\
 - 向微信/聊天软件发送图片时：先调用 desktop_clipboard(action=\"write_image\", path=\"本地图片路径\") 将图片写入系统剪贴板，再用 desktop_open 打开应用并用快捷键（如 cmd+f 搜索联系人并回车）进入目标会话，最后粘贴（cmd+v / ctrl+v）并回车发送。\n\
 格式：\n\
-```diehao-desktop\n\
+```command-room-desktop\n\
 {{\"tool\":\"工具名\",\"target\":\"可选目标设备名或ID\",\"args\":{{参数}}}}\n\
 ```\n\
 可用工具（屏幕坐标统一使用 0..1000 归一化坐标）：\n\
@@ -308,10 +308,10 @@ pub fn build_webview_desktop_bridge_js(
     var hosts = {hosts_json};
     var protocolHint = {protocol_json};
     var isDesktop = {desktop_flag};
-    window.__diehaoDesktopHosts = hosts;
-    window.__diehaoDesktopProtocolHint = protocolHint;
-    if (window.__diehaoUpdateHosts) {{
-      window.__diehaoUpdateHosts(hosts, protocolHint);
+    window.__commandRoomDesktopHosts = hosts;
+    window.__commandRoomDesktopProtocolHint = protocolHint;
+    if (window.__commandRoomUpdateHosts) {{
+      window.__commandRoomUpdateHosts(hosts, protocolHint);
       return;
     }}
 
@@ -450,7 +450,7 @@ pub fn build_webview_desktop_bridge_js(
       if (!el || isEditable(el)) return null;
       var txt = (el.innerText || el.textContent || '').trim();
       if (!txt || txt.length > 20000) return null;
-      txt = txt.replace(/^(diehao[-_]desktop|jsonc?|javascript|txt)\s*\n+/i, '').trim();
+      txt = txt.replace(/^(command[-_]?room[-_]desktop|jsonc?|javascript|txt)\s*\n+/i, '').trim();
       var startIdx = -1;
       for (var i = 0; i < txt.length; i++) {{
         var ch = txt[i];
@@ -510,7 +510,7 @@ pub fn build_webview_desktop_bridge_js(
     function postToNative(requestId, rawJson, approved) {{
       if (isDesktop) {{
         try {{
-          var url = 'diehao-desktop://action?id=' + encodeURIComponent(requestId)
+          var url = 'command-room-desktop://action?id=' + encodeURIComponent(requestId)
             + '&approved=' + (approved ? '1' : '0')
             + '&payload=' + encodeURIComponent(toUrlSafeB64(rawJson));
           window.location.href = url;
@@ -522,12 +522,12 @@ pub fn build_webview_desktop_bridge_js(
         rawJson: rawJson,
         approved: !!approved
       }});
-      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.diehaoDesktop) {{
-        window.webkit.messageHandlers.diehaoDesktop.postMessage(payloadStr);
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.commandRoomDesktop) {{
+        window.webkit.messageHandlers.commandRoomDesktop.postMessage(payloadStr);
         return true;
       }}
-      if (window.__diehaoDesktop && typeof window.__diehaoDesktop.postAction === 'function') {{
-        window.__diehaoDesktop.postAction(requestId, rawJson, !!approved);
+      if (window.__commandRoomDesktop && typeof window.__commandRoomDesktop.postAction === 'function') {{
+        window.__commandRoomDesktop.postAction(requestId, rawJson, !!approved);
         return true;
       }}
       return false;
@@ -605,7 +605,7 @@ pub fn build_webview_desktop_bridge_js(
     }}
 
     function handleBlock(el, isInitialScan) {{
-      if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
+      if (!window.__commandRoomDesktopHosts || !window.__commandRoomDesktopHosts.length) return;
       syncRouteBaseline();
       if (processedEls.has(el)) return;
       var info = extractPayload(el);
@@ -741,7 +741,7 @@ pub fn build_webview_desktop_bridge_js(
       return true;
     }}
 
-    window.__diehaoOnDesktopResult = function(requestId, res) {{
+    window.__commandRoomOnDesktopResult = function(requestId, res) {{
       var entry = pendingRequests.get(requestId);
       pendingRequests.delete(requestId);
       if (entry && entry.info && entry.info.rawJson) {{
@@ -795,15 +795,15 @@ pub fn build_webview_desktop_bridge_js(
       }} catch (_) {{
         return;
       }}
-      if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
+      if (!window.__commandRoomDesktopHosts || !window.__commandRoomDesktopHosts.length) return;
       var pill = document.createElement('div');
       pill.setAttribute('data-dh-pill', '1');
       pill.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
       var btn = document.createElement('button');
       btn.type = 'button';
-      btn.textContent = isDesktop && window.__diehaoDesktopHosts.length === 1
+      btn.textContent = isDesktop && window.__commandRoomDesktopHosts.length === 1
         ? '💻 控电脑已开启'
-        : ('💻 ' + window.__diehaoDesktopHosts.length + '台电脑在线');
+        : ('💻 ' + window.__commandRoomDesktopHosts.length + '台电脑在线');
       btn.style.cssText = 'padding:4px 9px;border-radius:999px;border:1px solid rgba(37,99,235,0.35);background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);color:#1d4ed8;font-size:11px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,0.08);cursor:pointer;';
       var pop = document.createElement('div');
       pop.style.cssText = 'display:none;margin-top:6px;width:248px;padding:10px;border-radius:12px;border:1px solid #e2e8f0;background:#fff;box-shadow:0 8px 24px rgba(15,23,42,0.16);color:#0f172a;font-size:12px;';
@@ -814,7 +814,7 @@ pub fn build_webview_desktop_bridge_js(
       popTitle.style.cssText = 'font-weight:600;margin-bottom:4px;';
       popTitle.textContent = '可操控电脑设备';
       pop.appendChild(popTitle);
-      window.__diehaoDesktopHosts.forEach(function(h) {{
+      window.__commandRoomDesktopHosts.forEach(function(h) {{
         var row = document.createElement('div');
         row.style.cssText = 'padding:3px 0;border-bottom:1px solid #f1f5f9;';
         row.textContent = '• ' + String(h.name || '') + ' (' + String(h.platform || '') + ')';
@@ -822,7 +822,7 @@ pub fn build_webview_desktop_bridge_js(
       }});
       var tipRow = document.createElement('div');
       tipRow.style.cssText = 'margin-top:6px;font-size:11px;color:#64748b;line-height:1.4;';
-      tipRow.textContent = '网页 AI 输出 ```diehao-desktop 代码块后，指挥室将自动截获执行并回传结果。';
+      tipRow.textContent = '网页 AI 输出 ```command-room-desktop 代码块后，指挥室将自动截获执行并回传结果。';
       pop.appendChild(tipRow);
       var injectBtn = document.createElement('button');
       injectBtn.type = 'button';
@@ -831,7 +831,7 @@ pub fn build_webview_desktop_bridge_js(
       injectBtn.onclick = function() {{
         var inp = findChatInput();
         var curVal = inp ? (inp.value || inp.textContent || '').trim() : '';
-        var combined = window.__diehaoDesktopProtocolHint + (curVal ? ('\n\n我的指令：' + curVal) : '\n\n请先等待我描述具体要电脑做的事。');
+        var combined = window.__commandRoomDesktopProtocolHint + (curVal ? ('\n\n我的指令：' + curVal) : '\n\n请先等待我描述具体要电脑做的事。');
         fillInputElement(inp, combined);
         pop.style.display = 'none';
       }};
@@ -841,9 +841,9 @@ pub fn build_webview_desktop_bridge_js(
       hostRoot.appendChild(pill);
     }}
 
-    window.__diehaoUpdateHosts = function(newHosts, newHint) {{
-      window.__diehaoDesktopHosts = newHosts || [];
-      if (typeof newHint === 'string') window.__diehaoDesktopProtocolHint = newHint;
+    window.__commandRoomUpdateHosts = function(newHosts, newHint) {{
+      window.__commandRoomDesktopHosts = newHosts || [];
+      if (typeof newHint === 'string') window.__commandRoomDesktopProtocolHint = newHint;
       ensureBadge();
       scanAll(true);
     }};
@@ -869,7 +869,7 @@ pub fn build_webview_desktop_bridge_js(
         }}, 150);
       }};
       var observer = new MutationObserver(function(mutations) {{
-        if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
+        if (!window.__commandRoomDesktopHosts || !window.__commandRoomDesktopHosts.length) return;
         for (var i = 0; i < mutations.length; i++) {{
           var m = mutations[i];
           if (m.type === 'characterData') {{
@@ -897,7 +897,7 @@ pub fn build_webview_desktop_bridge_js(
       }}
     }}
 
-    window.__diehaoDesktopInstalled = true;
+    window.__commandRoomDesktopInstalled = true;
     if (document.readyState === 'loading') {{
       document.addEventListener('DOMContentLoaded', start, {{ once: true }});
     }} else {{
@@ -1015,10 +1015,10 @@ pub fn parse_desktop_action_blocks(reply: &str) -> Vec<ParsedDesktopAction> {
       break;
     };
     let tag = after_ticks[..line_end_rel].trim().to_ascii_lowercase();
-    let is_explicit = tag == "diehao-desktop"
-      || tag == "diehao_desktop"
-      || tag.starts_with("diehao-desktop ")
-      || tag.starts_with("diehao_desktop ");
+    let is_explicit = tag == "command-room-desktop"
+      || tag == "command_room_desktop"
+      || tag.starts_with("command-room-desktop ")
+      || tag.starts_with("command_room_desktop ");
     let is_generic_json = tag.is_empty() || tag == "json" || tag == "jsonc";
     let body = &after_ticks[line_end_rel + 1..];
     let (block_end, next_offset) =
@@ -1222,7 +1222,7 @@ pub fn desktop_tool_schemas() -> Vec<Value> {
       "type": "function",
       "function": {
         "name": "desktop_send_file",
-        "description": "Send a local file or image from this computer directly back into the current Diehao chat (automatically synced encrypted to mobile during remote control). NEVER use screenshot/mouse/keyboard to operate Diehao's own window.",
+        "description": "Send a local file or image from this computer directly back into the current Command Room chat (automatically synced encrypted to mobile during remote control). NEVER use screenshot/mouse/keyboard to operate Command Room's own window.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -3509,15 +3509,15 @@ mod tests {
   #[test]
   fn parse_desktop_action_blocks_supports_single_array_and_aliases() {
     let text = r#"先看下控件树：
-```diehao-desktop
-{"tool":"desktop_ui_tree","target":"Diehao macOS","args":{"max_nodes":40}}
+```command-room-desktop
+{"tool":"desktop_ui_tree","target":"Command Room macOS","args":{"max_nodes":40}}
 ```
 忽略普通代码块：
 ```json
 {"tool":"desktop_shell","args":{"command":"rm -rf /"}}
 ```
 也支持数组：
-```DIEHAO-DESKTOP
+```COMMAND-ROOM-DESKTOP
 [
   {"name":"desktop_open","arguments":{"target":"Calculator"}},
   {"tool":"desktop_shell","args":{"command":"ls ~/Desktop"}}
@@ -3526,7 +3526,7 @@ mod tests {
     let parsed = parse_desktop_action_blocks(text);
     assert_eq!(parsed.len(), 3);
     assert_eq!(parsed[0].tool, "desktop_ui_tree");
-    assert_eq!(parsed[0].target.as_deref(), Some("Diehao macOS"));
+    assert_eq!(parsed[0].target.as_deref(), Some("Command Room macOS"));
     assert_eq!(parsed[0].args["max_nodes"], 40);
     assert_eq!(parsed[1].tool, "desktop_open");
     assert_eq!(parsed[1].target, None);
@@ -3534,7 +3534,7 @@ mod tests {
     assert_eq!(parsed[2].tool, "desktop_shell");
     assert_eq!(parsed[2].args["command"], "ls ~/Desktop");
 
-    let flat_text = r#"```diehao-desktop
+    let flat_text = r#"```command-room-desktop
 {"tool": "desktop_shell", "command": "ls -1 ~/Desktop", "timeout": 15}
 ```"#;
     let flat_parsed = parse_desktop_action_blocks(flat_text);
