@@ -6703,24 +6703,21 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
     const active = i === fpSplitActiveSlot;
     const detached = acc ? Boolean(fpDetachedByUuid.get(acc.uuid)) : false;
     const pickerOpen = fpSplitPickerSlot === i;
-    let meta = "";
-    if (acc) {
-      meta = `<span class="wx-split-cell-route" title="${escapeHtml(fpAccountRouteLabel(state, acc))}">${escapeHtml(fpAccountRouteLabel(state, acc))}</span>
-        <span class="wx-split-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}">FP #…</span>`;
-    }
+    const presence = acc ? resolveAccountPresence(state, acc) : null;
+    const alias = acc ? localizeAccountAlias(acc.alias) : t("空位");
+    const routeLabel = acc ? fpAccountRouteLabel(state, acc) : "";
+    const providerShort = prov ? localizeProviderShortName(prov) : "";
     const barActions = acc
       ? `<span class="wx-split-cell-actions">
-          <button class="wx-split-cell-btn" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 更换该格绑定的账号")}">${tHtml("选号")}</button>
-          <button class="wx-split-cell-btn" data-fp-slot-rotate="${i}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
-          <button class="wx-split-cell-btn ${detached ? "active" : ""}" data-fp-detach-uuid="${escapeHtml(acc.uuid)}" data-fp-slot-detach="${i}" data-provider-id="${escapeHtml(acc.providerId)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠该格")}">${detached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
-          <button class="wx-split-cell-btn" data-fp-slot-sleep="${i}" type="button" title="${tHtml("休眠释放：结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠")}</button>
-          <button class="wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("× 清空该格（不结束进程）")}">×</button>
-        </span>
-        ${active ? `<span class="wx-split-cell-active-tag">${tHtml("当前格")}</span>` : ""}`
-      : `
-        ${active ? `<span class="wx-split-cell-active-tag">${tHtml("当前格")}</span>` : ""}
-        <span class="wx-split-cell-actions">
-          <button class="wx-split-cell-btn primary" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 选择要放入该格的账号")}">${tHtml("＋ 选号")}</button>
+          <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 更换该格绑定的账号")}">${tHtml("选号")}</button>
+          <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-rotate="${i}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
+          <button class="wx-hdr-btn wx-split-cell-btn ${detached ? "active" : ""}" data-fp-detach-uuid="${escapeHtml(acc.uuid)}" data-fp-slot-detach="${i}" data-provider-id="${escapeHtml(acc.providerId)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠该格")}">${detached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
+          <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-sleep="${i}" type="button" title="${tHtml("休眠释放：结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠释放")}</button>
+          <button class="wx-hdr-btn icon-only wx-split-cell-btn" data-split-refresh="1" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>
+          <button class="wx-hdr-btn icon-only wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("× 清空该格（不结束进程）")}">×</button>
+        </span>`
+      : `<span class="wx-split-cell-actions">
+          <button class="wx-hdr-btn wx-split-cell-btn primary" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 选择要放入该格的账号")}">${tHtml("＋ 选号")}</button>
         </span>`;
     const bodyHtml = acc
       ? `<div class="wx-split-hole" data-fp-slot-hole="${i}"></div>`
@@ -6731,13 +6728,17 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
             <button class="wx-split-cell-empty-btn" data-fp-slot-pick="${i}" type="button">${tHtml("＋ 选号")}</button>
           </div>
         </div>`;
+    // v13：分屏格顶栏统一沿用单屏顶栏样式（绿点 + 序号 + 账号名 + 服务标签 + 代理胶囊 + FP # 蓝底胶囊 + 右侧统一圆角按钮组），
+    // 不再显示「网页隔离」徽章；所有内容单行对齐、不折行。
     cells.push(`
       <div class="wx-split-cell ${active ? "active" : ""} ${acc ? "has-account" : "empty"}" data-fp-slot-index="${i}">
         <div class="wx-split-cell-bar wx-split-pane-head" data-fp-slot-select="${i}">
+          ${acc && presence ? `<span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>` : ""}
           <span class="wx-split-cell-index">${i + 1}</span>
-          <span class="wx-split-cell-name" title="${acc ? escapeHtml(localizeAccountAlias(acc.alias)) : ""}">${acc ? escapeHtml(localizeAccountAlias(acc.alias)) : tHtml("空位")}</span>
-          ${acc && prov ? `<span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>` : ""}
-          ${acc ? `<span class="wx-split-cell-meta">${meta}</span>` : ""}
+          <span class="wx-split-cell-name" title="${acc ? escapeHtml(alias) : ""}">${escapeHtml(alias)}</span>
+          ${acc && prov ? `<span class="wx-brand-tag">${escapeHtml(providerShort)}</span>` : ""}
+          ${acc ? `<span class="wx-stage-route-pill wx-split-cell-route" title="${escapeHtml(routeLabel)}">${escapeHtml(routeLabel)}</span>` : ""}
+          ${acc ? `<span class="wx-stage-fp-pill wx-split-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>` : ""}
           ${barActions}
         </div>
         ${bodyHtml}
@@ -6987,7 +6988,7 @@ function renderDesktopStageArea(
           <span class="wx-mode-opt active">${tHtml("网页")}</span>
         </div>
       `
-      : `<span class="wx-stage-mode-pill webview">${tHtml("网页隔离")}</span>`;
+      : "";
     return `
       <main class="wx-stage wx-stage-webview">
         <header class="wx-stage-header" data-wx-drag="1">
@@ -19644,7 +19645,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cell.addEventListener("click", (ev) => {
       if (
         (ev.target as HTMLElement | null)?.closest(
-          "[data-fp-slot-clear], [data-fp-slot-sleep], [data-fp-slot-pick], [data-fp-slot-rotate], [data-fp-slot-detach], [data-fp-split-picker]"
+          "[data-fp-slot-clear], [data-fp-slot-sleep], [data-fp-slot-pick], [data-fp-slot-rotate], [data-fp-slot-detach], [data-split-refresh], [data-fp-split-picker]"
         )
       ) {
         return;
