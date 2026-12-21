@@ -224,6 +224,7 @@ mod imp {
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     fn EnumWindows(cb: WndEnumProc, lparam: isize) -> Bool;
+    fn EnumChildWindows(hwnd_parent: Hwnd, cb: WndEnumProc, lparam: isize) -> Bool;
     fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
     fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
@@ -256,6 +257,89 @@ mod imp {
 
   // ---------- Win32 原始 FFI（comctl32：主窗口子类化，拖动/缩放时同步毫秒级跟随） ----------
   type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
+
+  // ---------- Win32 原始 FFI（ole32：ITaskbarList，把内嵌贴靠窗口从任务栏移除） ----------
+  #[repr(C)]
+  struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+  }
+  const CLSID_TASKBAR_LIST: Guid = Guid {
+    data1: 0x56FD_F344,
+    data2: 0xFD6D,
+    data3: 0x11D0,
+    data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+  };
+  const IID_TASKBAR_LIST: Guid = Guid {
+    data1: 0x56FD_F342,
+    data2: 0xFD6D,
+    data3: 0x11D0,
+    data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+  };
+  const CLSCTX_INPROC_SERVER: u32 = 0x1;
+  const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+  #[link(name = "ole32")]
+  extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, co_init: u32) -> i32;
+    fn CoCreateInstance(
+      rclsid: *const Guid,
+      p_unk_outer: *mut c_void,
+      dw_cls_context: u32,
+      riid: *const Guid,
+      ppv: *mut *mut c_void,
+    ) -> i32;
+  }
+
+  // ITaskbarList vtable：IUnknown(3) + HrInit, AddTab, DeleteTab, ActivateTab, SetActiveAlt
+  #[repr(C)]
+  struct ITaskbarListVtbl {
+    query_interface:
+      unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    hr_init: unsafe extern "system" fn(*mut c_void) -> i32,
+    add_tab: unsafe extern "system" fn(*mut c_void, Hwnd) -> i32,
+    delete_tab: unsafe extern "system" fn(*mut c_void, Hwnd) -> i32,
+    activate_tab: unsafe extern "system" fn(*mut c_void, Hwnd) -> i32,
+    set_active_alt: unsafe extern "system" fn(*mut c_void, Hwnd) -> i32,
+  }
+  #[repr(C)]
+  struct ITaskbarList {
+    vtbl: *const ITaskbarListVtbl,
+  }
+
+  /// 让指定窗口从 Windows 任务栏（含悬停缩略图）中移除 / 恢复。只在专用线程里调用（线程初始化一次 COM）。
+  fn taskbar_tab_action(hwnd: Hwnd, add: bool) -> bool {
+    unsafe {
+      let mut list: *mut c_void = std::ptr::null_mut();
+      let hr = CoCreateInstance(
+        &CLSID_TASKBAR_LIST,
+        std::ptr::null_mut(),
+        CLSCTX_INPROC_SERVER,
+        &IID_TASKBAR_LIST,
+        &mut list,
+      );
+      if hr < 0 || list.is_null() {
+        return false;
+      }
+      let obj = list as *mut ITaskbarList;
+      let vtbl = (*obj).vtbl;
+      if vtbl.is_null() {
+        return false;
+      }
+      let _ = ((*vtbl).hr_init)(list);
+      let _hr = if add {
+        ((*vtbl).add_tab)(list, hwnd)
+      } else {
+        ((*vtbl).delete_tab)(list, hwnd)
+      };
+      let _ = ((*vtbl).release)(list);
+      true
+    }
+  }
 
   #[link(name = "comctl32")]
   extern "system" {
@@ -423,7 +507,9 @@ mod imp {
   const WM_MOVING: u32 = 0x0216;
   const WM_WINDOWPOSCHANGING: u32 = 0x0046;
   const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+  const WM_ENTERSIZEMOVE: u32 = 0x0231;
   const WM_EXITSIZEMOVE: u32 = 0x0232;
+  const WM_SIZING: u32 = 0x0214;
 
   #[derive(Clone, Copy, Default)]
   struct ViewState {
@@ -438,8 +524,8 @@ mod imp {
     owner_set: bool,
     framed: bool,
     shown: bool,
-    /// 已应用的贴靠裁剪区域参数 (inset, clip_top, rw, rh)；未应用/需重裁时为 None。
-    clip_applied: Option<(i32, i32, i32, i32)>,
+    /// 已应用的贴靠裁剪区域参数 (l, t, r, b, hole_w, hole_h)；未应用/需重裁时为 None。
+    clip_applied: Option<(i32, i32, i32, i32, i32, i32)>,
     /// 是否已把「弹出大窗」样式/位置应用到该窗口（首次以 detached 模式拉起时由轮询应用）。
     detached_applied: bool,
     view: ViewState,
@@ -481,6 +567,11 @@ mod imp {
     viewport_last_attempt: Option<Instant>,
     /// v13：已注册的「新文档自动应用 root zoom」脚本 identifier（导航后仍生效）。
     fit_script_id: Option<String>,
+    /// v17：Chrome 网页内容子窗口相对窗口外框的裁剪偏移 (left, top, right, bottom)，
+    /// 由子窗口 Chrome_RenderWidgetHostHWND 实测得到（自动适应任意 DPI / 地址栏高度）。
+    content_insets: Option<(i32, i32, i32, i32)>,
+    /// v17：是否已经把该窗口从任务栏移除（ITaskbarList::DeleteTab）。
+    taskbar_removed: bool,
   }
 
   /// 右侧多开分屏中的一个格子（CSS 像素矩形，相对于前端视口左上角）。
@@ -523,6 +614,9 @@ mod imp {
     layout_reported: bool,
     /// 协议账号外部 OAuth 授权窗口的前端舞台矩形，按账号 uuid 索引。
     auth_views: HashMap<String, AuthViewState>,
+    /// v17：布局代数：每次 set_split_layout 的槽位矩形/视口尺寸/模式真正变化时 +1。
+    /// 尺寸拖拽结束后，轮询线程靠它判断「前端新坐标是否已到」。
+    layout_gen: u64,
   }
 
   /// 贴靠轮询间隔（约 30fps，拖动/缩放更跟手）。
@@ -551,6 +645,7 @@ mod imp {
         single_slot: None,
         layout_reported: false,
         auth_views: HashMap::new(),
+        layout_gen: 0,
       })
     })
   }
@@ -675,6 +770,14 @@ mod imp {
     single: Option<(String, Option<(f64, f64, f64, f64)>)>,
   ) {
     let mut st = lock_state();
+    let prev_mode = st.split_mode;
+    let prev_view = st.split_view;
+    let prev_slots: Vec<(String, (f64, f64, f64, f64))> = st
+      .split_slots
+      .iter()
+      .map(|s| (s.uuid.clone(), s.rect))
+      .collect();
+    let prev_single = st.single_slot.clone();
     st.split_mode = match mode {
       2 => 2,
       4 => 4,
@@ -716,6 +819,20 @@ mod imp {
       Some((clean.to_string(), (x, y, w, h)))
     });
     st.layout_reported = true;
+    // v17：几何真的变化时推进布局代数（用于尺寸拖拽结束后的无闪恢复）。
+    let now_slots: Vec<(String, (f64, f64, f64, f64))> = st
+      .split_slots
+      .iter()
+      .map(|s| (s.uuid.clone(), s.rect))
+      .collect();
+    let changed = prev_mode != st.split_mode
+      || prev_view != st.split_view
+      || prev_slots != now_slots
+      || prev_single != st.single_slot;
+    if changed {
+      st.layout_gen = st.layout_gen.wrapping_add(1);
+      LAYOUT_GEN_ATOMIC.store(st.layout_gen, Ordering::SeqCst);
+    }
   }
 
   /// v11：协议账号外部 OAuth 授权窗口的前端舞台矩形（CSS 像素）。
@@ -1090,6 +1207,8 @@ mod imp {
           viewport_inflight: false,
           viewport_last_attempt: None,
           fit_script_id: None,
+          content_insets: None,
+          taskbar_removed: false,
         },
       );
     }
@@ -1752,27 +1871,128 @@ mod imp {
     }
   }
 
-  /// 贴靠裁剪参数（逻辑像素按主窗口 DPI 换算为物理像素），v16 恢复 v14 真机验证过的取值：
-  /// - clip_top：物理裁掉 Chromium 在窗口顶部自绘的 `- □ ×` 标题条（34 逻辑像素）；
-  /// - inset：窗口左/右/下各外扩 6 逻辑像素并连同外扩一起裁掉，把 Chromium 窗口自带的
-  ///   黑/灰描边完全裁出可见区域之外，使可见网页内容四边严丝合缝贴着 hole（与格子顶栏左右对齐）。
-  /// 说明：v15 曾把两者设为 0（完全不裁剪）试图避免盖住顶栏，但真机实测反而露出了 Chrome 标题条
-  /// （Will："多出黑边了 问题严重了"）且窗口整体仍偏上约 40px 盖住分屏格顶栏；v14 真机照片（4 分屏）
-  /// 证明 34/6 + SetWindowRgn 裁剪组合下顶栏完整露出、无标题条、无黑边，故 v16 原样恢复并保留全部防跳窗保护。
-  fn dock_clip_metrics(dpi: u32) -> (i32, i32) {
+  /// v17：贴靠裁剪的备用值（只有找不到 Chrome 内容子窗口时才用）。
+  /// 现在 fingerprint-chromium 以「普通窗口」启动（带标签栏+工具栏，和双击打开一致），
+  /// 平时裁剪偏移都是从 Chrome 网页内容子窗口 Chrome_RenderWidgetHostHWND 的实测矩形算出，
+  /// 这里只按 100% / 125% / 150% 缩放估算一个常见偏移（顶部约 96 逻辑 px，左右下 8 逻辑 px）。
+  fn dock_fallback_crop(dpi: u32) -> DockCrop {
     let scale = (dpi.max(96) as f64) / 96.0;
-    let clip_top = (34.0 * scale).round() as i32;
-    let inset = (6.0 * scale).round().max(1.0) as i32;
-    (clip_top, inset)
+    let top = (96.0 * scale).round() as i32;
+    let inset = (8.0 * scale).round().max(1.0) as i32;
+    DockCrop {
+      l: inset,
+      t: top,
+      r: inset,
+      b: inset,
+    }
   }
 
-  /// v13/v14/v16：实际提交给 SetWindowPos 的外框宽高 = hole + 四周裁剪偏置。
-  /// 真机实测：只要这个尺寸不被撑大，Chromium 就会按此尺寸显示（网页视口≈ hole + 2×inset），
-  /// 超出 hole 的 6px 左右描边与顶部 34px 标题条全部交给 SetWindowRgn 裁掉。
-  /// v12 曾把它硬撑到 640×480，结果既让 Chromium 与轮询线程反复拉扯（窗口乱跳、裁剪区域被清），
-  /// 又让网页视口比格子宽出很多造成右/下被切——v14 起恢复精确尺寸。
-  fn dock_outer_size(rw: i32, rh: i32, clip_top: i32, inset: i32) -> (i32, i32) {
-    (rw + inset * 2, rh + clip_top + inset)
+  /// 贴靠裁剪偏移：Chrome 网页内容子窗口（Chrome_RenderWidgetHostHWND）相对窗口外框的四边距离。
+  /// 用子窗口实测而不是写死数值：无论 Chrome 版本/DPI/缩放/工具栏高度怎么变，
+  /// 裁出来的可见区域永远恰好等于网页内容本身，进而对齐到 `.wx-split-hole`。
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  struct DockCrop {
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+  }
+
+  struct ChildFindData {
+    hwnd: isize,
+    best_area: i64,
+  }
+
+  unsafe extern "system" fn enum_chrome_content_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+    let data = &mut *(lparam as *mut ChildFindData);
+    if IsWindowVisible(hwnd) == 0 {
+      return 1;
+    }
+    let mut buf = [0u16; 96];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if n <= 0 {
+      return 1;
+    }
+    let class = String::from_utf16_lossy(&buf[..n as usize]);
+    if class != "Chrome_RenderWidgetHostHWND" {
+      return 1;
+    }
+    let mut rc = Rect {
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+    };
+    if GetWindowRect(hwnd, &mut rc) == 0 {
+      return 1;
+    }
+    let area = ((rc.right - rc.left) as i64) * ((rc.bottom - rc.top) as i64);
+    if area > data.best_area {
+      data.best_area = area;
+      data.hwnd = hwnd as isize;
+    }
+    1
+  }
+
+  /// 实测 Chrome 窗口内网页内容区相对窗口外框的四边偏移 (left, top, right, bottom)。
+  fn measure_chrome_content_crop(hwnd: Hwnd) -> Option<DockCrop> {
+    let mut data = ChildFindData {
+      hwnd: 0,
+      best_area: 0,
+    };
+    unsafe {
+      EnumChildWindows(
+        hwnd,
+        Some(enum_chrome_content_proc),
+        (&mut data as *mut ChildFindData) as isize,
+      );
+      if data.hwnd == 0 {
+        return None;
+      }
+      let mut prc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      let mut crc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      if GetWindowRect(hwnd, &mut prc) == 0
+        || GetWindowRect(data.hwnd as Hwnd, &mut crc) == 0
+      {
+        return None;
+      }
+      let pw = (prc.right - prc.left).max(1);
+      let ph = (prc.bottom - prc.top).max(1);
+      let l = (crc.left - prc.left).max(0);
+      let t = (crc.top - prc.top).max(0);
+      let r = (prc.right - crc.right).max(0);
+      let b = (prc.bottom - crc.bottom).max(0);
+      if l >= pw || t >= ph || (pw - l - r) <= 1 || (ph - t - b) <= 1 {
+        return None;
+      }
+      Some(DockCrop { l, t, r, b })
+    }
+  }
+
+  /// 贴靠后的窗口目标外框：让网页内容区（子窗口）的外接矩形恰好落在 hole (ox+rx, oy+ry, rw, rh) 上。
+  fn dock_target_for(
+    ox: i32,
+    oy: i32,
+    hole: (i32, i32, i32, i32),
+    crop: DockCrop,
+  ) -> (i32, i32, i32, i32) {
+    let (rx, ry, rw, rh) = hole;
+    (
+      ox + rx - crop.l,
+      oy + ry - crop.t,
+      rw + crop.l + crop.r,
+      rh + crop.t + crop.b,
+    )
   }
 
   /// 当前 chrome.exe 窗口外框是否满足期望：左上角严格一致，且宽高不小于所需（允许 Chromium 自行增大）。
@@ -1794,10 +2014,10 @@ mod imp {
     }
   }
 
-  /// 当前窗口区域是否正好是期望的 (inset, clip_top) ~ (inset + hole_w, clip_top + hole_h)。
+  /// 当前窗口区域是否正好是期望的 (l, t) ~ (l + hole_w, t + hole_h)。
   /// v14：改用 GetWindowRgnBox 直接读取（不创建/释放 GDI 对象），每帧开销极低。
   /// 返回值：0 = ERROR，1 = NULLREGION（窗口没有裁剪区域 = 整窗可见），2 = 单矩形，3 = 复杂区域。
-  fn window_region_matches(hwnd: Hwnd, clip_top: i32, inset: i32, hole_w: i32, hole_h: i32) -> bool {
+  fn window_region_matches(hwnd: Hwnd, crop: DockCrop, hole_w: i32, hole_h: i32) -> bool {
     unsafe {
       let mut rc = Rect {
         left: 0,
@@ -1808,19 +2028,19 @@ mod imp {
       let kind = GetWindowRgnBox(hwnd, &mut rc);
       // 我们永远设置的是单个矩形（返回 SIMPLEREGION=2）；无区域/失败（≤ 1）时直接判不匹配。
       (kind == 2 || kind == 3)
-        && rc.left == inset
-        && rc.top == clip_top
-        && rc.right == inset + hole_w
-        && rc.bottom == clip_top + hole_h
+        && rc.left == crop.l
+        && rc.top == crop.t
+        && rc.right == crop.l + hole_w
+        && rc.bottom == crop.t + hole_h
     }
   }
 
-  /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留 (inset, clip_top) ~ (rw+inset, rh+clip_top)，
-  /// 被裁掉的顶部标题条与四周描边既不可见也不可点（鼠标事件穿透），彻底杜绝单独拖动；
-  /// 同时裁掉 4 分屏下 Chromium 最小宽度撑出 hole 的右/下溢出部分。
-  fn apply_dock_region(hwnd: Hwnd, clip_top: i32, inset: i32, rw: i32, rh: i32) -> bool {
+  /// 给 chrome.exe 窗口套上贴靠裁剪区域：仅保留网页内容所在的 (l, t) ~ (l+rw, t+rh)，
+  /// 被裁掉的标签栏/地址栏/工具栏/标题栏与四周描边既不可见也不可点（鼠标事件穿透），
+  /// 彻底杜绝单独拖动；Chromium 最小宽度撑出 hole 的右/下溢出也一并裁掉。
+  fn apply_dock_region(hwnd: Hwnd, crop: DockCrop, rw: i32, rh: i32) -> bool {
     unsafe {
-      let rgn = CreateRectRgn(inset, clip_top, rw + inset, rh + clip_top);
+      let rgn = CreateRectRgn(crop.l, crop.t, crop.l + rw, crop.t + rh);
       if rgn.is_null() {
         return false;
       }
@@ -1834,11 +2054,11 @@ mod imp {
   }
 
   /// 确保窗口区域等于期望裁剪区；返回 true 表示本次重新设置了区域。
-  fn ensure_dock_region(hwnd: Hwnd, clip_top: i32, inset: i32, rw: i32, rh: i32) -> bool {
-    if window_region_matches(hwnd, clip_top, inset, rw, rh) {
+  fn ensure_dock_region(hwnd: Hwnd, crop: DockCrop, rw: i32, rh: i32) -> bool {
+    if window_region_matches(hwnd, crop, rw, rh) {
       return false;
     }
-    apply_dock_region(hwnd, clip_top, inset, rw, rh)
+    apply_dock_region(hwnd, crop, rw, rh)
   }
 
   /// 清除贴靠裁剪区域（恢复完整窗口区域，用于「弹出大窗」）。
@@ -1857,9 +2077,8 @@ mod imp {
     hwnd: isize,
     rx: i32,
     ry: i32,
-    clip_top: i32,
-    inset: i32,
-    /// v14：实际提交给 SetWindowPos 的外框宽高（= hole + 裁剪偏置，与轮询线程完全一致）。
+    crop: DockCrop,
+    /// v17：实际提交给 SetWindowPos 的外框宽高（= hole + 四边裁剪偏移，与轮询线程完全一致）。
     ww: i32,
     hh: i32,
   }
@@ -1869,21 +2088,53 @@ mod imp {
     std::sync::atomic::AtomicIsize::new(0);
   /// v14：防止主窗口子类回调重入（拖动/缩放/层级消息里再次触发自身）。
   static DOCK_SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
+  /// v17：尺寸拖拽防重影。
+  /// - SIZE_DRAG_ACTIVE：主窗口正在拖边缘改大小（收到 WM_SIZING 起，到 WM_EXITSIZEMOVE 止）；
+  ///   期间前端 WebView2 还没重新排版报告新 hole 坐标，贴靠 Chrome 窗口已先隐藏，不再跟旧裁剪叠画；
+  /// - RESIZE_RESYNC_AT_MS / RESIZE_HIDE_LAYOUT_GEN：松手后等待「新 hole 坐标到达」或
+  ///   最多等 120ms 的宽限时间，随后按新坐标一次性重算裁剪并无闪恢复。
+  static SIZE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+  static RESIZE_RESYNC_AT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+  static RESIZE_HIDE_LAYOUT_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+  /// v17：布局代数原子镜像（set_split_layout 每次几何真正变化 +1）。
+  static LAYOUT_GEN_ATOMIC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+  static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+  fn now_ms() -> u64 {
+    PROCESS_START
+      .get_or_init(Instant::now)
+      .elapsed()
+      .as_millis() as u64
+  }
 
   fn dock_targets() -> &'static Mutex<Vec<DockTarget>> {
     DOCK_TARGETS.get_or_init(|| Mutex::new(Vec::new()))
   }
 
+  /// v17：立即隐藏所有已贴靠的 Chrome 窗口（进入尺寸拖拽的第一帧调用，不等 33ms 轮询）。
+  fn hide_docked_targets_now() {
+    if let Ok(targets) = dock_targets().try_lock() {
+      unsafe {
+        for t in targets.iter() {
+          if t.hwnd != 0 && IsWindow(t.hwnd as Hwnd) != 0 {
+            ShowWindow(t.hwnd as Hwnd, SW_HIDE);
+          }
+        }
+      }
+    }
+  }
+
   /// 用缓存的贴靠矩形立刻同步所有贴靠中的 chrome.exe 窗口位置。
-  /// 在主窗口收到 WM_MOVE/WM_MOVING/WM_WINDOWPOSCHANGING/WM_WINDOWPOSCHANGED/WM_SIZE/
-  /// WM_EXITSIZEMOVE 的同一条消息里同步调用 SetWindowPos，拖动/缩放时零延迟跟手，
-  /// 不等待 33ms 轮询，也不阻塞主线程（只做 try_lock + 快速 SetWindowPos）。
-  /// v14 关键修复（根治 30fps 互相拉扯导致的「跳网页」与裁剪区被清）：
-  /// - 加防重入标记：本函数自己发出的 SetWindowPos 如果又触发主窗口的消息，直接忽略，不会无限循环；
-  /// - 先用 GetWindowRect 比对：窗口已经在目标位置（左上角一致、宽高 ≥ 所需）时不再调 SetWindowPos；
-  /// - 改用 SWP_NOZORDER：Chrome 是主窗口的 owned window（GWLP_HWNDPARENT），系统保证其永远在主窗口之上，
-  ///   不再把 Chrome 提到 HWND_TOP 改 z-order（改 z-order 会惊动主窗口与其它 owned 窗口，引发反复重排）。
+  /// 在主窗口收到 WM_MOVE/WM_MOVING/WM_WINDOWPOSCHANGING/WM_WINDOWPOSCHANGED 的同一条消息里同步调用
+  /// SetWindowPos，纯移动（拖动）时零延迟跟手，不等待 33ms 轮询。
+  /// v17：纯拖动保持 0 延迟；尺寸拖拽期间（SIZE_DRAG_ACTIVE）不跟、已隐藏，避免旧裁剪叠画重影。
   fn sync_docked_targets_now(main: Hwnd) {
+    if SIZE_DRAG_ACTIVE.load(Ordering::SeqCst) {
+      return;
+    }
     if DOCK_SYNC_ACTIVE.swap(true, Ordering::SeqCst) {
       return;
     }
@@ -1908,8 +2159,8 @@ mod imp {
         if t.hwnd == 0 || IsWindow(t.hwnd as Hwnd) == 0 {
           continue;
         }
-        let x = pt.x + t.rx - t.inset;
-        let y = pt.y + t.ry - t.clip_top;
+        let x = pt.x + t.rx - t.crop.l;
+        let y = pt.y + t.ry - t.crop.t;
         if window_outer_rect_ok(t.hwnd as Hwnd, (x, y, t.ww, t.hh)) {
           continue;
         }
@@ -1925,10 +2176,9 @@ mod imp {
         // 位置变化后补一次裁剪区域：防止 Chromium 在处理移动/改尺寸消息时把窗口区域清掉。
         let _ = ensure_dock_region(
           t.hwnd as Hwnd,
-          t.clip_top,
-          t.inset,
-          t.ww - t.inset * 2,
-          t.hh - t.clip_top - t.inset,
+          t.crop,
+          t.ww - t.crop.l - t.crop.r,
+          t.hh - t.crop.t - t.crop.b,
         );
       }
     }
@@ -1944,16 +2194,31 @@ mod imp {
     _u_id_subclass: usize,
     _dw_ref_data: usize,
   ) -> isize {
-    if matches!(
-      msg,
-      WM_MOVE
-        | WM_MOVING
-        | WM_WINDOWPOSCHANGING
-        | WM_WINDOWPOSCHANGED
-        | WM_SIZE
-        | WM_EXITSIZEMOVE
-    ) {
-      sync_docked_targets_now(hwnd);
+    match msg {
+      WM_SIZING => {
+        // v17：进入「拖边缘改大小」。Chrome 贴靠窗口立即隐藏，等松手并拿到新坐标后再一次性无闪恢复。
+        if !SIZE_DRAG_ACTIVE.swap(true, Ordering::SeqCst) {
+          RESIZE_RESYNC_AT_MS.store(0, Ordering::SeqCst);
+          hide_docked_targets_now();
+        }
+      }
+      WM_ENTERSIZEMOVE => {
+        // 可能是拖动也可能是缩放；真正的缩放由 WM_SIZING 识别（缩放时两者都会来）。
+      }
+      WM_EXITSIZEMOVE => {
+        if SIZE_DRAG_ACTIVE.swap(false, Ordering::SeqCst) {
+          RESIZE_HIDE_LAYOUT_GEN.store(LAYOUT_GEN_ATOMIC.load(Ordering::SeqCst), Ordering::SeqCst);
+          RESIZE_RESYNC_AT_MS.store(now_ms() + 120, Ordering::SeqCst);
+        } else {
+          sync_docked_targets_now(hwnd);
+        }
+      }
+      WM_MOVE | WM_MOVING | WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED | WM_SIZE => {
+        if !SIZE_DRAG_ACTIVE.load(Ordering::SeqCst) {
+          sync_docked_targets_now(hwnd);
+        }
+      }
+      _ => {}
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
   }
@@ -1976,53 +2241,32 @@ mod imp {
   }
 
   /// 非 detached 贴靠状态下把外部 chrome.exe 主窗口设为「主窗口拥有的顶层窗口」：
-  /// - 保持 `WS_POPUP`（无标题栏/无边框）、确保不带 `WS_CHILD`，**不调用跨进程 SetParent**；
-  ///   用 `SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main)` 设 owner（owned top-level window），
-  ///   让 chrome.exe 保留自己独立的键盘队列与中文输入法（IME）焦点，网页内可正常打字；
-  /// - 去掉 WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME；
-  /// - 扩展样式：去掉 WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE | WS_EX_APPWINDOW，
-  ///   并加上 WS_EX_TOOLWINDOW（任务栏不再多出一个单独的浏览器图标）；
+  /// - v17：**保留 Chrome 原生窗口样式**（WS_CAPTION / WS_THICKFRAME 等不再剥掉）——
+  ///   这样页面里的 `window.outerWidth/outerHeight` 与直接双击打开的 Chrome 完全一致
+  ///   （Cloudflare Turnstile 会把 `outer == inner` 的无边框窗口当成无头/内嵌特征）；
+  ///   标签栏/工具栏/标题栏/边框会由 SetWindowRgn 裁到可见区之外，既看不见也点不到；
+  /// - 扩展样式：去掉 `WS_EX_APPWINDOW`、加上 `WS_EX_TOOLWINDOW`（不在任务栏 / 悬停缩略图 /
+  ///   Alt+Tab 里出现独立 Chrome 窗口），并另外用 ITaskbarList::DeleteTab 确认从任务栏移除；
+  /// - 用 `GWLP_HWNDPARENT = main` 设为 owned top-level window（不设 WS_CHILD、不 SetParent），
+  ///   保留 chrome.exe 独立键盘队列与中文输入法焦点；
   /// - 返回 true 表示本次发生了样式或 owner 变化（调用方需要重新应用 DWM 贴靠属性与裁剪区域）。
   fn dock_chrome_owner(hwnd: Hwnd, main: Hwnd) -> bool {
     if main.is_null() {
       return false;
     }
     unsafe {
-      // GetWindowLongPtrW 返回的样式是 32 位值：统一按 u32 归一化，避免 WS_POPUP(0x80000000)
-      // 在 64 位 isize 上被符号扩展后与常量比较不一致。
-      let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
-      let docked = (style
-        & !(WS_CHILD
-          | WS_CAPTION
-          | WS_THICKFRAME
-          | WS_MINIMIZEBOX
-          | WS_MAXIMIZEBOX
-          | WS_SYSMENU
-          | WS_BORDER
-          | WS_DLGFRAME))
-        | WS_POPUP;
-      let style_changed = docked != style;
-      if style_changed {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, docked);
-      }
       let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
-      let stripped_ex = (ex_style
-        & !(WS_EX_WINDOWEDGE
-          | WS_EX_CLIENTEDGE
-          | WS_EX_DLGMODALFRAME
-          | WS_EX_STATICEDGE
-          | WS_EX_APPWINDOW))
-        | WS_EX_TOOLWINDOW;
-      let ex_changed = stripped_ex != ex_style;
+      let docked_ex = (ex_style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+      let ex_changed = docked_ex != ex_style;
       if ex_changed {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, stripped_ex);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, docked_ex);
       }
       // owned top-level window：GWLP_HWNDPARENT 对顶层窗口即 owner（不设 WS_CHILD、不 SetParent）。
       let owner_changed = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != (main as isize);
       if owner_changed {
         SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main as isize);
       }
-      if style_changed || ex_changed || owner_changed {
+      if ex_changed || owner_changed {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -2033,30 +2277,17 @@ mod imp {
           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
       }
-      style_changed || ex_changed || owner_changed
+      ex_changed || owner_changed
     }
   }
 
   /// 恢复 Chrome 标准顶层窗口（用于「弹出独立大窗」）：
-  /// - 清除贴靠裁剪区域 (`SetWindowRgn(hwnd, NULL, 1)`)，取消 owner（`GWLP_HWNDPARENT = 0`），
-  ///   恢复 `WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU` 与标准边框/`- □ ×`；
-  /// - 扩展样式去掉 WS_EX_TOOLWINDOW、恢复 WS_EX_APPWINDOW（重新出现在任务栏）；
+  /// - 清除贴靠裁剪区域 (`SetWindowRgn(hwnd, NULL, 1)`)，取消 owner（`GWLP_HWNDPARENT = 0`）；
+  /// - 扩展样式去掉 WS_EX_TOOLWINDOW、恢复 WS_EX_APPWINDOW，并用 ITaskbarList::AddTab 重新挂回任务栏；
   /// - 恢复 DWM 默认圆角/阴影/窗口边。
   fn restore_chrome_frame(hwnd: Hwnd) {
     unsafe {
       clear_dock_region(hwnd);
-      let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
-      let framed = ((style & !(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN)) & !WS_POPUP)
-        | WS_POPUP
-        | WS_CAPTION
-        | WS_THICKFRAME
-        | WS_MINIMIZEBOX
-        | WS_MAXIMIZEBOX
-        | WS_SYSMENU;
-      let style_changed = framed != style;
-      if style_changed {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, framed);
-      }
       let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
       // 弹出为独立大窗时恢复为普通应用窗口（重新出现在任务栏），去掉工具窗口标记。
       let restored_ex = (ex_style & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
@@ -2068,7 +2299,7 @@ mod imp {
       if owner_changed {
         SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
       }
-      if style_changed || ex_changed || owner_changed {
+      if ex_changed || owner_changed {
         SetWindowPos(
           hwnd,
           std::ptr::null_mut(),
@@ -2079,6 +2310,7 @@ mod imp {
           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
       }
+      let _ = taskbar_tab_action(hwnd, true);
       restore_dwm_defaults(hwnd);
     }
   }
@@ -2239,8 +2471,15 @@ mod imp {
     drop(st);
     let _ = std::thread::Builder::new()
       .name("diehao-fp-sync".to_string())
-      .spawn(|| loop {
-        std::thread::sleep(Duration::from_millis(FP_POLL_INTERVAL_MS));
+      .spawn(|| {
+        // v17：本线程需要 COM（ITaskbarList 从任务栏移除贴靠窗口）。
+        unsafe {
+          let _ = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        }
+        let mut wait_ms: u64 = 8;
+        loop {
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        let mut fast_next = false;
         let mut to_check: Vec<(String, u16, String, PathBuf, Option<String>, String)> = Vec::new();
         let mut sleeping: Vec<String> = Vec::new();
         let mut to_dock_targets: Vec<DockTarget> = Vec::new();
@@ -2263,6 +2502,7 @@ mod imp {
             if let Ok(mut t) = dock_targets().lock() {
               t.clear();
             }
+            wait_ms = FP_POLL_INTERVAL_MS;
             continue;
           }
           let main = st.main_hwnd;
@@ -2319,6 +2559,17 @@ mod imp {
               None
             };
           let now = Instant::now();
+          // v17：尺寸拖拽期间 / 松手后等待新 hole 坐标期间，暂停贴靠窗口显示（防重影）。
+          let cur_layout_gen = LAYOUT_GEN_ATOMIC.load(Ordering::SeqCst);
+          let resync_at = RESIZE_RESYNC_AT_MS.load(Ordering::SeqCst);
+          let hide_gen = RESIZE_HIDE_LAYOUT_GEN.load(Ordering::SeqCst);
+          let size_drag_now = SIZE_DRAG_ACTIVE.load(Ordering::SeqCst);
+          let resize_waiting =
+            resync_at != 0 && cur_layout_gen == hide_gen && now_ms() < resync_at;
+          if resync_at != 0 && !size_drag_now && !resize_waiting {
+            RESIZE_RESYNC_AT_MS.store(0, Ordering::SeqCst);
+          }
+          let suppress_dock = size_drag_now || resize_waiting;
           let mut exited: Vec<String> = Vec::new();
           for (uuid, inst) in st.accounts.iter_mut() {
             if let Ok(Some(_)) = inst.child.try_wait() {
@@ -2454,8 +2705,9 @@ mod imp {
                 inst.framed = false;
                 inst.shown = false;
                 inst.last_applied_rect = None;
-                inst.last_pos_attempt = None;
+                inst.last_pos_attempt = Some(Instant::now());
                 inst.clip_applied = None;
+                inst.content_insets = None;
                 inst.detached_applied = false;
               }
             }
@@ -2463,11 +2715,18 @@ mod imp {
               continue;
             }
             let hwnd = inst.hwnd as Hwnd;
+            if inst.hwnd == 0 || (!inst.shown && effective_rect.is_some()) {
+              // v17：还没找到窗口或首次贴靠之前，以 8ms 高频轮询尽快完成隐藏→摆位→裁剪→显示，减少闪跳。
+              fast_next = true;
+            }
             if inst.detached {
               // 弹出独立大窗：暂停贴靠控制（不移动、不隐藏、也不参与自动休眠）；
               // 若是刚以 detached 模式重新拉起的新实例，首次找到窗口时立即应用弹出大窗样式并居中显示。
               if !inst.detached_applied {
                 pop_out_chrome_window(hwnd, true);
+                // v17：弹出大窗后把窗口重新挂回任务栏（与贴靠时的 DeleteTab 对应）。
+                let _ = taskbar_tab_action(hwnd, true);
+                inst.taskbar_removed = false;
                 inst.detached_applied = true;
                 inst.shown = true;
                 inst.framed = false;
@@ -2477,7 +2736,7 @@ mod imp {
               }
               continue;
             }
-            let should_show = effective_rect.is_some() && main_ok;
+            let should_show = effective_rect.is_some() && main_ok && !suppress_dock;
             if should_show {
               if let Some((rx, ry, rw, rh)) = effective_rect {
                 if rw > 1 && rh > 1 {
@@ -2497,22 +2756,50 @@ mod imp {
                   inst.framed = true;
 
                   let (ox, oy, dpi) = main_client_origin_and_dpi(main as Hwnd);
-                  let (clip_top, inset) = dock_clip_metrics(dpi);
-                  // v16：恢复 v14 真机验证过的「外扩 + 上移 + SetWindowRgn 严格裁剪」：
-                  // 窗口外框定位到 (ox+rx-inset, oy+ry-clip_top)、大小 (rw+2*inset, rh+clip_top+inset)，
-                  // 再用 SetWindowRgn 裁出 (inset, clip_top)~(inset+rw, clip_top+rh)，
-                  // 使可见网页内容恰好等于主窗口客户区内的 (ox+rx, oy+ry, rw, rh)（单窗、分屏格或授权舞台的
-                  // 纯可视矩形）：既 100% 露出 40px 分屏顶栏、不盖边框，又不露出 Chrome 自带的 `- □ ×`
-                  // 标题条与四周黑边；4 分屏下超出 hole 的最小尺寸溢出也一并被裁掉。
-                  let (outer_w, outer_h) = dock_outer_size(rw, rh, clip_top, inset);
-                  let target = (ox + rx - inset, oy + ry - clip_top, outer_w, outer_h);
-                  let region_key = (inset, clip_top, rw, rh);
+                  // v17：裁剪偏移优先用 Chrome 网页内容子窗口的实测矩形（自适应任意 DPI/工具栏高度）；
+                  // 找不到子窗口时（例如窗口刚创建尚未布局）先保持隐藏，不盲猜坐标。
+                  let mut crop_opt = inst.content_insets;
+                  if crop_opt.is_none() || inst.force_resync {
+                    if let Some(c) = measure_chrome_content_crop(hwnd) {
+                      crop_opt = Some(c);
+                      inst.content_insets = Some(c);
+                    }
+                  }
+                  let crop = match crop_opt {
+                    Some(c) => c,
+                    None => {
+                      // 窗口还在加载/还没创建内容子窗口：先隐藏着，下一帧（高频 8ms）再看。
+                      // 超过 1.5s 仍找不到子窗口（异常情况）才用估算偏移兜底，避免永远隐藏。
+                      let waited = inst
+                        .last_pos_attempt
+                        .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                        .unwrap_or(false);
+                      if waited {
+                        let fb = dock_fallback_crop(dpi);
+                        inst.content_insets = Some(fb);
+                        fb
+                      } else {
+                        if inst.shown {
+                          unsafe {
+                            ShowWindow(hwnd, SW_HIDE);
+                          }
+                          inst.shown = false;
+                          inst.last_applied_rect = None;
+                        }
+                        fast_next = true;
+                        continue;
+                      }
+                    }
+                  };
+                  let (tx, ty, outer_w, outer_h) = dock_target_for(ox, oy, (rx, ry, rw, rh), crop);
+                  let target = (tx, ty, outer_w, outer_h);
+                  let region_key = (crop.l, crop.t, crop.r, crop.b, rw, rh);
                   let had_region = inst.clip_applied == Some(region_key);
 
                   // v14：每帧核对两件事：
                   //  1) 外框位置/最小尺寸（Chromium 自行改大时接受，只保证左上角对齐）；
                   //  2) 窗口裁剪区域是否仍等于 hole。任一不满足才动手，且位置重设带 90ms 节流，
-                  //     彻底杜绝「轮询每 33ms 重设 → Chromium 再改回 → 再重设」的互相拉扯（跳网页）与区域被反复清掉。
+                  //     杜绝「轮询每 33ms 重设 → Chromium 再改回 → 再重设」的互相拉扯与区域被反复清掉。
                   let pos_ok = inst.shown && window_outer_rect_ok(hwnd, target);
                   let need_pos = !inst.shown
                     || inst.force_resync
@@ -2527,12 +2814,9 @@ mod imp {
                         .unwrap_or(true);
                     if throttle_ok {
                       // v9/v10 真机验证过的顺序：先套裁剪区域、再 SetWindowPos。
-                      // 关键：不改 z-order（SWP_NOZORDER）——Chrome 是主窗口的 owned window，系统保证它在主窗口之上；
-                      // 传入 HWND_TOP 会改变 z-order，惊动主窗口子类化回调 → 相互触发 SetWindowPos → 死循环抖动。
-                      let _ = apply_dock_region(hwnd, clip_top, inset, rw, rh);
+                      // 关键：不改 z-order（SWP_NOZORDER）——Chrome 是主窗口的 owned window，系统保证它在主窗口之上。
+                      let _ = apply_dock_region(hwnd, crop, rw, rh);
                       let mut flags = SWP_NOACTIVATE;
-                      // 仅首次显示 / 样式重贴（如从弹出大窗收回）那一帧把窗口提到顶层以恢复 owned 层级；
-                      // 其余情况一律 SWP_NOZORDER（不动 z-order，避免惊动主窗口子类化回调引发往复 SetWindowPos）。
                       if !redocked && inst.shown {
                         flags |= SWP_NOZORDER;
                       }
@@ -2551,7 +2835,7 @@ mod imp {
                         );
                       }
                       // 定位/改尺寸之后再套一次：防止 Chromium 处理 WM_SIZE 时把窗口区域重置。
-                      let region_ok = apply_dock_region(hwnd, clip_top, inset, rw, rh);
+                      let region_ok = apply_dock_region(hwnd, crop, rw, rh);
                       inst.clip_applied = if region_ok { Some(region_key) } else { None };
                       inst.last_applied_rect = Some(target);
                       inst.last_pos_attempt = Some(Instant::now());
@@ -2561,21 +2845,20 @@ mod imp {
                           ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         }
                         inst.shown = true;
-                        // v16：首次贴靠时记一条几何日志，方便真机排查「顶栏遮挡 / 偏移」时核对坐标。
                         crate::observability::log_event(
                           "INFO",
                           "fp",
                           &format!(
-                            "贴靠定位（{uuid}，mode={split_mode}）：hole=({rx},{ry},{rw}x{rh}) 外框=({},{},{}x{}) clip_top={clip_top} inset={inset} origin=({ox},{oy}) dpi={dpi}",
-                            target.0, target.1, target.2, target.3
+                            "贴靠定位（{uuid}，mode={split_mode}）：hole=({rx},{ry},{rw}x{rh}) 外框=({},{},{}x{}) crop=(l{},t{},r{},b{}) origin=({ox},{oy}) dpi={dpi}",
+                            target.0, target.1, target.2, target.3, crop.l, crop.t, crop.r, crop.b
                           ),
                         );
                       }
                     } else {
-                      // 节流期内：不动位置，但仍保证裁剪区域不丢（防止 Chrome 露出一帧顶栏）。
-                      let _ = ensure_dock_region(hwnd, clip_top, inset, rw, rh);
+                      // 节流期内：不动位置，但仍保证裁剪区域不丢。
+                      let _ = ensure_dock_region(hwnd, crop, rw, rh);
                     }
-                  } else if ensure_dock_region(hwnd, clip_top, inset, rw, rh) {
+                  } else if ensure_dock_region(hwnd, crop, rw, rh) {
                     // 位置没变但裁剪区丢失（被 Chromium 重置）：立即重套。限频记日志方便以后排查。
                     inst.clip_applied = Some(region_key);
                     let should_log = had_region
@@ -2594,12 +2877,16 @@ mod imp {
                   } else {
                     inst.clip_applied = Some(region_key);
                   }
+                  // v17：确认从任务栏（含悬停缩略图）移除该窗口：仅首次目前置为“已移除”后调用。
+                  if !inst.taskbar_removed {
+                    let _ = taskbar_tab_action(hwnd, false);
+                    inst.taskbar_removed = true;
+                  }
                   to_dock_targets.push(DockTarget {
                     hwnd: inst.hwnd,
                     rx,
                     ry,
-                    clip_top,
-                    inset,
+                    crop,
                     ww: outer_w,
                     hh: outer_h,
                   });
@@ -2772,6 +3059,8 @@ mod imp {
               }
             });
           }
+        }
+        wait_ms = if fast_next { 8 } else { FP_POLL_INTERVAL_MS };
         }
       });
   }
@@ -3494,6 +3783,58 @@ mod imp {
 
   // ---------- 拉起与登记 ----------
 
+  /// v17：给新拉起的 Chrome 普通窗口估算一个「正好盖住该账号 hole」的初始外框位置/尺寸，
+  /// 让页面加载时就在正确位置（不再屏外 -30000 或默认位置），随后轮询线程用实测裁剪偏移精确对齐。
+  fn launch_window_rect_hint(app: &AppHandle, uuid: &str) -> Option<(i32, i32, i32, i32)> {
+    let main = app
+      .get_window("main")
+      .and_then(|w| w.hwnd().ok())
+      .map(|h| h.0 as isize)
+      .unwrap_or(0);
+    if main == 0 {
+      return None;
+    }
+    let st = lock_state();
+    let (cw, ch) = unsafe {
+      let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      if GetClientRect(main as Hwnd, &mut rc) != 0 {
+        (rc.right - rc.left, rc.bottom - rc.top)
+      } else {
+        return None;
+      }
+    };
+    if cw <= 1 || ch <= 1 {
+      return None;
+    }
+    let hole: Option<(i32, i32, i32, i32)> = if st.split_mode > 1 {
+      if st.split_view.0 > 1.0 && st.split_view.1 > 1.0 {
+        st.split_slots
+          .iter()
+          .find(|s| s.uuid == uuid)
+          .and_then(|s| css_rect_to_phys(s.rect, st.split_view, cw, ch))
+      } else {
+        None
+      }
+    } else if let Some((u, r)) = &st.single_slot {
+      if u == uuid && st.split_view.0 > 1.0 && st.split_view.1 > 1.0 {
+        css_rect_to_phys(*r, st.split_view, cw, ch)
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+    let (rx, ry, rw, rh) = hole?;
+    let (ox, oy, dpi) = main_client_origin_and_dpi(main as Hwnd);
+    let crop = dock_fallback_crop(dpi);
+    Some(dock_target_for(ox, oy, (rx, ry, rw, rh), crop))
+  }
+
   pub async fn launch_account_page(
     app: &AppHandle,
     uuid: &str,
@@ -3563,8 +3904,21 @@ mod imp {
     // Chromium 的坏标记名单中，不会触发黄条。
     cmd.arg("--disable-crash-reporter");
     cmd.arg("--disable-breakpad");
-    cmd.arg("--window-size=1280,860");
-    cmd.arg("--window-position=-30000,-30000");
+    // v17（Cloudflare Turnstile 对齐）：不再用 `--app=<url>` 启动，而是和普通双击 Chrome 完全一致的
+    // 普通浏览器窗口（带标签栏/工具栏/标题栏）。原因：
+    //  1) `--app` 窗口（配合剥掉 WS_CAPTION 的 WS_POPUP）会让页面里 `window.outerWidth/outerHeight`
+    //     与 inner 几乎相等，这是 Turnstile 经典的「无头/内嵌」特征；普通窗口的 outer-inner 差值
+    //     与 Will 手动打开能过验证的基线一致；
+    //  2) 标签栏/工具栏/边框全部由 SetWindowRgn 裁到可见区之外（见 measure_chrome_content_crop），
+    //     用户看到的仍然只有网页内容本身。
+    // 初始窗口直接放在该账号当前 hole 的大致位置（不再用 -30000 屏外坐标）：
+    // 屏外坐标会被 Turnstile 读到 window.screenX=-30000，也会造成首次拉起时那一帧「跳窗」。
+    if let Some((wx, wy, ww, wh)) = launch_window_rect_hint(app, uuid) {
+      cmd.arg(format!("--window-position={wx},{wy}"));
+      cmd.arg(format!("--window-size={ww},{wh}"));
+    } else {
+      cmd.arg("--window-size=1280,860");
+    }
     if let Some(proxy) = proxy_url {
       let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)
         .unwrap_or_else(|_| proxy.clone());
@@ -3573,15 +3927,12 @@ mod imp {
         cmd.arg(format!("--proxy-server={formatted}"));
       }
     }
-    // v16：
-    // - 需要写 Cookie 时：用 `--app=data:text/html,` 空白页启动，由短连接 CDP 写入 Cookie 后 Page.navigate 到 entry_url；
-    // - 普通启动（无需写 Cookie）：直接用 `--app=<entry_url>` 打开，完全不建 CDP 会话、不注入任何脚本，
-    //   最大限度减少 Cloudflare Turnstile 等风控能看到的自动化痕迹（登录页首次打开零 CDP 接触）。
-    // （仅影响主贴靠模式；外部弹窗 open_url_with_kernel 保持普通 --new-window。）
+    // 需要先写 Cookie 时以 about:blank 启动，由短连接 CDP 写入 Cookie 后 Page.navigate 到 entry_url；
+    // 否则直接把入口 URL 作为普通窗口的地址打开。
     if need_cookie_inject {
-      cmd.arg("--app=data:text/html,");
+      cmd.arg("about:blank");
     } else {
-      cmd.arg(format!("--app={}", entry_url.trim()));
+      cmd.arg(entry_url.trim());
     }
 
     let child = cmd
@@ -3642,6 +3993,8 @@ mod imp {
           viewport_inflight: false,
           viewport_last_attempt: None,
           fit_script_id: None,
+          content_insets: None,
+          taskbar_removed: false,
         },
       );
     }

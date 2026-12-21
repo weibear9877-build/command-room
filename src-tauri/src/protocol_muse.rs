@@ -871,9 +871,9 @@ pub async fn fetch_gateway_creds(
 
   let Some((vm_id, vm_name, gateway_url)) = leased else {
     let msg = fatal_status
-      .map(|s| format!("Muse VM 状态异常 ({s})，回退 WebView"))
+      .map(|s| format!("Muse VM 状态异常 ({s})，协议直连暂不可用，请检查代理或稍后重试"))
       .or_else(|| last_lease_err.map(|e| format!("Muse lease-vm 失败: {e}")))
-      .unwrap_or_else(|| "Muse VM 暂未分配，回退 WebView".to_string());
+      .unwrap_or_else(|| "Muse VM 暂未分配，协议直连暂不可用，请稍后重试或切回网页会话".to_string());
     return ProtocolOutcome::FallbackWebView(msg);
   };
 
@@ -949,7 +949,7 @@ pub async fn fetch_gateway_creds(
     .as_deref()
     .is_some_and(|t| t.starts_with("delegation."))
   {
-    return ProtocolOutcome::FallbackWebView("机密 VM (CVM) 需网页端证明，自动回退 WebView".to_string());
+    return ProtocolOutcome::FallbackWebView("Muse 机密 VM (CVM) 需要在网页会话中完成验证：请切回网页会话登录/验证后再试".to_string());
   }
 
   ProtocolOutcome::Ok(MuseGatewayCreds {
@@ -2809,7 +2809,7 @@ async fn connect_muse_noise_with_refresh(
   };
   let payload2 = &buf[..len2];
   if payload2.windows(12).any(|w| w == b"confidential") {
-    return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string());
+    return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需要在网页会话中处理：请切回网页会话后再试".to_string());
   }
 
   let len3 = match hs.write_message(&[], &mut buf) {

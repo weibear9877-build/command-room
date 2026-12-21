@@ -1451,7 +1451,7 @@ async fn poll_hark_reply(
     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
   }
 
-  ProtocolOutcome::FallbackWebView("Hark 协议拉取回复超时，切换 WebView 兜底".to_string())
+  ProtocolOutcome::FallbackWebView("Hark 协议拉取回复超时，请稍后重试或切回网页会话".to_string())
 }
 
 pub async fn send_and_poll_reply(
