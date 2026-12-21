@@ -189,7 +189,7 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "Muse 会话未登录": "Muse is not signed in",
   "Muse 登录已过期": "Muse sign-in expired",
   "Muse CVM 机密实例需走网页端": "Muse CVM instance requires web view",
-  "Muse VM 暂未分配，回退 WebView": "Muse VM not ready; fell back to WebView",
+  "Muse VM 暂未分配，协议直连暂不可用，请稍后重试或切回网页会话": "Muse VM not ready; direct protocol is unavailable, retry later or switch to the web session",
   "小豆登录态已失效，请重新登录或导入 Cookie": "Xiaodou session expired. Sign in again or import cookies.",
   "小豆未返回有效文本内容": "Xiaodou returned empty text",
   "小豆流式回复失败": "Xiaodou stream reply failed",
@@ -432,7 +432,7 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^已登录自建账号\s+(.+)$/, (_, u) => `Signed in as ${u}`],
   [/^已同步\s*(\d+)\s*条最新消息与变更$/, (_, n) => `Synced ${n} new message(s) and update(s)`],
   [/^自建同步连接成功，云端已有快照（版本\s*#(\d+)）$/, (_, rev) => `Self-hosted sync connected; remote snapshot found (v${rev})`],
-  [/^Muse VM 状态异常 \(([^)]+)\)，回退 WebView$/, (_, s) => `Muse VM abnormal state (${s}); fell back to WebView`],
+  [/^Muse VM 状态异常 \(([^)]+)\)，协议直连暂不可用，请检查代理或稍后重试$/, (_, s) => `Muse VM abnormal state (${s}); direct protocol is unavailable, check the proxy or retry later`],
   [/^(启动|恢复)自动拉取跳过：(.*)$/, (_, phase, reason) => `${phase === "启动" ? "Startup" : "Resume"} auto-pull skipped: ${tBackend(reason)}`],
   [/^(启动|恢复)自动合并失败：(.*)$/, (_, phase, reason) => `${phase === "启动" ? "Startup" : "Resume"} auto-merge failed: ${tBackend(reason)}`],
   [

@@ -3149,6 +3149,9 @@ async function activateFpSplitAccount(providerId: string, uuid: string): Promise
     fpSplitPickerSlot = -1;
     saveFpSplitLayout();
     render();
+    // v17：启动时不自动拉起窗口；用户真正点了该账号时再按需拉起它的指纹浏览器。
+    void ensureFpSplitSlotRunning(key);
+    syncFpSplitLayoutToBackend(true);
     return;
   }
   let target = fpSplitActiveSlot;
@@ -3256,11 +3259,23 @@ function installWindowDragDelegate(): void {
   });
 }
 
+/** v17：按分屏格实测宽高给格子加/去紧凑类（代替 @container / container-type，
+ *  避免 WebView2 下分屏格内部内容不绘制的问题）。*/
+function updateFpSplitCellCompactClasses(): void {
+  document.querySelectorAll<HTMLElement>(".wx-split-grid .wx-split-cell").forEach((cell) => {
+    const w = cell.clientWidth;
+    const h = cell.clientHeight;
+    cell.classList.toggle("sp-w620", w > 0 && w <= 620);
+    cell.classList.toggle("sp-w520", w > 0 && w <= 520);
+    cell.classList.toggle("sp-w400", w > 0 && w <= 400);
+    cell.classList.toggle("sp-h300", h > 0 && h <= 300);
+  });
+}
+
 function attachDesktopStageResizeObserver(): void {
   if (typeof ResizeObserver === "undefined" || !snapshot || isMobilePlatform(snapshot.platform)) {
     return;
-  }
-  const stageEl =
+  }  const stageEl =
     document.querySelector<HTMLElement>(".wx-workspace-body > .wx-stage") ??
     document.querySelector<HTMLElement>(".glass-split-stage > .wx-stage") ??
     document.querySelector<HTMLElement>(".wx-stage");
@@ -3283,7 +3298,10 @@ function attachDesktopStageResizeObserver(): void {
   pushIf(stageEl.querySelector<HTMLElement>(".wx-webview-mount-hole"));
   stageEl.querySelectorAll<HTMLElement>(".wx-split-hole").forEach((el) => pushIf(el));
   pushIf(stageEl.querySelector<HTMLElement>(".wx-auth-hole"));
+  stageEl.querySelectorAll<HTMLElement>(".wx-split-grid .wx-split-cell").forEach((el) => pushIf(el));
+  updateFpSplitCellCompactClasses();
   desktopStageResizeObserver = new ResizeObserver(() => {
+    updateFpSplitCellCompactClasses();
     lastSyncedFpSplitKey = "";
     lastSyncedDesktopLayoutKey = "";
     syncDesktopLeftPaneWidthToBackend(false);
@@ -10504,7 +10522,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </label>
       <div class="modal-hint">${isMobile ? t("开启后，单聊/群聊协议模式的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。") : t("开启后，单聊/群聊协议模式与保活网页的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。")}</div>
       <label class="setting-row" for="modal-protocol-transport-checkbox">
-        <span class="setting-label">${tHtml("启用协议直连加速（Hark / Muse / Cue / 小豆，失败自动回退 WebView）")}</span>
+        <span class="setting-label">${tHtml("启用协议直连加速（Hark / Muse / Cue / 小豆）")}</span>
         <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
       <label class="setting-row" for="modal-ai-note-access-checkbox">
@@ -18023,12 +18041,11 @@ function render(): void {
   fpAuthSeedUuids.forEach((uuid) => {
     void refreshFpAccountUi(uuid, { auth: true });
   });
-  // 启动后首次发现分屏布局：自动拉起不在活跃主账号的其他格账号并同步格子矩形
+  // v17（Will：「启动的时候不要跳那么多网页」/「一个不允许」）：
+  // 启动时不再自动拉起分屏格里任何账号的 fingerprint-chromium 窗口；
+  // 只在用户点击具体账号或分屏选号时才按需启动。这里只做一次布局同步（让格子/空位正常渲染）。
   if (!fpSplitBootstrapped && snapshot.platform === "windows" && fpSplitMode > 1) {
     fpSplitBootstrapped = true;
-    for (const key of fpSplitSlots) {
-      if (key) void ensureFpSplitSlotRunning(key);
-    }
     window.setTimeout(() => {
       lastSyncedFpSplitKey = "";
       syncFpSplitLayoutToBackend(true);
@@ -20145,6 +20162,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       const idx = Number(cell.dataset.fpSlotSelect);
       if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
+      const slotKey = fpSplitSlots[idx] || "";
+      // v17：点击分屏格（或它顶栏）时按需拉起该格的指纹浏览器（启动时不预拉）。
+      if (slotKey) {
+        void ensureFpSplitSlotRunning(slotKey);
+      }
       if (fpSplitActiveSlot === idx) return;
       fpSplitActiveSlot = idx;
       saveFpSplitLayout();

@@ -15896,12 +15896,19 @@ body.wx-split-dragging {
   border-radius: 10px;
   background: var(--wx-card-bg);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
-  /* v12：分屏格作为尺寸容器，格子顶栏 / 选号面板 / 提示文案按格子实际宽高自动切换紧凑样式 */
-  container-type: size;
-  container-name: splitpane;
+  /* v17：不再使用 container-type: size / @container（WebView2 下分屏格子内部内容曾出现不绘制的问题）；
+     改为 JS ResizeObserver 按格子实测宽高打 sp-w620 / sp-w520 / sp-w400 / sp-h300 紧凑类。*/
 }
 .wx-desktop .wx-split-cell.has-account {
   border-color: var(--wx-border, rgba(15, 23, 42, 0.08));
+}
+/* v17：分屏格与顶栏禁用毛玻璃后处理，保证 WebView2 下内部文字/按钮走最稳妥的普通合成路径。 */
+.wx-desktop .wx-split-grid,
+.wx-desktop .wx-split-cell,
+.wx-desktop .wx-split-pane-head {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  filter: none;
 }
 /* v15：去掉分屏格选中变蓝（.wx-split-cell.active 的蓝框/蓝阴影）——所有分屏格统一保持简洁灰色边框；
    同时去掉分屏格与格子顶栏元素的蓝色 :focus 外轮廓。 */
@@ -16243,142 +16250,134 @@ body.wx-split-dragging {
   color: var(--wx-text-sub);
 }
 
-/* v13：分屏格自适应样式（按格子实际宽高，container queries）——保持单行，按宽度逐级收紧 */
-@container splitpane (max-width: 620px) {
-  .wx-split-cell-bar,
-  .wx-split-pane-head {
-    column-gap: 5px;
-    padding: 0 7px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-stage-route-pill,
-  .wx-desktop .wx-split-pane-head .wx-split-cell-route {
-    max-width: 120px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-split-cell-name {
-    max-width: 92px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-hdr-btn.wx-split-cell-btn {
-    height: 25px;
-    padding: 0 7px;
-    font-size: 11px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-hdr-btn.icon-only.wx-split-cell-btn {
-    width: 25px;
-    padding: 0;
-  }
-  .wx-desktop .wx-split-pane-head .wx-split-mode-seg .wx-mode-opt {
-    height: 21px;
-    padding: 0 5px;
-    font-size: 10px;
-  }
+/* v17：分屏格紧凑样式——由 JS 按格子实测宽高加 sp-w620 / sp-w520 / sp-w400 / sp-h300 类（不再用 @container） */
+.wx-split-cell.sp-w620 .wx-split-cell-bar,
+.wx-split-cell.sp-w620 .wx-split-pane-head {
+  column-gap: 5px;
+  padding: 0 7px;
 }
-@container splitpane (max-width: 520px) {
-  .wx-desktop .wx-split-pane-head .wx-stage-route-pill,
-  .wx-desktop .wx-split-pane-head .wx-split-cell-route,
-  .wx-split-cell .wx-brand-tag,
-  .wx-split-cell-active-tag {
-    display: none !important;
-  }
-  .wx-desktop .wx-split-pane-head .wx-split-cell-name {
-    max-width: 74px;
-    font-size: 12px;
-  }
-  .wx-split-cell-index {
-    width: 14px;
-    height: 14px;
-    font-size: 9px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-stage-fp-pill,
-  .wx-desktop .wx-split-pane-head .wx-split-fp-pill {
-    font-size: 10px;
-    padding: 1px 6px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-hdr-btn.wx-split-cell-btn {
-    height: 24px;
-    padding: 0 5px;
-    font-size: 10px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-hdr-btn.icon-only.wx-split-cell-btn {
-    width: 24px;
-    padding: 0;
-  }
-  .wx-desktop .wx-split-pane-head .wx-split-mode-seg .wx-mode-opt {
-    height: 20px;
-    padding: 0 4px;
-    font-size: 9.5px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-split-cell-actions {
-    gap: 3px;
-  }
-  .wx-split-picker-sub {
-    display: none;
-  }
-  .wx-split-picker-head {
-    padding: 6px 8px;
-    font-size: 11.5px;
-  }
-  .wx-split-pick-item {
-    padding: 5px 6px;
-    font-size: 11px;
-    gap: 4px;
-  }
-  .wx-split-cell-empty-desc {
-    font-size: 10.5px;
-  }
+.wx-split-cell.sp-w620 .wx-split-pane-head .wx-stage-route-pill,
+.wx-split-cell.sp-w620 .wx-split-pane-head .wx-split-cell-route {
+  max-width: 120px;
 }
-@container splitpane (max-width: 400px) {
-  .wx-split-cell-index {
-    display: none;
-  }
-  .wx-desktop .wx-split-pane-head .wx-split-cell-name {
-    max-width: 54px;
-    font-size: 11px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-hdr-btn.wx-split-cell-btn {
-    height: 22px;
-    padding: 0 4px;
-    font-size: 9.5px;
-    border-radius: 5px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-hdr-btn.icon-only.wx-split-cell-btn {
-    width: 22px;
-    padding: 0;
-  }
-  .wx-desktop .wx-split-pane-head .wx-split-mode-seg .wx-mode-opt {
-    height: 19px;
-    padding: 0 3px;
-    font-size: 9px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-split-cell-actions {
-    gap: 2px;
-  }
-  .wx-desktop .wx-split-pane-head .wx-stage-fp-pill,
-  .wx-desktop .wx-split-pane-head .wx-split-fp-pill {
-    font-size: 9px;
-    padding: 1px 4px;
-  }
-  .wx-split-pick-route {
-    display: none;
-  }
-  .wx-split-cell-empty-title {
-    font-size: 11.5px;
-  }
-  .wx-split-cell-empty-btn {
-    height: 26px;
-    padding: 0 10px;
-    font-size: 11px;
-  }
+.wx-split-cell.sp-w620 .wx-split-pane-head .wx-split-cell-name {
+  max-width: 92px;
 }
-@container splitpane (max-height: 300px) {
-  .wx-split-cell-empty {
-    padding: 6px;
-  }
-  .wx-split-cell-empty-desc {
-    display: none;
-  }
-  .wx-split-cell-empty-inner {
-    gap: 5px;
-  }
+.wx-split-cell.sp-w620 .wx-split-pane-head .wx-hdr-btn.wx-split-cell-btn {
+  height: 25px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+.wx-split-cell.sp-w620 .wx-split-pane-head .wx-hdr-btn.icon-only.wx-split-cell-btn {
+  width: 25px;
+  padding: 0;
+}
+.wx-split-cell.sp-w620 .wx-split-pane-head .wx-split-mode-seg .wx-mode-opt {
+  height: 21px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+.wx-split-cell.sp-w520 .wx-split-pane-head .wx-stage-route-pill,
+.wx-split-cell.sp-w520 .wx-split-pane-head .wx-split-cell-route,
+.wx-split-cell.sp-w520 .wx-brand-tag,
+.wx-split-cell.sp-w520 .wx-split-cell-active-tag {
+  display: none !important;
+}
+.wx-split-cell.sp-w520 .wx-split-pane-head .wx-split-cell-name {
+  max-width: 74px;
+  font-size: 12px;
+}
+.wx-split-cell.sp-w520 .wx-split-cell-index {
+  width: 14px;
+  height: 14px;
+  font-size: 9px;
+}
+.wx-split-cell.sp-w520 .wx-split-pane-head .wx-stage-fp-pill,
+.wx-split-cell.sp-w520 .wx-split-pane-head .wx-split-fp-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+}
+.wx-split-cell.sp-w520 .wx-split-pane-head .wx-hdr-btn.wx-split-cell-btn {
+  height: 24px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+.wx-split-cell.sp-w520 .wx-split-pane-head .wx-hdr-btn.icon-only.wx-split-cell-btn {
+  width: 24px;
+  padding: 0;
+}
+.wx-split-cell.sp-w520 .wx-split-pane-head .wx-split-mode-seg .wx-mode-opt {
+  height: 20px;
+  padding: 0 4px;
+  font-size: 9.5px;
+}
+.wx-split-cell.sp-w520 .wx-split-pane-head .wx-split-cell-actions {
+  gap: 3px;
+}
+.wx-split-cell.sp-w520 .wx-split-picker-sub {
+  display: none;
+}
+.wx-split-cell.sp-w520 .wx-split-picker-head {
+  padding: 6px 8px;
+  font-size: 11.5px;
+}
+.wx-split-cell.sp-w520 .wx-split-pick-item {
+  padding: 5px 6px;
+  font-size: 11px;
+  gap: 4px;
+}
+.wx-split-cell.sp-w520 .wx-split-cell-empty-desc {
+  font-size: 10.5px;
+}
+.wx-split-cell.sp-w400 .wx-split-cell-index {
+  display: none;
+}
+.wx-split-cell.sp-w400 .wx-split-pane-head .wx-split-cell-name {
+  max-width: 54px;
+  font-size: 11px;
+}
+.wx-split-cell.sp-w400 .wx-split-pane-head .wx-hdr-btn.wx-split-cell-btn {
+  height: 22px;
+  padding: 0 4px;
+  font-size: 9.5px;
+  border-radius: 5px;
+}
+.wx-split-cell.sp-w400 .wx-split-pane-head .wx-hdr-btn.icon-only.wx-split-cell-btn {
+  width: 22px;
+  padding: 0;
+}
+.wx-split-cell.sp-w400 .wx-split-pane-head .wx-split-mode-seg .wx-mode-opt {
+  height: 19px;
+  padding: 0 3px;
+  font-size: 9px;
+}
+.wx-split-cell.sp-w400 .wx-split-pane-head .wx-split-cell-actions {
+  gap: 2px;
+}
+.wx-split-cell.sp-w400 .wx-split-pane-head .wx-stage-fp-pill,
+.wx-split-cell.sp-w400 .wx-split-pane-head .wx-split-fp-pill {
+  font-size: 9px;
+  padding: 1px 4px;
+}
+.wx-split-cell.sp-w400 .wx-split-pick-route {
+  display: none;
+}
+.wx-split-cell.sp-w400 .wx-split-cell-empty-title {
+  font-size: 11.5px;
+}
+.wx-split-cell.sp-w400 .wx-split-cell-empty-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+.wx-split-cell.sp-h300 .wx-split-cell-empty {
+  padding: 6px;
+}
+.wx-split-cell.sp-h300 .wx-split-cell-empty-desc {
+  display: none;
+}
+.wx-split-cell.sp-h300 .wx-split-cell-empty-inner {
+  gap: 5px;
 }
 
 /* 3) 协议账号（Cue / Hark / Dot / Gemini）授权等待舞台：顶栏 + 内嵌授权窗口 */
