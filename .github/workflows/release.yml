@@ -108,8 +108,8 @@ jobs:
         if: steps.pro_overlay.outputs.enabled == 'true'
         run: node .pro-overlay/scripts/build-social-bridge.mjs --targets ${{ matrix.targets }} --out-dir src-tauri/binaries
       - env:
-          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
-          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
+          COMMAND_ROOM_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
+          COMMAND_ROOM_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
         run: npm run tauri -- build ${{ matrix.build }} --config ${{ steps.pro_overlay.outputs.enabled == 'true' && 'src-tauri/tauri.desktop.pro.conf.json' || 'src-tauri/tauri.desktop.conf.json' }} --ci
       - name: Pack macOS DMG and update archive
@@ -242,7 +242,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1Diehao\2',
+                  r'\1Command Room\2',
                   txt,
               )
           en_strings.write_text(txt, encoding="utf-8")
@@ -252,7 +252,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               zh_txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1叠号\2',
+                  r'\1指挥室\2',
                   zh_txt,
               )
           (zh_dir / "strings.xml").write_text(zh_txt, encoding="utf-8")
@@ -282,8 +282,8 @@ jobs:
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         env:
-          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
-          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
+          COMMAND_ROOM_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
+          COMMAND_ROOM_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
         run: |
           ok=0
@@ -304,8 +304,8 @@ jobs:
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
         env:
-          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
-          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
+          COMMAND_ROOM_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
+          COMMAND_ROOM_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
         run: |
           ok=0
@@ -435,8 +435,8 @@ jobs:
       - run: npm ci
       - name: Build unsigned iOS IPA
         env:
-          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
-          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
+          COMMAND_ROOM_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
+          COMMAND_ROOM_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
         run: bash scripts/build-ios-ipa.sh
       - uses: actions/upload-artifact@v7
