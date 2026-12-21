@@ -2365,7 +2365,7 @@ impl SessionManager {
           .get_window("main")
           .and_then(|w| {
             let size = w.inner_size().ok()?;
-            let scale = w.scale_factor();
+            let scale = w.scale_factor().unwrap_or(1.0);
             Some((size.width as f64 / scale.max(0.5)) < 1000.0)
           })
           .unwrap_or(false);
@@ -2760,7 +2760,7 @@ impl SessionManager {
       .get_window("main")
       .and_then(|w| {
         let size = w.inner_size().ok()?;
-        let scale = w.scale_factor();
+        let scale = w.scale_factor().unwrap_or(1.0);
         Some((size.width as f64 / scale.max(0.5)) < 1000.0)
       })
       .unwrap_or(false);
