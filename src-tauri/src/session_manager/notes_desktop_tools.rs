@@ -1592,7 +1592,7 @@ impl SessionManager {
       trace.push_str(&format!("\n\n（已附带 {} 张最新屏幕截图，请结合截图继续）", screenshot_atts.len()));
     }
     if !aborted {
-      trace.push_str("\n\n请根据以上执行结果继续下一步操作（输出 ```diehao-desktop 代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。");
+      trace.push_str("\n\n请根据以上执行结果继续下一步操作（输出 ```command-room-desktop 代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。");
     }
     Some((trace, screenshot_atts, aborted))
   }
@@ -1806,7 +1806,7 @@ impl SessionManager {
     let hint = crate::desktop_tools::build_desktop_control_prompt_with_hosts(local_os, &remote_hosts);
     let hint_json = serde_json::to_string(&hint).unwrap_or_else(|_| "\"\"".to_string());
     let script = format!(
-      "(() => {{ try {{ if (typeof window.__diehaoUpdateHosts === 'function') window.__diehaoUpdateHosts({hosts_json}, {hint_json}); }} catch (_) {{}} }})();"
+      "(() => {{ try {{ if (typeof window.__commandRoomUpdateHosts === 'function') window.__commandRoomUpdateHosts({hosts_json}, {hint_json}); }} catch (_) {{}} }})();"
     );
     for (label, wv) in app.webviews() {
       if label == "manager" {
@@ -1835,7 +1835,7 @@ impl SessionManager {
     let actions = parse_desktop_action_json(&raw_json);
     let mut needs_approval = false;
     let (res_ok, host_label, summary_text) = if actions.is_empty() {
-      (false, "本机".to_string(), "未解析到有效的 diehao-desktop 指令".to_string())
+      (false, "本机".to_string(), "未解析到有效的 command-room-desktop 指令".to_string())
     } else if is_emergency_stopped() {
       (false, "本机".to_string(), "已触发急停，桌面控制任务已中止".to_string())
     } else {
@@ -2008,7 +2008,7 @@ impl SessionManager {
           );
           let body = parts.join("\n\n");
           let summary = format!(
-            "[本机桌面控制执行结果]\n{body}\n\n请根据以上执行结果继续下一步操作（输出 ```diehao-desktop 代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。"
+            "[本机桌面控制执行结果]\n{body}\n\n请根据以上执行结果继续下一步操作（输出 ```command-room-desktop 代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。"
           );
           (all_ok, last_host, summary)
         }
@@ -2025,7 +2025,7 @@ impl SessionManager {
       })
       .to_string();
       let script = format!(
-        "(() => {{ try {{ if (typeof window.__diehaoOnDesktopResult === 'function') window.__diehaoOnDesktopResult({req_json}, {res_json}); }} catch (_) {{}} }})();"
+        "(() => {{ try {{ if (typeof window.__commandRoomOnDesktopResult === 'function') window.__commandRoomOnDesktopResult({req_json}, {res_json}); }} catch (_) {{}} }})();"
       );
       let _ = wv.eval(&script);
     }
