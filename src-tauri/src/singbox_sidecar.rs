@@ -1219,7 +1219,8 @@ fn push_unique_node(
 }
 
 pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, String> {
-  let trimmed = raw.trim();
+  // v25.1：兼容带 UTF-8 BOM 的本地 .txt / .yaml 节点文件
+  let trimmed = raw.trim_start_matches('\u{feff}').trim();
   if trimmed.is_empty() {
     return Err("订阅内容为空".to_string());
   }
@@ -3846,5 +3847,53 @@ default            192.168.1.1        UGScIg                en0
     assert_eq!(picked.len(), 50);
     assert!(picked.iter().any(|n| n.id == "node_45"));
     assert_eq!(picked[0].id, "node_45");
+  }
+
+  #[test]
+  fn parse_twenty_anytls_uri_links_with_crlf_and_bom() {
+    // v25.1 回归：20 条 anytls:// 链接（含 \r\n 与 UTF-8 BOM、总长超过 2048）必须全部解析，不得截断或去重误伤
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..20u16 {
+      let port = if i < 15 { 10022 } else { 10200 };
+      let name = format!("%E7%BE%8E%E5%9B%BD-%E8%8A%82%E7%82%B9-{i:02}");
+      lines.push(format!(
+        "anytls://11111111-2222-3333-4444-5555555555{i:02}@node-{i:02}.example.com:{port}?sni=front-{i:02}.example.com&insecure=1#{name}"
+      ));
+    }
+    let body = format!("\u{feff}{}", lines.join("\r\n"));
+    assert!(body.len() > 2048, "fake fixture should exceed the old 2048-char limit");
+    let nodes = parse_subscription_content(&body).unwrap();
+    assert_eq!(nodes.len(), 20);
+    let mut ids = HashSet::new();
+    for (i, node) in nodes.iter().enumerate() {
+      assert_eq!(node.protocol, "anytls");
+      assert_eq!(node.server, format!("node-{i:02}.example.com"));
+      assert_eq!(node.port, if i < 15 { 10022 } else { 10200 });
+      assert_eq!(node.name, format!("美国-节点-{i:02}"));
+      assert_eq!(
+        node.outbound["password"],
+        json!(format!("11111111-2222-3333-4444-5555555555{i:02}"))
+      );
+      assert_eq!(
+        node.outbound["tls"]["server_name"],
+        json!(format!("front-{i:02}.example.com"))
+      );
+      assert_eq!(node.outbound["tls"]["insecure"], json!(true));
+      assert!(ids.insert(node.id.clone()), "node id must be unique");
+    }
+  }
+
+  #[test]
+  fn parse_clash_yaml_with_bom_and_crlf_supports_anytls() {
+    let yaml = "\u{feff}proxies:\r\n  - name: \"US-AnyTLS-1\"\r\n    type: anytls\r\n    server: us1.example.com\r\n    port: 10022\r\n    password: secret1\r\n    sni: front1.example.com\r\n    skip-cert-verify: true\r\n  - name: \"US-AnyTLS-2\"\r\n    type: anytls\r\n    server: us2.example.com\r\n    port: 10022\r\n    password: secret2\r\n    sni: front2.example.com\r\n    skip-cert-verify: true\r\n  - name: \"JP-VLESS\"\r\n    type: vless\r\n    server: jp.example.com\r\n    port: 443\r\n    uuid: 11111111-2222-3333-4444-555555555555\r\n    tls: true\r\n    sni: jp.example.com\r\n";
+    let nodes = parse_subscription_content(yaml).unwrap();
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0].protocol, "anytls");
+    assert_eq!(nodes[0].port, 10022);
+    assert_eq!(nodes[0].outbound["password"], json!("secret1"));
+    assert_eq!(nodes[0].outbound["tls"]["insecure"], json!(true));
+    assert_eq!(nodes[0].outbound["tls"]["server_name"], json!("front1.example.com"));
+    assert_eq!(nodes[1].protocol, "anytls");
+    assert_eq!(nodes[2].protocol, "vless");
   }
 }

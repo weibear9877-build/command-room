@@ -1472,6 +1472,59 @@ async fn fetch_subscription_nodes(
   mgr.fetch_subscription_nodes(&source).await
 }
 
+/// v25.1：从本地 .yaml / .yml / .txt / .json 文件导入代理池节点（仅 manager webview 可调用）。
+/// 弹出系统文件选择器，限制文件不超过 10 MB，剥离 UTF-8 BOM 后复用 parse_subscription_content 解析；取消返回 Ok(None)。
+#[tauri::command]
+async fn import_proxy_pool_nodes_file(
+  app: AppHandle,
+  webview: tauri::Webview,
+) -> Result<Option<Vec<SubscriptionNode>>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导入代理池节点文件".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app
+      .dialog()
+      .file()
+      .set_parent(&webview.window())
+      .add_filter("Proxy nodes (YAML / TXT / JSON)", &["yaml", "yml", "txt", "json", "conf"])
+      .pick_file(move |path| {
+        let _ = sender.send(path);
+      });
+    let picked = receiver
+      .await
+      .map_err(|_| "无法打开文件选择器".to_string())?;
+    let Some(file_path) = picked else {
+      return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+    if !meta.is_file() {
+      return Err("请选择有效的节点文件".to_string());
+    }
+    const MAX_IMPORT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+    if meta.len() > MAX_IMPORT_FILE_BYTES {
+      return Err("文件过大（超过 10 MB），请精简后再导入".to_string());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+    if bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
+      return Err("文件过大（超过 10 MB），请精简后再导入".to_string());
+    }
+    let content = String::from_utf8(bytes).map_err(|_| "文件不是有效的 UTF-8 文本".to_string())?;
+    let content = content.trim_start_matches('\u{feff}');
+    singbox_sidecar::parse_subscription_content(content).map(Some)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = app;
+    Err("当前平台不支持导入代理池节点文件".to_string())
+  }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn save_proxy_pool(
@@ -4193,6 +4246,7 @@ pub fn run() {
       test_account_proxy,
       update_relay_proxy_settings,
       fetch_subscription_nodes,
+      import_proxy_pool_nodes_file,
       save_proxy_pool,
       rotate_account_proxy_session,
       delete_proxy_pool,
