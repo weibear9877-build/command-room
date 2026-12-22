@@ -3264,6 +3264,9 @@ let fpConvDrag: {
   pill: HTMLElement | null;
 } | null = null;
 
+/** v29（问题 #8）：拖拽期间收到 manager-state-changed 时先挂起整页 render()，松手/取消后再补一次。 */
+let pendingRenderAfterDrag = false;
+
 function fpPaneElementForTarget(target: FpPaneDropTarget | null): HTMLElement | null {
   if (!target) return null;
   if (target.kind === "slot") {
@@ -3331,6 +3334,21 @@ function fpConvDragCleanup(): void {
   if (fpConvDrag) fpConvDrag.sourceEl.classList.remove("fp-conv-dragging");
   document.body.classList.remove("fp-conv-drag-active");
   fpConvDrag = null;
+  // v29（问题 #8）：拖拽期间被挂起的后台状态刷新，松手后补一次整页 render()（延后一帧，
+  // 先让本次落点替换/切换的异步任务启动，避免在拖拽中途重建 DOM 打断手势）。
+  if (pendingRenderAfterDrag) {
+    pendingRenderAfterDrag = false;
+    window.setTimeout(() => {
+      if (fpConvDrag?.active) {
+        pendingRenderAfterDrag = true;
+        return;
+      }
+      if (modal.kind === "none") {
+        render();
+        restoreScrollPosition();
+      }
+    }, 0);
+  }
 }
 
 /** 把被拖动到右侧窗格的会话落地：分屏格 → 替换该格；单屏 → 切换右侧单屏账号/群聊。 */
@@ -3452,11 +3470,9 @@ function installFpConvPaneDrag(): void {
       const dx = ev.clientX - drag.startX;
       const dy = ev.clientY - drag.startY;
       if (Math.sqrt(dx * dx + dy * dy) <= 6) return;
-      // 左栏可排序的行（draggable="true"）：竖直拖动仍交给原有原生排序拖拽；
-      // 只有向右横向拖动才启动「拖到右侧窗格替换」的指针捕获拖拽。
-      const nativeDraggable = drag.sourceEl.getAttribute("draggable") === "true";
-      const rightward = dx > 0 && Math.abs(dx) >= Math.abs(dy);
-      if (nativeDraggable && !rightward) {
+      // v29（问题 #5）：去掉 |dx| >= |dy| 限制——只要向右过 3px（含斜向下右，比如从左上拖到
+      // 右下第 4 格）就启动「拖到右侧窗格替换」的指针捕获拖拽；纯竖直/向左拖动仍交给左栏原生排序。
+      if (dx <= 3) {
         fpConvDrag = null;
         return;
       }
@@ -3536,15 +3552,18 @@ function installFpConvPaneDrag(): void {
     (ev) => {
       const drag = fpConvDrag;
       if (!drag) return;
-      const dx = ev.clientX - drag.startX;
-      const dy = ev.clientY - drag.startY;
-      const movedEnough = Math.sqrt(dx * dx + dy * dy) > 4;
-      const rightward = dx > 0 && Math.abs(dx) >= Math.abs(dy) && movedEnough;
-      if (drag.active || rightward) {
+      // v29（问题 #5）：只要指针相对起点有任何向右位移（>1px，不论 dy 或是否 >4px），
+      // 立即阻止原生 HTML5 拖拽接管手势；只有纯竖直拖动（clientX <= startX + 1）才放行给左栏原生排序。
+      if (ev.clientX > drag.startX + 1) {
         ev.preventDefault();
         ev.stopPropagation();
-      } else if (!drag.active) {
-        // 交给原生排序拖拽处理。
+        return;
+      }
+      if (drag.active) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      } else {
+        // 纯竖直拖动：交给原生排序拖拽处理。
         fpConvDrag = null;
       }
     },
@@ -26646,6 +26665,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal === currentModal) {
         currentModal.proxyTestResult = res;
         currentModal.proxyTestKey = accountModalProxyKey(currentModal);
+        // v29（问题 #6）：「测速查IP」返回出口时区时自动同步到弹窗的时区输入框（timezoneDraft 随 render 写回 value）。
+        const probedTz = (res.timezone ?? "").trim();
+        if (probedTz) {
+          currentModal.timezoneDraft = probedTz;
+          currentModal.timezoneSyncMessage = t("已同步节点时区：{0}", probedTz);
+          currentModal.error = undefined;
+        }
       }
     } catch (err) {
       if (modal === currentModal) {
@@ -30456,6 +30482,18 @@ async function bootstrap(): Promise<void> {
       JSON.stringify(nextSnapshot) === lastRenderedSnapshotJson
     ) {
       acceptSnapshot(nextSnapshot);
+      return;
+    }
+    // v29（问题 #8）：正在把左侧会话拖向右侧窗格时，后台状态推送不整页重建 DOM（打断拖拽/高亮），
+    // 只接受新快照并挂起 render()，等 fpConvDragCleanup 松手后补一次。
+    if (fpConvDrag?.active) {
+      pendingRenderAfterDrag = true;
+      if (acceptSnapshot(nextSnapshot)) {
+        syncViewModeFromSnapshot(snapshot!);
+        if (snapshot!.activeAccount || !snapshot!.switchingAccount) {
+          optimisticSwitching = null;
+        }
+      }
       return;
     }
     if (imeComposing) {
