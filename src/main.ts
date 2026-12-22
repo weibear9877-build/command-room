@@ -4823,8 +4823,12 @@ let fpKernelInstalled: boolean | null = null;
 let fpKernelBusy = false;
 let fpKernelVersion: string | null = null;
 let fpKernelNeedsUpgrade = false;
-// 本版固定安装的稳定指纹内核版本（148 无 Canvas/WebGL 崩溃 Bug；150 版开着 --fingerprint 会必崩）。
-const FP_KERNEL_PINNED_VERSION = "148.0.7778.215";
+// 本版固定安装的指纹内核：Apostate 155.0.8059.31（Chromium 155，真实 D3D11 GPU 家族；v25 换核自 148）。
+const FP_KERNEL_PINNED_VERSION = "155.0.8059.31";
+const FP_KERNEL_PINNED_LABEL = "Apostate 155.0.8059.31";
+const FP_KERNEL_PINNED_WIN64_ZIP = "apostate-155.0.8059.31-windows-x64.zip";
+const FP_KERNEL_PINNED_DOWNLOAD_URL =
+  "https://github.com/heretic-tech/apostate/releases/download/v0.5.1/apostate-155.0.8059.31-windows-x64.zip";
 let fpKernelProgressHideTimer: number | undefined;
 
 type FpKernelStatusPayload = {
@@ -4923,14 +4927,19 @@ function updateFpKernelButton(): void {
   btn.disabled = fpKernelBusy;
   if (needsUpgrade) {
     btn.title = t(
-      "指纹内核为旧版（{0}），Canvas/WebGL 会崩溃；点击一键重装/降级为稳定版 {1}",
+      "指纹内核为旧版（{0}）；点击一键安装/升级为 {1}",
       fpKernelVersion || t("无版本标记"),
-      FP_KERNEL_PINNED_VERSION
+      FP_KERNEL_PINNED_LABEL
     );
   } else if (fpKernelInstalled === true) {
-    btn.title = t("指纹内核已安装（稳定版 {0}）", fpKernelVersion || FP_KERNEL_PINNED_VERSION);
+    btn.title = t(
+      "指纹内核已安装（{0}）",
+      fpKernelVersion === FP_KERNEL_PINNED_VERSION || !fpKernelVersion
+        ? FP_KERNEL_PINNED_LABEL
+        : fpKernelVersion
+    );
   } else if (fpKernelInstalled === false) {
-    btn.title = t("未安装指纹内核 · 点击下载稳定版 {0}", FP_KERNEL_PINNED_VERSION);
+    btn.title = t("未安装指纹内核 · 点击下载 {0}", FP_KERNEL_PINNED_LABEL);
   } else {
     btn.title = t("指纹内核状态 / 下载");
   }
@@ -4947,7 +4956,7 @@ function fpKernelProgressLabel(evt: FpKernelProgressPayload): string {
   if (evt.stage === "done") return t("指纹内核安装完成");
   if (evt.stage === "error") return evt.message || t("指纹内核安装失败");
   if (evt.stage === "resolving" || evt.stage === "fetching") {
-    return t("正在获取指纹内核 {0} 稳定版…", FP_KERNEL_PINNED_VERSION);
+    return t("正在获取指纹内核 {0}…", FP_KERNEL_PINNED_LABEL);
   }
   const total = Number(evt.total) || 0;
   const downloaded = Number(evt.downloaded) || 0;
@@ -5010,7 +5019,7 @@ function applyFpKernelProgress(evt: FpKernelProgressPayload): void {
     const el = ensureFpKernelProgressEl();
     const textEl = el.querySelector<HTMLElement>(".fp-kernel-progress-text");
     const fillEl = el.querySelector<HTMLElement>(".fp-kernel-progress-fill");
-    const label = t("指纹内核 {0} 稳定版安装完成", FP_KERNEL_PINNED_VERSION);
+    const label = t("指纹内核 {0} 安装完成", FP_KERNEL_PINNED_LABEL);
     if (textEl) textEl.textContent = label;
     if (fillEl) {
       fillEl.classList.remove("indeterminate");
@@ -20030,7 +20039,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const pinned = status?.pinned_version || FP_KERNEL_PINNED_VERSION;
       if (status?.installed && !status.needs_upgrade) {
         showInlineNotice(
-          t("已安装指纹内核（稳定版 {0}）：{1}", status.version || pinned, status.path || status.dir || "")
+          t(
+            "已安装指纹内核（{0}）：{1}",
+            status.version === pinned || !status.version ? FP_KERNEL_PINNED_LABEL : status.version,
+            status.path || status.dir || ""
+          )
         );
         return;
       }
@@ -20040,35 +20053,83 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       let confirmText: string;
       if (status?.installed && status.needs_upgrade) {
-        // 旧版（例如有 Canvas/WebGL 崩溃 Bug 的 150 版或无版本标记的安装）：一键重装/降级覆盖为 148 稳定版。
+        // 旧版（旧 148 fingerprint-chromium 或无版本标记的安装）：一键安装/升级为 Apostate 155.0.8059.31。
         confirmText = t(
-          "检测到本机指纹内核为旧版（{0}）。旧版开启指纹后网页读取 Canvas/WebGL 时会崩溃，是否立即一键重装为稳定的 {1} 版？（会先关闭正在运行的指纹浏览器，保留账号资料与 Cookie）",
-          status.version || t("无版本标记 / 150 旧版"),
-          pinned
+          "检测到本机指纹内核为旧版（{0}）。是否立即一键安装/升级为 {1}？（会先关闭正在运行的指纹浏览器，保留账号资料与 Cookie）",
+          status.version || t("无版本标记"),
+          FP_KERNEL_PINNED_LABEL
         );
       } else {
         confirmText = t(
-          "未检测到指纹内核（fingerprint-chromium）。是否现在自动下载并安装稳定版 {0}？",
-          pinned
+          "未检测到指纹内核（{0}）。是否现在从官方 Release 直链自动下载并校验安装？\n{1}\n（如国内下载慢，可点「取消」改选本地已下载的 zip 手动导入）",
+          FP_KERNEL_PINNED_LABEL,
+          FP_KERNEL_PINNED_DOWNLOAD_URL
         );
       }
       const ok = typeof window.confirm === "function" ? window.confirm(confirmText) : true;
-      if (!ok) return;
-      fpKernelBusy = true;
-      updateFpKernelButton();
-      showInlineNotice(t("正在下载指纹内核 {0} 稳定版，请稍候…", pinned));
-      try {
-        const out = await invoke<FpKernelStatusPayload>("install_fp_kernel");
-        applyFpKernelStatus(out);
-        showInlineNotice(
-          t("指纹内核 {0} 稳定版安装完成：{1}", out?.version || pinned, out?.path || out?.dir || "")
-        );
-      } catch (err) {
-        hideFpKernelProgress();
-        showInlineNotice(t("安装指纹内核失败：{0}", String(err)));
-      } finally {
-        fpKernelBusy = false;
+      let autoError: string | null = null;
+      if (ok) {
+        fpKernelBusy = true;
         updateFpKernelButton();
+        showInlineNotice(t("正在下载指纹内核 {0}，请稍候…", FP_KERNEL_PINNED_LABEL));
+        try {
+          const out = await invoke<FpKernelStatusPayload>("install_fp_kernel");
+          applyFpKernelStatus(out);
+          showInlineNotice(
+            t(
+              "指纹内核 {0} 安装完成：{1}",
+              out?.version === pinned || !out?.version ? FP_KERNEL_PINNED_LABEL : out.version,
+              out?.path || out?.dir || ""
+            )
+          );
+        } catch (err) {
+          hideFpKernelProgress();
+          autoError = String(err);
+          showInlineNotice(t("安装指纹内核失败：{0}", autoError));
+        } finally {
+          fpKernelBusy = false;
+          updateFpKernelButton();
+        }
+      }
+      // 自动下载取消或失败时，提供手动导入本地 zip 的兜底入口
+      // （可先从 Google Drive「指纹内核_Apostate155」备份或官方 Release 下好 zip 再导）。
+      if (!ok || autoError) {
+        const manualTip = autoError
+          ? t(
+              "自动下载安装失败：{0}\n\n是否改为选择本地已下载的 {1} zip 手动导入安装？（可从 Google Drive「指纹内核_Apostate155」备份拿包）",
+              autoError,
+              FP_KERNEL_PINNED_LABEL
+            )
+          : t(
+              "是否改为选择本地已下载的 {0} zip（{1}）手动导入安装？",
+              FP_KERNEL_PINNED_LABEL,
+              FP_KERNEL_PINNED_WIN64_ZIP
+            );
+        const wantManual = typeof window.confirm === "function" ? window.confirm(manualTip) : false;
+        if (wantManual) {
+          fpKernelBusy = true;
+          updateFpKernelButton();
+          showInlineNotice(t("请选择本地的 {0} 压缩包…", FP_KERNEL_PINNED_WIN64_ZIP));
+          try {
+            const out = await invoke<FpKernelStatusPayload | null>("import_fp_kernel_zip");
+            if (out) {
+              applyFpKernelStatus(out);
+              showInlineNotice(
+                t(
+                  "指纹内核 {0} 安装完成：{1}",
+                  out?.version === pinned || !out?.version ? FP_KERNEL_PINNED_LABEL : out.version,
+                  out?.path || out?.dir || ""
+                )
+              );
+            }
+          } catch (err) {
+            hideFpKernelProgress();
+            showInlineNotice(t("手动导入指纹内核失败：{0}", String(err)));
+          } finally {
+            fpKernelBusy = false;
+            updateFpKernelButton();
+          }
+        }
       }
     } catch (err) {
       showInlineNotice(t("指纹内核状态检查失败：{0}", String(err)));
