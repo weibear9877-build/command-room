@@ -625,6 +625,50 @@ impl SessionManager {
     key: AccountKey,
     emit_notice: bool,
   ) -> Result<ManagerSnapshot, String> {
+    self
+      .refresh_lightweight_account_status_inner(app, key, emit_notice, false)
+      .await
+  }
+
+  /// v24：Cookie 自动同步成功后立即刷新登录态（绕过 120 秒宽限并允许短暂重试），
+  /// 覆盖所有支持 Cookie 的网页类别，确保登录后立即亮绿点并出现「协议 | 网页」切换。
+  pub async fn refresh_lightweight_account_status_after_sync(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut snap = self
+      .refresh_lightweight_account_status_inner(app, key.clone(), false, true)
+      .await?;
+    for _ in 0..2 {
+      let authed = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .map(|a| a.auth_state == AuthState::Authenticated)
+          .unwrap_or(false)
+      };
+      if authed {
+        break;
+      }
+      tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
+      snap = self
+        .refresh_lightweight_account_status_inner(app, key.clone(), false, true)
+        .await?;
+    }
+    Ok(snap)
+  }
+
+  async fn refresh_lightweight_account_status_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    emit_notice: bool,
+    from_cookie_sync: bool,
+  ) -> Result<ManagerSnapshot, String> {
     let (proxy_url, profile_dir, bound_thread_url, was_authenticated, auth_updated_at_ms) = {
       let locked = self.inner.lock().await;
       let acc = locked
@@ -651,7 +695,7 @@ impl SessionManager {
         acc.auth_updated_at_ms,
       )
     };
-    let cookie_header = match self.read_protocol_cookie_header_for_key(app, &key).await {
+    let mut cookie_header = match self.read_protocol_cookie_header_for_key(app, &key).await {
       Ok(hdr) => hdr,
       Err(err) => {
         let mut locked = self.inner.lock().await;
@@ -664,19 +708,30 @@ impl SessionManager {
         return Ok(snap);
       }
     };
+    if cookie_header.trim().is_empty() && from_cookie_sync {
+      // v24：刚写入 WebView2 的 Cookie 可能尚未就绪，短暂重读一次；仍为空则保持现状，绝不误标登出。
+      tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+      if let Ok(hdr) = self.read_protocol_cookie_header_for_key(app, &key).await {
+        cookie_header = hdr;
+      }
+    }
     if cookie_header.trim().is_empty()
-      && (was_authenticated || now_ms().saturating_sub(auth_updated_at_ms) <= 120_000)
+      && (from_cookie_sync
+        || was_authenticated
+        || now_ms().saturating_sub(auth_updated_at_ms) <= 120_000)
     {
       let allow_dot_oauth =
         key.provider_id.is_dot() && crate::protocol_dot::has_oauth_credentials(&profile_dir);
       if !allow_dot_oauth {
         let mut locked = self.inner.lock().await;
-        if emit_notice {
+        if emit_notice && !from_cookie_sync {
           locked.notice = Some("暂未读取到最新登录 Cookie，请稍后重试".to_string());
         }
         let snap = Self::snapshot_from_locked(&locked);
         drop(locked);
-        self.emit_snapshot(app, &snap);
+        if emit_notice && !from_cookie_sync {
+          self.emit_snapshot(app, &snap);
+        }
         return Ok(snap);
       }
     }

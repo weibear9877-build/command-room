@@ -1694,17 +1694,28 @@ impl SessionManager {
     #[cfg(windows)]
     {
       let allowed_hosts = spec.cookie_hosts();
+      let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
       drop(locked);
-      let specs_res = self
-        .read_windows_cookie_specs_for_hosts(app, &key, allowed_hosts)
-        .await;
-      let summary_res = self.read_windows_cookies_for_url(app, &key, url).await;
-      let specs = specs_res?;
+      // v24：优先直接从该账号的 148 指纹内核实时读取最新 Cookie（带 CDP 用 Network.getAllCookies；
+      // 零 CDP 用完整磁盘解密快照），不再依赖先点左边会话/刷新同步到 WebView2 缓存。
+      let live_specs =
+        crate::fp_browser::live_cookie_specs(&profile_dir, &key.uuid, provider_id.as_str()).await;
+      let (specs, used_live) = match live_specs {
+        Some(s) if !s.is_empty() => (s, true),
+        _ => (
+          self
+            .read_windows_cookie_specs_for_hosts(app, &key, allowed_hosts)
+            .await?,
+          false,
+        ),
+      };
       if specs.is_empty() {
         return Err("该账号暂无可复制的 Cookie，请先登录".to_string());
       }
-      if let Ok((_, summary)) = summary_res {
-        self.apply_cookie_expiry_summary(app, &key, summary).await;
+      if !used_live {
+        if let Ok((_, summary)) = self.read_windows_cookies_for_url(app, &key, url).await {
+          self.apply_cookie_expiry_summary(app, &key, summary).await;
+        }
       }
       let json = platform::format_exported_cookies_json(&specs, (now_ms() / 1000) as i64);
       platform::write_cookie_clipboard(app, json).await
@@ -2522,6 +2533,9 @@ impl SessionManager {
     }
     self.invalidate_windows_protocol_cookie_cache(&key);
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
+    // v24：删除账号时彻底清理该账号的 148 内核会话/Cookie/授权窗口资料，避免旧登录态复活。
+    #[cfg(windows)]
+    crate::fp_browser::purge_account_kernel_session(&uuid);
 
     let (closed_desktop_view, removed_via_relay, profile_dir_for_dot) = {
       let mut locked = self.inner.lock().await;

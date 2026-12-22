@@ -2,6 +2,60 @@ use super::*;
 use crate::storage::TranslateTextResult;
 use serde_json::Value;
 
+/// v24（安全加固 #1）：网页电脑指令 request_id 防重放登记（id -> 首次登记时间 ms）。
+/// 同一个 request_id 只能被受理一次；非法字符/过长/空 id 一律拒绝。
+fn claim_desktop_webview_request_id(raw: &str) -> bool {
+  let id = raw.trim();
+  if id.is_empty()
+    || id.len() > 128
+    || !id
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+  {
+    return false;
+  }
+  let now = crate::storage::now_ms();
+  let Ok(mut map) = desktop_webview_request_ids().lock() else {
+    return false;
+  };
+  map.retain(|_, ts| now.saturating_sub(*ts) < 600_000);
+  if map.contains_key(id) {
+    return false;
+  }
+  map.insert(id.to_string(), now);
+  true
+}
+
+fn desktop_webview_request_ids() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+  static IDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+    std::sync::OnceLock::new();
+  IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// v24（安全加固 #1）：原生系统确认弹窗——网页/URL 无法自行确认，只有用户在指挥室弹出的
+/// 系统级对话框点击「允许执行」才视为批准。
+#[cfg(desktop)]
+async fn confirm_desktop_webview_action_native(app: &AppHandle, message: &str) -> bool {
+  use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+  let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+  app
+    .dialog()
+    .message(message.to_string())
+    .title("指挥室 · 确认电脑操作")
+    .kind(MessageDialogKind::Warning)
+    .buttons(MessageDialogButtons::OkCancelCustom(
+      "允许执行".to_string(),
+      "拒绝".to_string(),
+    ))
+    .show(move |ok| {
+      let _ = tx.send(ok);
+    });
+  matches!(
+    tokio::time::timeout(std::time::Duration::from_secs(180), rx).await,
+    Ok(Ok(true))
+  )
+}
+
 enum TranslateCandidate {
   ProtocolAccount {
     key: AccountKey,
@@ -1824,7 +1878,6 @@ impl SessionManager {
     webview_label: String,
     request_id: String,
     raw_json: String,
-    approved_by_user: bool,
   ) {
     use crate::desktop_tools::{
       classify_tool_risk, is_emergency_stopped,
@@ -1832,9 +1885,21 @@ impl SessionManager {
     };
     use crate::storage::ComputerUseApprovalMode;
 
-    let actions = parse_desktop_action_json(&raw_json);
+    // v24（安全加固 #1）：绝不信任来自页面/URL 的 approved=1；先校验 request_id 合法性并防重放。
+    let request_valid = claim_desktop_webview_request_id(&request_id);
+    let actions = if request_valid {
+      parse_desktop_action_json(&raw_json)
+    } else {
+      Vec::new()
+    };
     let mut needs_approval = false;
-    let (res_ok, host_label, summary_text) = if actions.is_empty() {
+    let (res_ok, host_label, summary_text) = if !request_valid {
+      (
+        false,
+        "本机".to_string(),
+        "请求标识无效或重复（已拒绝执行电脑指令）".to_string(),
+      )
+    } else if actions.is_empty() {
       (false, "本机".to_string(), "未解析到有效的 command-room-desktop 指令".to_string())
     } else if is_emergency_stopped() {
       (false, "本机".to_string(), "已触发急停，桌面控制任务已中止".to_string())
@@ -1865,8 +1930,7 @@ impl SessionManager {
           let risk = classify_tool_risk(&act.tool, &act.args);
           let auto_pass = global_auto_enabled
             && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
-          let must_ask = !approved_by_user
-            && !auto_pass
+          let must_ask = !auto_pass
             && match (cu_settings.approval_mode, risk) {
               (_, DesktopToolRisk::ReadOnly) => false,
               (ComputerUseApprovalMode::AutoAll, _) => false,
@@ -1879,12 +1943,25 @@ impl SessionManager {
             need_confirm_labels.push(summarize_tool_call(&act.tool, &act.args));
           }
         }
+        let mut confirmed_by_user = true;
         if !need_confirm_labels.is_empty() {
-          needs_approval = true;
+          let confirm_lines = need_confirm_labels.join("；");
+          let prompt = format!(
+            "网页「{caller_name}」请求在电脑上执行以下操作：\n\n{confirm_lines}\n\n只有点击「允许执行」才会真正执行；此确认来自指挥室原生系统弹窗，网页自身无法自动批准。"
+          );
+          confirmed_by_user = confirm_desktop_webview_action_native(app, &prompt).await;
+          if !confirmed_by_user {
+            needs_approval = true;
+          }
+        }
+        if !confirmed_by_user {
           (
             false,
             "本机".to_string(),
-            format!("需用户点击「允许执行」确认：{}", need_confirm_labels.join("；")),
+            format!(
+              "用户已拒绝执行（未通过原生确认）：{}",
+              need_confirm_labels.join("；")
+            ),
           )
         } else {
           let mut parts = Vec::new();
@@ -2923,6 +3000,11 @@ impl SessionManager {
       crate::protocol_gemini::clear_persisted_state(&dot_profile_dir, &uuid);
     }
 
+    // v24（安全加固 #6）：用户明确“退出/清理会话并重登”时，彻底清掉该账号的 148 内核会话、
+    // 授权窗口外置资料与 Cookie 同步任务，避免 merge-only 回写把旧登录态又复活。
+    #[cfg(windows)]
+    crate::fp_browser::purge_account_kernel_session(&uuid);
+
     if closed_desktop_view {
       tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
@@ -2976,6 +3058,8 @@ impl SessionManager {
     translation_target_lang: Option<String>,
     translation_secondary_lang: Option<String>,
     translation_muse_uuids: Option<Vec<String>>,
+    domestic_direct_enabled: Option<bool>,
+    domestic_direct_rules: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
@@ -3089,6 +3173,12 @@ impl SessionManager {
       };
       let next_notify_bg_only =
         notify_only_when_background.unwrap_or(previous.notify_only_when_background);
+      let next_domestic_enabled =
+        domestic_direct_enabled.unwrap_or(previous.domestic_direct_enabled);
+      let next_domestic_rules = domestic_direct_rules
+        .as_deref()
+        .map(|raw| raw.chars().take(16_000).collect::<String>())
+        .unwrap_or_else(|| previous.domestic_direct_rules.clone());
       if let Some(eng) = translation_engine
         .as_deref()
         .map(str::trim)
@@ -3135,6 +3225,8 @@ impl SessionManager {
       locked.store.settings.reply_sound_custom_name = next_custom_name;
       locked.store.settings.reply_sound_custom_data_url = next_custom_data;
       locked.store.settings.notify_only_when_background = next_notify_bg_only;
+      locked.store.settings.domestic_direct_enabled = next_domestic_enabled;
+      locked.store.settings.domestic_direct_rules = next_domestic_rules.clone();
       #[cfg(desktop)]
       if let Some(directory) = download_directory {
         locked.store.settings.download_directory = directory;
@@ -3182,6 +3274,7 @@ impl SessionManager {
       #[cfg(desktop)]
       crate::platform::set_prevent_sleep(next_prevent_sleep);
       crate::observability::set_telemetry_enabled(next_telemetry_enabled);
+      crate::proxy_bridge::set_domestic_direct_config(next_domestic_enabled, &next_domestic_rules);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
       self.ui_zoom_percent.store(next_ui_zoom, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;

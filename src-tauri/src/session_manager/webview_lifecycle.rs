@@ -1756,12 +1756,11 @@ impl SessionManager {
       if url.scheme() == "command-room-desktop" {
         use base64::Engine as _;
         let mut req_id = String::new();
-        let mut approved = false;
         let mut payload_b64 = String::new();
+        // v24（安全加固 #1）：完全忽略 URL 中任何 approved=1 参数，绝不由页面/URL 自行批准。
         for (k, v) in url.query_pairs() {
           match k.as_ref() {
             "id" => req_id = v.into_owned(),
-            "approved" => approved = v.as_ref() == "1" || v.as_ref() == "true",
             "payload" => payload_b64 = v.into_owned(),
             _ => {}
           }
@@ -1777,7 +1776,7 @@ impl SessionManager {
               let wv_cb = wv_label_for_nav.clone();
               tauri::async_runtime::spawn(async move {
                 mgr_cb
-                  .handle_desktop_webview_action(&app_cb, key_cb, wv_cb, req_id, raw_json, approved)
+                  .handle_desktop_webview_action(&app_cb, key_cb, wv_cb, req_id, raw_json)
                   .await;
               });
             }

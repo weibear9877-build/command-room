@@ -1180,6 +1180,10 @@ impl SessionManager {
     crate::observability::init(app_data_dir.clone());
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
     crate::observability::set_telemetry_enabled(loaded.store.settings.telemetry_enabled);
+    crate::proxy_bridge::set_domestic_direct_config(
+      loaded.store.settings.domestic_direct_enabled,
+      &loaded.store.settings.domestic_direct_rules,
+    );
     crate::observability::log_event(
       "INFO",
       "app",
