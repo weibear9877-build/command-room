@@ -322,6 +322,14 @@ type ProxyPoolSubLatency = {
   message: string;
 };
 
+type ProxyPoolNodeTestProgressPayload = {
+  nodeId?: string;
+  label?: string;
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+};
+
 type AccountProxyHealthResult = {
   providerId: ProviderId;
   uuid: string;
@@ -12444,10 +12452,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const enabledSubCount = ppModal.subNodes.filter((n) => n.enabled).length;
     const hasSubLatencies = Object.keys(ppModal.subTestMap ?? {}).length > 0;
     const renderSubLatency = (n: SubscriptionNode) => {
-      if (testing && n.enabled) {
+      const result = ppModal.subTestMap?.[n.id];
+      if (testing && n.enabled && !result) {
         return `<span class="pool-sub-latency pending">${tHtml("测速中")}</span>`;
       }
-      const result = ppModal.subTestMap?.[n.id];
       if (!result) return "";
       if (result.ok) {
         const cls = result.latencyMs < 300 ? "fast" : result.latencyMs <= 1000 ? "medium" : "slow";
@@ -12464,6 +12472,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               : t("失败");
       return `<span class="pool-sub-latency err" title="${escapeHtml(result.message)}">${shortErr}</span>`;
     };
+    const renderSubTestSummary = () => {
+      const enabled = ppModal.subNodes.filter((n) => n.enabled);
+      const total = enabled.length;
+      if (total === 0) return "";
+      const map = ppModal.subTestMap ?? {};
+      const done = enabled.filter((n) => map[n.id]).length;
+      if (testing) {
+        return tHtml("测速中 {0} / 总 {1}", done, total);
+      }
+      const ok = enabled.filter((n) => map[n.id]?.ok).length;
+      return tHtml("可用 {0} / 总 {1}", ok, total);
+    };
+    const manualTestResults = ppModal.testResults ?? [];
+    const manualTestOkCount = manualTestResults.filter((r) => r.ok).length;
 
     const relayPool = ppModal.relayPoolIdDraft
       ? pools.find((p) => p.id === ppModal.relayPoolIdDraft) ?? null
@@ -12575,6 +12597,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     <button class="pool-source-tab ${activeTab === "sub" ? "active" : ""}" data-pool-source-tab="sub" type="button" role="tab" aria-selected="${activeTab === "sub"}" ${busyPool ? "disabled" : ""}>${tHtml("订阅节点")} <span>(${enabledSubCount})</span></button>
                     <button class="pool-source-tab ${activeTab === "manual" ? "active" : ""}" data-pool-source-tab="manual" type="button" role="tab" aria-selected="${activeTab === "manual"}" ${busyPool ? "disabled" : ""}>${tHtml("手动节点")} <span id="pool-manual-count">(${manualCount})</span></button>
                   </div>
+                  ${activeTab === "sub" && (testing || hasSubLatencies)
+                    ? `<span class="pool-test-summary pool-sub-test-summary">${renderSubTestSummary()}</span>`
+                    : ""}
                   <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
                 </div>
                 ${
@@ -12628,9 +12653,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       <textarea id="pool-proxies-input" class="modal-input pool-textarea" rows="4" placeholder="http://{account}:TOKEN@127.0.0.1:2260&#10;https://user:pass@proxy.example.com:8443&#10;http://127.0.0.1:17891-17895&#10;socks5://user:pass@1.2.3.4:1080" spellcheck="false" ${saving ? "disabled" : ""}>${escapeHtml(ppModal.proxiesDraft)}</textarea>
                       <div class="modal-hint">${tHtml("支持纯动态入口（如 socks5://user:pass@host:1000）及模板占位符：{0}（按账号粘性会话，可一键换 IP）、{1}（按连接随机换 IP）", "<code>{session}</code>", "<code>{rand}</code>")}</div>
                       ${
-                        ppModal.testResults && ppModal.testResults.length > 0
+                        testing
+                          ? `<div class="pool-test-summary">${tHtml("测速中 {0} 条…", manualCount)}</div>`
+                          : manualTestResults.length > 0
+                            ? `<div class="pool-test-summary">${tHtml("可用 {0} / 总 {1}", manualTestOkCount, manualTestResults.length)}</div>`
+                            : ""
+                      }
+                      ${
+                        manualTestResults.length > 0
                           ? `<div class="pool-test-list">
-                              ${ppModal.testResults
+                              ${manualTestResults
                                 .map(
                                   (r) =>
                                     `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(r.proxy)}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span></div>`
@@ -24340,6 +24372,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.error = undefined;
       if (targetTab === "sub") {
         cur.subError = undefined;
+        cur.subTestMap = undefined;
+      } else {
+        cur.testResults = undefined;
       }
       render();
       try {
@@ -30248,6 +30283,20 @@ async function bootstrap(): Promise<void> {
       }),
       3000,
       "listen:fp-layout-resync"
+    ),
+    withBootTimeout(
+      listen<ProxyPoolNodeTestProgressPayload>("proxy-pool-node-test", (event) => {
+        const p = event.payload;
+        if (!p || !p.nodeId) return;
+        if (modal.kind !== "proxy-pool" || !modal.testing || modal.sourceTab !== "sub") return;
+        modal.subTestMap = {
+          ...(modal.subTestMap ?? {}),
+          [p.nodeId]: { ok: p.ok, latencyMs: p.latencyMs, message: p.message },
+        };
+        render();
+      }),
+      3000,
+      "listen:proxy-pool-node-test"
     ),
   ]);
 
