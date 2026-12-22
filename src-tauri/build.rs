@@ -163,6 +163,7 @@ const APP_COMMANDS: &[&str] = &[
   "stop_group_relay",
   "check_fp_kernel_status",
   "install_fp_kernel",
+  "import_fp_kernel_zip",
   "get_fp_account_state",
   "rotate_fp_seed",
   "set_fp_detached",
