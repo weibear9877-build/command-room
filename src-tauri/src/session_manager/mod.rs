@@ -3379,6 +3379,43 @@ impl SessionManager {
     }
   }
 
+  /// v28（问题 #7）：立即关闭所有不在主屏显示的 warm_pool WebView2 条目（含隐藏的 about:blank 底板），
+  /// 保留当前激活账号、分屏格内账号、弹出大窗、协议授权窗口、群聊在飞成员与待登录消息成员。
+  #[cfg(desktop)]
+  pub(super) fn sweep_inactive_warm_entries_locked(app: &AppHandle, locked: &mut InnerState) {
+    let active_key = locked.active_slot.as_ref().map(|s| s.account_key.clone());
+    let stage_uuids: HashSet<String> = crate::fp_browser::active_stage_uuids().into_iter().collect();
+    let needs_auth_members = Self::group_needs_auth_members(locked);
+    let victims: Vec<AccountKey> = locked
+      .warm_pool
+      .keys()
+      .filter(|k| {
+        Some(*k) != active_key.as_ref()
+          && !stage_uuids.contains(k.uuid.as_str())
+          && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
+          && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+          && !needs_auth_members.contains(*k)
+          && !Self::fp_stage_pinned(k)
+      })
+      .cloned()
+      .collect();
+    for victim in victims {
+      if let Some(entry) = locked.warm_pool.remove(&victim) {
+        Self::close_warm_entry(app, entry);
+      }
+    }
+  }
+
+  /// v28（问题 #7）：供切换账号 / 替换分屏格 / 4→2 / 2→1 / 切协议后调用。
+  #[cfg(desktop)]
+  pub async fn sweep_inactive_warm_entries(&self, app: &AppHandle) {
+    let mut locked = self.inner.lock().await;
+    Self::sweep_inactive_warm_entries_locked(app, &mut locked);
+  }
+
+  #[cfg(not(desktop))]
+  pub async fn sweep_inactive_warm_entries(&self, _app: &AppHandle) {}
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   fn effective_max_warm_views(settings: &AppSettings) -> usize {
     normalize_max_warm_desktop_views(settings.max_warm_desktop_views) as usize

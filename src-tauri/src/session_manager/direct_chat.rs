@@ -735,6 +735,25 @@ impl SessionManager {
         return Ok(snap);
       }
     }
+    // v28（问题 #3）：Cookie 同步触发的校验中，账号仍为 Unknown 且当前 Cookie 里没有任何认证 Cookie 时，
+    // 暂不调用服务接口判定登出（Chromium 可能还在把刚登录的 Cookie 刷入磁盘），
+    // 避免提前变红显示「登录态失效，请重登」。
+    if from_cookie_sync
+      && !was_authenticated
+      && !crate::protocol_client::cookie_header_has_auth(&cookie_header)
+    {
+      let locked = self.inner.lock().await;
+      let still_unknown = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .map(|a| a.auth_state == AuthState::Unknown)
+        .unwrap_or(false);
+      if still_unknown {
+        return Ok(Self::snapshot_from_locked(&locked));
+      }
+    }
 
     if key.provider_id.is_hark() {
       match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
@@ -1154,6 +1173,8 @@ impl SessionManager {
       let _ = crate::fp_browser::sleep_account(&uuid);
     }
     self.emit_snapshot(app, &snap);
+    // v28（问题 #7）：切换协议/网页后同步清理非主屏的 warm_pool WebView2 条目。
+    self.sweep_inactive_warm_entries(app).await;
     if !enabled && is_active {
       return self.switch_account_internal(app, key, true).await;
     }

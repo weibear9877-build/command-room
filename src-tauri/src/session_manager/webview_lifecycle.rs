@@ -153,6 +153,12 @@ impl SessionManager {
     Self::apply_desktop_layout_locked(app, &locked);
     #[cfg(not(desktop))]
     let _ = app;
+    // v28（问题 #1）：弹窗关闭后立即解除贴靠抑制，并强制所有运行中的内核窗口重新贴靠显示
+    // （修复新建账号关闭弹窗后因布局上报/节流时机导致的白板）。
+    #[cfg(windows)]
+    if !active {
+      crate::fp_browser::resync_all_accounts();
+    }
     Ok(Self::snapshot_from_locked(&locked))
   }
 
@@ -2391,6 +2397,7 @@ impl SessionManager {
           auto_approve_for_page,
           single_narrow,
           false,
+          timezone.as_deref(),
         )
         .await?;
         if crate::fp_browser::should_show_fp_active_notice() {
@@ -2455,7 +2462,11 @@ impl SessionManager {
     #[cfg(windows)]
     platform::resume_windows_webview(webview);
     #[cfg(windows)]
-    platform::configure_windows_timezone(webview, timezone.as_deref()).await?;
+    // v28（问题 #4）：时区已改为经 Moltskin 159 `TZ` 环境变量按指纹内核生效；
+    // 当该账号走内核（fp_owned）时不再调用 WebView2 原生 Emulation.setTimezoneOverride（底板只在 about:blank）。
+    if crate::fp_browser::resolve_chrome(&profile_dir).is_none() {
+      platform::configure_windows_timezone(webview, timezone.as_deref()).await?;
+    }
     #[cfg(not(windows))]
     let _ = timezone;
     #[cfg(target_os = "macos")]
@@ -2650,7 +2661,7 @@ impl SessionManager {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let split_now = crate::fp_browser::split_mode() > 1;
     let single_mode = single_screen && !split_now;
-    let (profile_dir, entry_url, proxy_url, auto_approve_setting, is_authed) = {
+    let (profile_dir, entry_url, proxy_url, auto_approve_setting, is_authed, timezone) = {
       let locked = self.inner.lock().await;
       let Some(acc) = locked
         .store
@@ -2678,6 +2689,7 @@ impl SessionManager {
         proxy,
         self.auto_approve.load(Ordering::SeqCst),
         acc.auth_state == AuthState::Authenticated,
+        acc.timezone.clone(),
       )
     };
     let auto_approve_for_page = if single_mode {
@@ -2757,6 +2769,7 @@ impl SessionManager {
       auto_approve_for_page,
       want_enable_cdp,
       false,
+      timezone.as_deref(),
     )
     .await
     .map_err(|e| format!("拉起指纹浏览器失败：{e}"))?;
@@ -2791,7 +2804,7 @@ impl SessionManager {
       self.recompute_desktop_bounds(app).await;
       return;
     }
-    let (profile_dir, entry_url, proxy_url, webview_label, auto_approve) = {
+    let (profile_dir, entry_url, proxy_url, webview_label, auto_approve, timezone) = {
       let locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
         return;
@@ -2817,6 +2830,7 @@ impl SessionManager {
         proxy,
         webview_label,
         self.auto_approve.load(Ordering::SeqCst),
+        acc.timezone.clone(),
       )
     };
     let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) else {
@@ -2866,6 +2880,7 @@ impl SessionManager {
       auto_approve,
       single_narrow,
       false,
+      timezone.as_deref(),
     )
     .await
     .is_ok()
@@ -3310,6 +3325,8 @@ impl SessionManager {
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
     }
+    // v28（问题 #7）：切换账号后立即关闭非主屏的 warm_pool WebView2 条目（含隐藏底板）。
+    self.sweep_inactive_warm_entries(app).await;
 
     let mgr_next = Arc::clone(self);
     let app_next = app.clone();

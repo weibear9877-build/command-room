@@ -519,13 +519,14 @@ impl SessionManager {
       );
       let mut result = res?;
       result.route_label = Some(route_tag.clone());
-      if let Some((ip, loc)) = exit_info {
+      if let Some((ip, loc, tz)) = exit_info {
         let loc_part = loc
           .as_ref()
           .map(|l| format!(" ({l})"))
           .unwrap_or_default();
         result.exit_ip = Some(ip.clone());
         result.exit_location = loc;
+        result.timezone = tz;
         result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}", result.message);
       } else {
         result.message = format!("{route_tag} · {}", result.message);
@@ -586,13 +587,14 @@ impl SessionManager {
       platform::probe_proxy_exit_ip(&resolved)
     );
     let mut result = res?;
-    if let Some((ip, loc)) = exit_info {
+    if let Some((ip, loc, tz)) = exit_info {
       let loc_part = loc
         .as_ref()
         .map(|l| format!(" ({l})"))
         .unwrap_or_default();
       result.exit_ip = Some(ip.clone());
       result.exit_location = loc;
+      result.timezone = tz;
       result.message = format!("{} · 出口 {ip}{loc_part}", result.message);
     }
     Ok(result)
@@ -752,6 +754,21 @@ impl SessionManager {
     drop(locked);
     if proxy_changed {
       let _ = self.sync_singbox_runtime(app).await;
+    }
+    // v28（问题 #4）：时区改为经 Moltskin 159 `TZ` 环境变量按进程生效（启动时注入），
+    // 修改时区后若该账号指纹内核正在屏上运行，立即重启使其用新时区生效。
+    #[cfg(windows)]
+    if timezone_changed
+      && crate::fp_browser::is_running(&uuid)
+      && crate::fp_browser::is_account_pinned_on_stage(&uuid)
+    {
+      let _ = crate::fp_browser::sleep_account(&uuid);
+      let single_screen = crate::fp_browser::split_mode() <= 1;
+      let _ = self
+        .ensure_fp_account_running(app, provider_id.as_str(), &uuid, single_screen)
+        .await;
+      let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": uuid }));
+      return Ok(self.get_snapshot().await);
     }
     Ok(snap)
   }
@@ -1437,7 +1454,7 @@ impl SessionManager {
           Ok(r) => (r.ok, Some(r.latency_ms), r.message),
           Err(e) => (false, None, e),
         };
-        let exit_ip = exit_info.map(|(ip, _)| ip);
+        let exit_ip = exit_info.map(|(ip, _, _)| ip);
         (proxy, (res.0, res.1, res.2, exit_ip))
       }));
     }
