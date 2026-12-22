@@ -3433,7 +3433,7 @@ async fn install_fp_kernel(app: AppHandle) -> Result<fp_browser::FpKernelStatus,
   fp_browser::install_kernel(&app).await
 }
 
-/// v25：手动导入本地已下载的 Apostate 155.0.8059.31 Windows x64 zip 兜底安装。
+/// v26：手动导入本地已下载的 Moltskin 159.0.8154.59 Windows x64 v115 zip 兜底安装。
 /// 弹出系统文件选择器（仅过滤 .zip），用户取消时返回 Ok(None)。
 #[tauri::command]
 async fn import_fp_kernel_zip(
@@ -3452,7 +3452,7 @@ async fn import_fp_kernel_zip(
       .dialog()
       .file()
       .set_parent(&webview.window())
-      .add_filter("Apostate 155.0.8059.31 zip", &["zip"])
+      .add_filter("Moltskin 159.0.8154.59 zip", &["zip"])
       .pick_file(move |path| {
         let _ = sender.send(path);
       });

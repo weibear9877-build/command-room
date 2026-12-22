@@ -1,11 +1,13 @@
-//! 内核级指纹浏览器（Apostate 155 指纹内核，可执行文件 `chrome.exe`）外调 + 右侧区域贴靠嵌合。
+//! 内核级指纹浏览器（Moltskin 159 指纹内核，可执行文件 `chrome.exe`）外调 + 右侧区域贴靠嵌合。
 //!
 //! 设计目标（Windows 桌面端）：
 //! 1. 每个账号的网页不再加载进共用指纹的系统 WebView2，而是拉起本机
-//!    `Apostate` 指纹内核（`chrome.exe`），带：
+//!    `Moltskin` 指纹内核（`chrome.exe`），带：
 //!      - `--user-data-dir=<账号资料目录>/fp-chromium`（独立配置目录）
-//!      - `--fingerprint=<由账号 UUID 确定的整数种子>`（同一账号固定、不同账号不同）
+//!      - `--moltskin-hide-webdriver` / `--moltskin-hardware-seed` / `--moltskin-*-noise` /
+//!        `--moltskin-port-scan-protection=1`（由账号 FP # 种子确定性派生，同一账号固定、不同账号不同）
 //!      - `--proxy-server=<账号代理>`（经内置代理桥接，带鉴权的代理也能用）
+//!      - `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`（有代理时防止 WebRTC 直连泄露）
 //!    然后把它去边框，用 `SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, main)` 设为「主窗口拥有的顶层窗口」
 //!    （owned top-level window，不设 WS_CHILD、不调用跨进程 SetParent，保留 chrome.exe 独立键盘与
 //!    中文输入法焦点），再按指挥室右侧栏 WebView2 的客户区矩形/可见性实时贴靠覆盖：
@@ -21,24 +23,27 @@
 //!
 //! 说明：非 Windows 平台只提供空实现，保证其他端可以正常编译。
 
-/// 本版固定使用的指纹内核版本（v25 换核）：Apostate 155.0.8059.31（Chromium 155）。
-/// 来源：heretic-tech/apostate v0.5.1 Release 的 Windows x64 官方包（实测压缩包内为 chrome.exe）。
-/// Apostate 155 使用真实 D3D11 GPU 家族（Windows NVIDIA / Intel Direct3D 11），
-/// 不需要 148 时代为绕过 Turnstile 故障而加的 ANGLE/GPU 规避开关（v24.1/v24.2 的临时开关已全部移除）。
-pub const FP_KERNEL_PINNED_TAG: &str = "155.0.8059.31";
+/// 本版固定使用的指纹内核版本（v26 换核）：Moltskin 159.0.8154.59（Chromium 159，Windows x64 v115 独立内核）。
+/// 来源：yushui2022/Moltskin-Browser 的 `chromium-kernels` Release 资产
+/// `moltskin-kernel-159.0.8154.59-windows-x64-v115.zip`（顶层 `Browser/`，安装时平铺到 `moltskin-159\`）。
+/// 官方包自带 `159.0.8154.59.manifest`（SxS 程序集清单）、`chrome.dll`、`chrome_elf.dll`、`dxcompiler.dll`；
+/// 不传 `--moltskin-screen-metrics`，让窗口继承宿主真实缩放比（对齐 148 的清晰度），
+/// 不使用 148/Apostate 时代的 `--fingerprint=*` / `--use-angle=gl` / `--disable-spoofing=gpu` 参数。
+pub const FP_KERNEL_PINNED_TAG: &str = "159.0.8154.59";
 /// 界面/提示显示名（含内核品牌与版本）。
-pub const FP_KERNEL_DISPLAY_NAME: &str = "Apostate 155.0.8059.31";
-/// Apostate 官方 GitHub 仓库与 Release tag（实测 v0.5.1 → 155.0.8059.31）。
-pub const FP_KERNEL_RELEASE_REPO: &str = "heretic-tech/apostate";
-pub const FP_KERNEL_RELEASE_TAG: &str = "v0.5.1";
-/// 对应版本 GitHub Release 中实测存在的 Windows x64 zip 资产文件名。
-pub const FP_KERNEL_PINNED_WIN64_ZIP: &str = "apostate-155.0.8059.31-windows-x64.zip";
-/// 官方 Windows x64 下载直链（v0.5.1 Release 资产，实测可用）。
-pub const FP_KERNEL_PINNED_DOWNLOAD_URL: &str = "https://github.com/heretic-tech/apostate/releases/download/v0.5.1/apostate-155.0.8059.31-windows-x64.zip";
-/// 官方 manifest 中的 SHA-256（下载后与手动导入 zip 均按此校验）。
-pub const FP_KERNEL_PINNED_SHA256: &str = "8e55e44fb7f58619461e1d42a947446dcc08a2b46493c420c8e62ae27ab9c7e5";
-/// 新内核独立安装子目录名（不覆写、不删除旧的 fingerprint-chromium 148 目录，便于回退/并存）。
-pub const FP_KERNEL_INSTALL_DIR_NAME: &str = "apostate-155";
+pub const FP_KERNEL_DISPLAY_NAME: &str = "Moltskin 159.0.8154.59";
+/// Moltskin-Browser 官方 GitHub 仓库与 Release tag（chromium-kernels 下同时挂有 v106~v115 多个 159 内核，
+/// 下载解析必须按精确资产文件名匹配，绝不模糊挑选）。
+pub const FP_KERNEL_RELEASE_REPO: &str = "yushui2022/Moltskin-Browser";
+pub const FP_KERNEL_RELEASE_TAG: &str = "chromium-kernels";
+/// 对应 Release 中实测存在的 Windows x64 zip 资产文件名（v115）。
+pub const FP_KERNEL_PINNED_WIN64_ZIP: &str = "moltskin-kernel-159.0.8154.59-windows-x64-v115.zip";
+/// 官方 Windows x64 下载直链（chromium-kernels Release 资产，实测 HTTP 200，211,347,293 字节）。
+pub const FP_KERNEL_PINNED_DOWNLOAD_URL: &str = "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.59-windows-x64-v115.zip";
+/// 官方发布 SHA-256（下载后与手动导入 zip 均按此校验）。
+pub const FP_KERNEL_PINNED_SHA256: &str = "799e664e9671748e2d330541fff82163e09010612f39668e253d7e9429e76dfb";
+/// 新内核独立安装子目录名（不覆写、不删除旧的 `fingerprint-chromium`(148) 与 `apostate-155` 目录，便于回退/并存）。
+pub const FP_KERNEL_INSTALL_DIR_NAME: &str = "moltskin-159";
 
 /// 指纹内核（fingerprint-chromium）状态，供前端按钮展示与提示。
 #[derive(Clone, serde::Serialize)]
@@ -52,9 +57,9 @@ pub struct FpKernelStatus {
   pub supported: bool,
   /// 已安装内核的版本标记（`.fp_kernel_tag` 内容；旧版/手动安装可能为 None）。
   pub version: Option<String>,
-  /// 本版固定使用的内核版本（Apostate 155.0.8059.31）。
+  /// 本版固定使用的内核版本（Moltskin 159.0.8154.59）。
   pub pinned_version: String,
-  /// 已安装但版本标记不是 pinned_version（例如旧 148 fingerprint-chromium 或手动安装无标记），需要一键安装/升级。 
+  /// 已安装但版本标记不是 pinned_version（例如旧 148 / Apostate 155 内核或手动安装无标记），需要一键安装/升级。 
   pub needs_upgrade: bool,
 }
 
@@ -237,7 +242,7 @@ mod stub {
     }
   }
   pub async fn install_kernel(_app: &tauri::AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
-    Err("仅 Windows 支持安装 Apostate 155.0.8059.31 指纹内核".to_string())
+    Err("仅 Windows 支持安装 Moltskin 159.0.8154.59 指纹内核".to_string())
   }
 }
 
@@ -265,7 +270,7 @@ pub async fn launch_account_page(
   _auto_approve: bool,
   _enable_cdp: bool,
 ) -> Result<(), String> {
-  Err("仅 Windows 支持外调 Apostate 155.0.8059.31 指纹内核".to_string())
+  Err("仅 Windows 支持外调 Moltskin 159.0.8154.59 指纹内核".to_string())
 }
 
 #[cfg(windows)]
@@ -877,12 +882,14 @@ mod imp {
 
   // ---------- 浏览器路径 / 种子 ----------
 
-  /// 查找本机指纹内核的 chrome.exe（v25 起优先 Apostate 155 的 `apostate-155` 安装目录）：
+  /// 查找本机 Moltskin 159 指纹内核的 chrome.exe（v26 换核，独立安装目录 `moltskin-159`）：
   /// 1. 环境变量 `COMMAND_ROOM_FP_CHROMIUM`（可直接指向 chrome.exe）
-  /// 2. 指挥室程序目录：`apostate-155\chrome.exe`（再回退旧的 `fingerprint-chromium\chrome.exe`、`chrome.exe`）
-  /// 3. 账号数据目录：`<app_data>\apostate-155\chrome.exe`（再回退旧目录）
-  /// 4. `%LOCALAPPDATA%\apostate-155\chrome.exe`（再回退旧的 `fingerprint-chromium`）
-  /// 5. `C:\Program Files\apostate-155\chrome.exe` 及旧版位置
+  /// 2. 指挥室程序目录：`moltskin-159\chrome.exe`
+  /// 3. 账号数据目录：`<app_data>\moltskin-159\chrome.exe`
+  /// 4. `%LOCALAPPDATA%\moltskin-159\chrome.exe`
+  /// 5. `C:\Program Files\moltskin-159\chrome.exe` 与 `C:\moltskin-159\chrome.exe`
+  /// 旧 `fingerprint-chromium`(148) / `apostate-155` 内核不认识 `--moltskin-*` 参数，这里**绝不回退**
+  /// 到旧核，避免用未隔离的旧核打开账号页面；旧核目录原样保留供回退/并存。
   pub fn resolve_chrome(profile_dir: &Path) -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("COMMAND_ROOM_FP_CHROMIUM") {
       let p = PathBuf::from(raw.trim().trim_matches('"'));
@@ -895,94 +902,60 @@ mod imp {
     if let Ok(exe) = std::env::current_exe() {
       if let Some(dir) = exe.parent() {
         cands.push(dir.join(new_dir).join("chrome.exe"));
-        cands.push(dir.join("fingerprint-chromium").join("chrome.exe"));
-        cands.push(dir.join("fingerprint-chromium").join("fingerprint-chromium.exe"));
-        cands.push(dir.join("chrome.exe"));
-        cands.push(dir.join("fingerprint-chromium.exe"));
       }
     }
     // profile_dir = <app_data>/profiles/<uuid> → app_data = parent().parent()
     if let Some(app_data) = profile_dir.parent().and_then(|p| p.parent()) {
       cands.push(app_data.join(new_dir).join("chrome.exe"));
-      cands.push(app_data.join("fingerprint-chromium").join("chrome.exe"));
-      cands.push(app_data.join("chrome.exe"));
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
       cands.push(PathBuf::from(&local).join(new_dir).join("chrome.exe"));
-      cands.push(
-        PathBuf::from(&local)
-          .join("fingerprint-chromium")
-          .join("chrome.exe"),
-      );
     }
     cands.push(PathBuf::from(format!(r"C:\Program Files\{new_dir}\chrome.exe")));
-    cands.push(PathBuf::from(r"C:\Program Files\fingerprint-chromium\chrome.exe"));
     cands.push(PathBuf::from(format!(r"C:\{new_dir}\chrome.exe")));
-    cands.push(PathBuf::from(r"C:\fingerprint-chromium\chrome.exe"));
     cands.into_iter().find(|p| p.is_file())
   }
 
-  /// v25.2：Apostate 155 官方 zip 的 `chrome.exe` 内嵌清单强制依赖 SxS 程序集 `155.0.8059.31`，
-  /// 但压缩包漏打了同目录 `155.0.8059.31.manifest`，缺失时 Windows 启动会报 `os error 14001`。
-  /// 该外部文件是 SxS **程序集清单**（Microsoft schema：只允许 assemblyIdentity / file /
-  /// dependency 等，**不能**放 `<application>`/`<windowsSettings>`/`<dpiAware>`，放进去会被
-  /// SxS 加载器拒绝再次触发 14001），所以这里严格按 Chromium 官方
-  /// `version_assembly_manifest.template` 写极简合法版本；若旧文件不合法（缺 chrome_elf.dll、
-  /// 缺 assemblyIdentity，或被误加 `<application>`）则覆盖修复为极简合法版。
-  /// DPI 声明改写到 chrome.exe 内嵌 application manifest 资源（见 ensure_apostate_dpi_manifest）。
-  pub fn ensure_apostate_manifest(chrome_exe: &Path) {
+  /// v26：Moltskin 159 官方 zip 自带同目录 `159.0.8154.59.manifest`（SxS 程序集清单，内含
+  /// assemblyIdentity 与 chrome_elf.dll）以及完整 `chrome.dll` / `chrome_elf.dll` / `dxcompiler.dll`。
+  /// 与 148 / Apostate 155 不同，本版**绝不改写** chrome.exe 内嵌 `RT_MANIFEST`（官方包本来就不写
+  /// PerMonitorV2，由 Chromium 运行时自开高 DPI，改写只会篡改官方二进制哈希），这里只做
+  /// 「原生清单/核心文件缺失才提示重装」的简单保护。
+  pub fn ensure_moltskin_manifest(chrome_exe: &Path) -> Result<(), String> {
     let Some(dir) = chrome_exe.parent() else {
-      return;
+      return Ok(());
     };
     if !chrome_exe.is_file() {
-      return;
+      return Ok(());
     }
-    let new_dir = crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME;
-    let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
-    let is_apostate_dir = dir
+    let is_moltskin_dir = dir
       .file_name()
       .and_then(|n| n.to_str())
-      .map(|n| n.eq_ignore_ascii_case(new_dir))
-      .unwrap_or(false)
-      || std::fs::read_to_string(dir.join("build").join("MANIFEST.lock"))
-        .map(|lock| lock.contains(pinned_tag))
-        .unwrap_or(false);
-    if !is_apostate_dir {
-      return;
+      .map(|n| n.eq_ignore_ascii_case(crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME))
+      .unwrap_or(false);
+    if !is_moltskin_dir {
+      return Ok(());
     }
+    let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
     let manifest_path = dir.join(format!("{pinned_tag}.manifest"));
-    let need_write = match std::fs::read_to_string(&manifest_path) {
-      Ok(existing) => !apostate_assembly_manifest_is_valid(&existing, pinned_tag),
-      Err(_) => true,
-    };
-    if need_write {
-      let manifest = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n  <assemblyIdentity name=\"{pinned_tag}\" version=\"{pinned_tag}\" type=\"win32\"/>\n  <file name=\"chrome_elf.dll\"/>\n</assembly>\n"
-      );
-      match std::fs::write(&manifest_path, manifest.as_bytes()) {
-        Ok(()) => crate::observability::log_event(
-          "INFO",
-          "fp",
-          &format!(
-            "已写入 Apostate 155 SxS 程序集清单：{}",
-            manifest_path.display()
-          ),
-        ),
-        Err(err) => crate::observability::log_event(
-          "WARN",
-          "fp",
-          &format!(
-            "写入 Apostate 155 SxS 程序集清单失败（{}）：{err}",
-            manifest_path.display()
-          ),
-        ),
-      }
+    let manifest_ok = std::fs::read_to_string(&manifest_path)
+      .map(|text| moltskin_assembly_manifest_is_valid(&text, pinned_tag))
+      .unwrap_or(false);
+    let core_ok = dir.join("chrome.dll").is_file() && dir.join("chrome_elf.dll").is_file();
+    if manifest_ok && core_ok {
+      return Ok(());
     }
-    ensure_apostate_dpi_manifest(chrome_exe);
+    let err = format!(
+      "{} 内核文件不完整（缺少或损坏 {} / chrome.dll / chrome_elf.dll）；请点击左下角指纹按钮重新安装指纹内核",
+      crate::fp_browser::FP_KERNEL_DISPLAY_NAME,
+      manifest_path.display()
+    );
+    crate::observability::log_event("WARN", "fp", &err);
+    Err(err)
   }
 
-  /// 校验外部 `155.0.8059.31.manifest` 是否为极简合法 SxS 程序集清单（Chromium 官方模板）。
-  fn apostate_assembly_manifest_is_valid(text: &str, pinned_tag: &str) -> bool {
+  /// 校验 Moltskin 原生 `159.0.8154.59.manifest` 是否为合法的极简 SxS 程序集清单。
+  fn moltskin_assembly_manifest_is_valid(text: &str, pinned_tag: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let has_root = lower.contains("<assembly") && lower.contains("</assembly>");
     let has_identity = lower.contains("assemblyidentity")
@@ -991,179 +964,9 @@ mod imp {
       && (lower.contains(&format!("version='{pinned_tag}'"))
         || lower.contains(&format!("version=\"{pinned_tag}\"")));
     let has_elf = lower.contains("<file") && lower.contains("chrome_elf.dll");
-    // SxS 程序集清单不能包含 <application>（否则再次 os error 14001）
+    // SxS 程序集清单不能包含 <application>（否则会触发 os error 14001）
     let no_app = !lower.contains("<application");
     has_root && has_identity && has_elf && no_app
-  }
-
-  // ---------- v25.2：内嵌 application manifest 资源读写（kernel32） ----------
-  // 说明：Apostate 155 的 chrome.exe 内嵌清单只有 trustInfo / Common-Controls / compatibility
-  // 和 155.0.8059.31 依赖，**没有** `<application>/<windowsSettings>/<dpiAware|dpiAwareness>`；
-  // 实测 chrome.exe / chrome.dll / chrome_elf.dll 均不静态导入 user32/gdi32，Chromium 运行时
-  // EnableHighDPISupport() 可能因 IsUser32AndGdi32Available() 为 false 而跳过，进程保持
-  // DPI unaware，在 125%/150% 高分屏被 Windows 位图拉伸 → 整屏发糊。这里按 Microsoft
-  // 官方 application manifest 写法给内嵌 RT_MANIFEST 资源补上 PerMonitorV2 声明。
-  const RT_MANIFEST_RESOURCE_TYPE: u32 = 24;
-  const RT_MANIFEST_RESOURCE_ID: u32 = 1;
-  const LOAD_LIBRARY_AS_DATAFILE_FLAG: u32 = 0x0000_0002;
-
-  #[link(name = "kernel32")]
-  extern "system" {
-    fn LoadLibraryExW(lp_file_name: *const u16, h_file: Handle, dw_flags: u32) -> Handle;
-    fn FreeLibrary(h_lib_module: Handle) -> i32;
-    fn FindResourceW(h_module: Handle, lp_name: *const u16, lp_type: *const u16) -> *mut c_void;
-    fn LoadResource(h_module: Handle, h_res_info: *mut c_void) -> Handle;
-    fn LockResource(h_res_data: Handle) -> *mut c_void;
-    fn SizeofResource(h_module: Handle, h_res_info: *mut c_void) -> u32;
-    fn EnumResourceLanguagesW(
-      h_module: Handle,
-      lp_type: *const u16,
-      lp_name: *const u16,
-      lp_enum_func: Option<
-        unsafe extern "system" fn(Handle, *const u16, *const u16, u16, isize) -> Bool,
-      >,
-      l_param: isize,
-    ) -> Bool;
-    fn BeginUpdateResourceW(p_file_name: *const u16, b_delete_existing_resources: Bool) -> Handle;
-    fn UpdateResourceW(
-      h_update: Handle,
-      lp_type: *const u16,
-      lp_name: *const u16,
-      w_language: u16,
-      lp_data: *mut c_void,
-      cb: u32,
-    ) -> Bool;
-    fn EndUpdateResourceW(h_update: Handle, f_discard: Bool) -> Bool;
-  }
-
-  fn read_embedded_manifest(exe: &Path) -> Option<(Vec<u8>, u16)> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = exe
-      .as_os_str()
-      .encode_wide()
-      .chain(std::iter::once(0))
-      .collect();
-    unsafe {
-      let hmod = LoadLibraryExW(
-        wide.as_ptr(),
-        std::ptr::null_mut(),
-        LOAD_LIBRARY_AS_DATAFILE_FLAG,
-      );
-      if hmod.is_null() {
-        return None;
-      }
-      let name = RT_MANIFEST_RESOURCE_ID as usize as *const u16;
-      let typ = RT_MANIFEST_RESOURCE_TYPE as usize as *const u16;
-      let hres = FindResourceW(hmod, name, typ);
-      let mut out = None;
-      if !hres.is_null() {
-        let size = SizeofResource(hmod, hres);
-        let hdata = LoadResource(hmod, hres);
-        if size > 0 && !hdata.is_null() {
-          let ptr = LockResource(hdata) as *const u8;
-          if !ptr.is_null() {
-            let bytes = std::slice::from_raw_parts(ptr, size as usize).to_vec();
-            unsafe extern "system" fn lang_cb(
-              _h: Handle,
-              _t: *const u16,
-              _n: *const u16,
-              w_language: u16,
-              l_param: isize,
-            ) -> Bool {
-              let slot = l_param as *mut u16;
-              if !slot.is_null() && *slot == 0 {
-                *slot = w_language;
-              }
-              1
-            }
-            let mut found_lang: u16 = 0;
-            EnumResourceLanguagesW(
-              hmod,
-              typ,
-              name,
-              Some(lang_cb),
-              &mut found_lang as *mut u16 as isize,
-            );
-            out = Some((bytes, if found_lang != 0 { found_lang } else { 0x0409 }));
-          }
-        }
-      }
-      FreeLibrary(hmod);
-      out
-    }
-  }
-
-  fn update_embedded_manifest(exe: &Path, lang: u16, bytes: &[u8]) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = exe
-      .as_os_str()
-      .encode_wide()
-      .chain(std::iter::once(0))
-      .collect();
-    unsafe {
-      let hupd = BeginUpdateResourceW(wide.as_ptr(), 0);
-      if hupd.is_null() {
-        return false;
-      }
-      let updated = UpdateResourceW(
-        hupd,
-        RT_MANIFEST_RESOURCE_TYPE as usize as *const u16,
-        RT_MANIFEST_RESOURCE_ID as usize as *const u16,
-        lang,
-        bytes.as_ptr() as *mut c_void,
-        bytes.len() as u32,
-      ) != 0;
-      let committed = EndUpdateResourceW(hupd, if updated { 0 } else { 1 }) != 0;
-      updated && committed
-    }
-  }
-
-  /// v25.2：给 Apostate 155 的 `chrome.exe` 内嵌 application manifest 补 `PerMonitorV2` DPI 声明。
-  /// 已有 DPI 声明、格式不符预期或 exe 被占用（正在运行）时一律不改动；
-  /// 写入后回读资源确认，绝不向外部 SxS 程序集清单写入 `<application>`。
-  fn ensure_apostate_dpi_manifest(chrome_exe: &Path) {
-    let Some((orig, lang)) = read_embedded_manifest(chrome_exe) else {
-      return;
-    };
-    let text = String::from_utf8_lossy(&orig);
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("dpiaware") || lower.contains("dpiawareness") {
-      return;
-    }
-    let Some(pos) = lower.rfind("</assembly>") else {
-      return;
-    };
-    if !lower.contains("<assembly") || !lower.contains("155.0.8059.31") {
-      return;
-    }
-    const DPI_BLOCK: &str = "\n  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n    <windowsSettings>\n      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\n      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2, PerMonitor</dpiAwareness>\n    </windowsSettings>\n  </application>\n";
-    let mut patched = Vec::with_capacity(orig.len() + DPI_BLOCK.len());
-    patched.extend_from_slice(&orig[..pos]);
-    patched.extend_from_slice(DPI_BLOCK.as_bytes());
-    patched.extend_from_slice(&orig[pos..]);
-    if update_embedded_manifest(chrome_exe, lang, &patched) {
-      let ok = read_embedded_manifest(chrome_exe)
-        .map(|(b, _)| {
-          String::from_utf8_lossy(&b)
-            .to_ascii_lowercase()
-            .contains("dpiawareness")
-        })
-        .unwrap_or(false);
-      crate::observability::log_event(
-        if ok { "INFO" } else { "WARN" },
-        "fp",
-        &format!(
-          "Apostate 155 内嵌 DPI 清单补写{}",
-          if ok { "成功（PerMonitorV2）" } else { "后回读校验失败" }
-        ),
-      );
-    } else {
-      crate::observability::log_event(
-        "INFO",
-        "fp",
-        "暂时无法写入 Apostate 155 内嵌 DPI 清单（chrome.exe 可能正在运行），下次启动前重试",
-      );
-    }
   }
 
   /// 由账号 UUID 确定性生成正整数指纹种子（10000 ~ 999,999,999）。
@@ -1186,6 +989,73 @@ mod imp {
   /// 否则仍由账号 UUID 决定性生成。
   pub fn resolve_seed(uuid: &str, profile_dir: &Path) -> u32 {
     crate::fp_browser::read_seed_override(profile_dir).unwrap_or_else(|| seed_for_uuid(uuid))
+  }
+
+  /// v26：由账号的 FP # 种子确定性派生 Moltskin 独立噪声子种子（恒为非零 u32）。
+  /// 不同域（canvas / client-rects / audio）用不同 FNV 域常量混合，互不相同；换新指纹后同步变化。
+  fn derive_moltskin_noise_seed(seed: u32, domain: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in domain.as_bytes() {
+      h ^= *b as u32;
+      h = h.wrapping_mul(16777619);
+    }
+    h ^= seed;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    // 收到 31 位正整数区间（1..=0x7FFF_FFFF），对 u32 / 有符号 int 解析都安全，且恒非零。
+    let v = h & 0x7fff_ffff;
+    if v == 0 {
+      1
+    } else {
+      v
+    }
+  }
+
+  /// v26：Moltskin 159 基础启动参数（与 Moltskin 官方 launcher 对齐）。
+  fn append_moltskin_base_args(cmd: &mut Command, user_data_dir: &Path) {
+    cmd.arg(format!("--user-data-dir={}", user_data_dir.display()));
+    cmd.arg("--no-first-run");
+    cmd.arg("--no-default-browser-check");
+    cmd.arg("--disable-backgrounding-occluded-windows");
+    cmd.arg("--disable-renderer-backgrounding");
+  }
+
+  /// v26：Moltskin 159 指纹与反检测启动参数（基于账号 FP # 种子确定性派生、每账号独立且稳定）。
+  /// 不传 `--moltskin-screen-metrics`（不压用户真实 devicePixelRatio，窗口继承真实高清缩放比，
+  /// 对齐 148 的清晰度）；不传 `--fingerprint=*` / `--use-angle=gl` / `--disable-spoofing=gpu` 等旧核/无效参数。
+  fn append_moltskin_fingerprint_args(cmd: &mut Command, seed: u32) {
+    let hardware_seed = seed.max(1);
+    cmd.arg("--moltskin-hide-webdriver");
+    cmd.arg(format!("--moltskin-hardware-seed={hardware_seed}"));
+    cmd.arg(format!(
+      "--moltskin-canvas-noise={}",
+      derive_moltskin_noise_seed(hardware_seed, "canvas")
+    ));
+    cmd.arg(format!(
+      "--moltskin-client-rects-noise={}",
+      derive_moltskin_noise_seed(hardware_seed, "client-rects")
+    ));
+    cmd.arg(format!(
+      "--moltskin-audio-noise={}",
+      derive_moltskin_noise_seed(hardware_seed, "audio")
+    ));
+    cmd.arg("--moltskin-port-scan-protection=1");
+  }
+
+  /// v26：账号代理 + WebRTC 防直连泄露（与 Moltskin 官方 launcher 一致，仅在有代理时成对追加）。
+  fn append_moltskin_proxy_args(cmd: &mut Command, proxy_url: Option<&url::Url>) {
+    if let Some(proxy) = proxy_url {
+      let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)
+        .unwrap_or_else(|_| proxy.clone());
+      let formatted = crate::platform::format_account_proxy(&effective);
+      if !formatted.is_empty() {
+        cmd.arg(format!("--proxy-server={formatted}"));
+        cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+        cmd.arg("--webrtc-ip-handling-policy=disable_non_proxied_udp");
+      }
+    }
   }
 
   pub fn is_detached(uuid: &str) -> bool {
@@ -1560,7 +1430,7 @@ mod imp {
     let Some(chrome) = resolve_chrome(Path::new("")) else {
       return Ok(false);
     };
-    ensure_apostate_manifest(&chrome);
+    ensure_moltskin_manifest(&chrome)?;
     let root = external_kernel_profile_root();
     // 按账号固定：资料目录使用 account-<uuid>（与指纹种子无关，不随换种子漂移）；
     // 指纹种子优先读该账号资料目录里保存的 .fp_seed_override（resolve_seed），
@@ -1589,29 +1459,20 @@ mod imp {
     cmd.env("GOOGLE_API_KEY", "no");
     cmd.env("GOOGLE_DEFAULT_CLIENT_ID", "no");
     cmd.env("GOOGLE_DEFAULT_CLIENT_SECRET", "no");
-    cmd.arg(format!("--user-data-dir={}", external_dir.display()));
-    cmd.arg(format!("--fingerprint={seed}"));
-    cmd.arg("--fingerprint-platform=windows");
-    cmd.arg("--no-first-run");
-    cmd.arg("--no-default-browser-check");
+    // v26：Moltskin 159 基础 + 指纹/反检测参数（由账号 FP # 种子确定性派生，绝不传旧核的
+    // --fingerprint=* / --use-angle=gl / --disable-spoofing=gpu，也不传 --moltskin-screen-metrics）。
+    append_moltskin_base_args(&mut cmd, &external_dir);
+    append_moltskin_fingerprint_args(&mut cmd, seed);
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
-    // 不传 --disable-blink-features=AutomationControlled（fingerprint-chromium 已内置反检测），
-    // 也不传 --disable-gpu-sandbox（148 稳定版无需此参数，且会被 Chromium 判定为不受支持的
-    // 命令行标记而弹出顶部黄色警告条）；--disable-crash-reporter / --disable-breakpad 不在
-    // Chromium 的坏标记名单中，不会触发黄条。
+    // 不传 --disable-blink-features=AutomationControlled（Moltskin 已内置 --moltskin-hide-webdriver 反检测），
+    // 也不传 --disable-gpu-sandbox（会被 Chromium 判定为不受支持的命令行标记而弹出顶部黄色警告条）；
+    // --disable-crash-reporter / --disable-breakpad 不在 Chromium 的坏标记名单中，不会触发黄条。
     cmd.arg("--disable-crash-reporter");
     cmd.arg("--disable-breakpad");
     cmd.arg("--new-window");
     cmd.arg("--window-size=1280,860");
-    if let Some(proxy) = proxy_url {
-      let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)
-        .unwrap_or_else(|_| proxy.clone());
-      let formatted = crate::platform::format_account_proxy(&effective);
-      if !formatted.is_empty() {
-        cmd.arg(format!("--proxy-server={formatted}"));
-      }
-    }
+    append_moltskin_proxy_args(&mut cmd, proxy_url);
     cmd.arg(clean);
     // 独立窗口，不纳入主窗口贴靠/休眠管理，也不加入主进程 Job（主程序退出后仍可继续浏览）。
     cmd
@@ -1660,8 +1521,8 @@ mod imp {
     let key = crate::fp_browser::auth_instance_key(clean_uuid);
     // 同一账号已有旧授权窗口时先关闭，避免同资料目录重复拉起冲突。
     close_account(&key);
-    // v25.2：旧进程关闭后再补 SxS 程序集清单 + 内嵌 DPI 清单（避免 chrome.exe 被占用写不进去）。
-    ensure_apostate_manifest(&chrome);
+    // v26：只做原生 .manifest / 核心 DLL 缺失保护，绝不改写 chrome.exe 内嵌 RT_MANIFEST。
+    ensure_moltskin_manifest(&chrome)?;
     let mut cmd = Command::new(&chrome);
     // v25.2：静音非官方 Chromium 的 "Google API keys are missing" 提示条（环境变量，不是 CLI 参数）。
     cmd.env("GOOGLE_API_KEY", "no");
@@ -1670,25 +1531,16 @@ mod imp {
     if let Some(parent) = chrome.parent() {
       cmd.current_dir(parent);
     }
-    cmd.arg(format!("--user-data-dir={}", external_dir.display()));
-    cmd.arg(format!("--fingerprint={seed}"));
-    cmd.arg("--fingerprint-platform=windows");
-    cmd.arg("--no-first-run");
-    cmd.arg("--no-default-browser-check");
+    // v26：Moltskin 159 基础 + 指纹/反检测参数（由账号 FP # 种子确定性派生）。
+    append_moltskin_base_args(&mut cmd, &external_dir);
+    append_moltskin_fingerprint_args(&mut cmd, seed);
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
     cmd.arg("--disable-crash-reporter");
     cmd.arg("--disable-breakpad");
     cmd.arg("--window-size=1280,860");
     cmd.arg("--window-position=-30000,-30000");
-    if let Some(proxy) = proxy_url {
-      let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)
-        .unwrap_or_else(|_| proxy.clone());
-      let formatted = crate::platform::format_account_proxy(&effective);
-      if !formatted.is_empty() {
-        cmd.arg(format!("--proxy-server={formatted}"));
-      }
-    }
+    append_moltskin_proxy_args(&mut cmd, proxy_url);
     cmd.arg(format!("--app={clean_url}"));
     let child = cmd
       .spawn()
@@ -1779,9 +1631,9 @@ mod imp {
       .unwrap_or_else(|| PathBuf::from(new_dir))
   }
 
-  /// v25：内核安装目标目录。
-  /// 只有当前生效的内核本来就位于 `apostate-155` 目录（程序目录 / 数据目录 / `%LOCALAPPDATA%`）时才就地更新；
-  /// 旧的 `fingerprint-chromium`（148）目录一律不覆写、不删除，留给用户随时回退。
+  /// v26：内核安装目标目录。
+  /// 只有当前生效的内核本来就位于 `moltskin-159` 目录（程序目录 / 数据目录 / `%LOCALAPPDATA%`）时才就地更新；
+  /// 旧的 `fingerprint-chromium`（148）与 `apostate-155` 目录一律不覆写、不删除，留给用户随时回退。
   fn kernel_target_dir(existing: &crate::fp_browser::FpKernelStatus) -> PathBuf {
     let new_dir = crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME;
     if let Some(parent) = existing
@@ -1803,7 +1655,7 @@ mod imp {
   }
 
   /// 内核版本标记文件：`<内核目录>\.fp_kernel_tag`，内容为安装时的版本号
-  /// （本版固定写 `155.0.8059.31`）。
+  /// （本版固定写 `159.0.8154.59`）。
   fn kernel_tag_path(dir: &Path) -> PathBuf {
     dir.join(".fp_kernel_tag")
   }
@@ -1824,6 +1676,8 @@ mod imp {
   }
 
   pub fn check_kernel_status() -> crate::fp_browser::FpKernelStatus {
+    let pinned = crate::fp_browser::FP_KERNEL_PINNED_TAG.to_string();
+    // 只认可用作启动的 Moltskin 159 内核（旧 148 / Apostate 155 目录不参与启动也不报作已安装）。
     let found = resolve_chrome(Path::new(""));
     let dir_path = found.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let dir = dir_path
@@ -1831,9 +1685,8 @@ mod imp {
       .map(|d| d.to_string_lossy().to_string())
       .or_else(|| Some(kernel_install_dir().to_string_lossy().to_string()));
     let version = dir_path.as_deref().and_then(read_kernel_tag);
-    let pinned = crate::fp_browser::FP_KERNEL_PINNED_TAG.to_string();
     let installed = found.is_some();
-    // 已安装但不是本版固定的 Apostate 155.0.8059.31（例如旧 148 fingerprint-chromium 或无标记的手动安装）→ 建议一键安装/升级。
+    // 已安装但不是本版固定的 Moltskin 159.0.8154.59（例如无标记的手动安装）→ 建议一键安装/升级。
     let needs_upgrade = installed && version.as_deref() != Some(pinned.as_str());
     crate::fp_browser::FpKernelStatus {
       installed,
@@ -1901,8 +1754,8 @@ mod imp {
   }
 
   /// 从 GitHub `releases/latest` 页面最终跳转地址里取版本 tag，
-  /// 例如 `https://github.com/heretic-tech/apostate/releases/tag/v0.5.1` → `v0.5.1`。
-  /// （现已改为固定安装 Apostate 155.0.8059.31，保留此解析函数备用。）
+  /// 例如 `https://github.com/yushui2022/Moltskin-Browser/releases/tag/chromium-kernels` → `chromium-kernels`。
+  /// （现已改为固定安装 Moltskin 159.0.8154.59，保留此解析函数备用。）
   #[allow(dead_code)]
   fn parse_latest_release_tag(final_url: &str) -> Option<String> {
     let parsed = url::Url::parse(final_url).ok()?;
@@ -1958,58 +1811,22 @@ mod imp {
     links
   }
 
-  /// 在资产链接里选出 Windows x64 zip：优先 x64 / win64 / ungoogled-chromium 的 Windows zip。
-  fn pick_windows_x64_zip(links: &[String]) -> Option<String> {
-    let mut best: Option<(u8, bool, String)> = None;
-    for url in links {
-      let file_name = url
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
-      let lower = file_name.to_ascii_lowercase();
-      if !lower.ends_with(".zip") {
-        continue;
-      }
-      let is_win = (lower.contains("windows") || lower.contains("win"))
-        && !lower.contains("darwin")
-        && !lower.contains("mac")
-        && !lower.contains("linux");
-      if !is_win {
-        continue;
-      }
-      if lower.contains("arm64") || lower.contains("aarch64") || lower.contains("_arm") {
-        continue;
-      }
-      let is_x64 = lower.contains("x64")
-        || lower.contains("x86_64")
-        || lower.contains("amd64")
-        || lower.contains("win64");
-      let is_32 = lower.contains("ia32")
-        || lower.contains("win32")
-        || lower.contains("_x86")
-        || lower.contains("x86-");
-      let score: u8 = if is_x64 {
-        3
-      } else if !is_32 {
-        2
-      } else {
-        1
-      };
-      let is_ungoogled = lower.contains("ungoogled-chromium");
-      let better = match &best {
-        None => true,
-        Some((best_score, best_ungoogled, _)) => {
-          score > *best_score || (score == *best_score && is_ungoogled && !*best_ungoogled)
-        }
-      };
-      if better {
-        best = Some((score, is_ungoogled, url.clone()));
-      }
-    }
-    best.map(|(_, _, url)| url)
+  /// v26：在资产链接里按**精确文件名**匹配 pinned 资产（chromium-kernels release 同时挂着
+  /// v106~v115 多个 159 内核及无后缀版，必须精确匹配，绝不模糊挑选）。
+  fn find_exact_asset_link(links: &[String], file_name: &str) -> Option<String> {
+    links
+      .iter()
+      .find(|url| {
+        url
+          .rsplit('/')
+          .next()
+          .unwrap_or("")
+          .split(['?', '#'])
+          .next()
+          .unwrap_or("")
+          == file_name
+      })
+      .cloned()
   }
 
   /// 内核下载/解压实时进度事件（前端监听 `fp-kernel-progress` 显示进度条）。
@@ -2137,7 +1954,7 @@ mod imp {
     Ok(out)
   }
 
-  /// v25：校验内核 zip 的 SHA-256 与 Apostate 155.0.8059.31 官方 manifest 一致。
+  /// v26：校验内核 zip 的 SHA-256 与 Moltskin 159.0.8154.59 v115 官方发布值一致。
   fn verify_kernel_zip_sha256(path: &Path) -> Result<(), String> {
     let expected = crate::fp_browser::FP_KERNEL_PINNED_SHA256;
     let actual = file_sha256_hex(path)?;
@@ -2152,8 +1969,8 @@ mod imp {
     Ok(())
   }
 
-  /// v25：解压已校验的归档并安装到独立的 `apostate-155` 目录。
-  /// 只清理/写入目标 `apostate-155` 目录，绝不覆写或删除旧的 `fingerprint-chromium`（148）目录。
+  /// v26：解压已校验的归档并平铺 `Browser/*` 安装到独立的 `moltskin-159` 目录。
+  /// 只清理/写入目标 `moltskin-159` 目录，绝不覆写或删除旧的 `fingerprint-chromium`（148）与 `apostate-155` 目录。
   async fn install_kernel_archive(
     app: &AppHandle,
     zip_path: &Path,
@@ -2193,6 +2010,7 @@ mod imp {
       if !local.trim().is_empty() {
         let local_root = PathBuf::from(local);
         kill_dirs.push(local_root.join(crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME));
+        kill_dirs.push(local_root.join("apostate-155"));
         kill_dirs.push(local_root.join("fingerprint-chromium"));
       }
     }
@@ -2226,7 +2044,7 @@ mod imp {
       } else {
         extract_root.clone()
       };
-      // 只清理本次的 apostate-155 目标目录；旧 fingerprint-chromium 目录保持不变。
+      // 只清理本次的 moltskin-159 目标目录；旧 fingerprint-chromium / apostate-155 目录保持不变。
       if target_dir.exists() {
         let _ = std::fs::remove_dir_all(&target_dir);
       }
@@ -2260,7 +2078,10 @@ mod imp {
       return Err(err);
     }
     write_kernel_tag(&target_dir, pinned_tag);
-    ensure_apostate_manifest(&target_dir.join("chrome.exe"));
+    if let Err(err) = ensure_moltskin_manifest(&target_dir.join("chrome.exe")) {
+      emit_kernel_progress(app, "error", downloaded, downloaded, &err);
+      return Err(err);
+    }
     emit_kernel_progress(
       app,
       "done",
@@ -2287,9 +2108,9 @@ mod imp {
     }
   }
 
-  /// v25：手动导入本地已下载的 Apostate 155.0.8059.31 Windows x64 zip 兜底安装
-  /// （国内网络下载慢时，可先从官方 Release 或 Google Drive「指纹内核_Apostate155」备份拿到 zip）。
-  /// 先校验 SHA-256 与官方 manifest 一致，绝不安装被篡改/损坏的包。
+  /// v26：手动导入本地已下载的 Moltskin 159.0.8154.59 Windows x64 v115 zip 兜底安装
+  /// （国内网络下载慢时，可先从官方 Release 或 Google Drive「指纹内核_Moltskin159」备份拿到 zip）。
+  /// 先校验 SHA-256 与官方发布值一致，绝不安装被篡改/损坏的包；解压时自动把 `Browser/*` 平铺到 `moltskin-159\`。
   pub async fn install_kernel_from_zip(
     app: &AppHandle,
     zip_path: &Path,
@@ -2322,12 +2143,14 @@ mod imp {
     install_kernel_archive(app, zip_path, asset_name, size, upgrading, target_dir).await
   }
 
-  /// 一键下载安装固定版本 Apostate 155.0.8059.31（Windows x64，Chromium 155）：
-  /// - 官方 Release `v0.5.1`：`heretic-tech/apostate`，资产 `apostate-155.0.8059.31-windows-x64.zip`；
-  /// - 优先解析 `releases/expanded_assets/v0.5.1` 的 Windows x64 zip 链接，失败直接用实测官方直链
-  ///   `https://github.com/heretic-tech/apostate/releases/download/v0.5.1/apostate-155.0.8059.31-windows-x64.zip`；
-  /// - 下载后按官方 manifest SHA-256 校验，再解压安装到独立的 `apostate-155/` 子目录（不覆写/不删除旧 fingerprint-chromium 目录）；
-  /// - 安装完成后写入 `<内核目录>\.fp_kernel_tag = 155.0.8059.31`。
+  /// 一键下载安装固定版本 Moltskin 159.0.8154.59（Windows x64 v115，Chromium 159）：
+  /// - 官方 Release `chromium-kernels`：`yushui2022/Moltskin-Browser`，资产 `moltskin-kernel-159.0.8154.59-windows-x64-v115.zip`；
+  /// - 优先解析 `releases/expanded_assets/chromium-kernels` 里**精确文件名**匹配的链接（该 Release 同时挂着
+  ///   v106~v115 多个 159 内核，绝不模糊挑选），失败直接用实测官方直链
+  ///   `https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.59-windows-x64-v115.zip`；
+  /// - 下载后按官方 SHA-256 校验，再解压把 `Browser/*` 平铺安装到独立的 `moltskin-159/` 子目录
+  ///   （不覆写/不删除旧 `fingerprint-chromium`(148) 与 `apostate-155` 目录）；
+  /// - 安装完成后校验原生 `159.0.8154.59.manifest` 并写入 `<内核目录>\.fp_kernel_tag = 159.0.8154.59`。
   pub async fn install_kernel(app: &AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
     let display = crate::fp_browser::FP_KERNEL_DISPLAY_NAME;
     let existing = check_kernel_status();
@@ -2362,7 +2185,10 @@ mod imp {
       if assets_resp.status().is_success() {
         if let Ok(html) = assets_resp.text().await {
           let links = parse_release_asset_links(&html);
-          resolved_url = pick_windows_x64_zip(&links);
+          resolved_url = find_exact_asset_link(
+            &links,
+            crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP,
+          );
         }
       }
     }
@@ -5575,7 +5401,7 @@ mod imp {
       )
     };
     let chrome = resolve_chrome(&profile_dir).ok_or_else(|| {
-      "未检测到 Apostate 155.0.8059.31 指纹内核，请先安装指纹内核".to_string()
+      "未检测到 Moltskin 159.0.8154.59 指纹内核，请先安装指纹内核".to_string()
     })?;
     let url = url::Url::parse(&entry_url).map_err(|e| format!("服务入口地址错误: {e}"))?;
     let want_detached =
@@ -5715,8 +5541,8 @@ mod imp {
 
     // 同一账号如已有旧的指纹浏览器进程，先结束再以最新资料重启
     close_account(uuid);
-    // v25.2：旧进程关闭后再补 SxS 程序集清单 + 内嵌 DPI 清单（避免 chrome.exe 被占用写不进去）。
-    ensure_apostate_manifest(chrome);
+    // v26：只做原生 .manifest / 核心 DLL 缺失保护，绝不改写 chrome.exe 内嵌 RT_MANIFEST。
+    ensure_moltskin_manifest(chrome)?;
 
     let mut cmd = Command::new(chrome);
     // 工作目录固定到 chrome.exe 所在目录：保证能找到同目录 DLL 与 crashpad handler。
@@ -5727,21 +5553,21 @@ mod imp {
     cmd.env("GOOGLE_API_KEY", "no");
     cmd.env("GOOGLE_DEFAULT_CLIENT_ID", "no");
     cmd.env("GOOGLE_DEFAULT_CLIENT_SECRET", "no");
-    cmd.arg(format!("--user-data-dir={}", fp_profile.display()));
-    cmd.arg(format!("--fingerprint={seed}"));
-    cmd.arg("--fingerprint-platform=windows");
+    // v26：Moltskin 159 基础参数（--user-data-dir / --no-first-run / --no-default-browser-check /
+    // --disable-backgrounding-occluded-windows / --disable-renderer-backgrounding，对齐 Moltskin 官方 launcher）。
+    append_moltskin_base_args(&mut cmd, &fp_profile);
+    // v26：Moltskin 指纹与反检测参数（由账号 FP # 种子确定性派生；不传 --moltskin-screen-metrics）。
+    append_moltskin_fingerprint_args(&mut cmd, seed);
+    // 单屏普通网页绝不带 --remote-debugging-port（只在确实需要 CDP 的分屏/自动审批/Cookie 注入时开启）。
     if use_cdp {
       cmd.arg(format!("--remote-debugging-port={port}"));
       cmd.arg("--remote-allow-origins=*");
     }
-    cmd.arg("--no-first-run");
-    cmd.arg("--no-default-browser-check");
     cmd.arg("--hide-crash-restore-bubble");
     // v21：精简非必要启动标记（去掉 --disable-sync / --disable-crash-reporter / --disable-breakpad），
     // 让桌面账号的指纹浏览器更接近普通 Chromium 的默认启动参数。
-    // 不传 --disable-blink-features=AutomationControlled（fingerprint-chromium 已内置反检测），
-    // 也不传 --disable-gpu-sandbox（148 稳定版无需此参数，且会被 Chromium 判定为不受支持的
-    // 命令行标记而弹出顶部黄色警告条）。
+    // 不传 --disable-blink-features=AutomationControlled（Moltskin 已内置 --moltskin-hide-webdriver），
+    // 也不传 --disable-gpu-sandbox（会被 Chromium 判定为不受支持的命令行标记而弹出顶部黄色警告条）。
     // v17（Cloudflare Turnstile 对齐）：不再用 `--app=<url>` 启动，而是和普通双击 Chrome 完全一致的
     // 普通浏览器窗口（带标签栏/工具栏/标题栏）。原因：
     //  1) `--app` 窗口（配合剥掉 WS_CAPTION 的 WS_POPUP）会让页面里 `window.outerWidth/outerHeight`
@@ -5757,14 +5583,8 @@ mod imp {
     } else {
       cmd.arg("--window-size=1280,860");
     }
-    if let Some(proxy) = proxy_url {
-      let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)
-        .unwrap_or_else(|_| proxy.clone());
-      let formatted = crate::platform::format_account_proxy(&effective);
-      if !formatted.is_empty() {
-        cmd.arg(format!("--proxy-server={formatted}"));
-      }
-    }
+    // v26：账号代理 + WebRTC 防直连泄露（--force-webrtc-ip-handling-policy=disable_non_proxied_udp）。
+    append_moltskin_proxy_args(&mut cmd, proxy_url);
     // 需要先写 Cookie 时以 about:blank 启动，由短连接 CDP 写入 Cookie 后 Page.navigate 到 entry_url；
     // 否则直接把入口 URL 作为普通窗口的地址打开。
     if need_cookie_inject {
@@ -5775,7 +5595,7 @@ mod imp {
 
     let child = cmd
       .spawn()
-      .map_err(|e| format!("启动 Apostate 155.0.8059.31 指纹内核失败: {e}"))?;
+      .map_err(|e| format!("启动 Moltskin 159.0.8154.59 指纹内核失败: {e}"))?;
     let pid = child.id();
     // v19：Chrome 普通窗口一露头就由 WinEvent 钩子隐藏并登记 HWND，
     // 轮询线程完成 WS_POPUP 剥框 + 实测裁剪 + 区域校验后才允许显示（根治跳大窗）。
@@ -6111,7 +5931,7 @@ mod imp {
       }
     }
     let chrome = resolve_chrome(&profile_dir).ok_or_else(|| {
-      "未检测到 Apostate 155.0.8059.31 指纹内核，请先安装指纹内核".to_string()
+      "未检测到 Moltskin 159.0.8154.59 指纹内核，请先安装指纹内核".to_string()
     })?;
     let url = url::Url::parse(&entry_url).map_err(|e| format!("服务入口地址错误: {e}"))?;
     if lock_state().accounts.contains_key(uuid) {
