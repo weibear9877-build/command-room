@@ -4832,12 +4832,12 @@ let fpKernelInstalled: boolean | null = null;
 let fpKernelBusy = false;
 let fpKernelVersion: string | null = null;
 let fpKernelNeedsUpgrade = false;
-// 本版固定安装的指纹内核：Apostate 155.0.8059.31（Chromium 155，真实 D3D11 GPU 家族；v25 换核自 148）。
-const FP_KERNEL_PINNED_VERSION = "155.0.8059.31";
-const FP_KERNEL_PINNED_LABEL = "Apostate 155.0.8059.31";
-const FP_KERNEL_PINNED_WIN64_ZIP = "apostate-155.0.8059.31-windows-x64.zip";
+// 本版固定安装的指纹内核：Moltskin 159.0.8154.59（Chromium 159，Windows x64 v115 独立内核；v26 换核自 Apostate 155）。
+const FP_KERNEL_PINNED_VERSION = "159.0.8154.59";
+const FP_KERNEL_PINNED_LABEL = "Moltskin 159.0.8154.59";
+const FP_KERNEL_PINNED_WIN64_ZIP = "moltskin-kernel-159.0.8154.59-windows-x64-v115.zip";
 const FP_KERNEL_PINNED_DOWNLOAD_URL =
-  "https://github.com/heretic-tech/apostate/releases/download/v0.5.1/apostate-155.0.8059.31-windows-x64.zip";
+  "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.59-windows-x64-v115.zip";
 let fpKernelProgressHideTimer: number | undefined;
 
 type FpKernelStatusPayload = {
@@ -20090,7 +20090,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       let confirmText: string;
       if (status?.installed && status.needs_upgrade) {
-        // 旧版（旧 148 fingerprint-chromium 或无版本标记的安装）：一键安装/升级为 Apostate 155.0.8059.31。
+        // 旧版（旧 148 / Apostate 155 内核或无版本标记的安装）：一键安装/升级为 Moltskin 159.0.8154.59。
         confirmText = t(
           "检测到本机指纹内核为旧版（{0}）。是否立即一键安装/升级为 {1}？（会先关闭正在运行的指纹浏览器，保留账号资料与 Cookie）",
           status.version || t("无版本标记"),
@@ -20129,11 +20129,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       // 自动下载取消或失败时，提供手动导入本地 zip 的兜底入口
-      // （可先从 Google Drive「指纹内核_Apostate155」备份或官方 Release 下好 zip 再导）。
+      // （可先从 Google Drive「指纹内核_Moltskin159」备份或官方 Release 下好 zip 再导）。
       if (!ok || autoError) {
         const manualTip = autoError
           ? t(
-              "自动下载安装失败：{0}\n\n是否改为选择本地已下载的 {1} zip 手动导入安装？（可从 Google Drive「指纹内核_Apostate155」备份拿包）",
+              "自动下载安装失败：{0}\n\n是否改为选择本地已下载的 {1} zip 手动导入安装？（可从 Google Drive「指纹内核_Moltskin159」备份拿包）",
               autoError,
               FP_KERNEL_PINNED_LABEL
             )
