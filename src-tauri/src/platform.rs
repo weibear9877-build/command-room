@@ -5581,6 +5581,9 @@ pub struct ProxyTestResult {
   pub exit_ip: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub exit_location: Option<String>,
+  /// v28（问题 #4）：GeoIP 返回的 IANA 时区（如 America/Los_Angeles），供「同步节点时区」使用。
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timezone: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub route_label: Option<String>,
 }
@@ -5749,6 +5752,7 @@ where
         exit_ip: None,
         exit_location: None,
         route_label: None,
+        timezone: None,
       });
     }
   };
@@ -5778,6 +5782,7 @@ where
       exit_ip: None,
       exit_location: None,
       route_label: None,
+      timezone: None,
     });
   }
 
@@ -5806,6 +5811,7 @@ where
         exit_ip: None,
         exit_location: None,
         route_label: None,
+        timezone: None,
       });
     }
   }
@@ -5821,6 +5827,7 @@ where
     exit_ip: None,
     exit_location: None,
     route_label: None,
+    timezone: None,
   })
 }
 
@@ -5872,6 +5879,7 @@ async fn probe_generate_204(
           exit_ip: None,
           exit_location: None,
           route_label: None,
+          timezone: None,
         },
         should_fallback,
       );
@@ -5893,6 +5901,7 @@ async fn probe_generate_204(
         exit_ip: None,
         exit_location: None,
         route_label: None,
+        timezone: None,
       },
       should_fallback,
     );
@@ -5910,6 +5919,7 @@ async fn probe_generate_204(
       exit_ip: None,
       exit_location: None,
       route_label: None,
+      timezone: None,
     },
     false,
   )
@@ -5949,7 +5959,8 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
   Ok(last_res.expect("PROXY_LATENCY_PROBE_URLS is non-empty"))
 }
 
-pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>)> {
+/// v28（问题 #4）：探测代理出口 IP / 归属地 / IANA 时区（ipinfo.io 返回 timezone，如 America/Los_Angeles）。
+pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>, Option<String>)> {
   let proxy_opt = parse_account_proxy(raw_proxy).ok()?;
   let mut builder = new_reqwest_client_builder()
     .user_agent("curl/8.7.1")
@@ -5975,7 +5986,13 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
             (true, false) => Some(city.to_string()),
             (true, true) => None,
           };
-          return Some((ip.to_string(), loc));
+          let timezone = val
+            .get("timezone")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+          return Some((ip.to_string(), loc, timezone));
         }
       }
     }
@@ -5992,11 +6009,26 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     fallback_builder = fallback_builder.proxy(proxy);
   }
   let fallback_client = fallback_builder.build().ok()?;
+  if let Ok(resp) = fallback_client.get("https://ipapi.co/json/").send().await {
+    if resp.status().is_success() {
+      if let Ok(val) = resp.json::<serde_json::Value>().await {
+        if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+          let timezone = val
+            .get("timezone")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+          return Some((ip.to_string(), None, timezone));
+        }
+      }
+    }
+  }
   if let Ok(resp) = fallback_client.get("https://api.ipify.org?format=json").send().await {
     if resp.status().is_success() {
       if let Ok(val) = resp.json::<serde_json::Value>().await {
         if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-          return Some((ip.to_string(), None));
+          return Some((ip.to_string(), None, None));
         }
       }
     }

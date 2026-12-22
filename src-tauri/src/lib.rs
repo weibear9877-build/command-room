@@ -3616,6 +3616,8 @@ pub struct FpSplitSlotArg {
 /// 换算为主窗口客户区物理像素，让多个 fingerprint-chromium 实例各自裁剪贴靠到自己的格子里。
 #[tauri::command]
 async fn set_fp_split_layout(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   mode: u32,
   view_w: f64,
@@ -3663,6 +3665,12 @@ async fn set_fp_split_layout(
     single,
     pinned_uuids.unwrap_or_default(),
   );
+  // v28（问题 #7）：替换分屏格 / 缩小分屏（4→2 / 2→1） / 切换布局后，立即关闭非主屏的 warm_pool WebView2 条目。
+  let mgr_arc = mgr.inner().clone();
+  let app_c = app.clone();
+  tauri::async_runtime::spawn(async move {
+    mgr_arc.sweep_inactive_warm_entries(&app_c).await;
+  });
   Ok(())
 }
 

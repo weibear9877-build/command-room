@@ -2210,16 +2210,17 @@ pub fn collect_active_pool_nodes_for_accounts<'a>(
 pub(crate) fn apply_probe_route_info(
   mut result: crate::platform::ProxyTestResult,
   route_tag: &str,
-  exit_info: Option<(String, Option<String>)>,
+  exit_info: Option<(String, Option<String>, Option<String>)>,
 ) -> crate::platform::ProxyTestResult {
   result.route_label = Some(route_tag.to_string());
-  if let Some((ip, loc)) = exit_info {
+  if let Some((ip, loc, tz)) = exit_info {
     let loc_part = loc
       .as_ref()
       .map(|l| format!(" ({l})"))
       .unwrap_or_default();
     result.exit_ip = Some(ip.clone());
     result.exit_location = loc;
+    result.timezone = tz;
     result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}", result.message);
   } else {
     result.message = format!("{route_tag} · {}", result.message);

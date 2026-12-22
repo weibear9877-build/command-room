@@ -178,6 +178,12 @@ pub fn prepare_moltskin_profile_guard(profile_dir: &std::path::Path) {
         "fre_intro_dismissed": true,
         "fre_shortcut_setup_dismissed": true,
         "fre_shortcut_reminder_dismissed": true
+      },
+      // v28（问题 #2）：关闭 Chromium「保存密码？」弹窗与密码泄露检测提示。
+      "credentials_enable_service": false,
+      "profile": {
+        "password_manager_enabled": false,
+        "password_manager_leak_detection": false
       }
     }),
   );
@@ -401,6 +407,7 @@ pub async fn launch_account_page(
   _auto_approve: bool,
   _enable_cdp: bool,
   _hidden_startup: bool,
+  _timezone: Option<&str>,
 ) -> Result<(), String> {
   Err("仅 Windows 支持外调 Moltskin 159.0.8154.59 指纹内核".to_string())
 }
@@ -467,6 +474,10 @@ mod imp {
     fn IsWindow(hwnd: Hwnd) -> Bool;
     fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
     fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
+    /// v28（问题 #3）：向窗口投递 WM_CLOSE，让 Chromium 正常退出并把内存 Cookie 刷入磁盘。
+    fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> Bool;
+    /// v28（问题 #8）：启动屏蔽阶段给窗口加 0 透明度分层属性，显示前再剥除，彻底消除透明闪现。
+    fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> Bool;
   }
 
   type Hrgn = *mut c_void;
@@ -718,6 +729,9 @@ mod imp {
   const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
   const WS_EX_STATICEDGE: isize = 0x0002_0000;
   const WS_EX_APPWINDOW: isize = 0x0004_0000;
+  /// v28（问题 #8）：分层窗口样式与 0 透明度（仅在启动隐藏阶段使用，显示前必剥除）。
+  const WS_EX_LAYERED: isize = 0x0008_0000;
+  const LWA_ALPHA: u32 = 0x0000_0002;
   const DWMWA_NCRENDERING_POLICY: u32 = 2;
   const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
   const DWMWA_BORDER_COLOR: u32 = 34;
@@ -763,6 +777,7 @@ mod imp {
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
   }
 
+  const EVENT_OBJECT_CREATE: u32 = 0x8000;
   const EVENT_OBJECT_SHOW: u32 = 0x8002;
   const OBJID_WINDOW: i32 = 0;
   const CHILDID_SELF: i32 = 0;
@@ -792,6 +807,8 @@ mod imp {
   const WM_ENTERSIZEMOVE: u32 = 0x0231;
   const WM_EXITSIZEMOVE: u32 = 0x0232;
   const WM_SIZING: u32 = 0x0214;
+  /// v28（问题 #3）：优雅关闭消息，让 Chromium 正常退出并把内存 Cookie 刷入 SQLite。
+  const WM_CLOSE: u32 = 0x0010;
 
   #[derive(Clone, Copy, Default)]
   struct ViewState {
@@ -866,6 +883,14 @@ mod imp {
     show_fail_count: u32,
     /// v17：是否已经把该窗口从任务栏移除（ITaskbarList::DeleteTab）。
     taskbar_removed: bool,
+    /// v28：是否为隐藏协议兜底内核（SW_HIDE 启动，不参与舞台自动回收与 WM_CLOSE 等待）。
+    hidden_rescue: bool,
+    /// v28：上一帧 should_show 状态（发生切换时立即 8ms 高频重贴显示）。
+    should_show_prev: bool,
+    /// v28：拉起时使用的账号时区（IANA，经 TZ 环境变量生效），重启/重新拉起时复用。
+    timezone: Option<String>,
+    /// v28：实例拉起时间（新拉起账号给前端上报布局的宽限期，避免误回收）。
+    launched_at: Instant,
   }
 
   /// 右侧多开分屏中的一个格子（CSS 像素矩形，相对于前端视口左上角）。
@@ -918,8 +943,6 @@ mod imp {
 
   /// 贴靠轮询间隔（约 30fps，拖动/缩放更跟手）。
   const FP_POLL_INTERVAL_MS: u64 = 33;
-  /// 后台账号浏览器自动休眠阈值：不可见超过 5 分钟后结束 chrome.exe。
-  const FP_IDLE_SLEEP_SECS: u64 = 300;
   /// 指纹浏览器 Cookie 变化检测间隔。
   const FP_COOKIE_SYNC_INTERVAL_SECS: u64 = 10;
   /// v24：Cookies 数据库文件签名快速检查间隔（登录后尽快发现变化）。
@@ -1604,20 +1627,45 @@ mod imp {
     )
   }
 
-  pub fn close_account(uuid: &str) {
-    let mut st = lock_state();
-    if uuid.starts_with("auth:") {
-      st.auth_views.remove(uuid.trim_start_matches("auth:"));
+  /// v28（问题 #3）：优雅结束账号内核进程——先投递 WM_CLOSE 让 Chromium 正常退出并把
+  /// 内存 Cookie 刷入 SQLite，最多等 ~1200ms；超时再回退 child.kill()。
+  /// 隐藏协议兑底内核（hidden_rescue）或尚未拿到窗口句柄时直接快速结束。
+  fn terminate_chrome_gracefully(inst: &mut AccountInstance) {
+    disarm_launch_hide(inst.pid);
+    if inst.hwnd != 0 && inst.shown {
+      unsafe {
+        ShowWindow(inst.hwnd as Hwnd, SW_HIDE);
+      }
     }
-    if let Some(mut inst) = st.accounts.remove(uuid) {
-      disarm_launch_hide(inst.pid);
-      if inst.hwnd != 0 && inst.shown {
-        unsafe {
-          ShowWindow(inst.hwnd as Hwnd, SW_HIDE);
+    let hwnd = inst.hwnd as Hwnd;
+    if inst.hwnd != 0 && !inst.hidden_rescue && unsafe { IsWindow(hwnd) } != 0 {
+      unsafe {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+      }
+      let deadline = Instant::now() + Duration::from_millis(1200);
+      while Instant::now() < deadline {
+        match inst.child.try_wait() {
+          Ok(Some(_)) => break,
+          _ => std::thread::sleep(Duration::from_millis(50)),
         }
       }
+    }
+    if inst.child.try_wait().ok().flatten().is_none() {
       let _ = inst.child.kill();
-      let _ = inst.child.wait();
+    }
+    let _ = inst.child.wait();
+  }
+
+  pub fn close_account(uuid: &str) {
+    let removed = {
+      let mut st = lock_state();
+      if uuid.starts_with("auth:") {
+        st.auth_views.remove(uuid.trim_start_matches("auth:"));
+      }
+      st.accounts.remove(uuid)
+    };
+    if let Some(mut inst) = removed {
+      terminate_chrome_gracefully(&mut inst);
     }
   }
 
@@ -1627,13 +1675,16 @@ mod imp {
   }
 
   pub fn close_all() {
-    let mut st = lock_state();
-    for (_, mut inst) in st.accounts.drain() {
+    let drained: Vec<AccountInstance> = {
+      let mut st = lock_state();
+      st.auth_views.clear();
+      st.accounts.drain().map(|(_, inst)| inst).collect()
+    };
+    for mut inst in drained {
       disarm_launch_hide(inst.pid);
       let _ = inst.child.kill();
       let _ = inst.child.wait();
     }
-    st.auth_views.clear();
     if let Ok(mut t) = dock_targets().lock() {
       t.clear();
     }
@@ -1827,6 +1878,10 @@ mod imp {
           crop_settle_until: None,
           show_fail_count: 0,
           taskbar_removed: false,
+          hidden_rescue: false,
+          should_show_prev: false,
+          timezone: None,
+          launched_at: Instant::now(),
         },
       );
     }
@@ -3413,6 +3468,7 @@ mod imp {
       // 弹出为独立大窗时恢复为普通应用窗口（重新出现在任务栏），去掉工具窗口标记。
       let restored_ex = (ex_style
         & !(WS_EX_TOOLWINDOW
+          | WS_EX_LAYERED
           | WS_EX_WINDOWEDGE
           | WS_EX_CLIENTEDGE
           | WS_EX_DLGMODALFRAME
@@ -3449,8 +3505,21 @@ mod imp {
     }
   }
 
+  /// v28（问题 #8）：显示前剥除 WS_EX_LAYERED（启动屏蔽阶段加的 0 透明度分层属性），
+  /// 保证可见窗口 100% 为普通窗口（零 Turnstile 影响）。
+  fn strip_layered_exstyle(hwnd: Hwnd) {
+    unsafe {
+      let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
+      if ex_style & WS_EX_LAYERED != 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !WS_EX_LAYERED);
+      }
+    }
+  }
+
   /// 把指定 chrome.exe 窗口弹出为居中 1320x880 的独立大窗（恢复标准边框/标题栏/任务栏图标）。
   fn pop_out_chrome_window(hwnd: Hwnd, activate: bool) {
+    // v28（问题 #8）：显示前先剥除启动屏蔽阶段的 WS_EX_LAYERED，避免弹窗不可见。
+    strip_layered_exstyle(hwnd);
     restore_chrome_frame(hwnd);
     unsafe {
       let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
@@ -3547,25 +3616,30 @@ mod imp {
 
   /// 「休眠释放」：立即结束该账号当前 chrome.exe 释放内存，保留资料目录与 Cookie；
   /// 切回该账号时 webview_lifecycle::ensure_external_fp_running 会自动重新拉起。
+  /// v28（问题 #3）：先投递 WM_CLOSE 等 Chromium 把内存 Cookie 刷入磁盘，再回退强杀。
   pub fn sleep_account(uuid: &str) -> Result<bool, String> {
-    let mut st = lock_state();
-    let Some(mut inst) = st.accounts.remove(uuid) else {
+    let removed = lock_state().accounts.remove(uuid);
+    let Some(mut inst) = removed else {
       return Ok(false);
     };
-    disarm_launch_hide(inst.pid);
-    if inst.hwnd != 0 && inst.shown {
-      unsafe {
-        ShowWindow(inst.hwnd as Hwnd, SW_HIDE);
-      }
-    }
-    let _ = inst.child.kill();
-    let _ = inst.child.wait();
+    terminate_chrome_gracefully(&mut inst);
     crate::observability::log_event(
       "INFO",
       "fp",
-      &format!("手动休眠账号指纹浏览器（{uuid}），已结束 chrome.exe 释放内存"),
+      &format!("休眠账号指纹浏览器（{uuid}），已结束 chrome.exe 释放内存"),
     );
     Ok(true)
+  }
+
+  /// v28（问题 #1）：弹窗关闭 / 切回页面后，强制所有运行中的内核窗口立即重新贴靠并显示。
+  pub fn resync_all_accounts() {
+    let mut st = lock_state();
+    for inst in st.accounts.values_mut() {
+      inst.force_resync = true;
+      inst.last_pos_attempt = None;
+      inst.should_show_prev = false;
+      inst.crop_settle_until = Some(Instant::now() + Duration::from_millis(500));
+    }
   }
 
   /// v22：让轮询线程立即对该账号做一次完整重贴（重新校验样式/裁剪区/显示）。
@@ -3728,7 +3802,12 @@ mod imp {
     _event_thread: u32,
     _event_time: u32,
   ) {
-    if event != EVENT_OBJECT_SHOW || id_object != OBJID_WINDOW || id_child != CHILDID_SELF {
+    // v28（问题 #8）：同时监听 EVENT_OBJECT_CREATE 与 EVENT_OBJECT_SHOW，
+    // 在 Chrome 首帧绘制前就把窗口隐藏并加 0 透明度分层属性。
+    if (event != EVENT_OBJECT_CREATE && event != EVENT_OBJECT_SHOW)
+      || id_object != OBJID_WINDOW
+      || id_child != CHILDID_SELF
+    {
       return;
     }
     if hwnd.is_null() {
@@ -3769,7 +3848,11 @@ mod imp {
         return;
       }
     }
-    // 先隐藏，再登记句柄；回调在钩子线程里同步执行，一般赶在第一帧绘制之前。
+    // v28（问题 #8）：立即加 WS_EX_TOOLWINDOW | WS_EX_LAYERED + 0 透明度并隐藏，
+    // 彻底避免「先画出一帧透明/白板窗口再被隐藏」的闪现（显示前会在 poller 里剥除 LAYERED）。
+    let ex = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED);
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
     ShowWindow(hwnd, SW_HIDE);
     if let Ok(mut m) = launch_hide_map().lock() {
       if let Some(slot) = m.get_mut(&pid) {
@@ -3792,7 +3875,7 @@ mod imp {
       .spawn(|| {
         unsafe {
           let hook = SetWinEventHook(
-            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_CREATE,
             EVENT_OBJECT_SHOW,
             std::ptr::null_mut(),
             Some(launch_hide_win_event_proc),
@@ -3876,9 +3959,16 @@ mod imp {
         let mut to_check: Vec<(String, u16, u32, String, PathBuf, Option<String>, String, u64)> =
           Vec::new();
         let mut sleeping: Vec<String> = Vec::new();
+        let mut sleeping_removed: Vec<(String, AccountInstance)> = Vec::new();
         let mut to_dock_targets: Vec<DockTarget> = Vec::new();
-        let mut relaunch_detached: Vec<(String, String, PathBuf, Option<String>, String)> =
-          Vec::new();
+        let mut relaunch_detached: Vec<(
+          String,
+          String,
+          PathBuf,
+          Option<String>,
+          String,
+          Option<String>,
+        )> = Vec::new();
         let mut viewport_updates: Vec<(
           String,
           u16,
@@ -3979,6 +4069,9 @@ mod imp {
             }
             set
           };
+          // v28（问题 #7）：主屏当前应显示的账号集合（单窗当前账号 + 2/4 分屏已占格账号）。
+          // pinned_uuids 由前端在弹窗遮挡时仍保留，因此开弹窗不会误回收；群聊/非账号视图为空。
+          let main_screen_uuids: HashSet<String> = pinned_stage_uuids.clone();
           let mut exited: Vec<String> = Vec::new();
           for (uuid, inst) in st.accounts.iter_mut() {
             if let Ok(Some(_)) = inst.child.try_wait() {
@@ -4010,6 +4103,17 @@ mod imp {
               None
             };
             let visible_now = effective_rect.is_some() && main_ok;
+            // v28（问题 #1）：跟踪 should_show 变化；由隐藏→显示（如新建账号关闭弹窗后）
+            // 立即强制重贴并 8ms 高频轮询，不再等 33ms 轮询/位置节流造成白板。
+            let should_show = effective_rect.is_some() && main_ok && !suppress_dock;
+            if should_show != inst.should_show_prev {
+              inst.should_show_prev = should_show;
+              if should_show {
+                inst.force_resync = true;
+                inst.last_pos_attempt = None;
+                fast_next = true;
+              }
+            }
             // v14：仅当页面自身内容横向装不下格子时才等比缩小（不再固定按 760 基准硬缩）。
             // v13 的 z = hole_css_w / 760 在 4 分屏把 Hark 这种本来就支持窄屏的响应式页面也缩成 0.42（一小块）。
             // 现在只向页面传当前 hole 尺寸（CSS px），由页面脚本按真实 scrollWidth 判断：
@@ -4070,15 +4174,18 @@ mod imp {
               }
             }
             if !inst.detached {
-              // v22：只要账号当前处于单窗活跃舞台或任一 2/4 分屏格中（pinned_stage_uuids），
-              // 一律视为活跃、永不自动休眠回收；仅真正不在屏的后台账号才参与 5 分钟空闲休眠。
+              // v28（问题 #7）：不再保留 300 秒后台空闲宽限——凡不在主屏显示的账号页
+              // （非单窗当前账号且不在 2/4 分屏格、非弹出大窗、非协议授权窗口、非隐藏协议兑底内核）
+              // 立即优雅关闭（WM_CLOSE 刷 Cookie）释放内存与后台 Chromium；
+              // 新拉起实例给 4 秒宽限期，等前端上报新布局后再判定。
               if visible_now || pinned_stage_uuids.contains(uuid.as_str()) {
                 inst.last_visible_at = now;
               } else if !is_auth
-                && inst.last_visible_at.elapsed() >= Duration::from_secs(FP_IDLE_SLEEP_SECS)
+                && !inst.hidden_rescue
+                && layout_reported
+                && !main_screen_uuids.contains(uuid.as_str())
+                && inst.launched_at.elapsed() >= Duration::from_millis(4000)
               {
-                // 后台不可见过久：自动休眠，结束 chrome.exe 释放内存（资料目录与 Cookie 保留）。
-                // 协议授权窗口不参与自动休眠，由授权完成/取消/超时关闭。
                 sleeping.push(uuid.clone());
                 continue;
               }
@@ -4202,7 +4309,6 @@ mod imp {
               }
               continue;
             }
-            let should_show = effective_rect.is_some() && main_ok && !suppress_dock;
             if should_show {
               if let Some((rx, ry, rw, rh)) = effective_rect {
                 if rw > 1 && rh > 1 {
@@ -4347,6 +4453,9 @@ mod imp {
                           }
                           inst.show_fail_count = 0;
                           disarm_launch_hide(inst.pid);
+                          // v28（问题 #8）：显示前剥除启动屏蔽阶段加的 WS_EX_LAYERED，
+                          // 保证可见窗口 100% 为普通窗口（零 Turnstile 影响）。
+                          strip_layered_exstyle(hwnd);
                           unsafe {
                             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                           }
@@ -4445,27 +4554,26 @@ mod imp {
                   inst.profile_dir.clone(),
                   inst.proxy_url.clone(),
                   inst.entry_url.clone(),
+                  inst.timezone.clone(),
                 ));
               }
             }
           }
           for uuid in sleeping {
-            if let Some(mut inst) = st.accounts.remove(&uuid) {
-              disarm_launch_hide(inst.pid);
-              if inst.hwnd != 0 && inst.shown {
-                unsafe {
-                  ShowWindow(inst.hwnd as Hwnd, SW_HIDE);
-                }
-              }
-              let _ = inst.child.kill();
-              let _ = inst.child.wait();
-              crate::observability::log_event(
-                "INFO",
-                "fp",
-                &format!("后台账号浏览器已休眠（{uuid}，空闲超过 {FP_IDLE_SLEEP_SECS} 秒）"),
-              );
+            if let Some(inst) = st.accounts.remove(&uuid) {
+              sleeping_removed.push((uuid, inst));
             }
           }
+        }
+        // v28（问题 #7）：不在主屏显示的账号页立即优雅关闭（WM_CLOSE 刷 Cookie，超时再强杀）。
+        for (uuid, mut inst) in sleeping_removed {
+          let elapsed_ms = inst.launched_at.elapsed().as_millis();
+          terminate_chrome_gracefully(&mut inst);
+          crate::observability::log_event(
+            "INFO",
+            "fp",
+            &format!("非主屏账号浏览器已自动关闭（{uuid}，已运行 {elapsed_ms}ms）"),
+          );
         }
         // v13：异步下发 CDP 等比缩放适配（拆到状态锁外，避免阻塞 33ms 轮询）。
         for (uuid, port, pid, profile_dir, target_id, fit_viewport, old_script_id, mark_viewport) in
@@ -4497,7 +4605,7 @@ mod imp {
         // 弹出大窗被用户关闭：自动收回贴靠（detached 复位为 false）并重新拉起该账号 fingerprint-chromium，
         // 同时通知前端顶栏按钮恢复为「弹出大窗」。
         if let Some(app) = app_opt.clone() {
-          for (uuid, provider_id, profile_dir, proxy_url, entry_url) in relaunch_detached {
+          for (uuid, provider_id, profile_dir, proxy_url, entry_url, timezone) in relaunch_detached {
             let app_c = app.clone();
             tauri::async_runtime::spawn(async move {
               let Some(chrome) = resolve_chrome(&profile_dir) else {
@@ -4526,6 +4634,7 @@ mod imp {
                 auto,
                 relaunch_split,
                 false,
+                timezone.as_deref(),
               )
               .await
               .is_ok()
@@ -4645,6 +4754,7 @@ mod imp {
                   .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
                   .map(|s| s.inner().clone());
                 let mut auth_not_authed = false;
+                let mut auth_state_unknown = false;
                 if let Some(mgr_ref) = &mgr_opt {
                   let locked = mgr_ref.inner.lock().await;
                   auth_not_authed = locked
@@ -4652,7 +4762,11 @@ mod imp {
                     .accounts
                     .iter()
                     .find(|a| a.provider_id.as_str() == provider_id.as_str() && a.uuid == uuid)
-                    .map(|a| a.auth_state != crate::storage::AuthState::Authenticated)
+                    .map(|a| {
+                      // v28（问题 #3）：Unknown 账号在解出认证 Cookie 前不提前校验登录态。
+                      auth_state_unknown = a.auth_state == crate::storage::AuthState::Unknown;
+                      a.auth_state != crate::storage::AuthState::Authenticated
+                    })
                     .unwrap_or(false);
                 }
                 let (changed, auth_refresh_pending) = {
@@ -4686,11 +4800,17 @@ mod imp {
                         let mut st = lock_state();
                         if let Some(inst) = st.accounts.get_mut(&uuid) {
                           inst.cookie_fingerprint = fp.clone();
-                          inst.auth_refresh_fp = fp;
+                          if has_auth_cookie || !auth_state_unknown {
+                            inst.auth_refresh_fp = fp;
+                          }
                         }
                       }
-                      // 同步成功后立刻用最新 Cookie 校验登录态并点亮绿点（覆盖所有网页类别）。
-                      refresh_auth_after_cookie_sync(&app_task, &mgr, &provider_id, &uuid);
+                      // v28（问题 #3）：账号仍为 Unknown 且本次未解出任何认证 Cookie 时，
+                      // 绝不触发登录态校验（Chromium 可能还在把登录 Cookie 刷入磁盘），
+                      // 避免提前变红显示「登录态失效，请重登」。
+                      if has_auth_cookie || !auth_state_unknown {
+                        refresh_auth_after_cookie_sync(&app_task, &mgr, &provider_id, &uuid);
+                      }
                     }
                   } else if auth_not_authed
                     && has_auth_cookie
@@ -5076,14 +5196,15 @@ mod imp {
   ) {
     let same_instance = {
       let st = lock_state();
-      st.accounts
-        .get(uuid)
-        .map(|inst| inst.pid == expected_pid)
-        .unwrap_or(false)
+      match st.accounts.get(uuid) {
+        Some(inst) if inst.pid == expected_pid => (true, inst.timezone.clone()),
+        _ => (false, None),
+      }
     };
-    if !same_instance {
+    if !same_instance.0 {
       return;
     }
+    let relaunch_timezone = same_instance.1;
     let _ = sleep_account(uuid);
     std::thread::sleep(Duration::from_millis(120));
     // v27：直接调用同步内核启动函数（不 await 自身异步包装），避开异步 future 递归导致的 !Send。
@@ -5099,6 +5220,7 @@ mod imp {
       false,
       false,
       false,
+      relaunch_timezone.as_deref(),
     ) {
       Ok(()) => {
         crate::observability::log_event(
@@ -5719,15 +5841,33 @@ mod imp {
         .is_ok()
         && cookie_session_epoch(uuid) == epoch
       {
+        let has_auth_cookie = filtered
+          .iter()
+          .any(|c| crate::platform::is_auth_cookie_name(&c.name));
+        let auth_state_unknown = {
+          let locked = mgr.inner.lock().await;
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id.as_str() == provider_id.as_str() && a.uuid == uuid)
+            .map(|a| a.auth_state == crate::storage::AuthState::Unknown)
+            .unwrap_or(false)
+        };
         write_cookie_sync_marker(&profile_dir, &filtered);
         {
           let mut st = lock_state();
           if let Some(inst) = st.accounts.get_mut(uuid) {
             inst.cookie_fingerprint = fp.clone();
-            inst.auth_refresh_fp = fp;
+            if has_auth_cookie || !auth_state_unknown {
+              inst.auth_refresh_fp = fp;
+            }
           }
         }
-        refresh_auth_after_cookie_sync(&app, &mgr, &provider_id, uuid);
+        // v28（问题 #3）：Unknown 账号未解出认证 Cookie 时不触发登录态校验。
+        if has_auth_cookie || !auth_state_unknown {
+          refresh_auth_after_cookie_sync(&app, &mgr, &provider_id, uuid);
+        }
       }
     };
     let _ = tokio::time::timeout(Duration::from_millis(9000), fut).await;
@@ -6250,7 +6390,7 @@ mod imp {
       .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
       .map(|s| s.inner().clone())
       .ok_or_else(|| "会话管理器不可用".to_string())?;
-    let (provider_id, profile_dir, proxy_url, entry_url, auto_approve_for_page) = {
+    let (provider_id, profile_dir, proxy_url, entry_url, auto_approve_for_page, timezone) = {
       let locked = mgr.inner.lock().await;
       let acc = locked
         .store
@@ -6278,6 +6418,7 @@ mod imp {
         proxy,
         spec.info.entry_url.clone(),
         auto_approve_for_page,
+        acc.timezone.clone(),
       )
     };
     let chrome = resolve_chrome(&profile_dir).ok_or_else(|| {
@@ -6314,6 +6455,7 @@ mod imp {
       auto_approve_for_page,
       enable_cdp,
       false,
+      timezone.as_deref(),
     )
     .await?;
     // 新实例由后续轮询按当前前端上报的单窗/分屏矩形贴靠显示；立即重算一次布局并通知前端重测。
@@ -6388,6 +6530,7 @@ mod imp {
     auto_approve: bool,
     enable_cdp: bool,
     hidden_startup: bool,
+    timezone: Option<&str>,
   ) -> Result<(), String> {
     launch_account_page_sync(
       app,
@@ -6401,6 +6544,7 @@ mod imp {
       auto_approve,
       enable_cdp,
       hidden_startup,
+      timezone,
     )
   }
 
@@ -6419,6 +6563,7 @@ mod imp {
     auto_approve: bool,
     enable_cdp: bool,
     hidden_startup: bool,
+    timezone: Option<&str>,
   ) -> Result<(), String> {
     let fp_profile = profile_dir.join("fp-chromium");
     std::fs::create_dir_all(&fp_profile)
@@ -6470,6 +6615,16 @@ mod imp {
     cmd.env("GOOGLE_API_KEY", "no");
     cmd.env("GOOGLE_DEFAULT_CLIENT_ID", "no");
     cmd.env("GOOGLE_DEFAULT_CLIENT_SECRET", "no");
+    // v28（问题 #4）：Moltskin 159 Patch 0009 原生按进程读取 Windows ICU `TZ` 环境变量，
+    // 让 Date / Intl / Workers 全部使用该账号 IANA 时区；留空则清除 TZ 继承系统时区。
+    match timezone.map(str::trim).filter(|s| !s.is_empty()) {
+      Some(tz) => {
+        cmd.env("TZ", tz);
+      }
+      None => {
+        cmd.env_remove("TZ");
+      }
+    }
     // v26：Moltskin 159 基础参数（--user-data-dir / --no-first-run / --no-default-browser-check /
     // --disable-backgrounding-occluded-windows / --disable-renderer-backgrounding，对齐 Moltskin 官方 launcher）。
     append_moltskin_base_args(&mut cmd, &fp_profile);
@@ -6575,6 +6730,13 @@ mod imp {
           crop_settle_until: None,
           show_fail_count: 0,
           taskbar_removed: false,
+          hidden_rescue: hidden_startup,
+          should_show_prev: false,
+          timezone: timezone
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+          launched_at: Instant::now(),
         },
       );
     }
@@ -6812,7 +6974,7 @@ mod imp {
       .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
       .map(|s| s.inner().clone())
       .ok_or_else(|| "会话管理器不可用".to_string())?;
-    let (provider_id, profile_dir, proxy_url, entry_url) = {
+    let (provider_id, profile_dir, proxy_url, entry_url, timezone) = {
       let locked = mgr.inner.lock().await;
       let acc = locked
         .store
@@ -6840,6 +7002,7 @@ mod imp {
         locked.app_data_dir.join("profiles").join(uuid),
         proxy,
         spec.info.entry_url.clone(),
+        acc.timezone.clone(),
       )
     };
     // 切到协议模式后的过渡帧里网页窗口可能还没隐藏：最多等 1.5 秒。
@@ -6883,6 +7046,7 @@ mod imp {
       false,
       true,
       true,
+      timezone.as_deref(),
     )
     .await?;
     let (port, pid) = lock_state()
