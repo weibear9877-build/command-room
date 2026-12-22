@@ -43,6 +43,7 @@ const APP_COMMANDS: &[&str] = &[
   "set_account_lightweight_chat",
   "prewarm_account",
   "batch_set_lightweight_chat",
+  "optimize_background_chromium",
   "send_direct_message",
   "resolve_direct_approval",
   "clear_direct_chat",
