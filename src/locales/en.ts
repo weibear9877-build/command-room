@@ -1843,4 +1843,7 @@ export const english = {
   "暖橙": "Warm Orange",
   "霓虹粉": "Neon Pink",
   "极简灰": "Minimal Gray",
+  "优化后台：非主屏账号转协议并关闭后台 Chromium": "Optimize background: switch non-active accounts to protocol and close background Chromium",
+  "优化后台": "Optimize background",
+  "优化后台 Chromium？\n\n• 主屏幕正在使用的账号（当前单窗 / 2/4 分屏 / 弹出大窗 / 授权窗口）保持不变；\n• 其余已登录的 Hark / Muse 账号将切换为原生协议模式（不再保留后台 Chrome 标签）；\n• 其余后台网页标签与隐藏内核将全部关闭，再次点开账号时会重新打开。\n\n不会清除任何账号 Cookie 与资料。继续？": "Optimize background Chromium?\n\n• Accounts in use on the main screen (single view / 2 or 4 split panes / popped-out window / auth window) stay as they are.\n• Other signed-in Hark / Muse accounts switch to native protocol mode (no background Chrome tabs kept).\n• All other background web tabs and hidden kernels will be closed and reopen when you open the account again.\n\nNo account cookies or data will be cleared. Continue?",
 } as const;
