@@ -90,6 +90,133 @@ pub fn write_seed_override(profile_dir: &std::path::Path, seed: u32) -> Result<(
     .map_err(|e| format!("保存自定义指纹种子失败: {e}"))
 }
 
+/// v27（问题 #6/#8）：Moltskin 159 profile 安全/体验预处理。
+/// - `<profile_dir>/Default/Preferences` 合并 `extensions.block_external_extensions=true`，
+///   阻止 Windows 外部注册表扩展弹窗（“已添加扩展程序/需要点击移除”），不碰 Secure Preferences 与用户已装扩展；
+/// - `<profile_dir>/Local State` 合并关闭 Chromium 159 的 OmniboxEverywhere「从桌面搜索」/任务栏放大镜/后台常驻；
+/// - `<profile_dir>/Default/Preferences` 同时写入 OmniboxEverywhere 引导已关闭标记；
+/// - 全部采用「读取既有 JSON → 递归合并 → 临时文件原子重命名」，保留 Chrome 已有键值。
+/// 这里传入的是账号 fp-chromium 资料根目录（即含 `Default/` 与 `Local State` 的目录）。
+pub fn prepare_moltskin_profile_guard(profile_dir: &std::path::Path) {
+  if profile_dir.as_os_str().is_empty() {
+    return;
+  }
+  fn read_json_object(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(path)
+      .ok()
+      .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+      .and_then(|v| v.as_object().cloned())
+      .unwrap_or_default()
+  }
+  fn merge_json_object(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    patch: serde_json::Value,
+  ) {
+    let serde_json::Value::Object(patch_map) = patch else {
+      return;
+    };
+    for (key, value) in patch_map {
+      if let (Some(serde_json::Value::Object(existing)), serde_json::Value::Object(_)) =
+        (target.get_mut(&key), &value)
+      {
+        merge_json_object(existing, value);
+      } else {
+        target.insert(key, value);
+      }
+    }
+  }
+  fn write_json_object_atomic(path: &std::path::Path, map: &serde_json::Map<String, serde_json::Value>) {
+    let Some(parent) = path.parent() else {
+      return;
+    };
+    let _ = std::fs::create_dir_all(parent);
+    let Ok(text) = serde_json::to_string(map) else {
+      return;
+    };
+    let file_name = path
+      .file_name()
+      .map(|n| n.to_string_lossy().to_string())
+      .unwrap_or_else(|| "prefs".to_string());
+    let tmp = parent.join(format!(
+      "{}.tmp-{}",
+      file_name,
+      uuid::Uuid::new_v4().simple()
+    ));
+    if std::fs::write(&tmp, text).is_ok() {
+      if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+      }
+    }
+  }
+
+  // 1) Local State：关闭 Chromium 159 OmniboxEverywhere「从桌面搜索」/托盘图标/后台常驻。
+  let local_state_path = profile_dir.join("Local State");
+  let mut local_state = read_json_object(&local_state_path);
+  merge_json_object(
+    &mut local_state,
+    serde_json::json!({
+      "omnibox_everywhere": {
+        "enabled": false,
+        "background_mode": false,
+        "launch_on_startup": false,
+        "hotkey_enabled": false,
+        "show_shortcuts": 1
+      }
+    }),
+  );
+  write_json_object_atomic(&local_state_path, &local_state);
+
+  // 2) Default/Preferences：阻止外部扩展弹窗 + 关闭 OmniboxEverywhere 首次引导提示。
+  let prefs_path = profile_dir.join("Default").join("Preferences");
+  let mut prefs = read_json_object(&prefs_path);
+  merge_json_object(
+    &mut prefs,
+    serde_json::json!({
+      "extensions": { "block_external_extensions": true },
+      "omnibox_everywhere": {
+        "fre_dismissed": true,
+        "fre_intro_dismissed": true,
+        "fre_shortcut_setup_dismissed": true,
+        "fre_shortcut_reminder_dismissed": true
+      }
+    }),
+  );
+  write_json_object_atomic(&prefs_path, &prefs);
+}
+
+/// v27（问题 #6/#8）：启动时对存量 Moltskin profile 做一次批量预处理：
+/// `<app_data>/profiles/*/fp-chromium` 与 `%LOCALAPPDATA%\fingerprint-chromium-external\account-*`（以及 default）。
+/// 不触碰运行中的窗口；正在运行的资料在下次重开后生效，新拉起前也会单独调用预处理。
+pub fn prepare_all_moltskin_profiles(app_data_dir: &std::path::Path) {
+  let profiles_root = app_data_dir.join("profiles");
+  if let Ok(entries) = std::fs::read_dir(&profiles_root) {
+    for entry in entries.flatten() {
+      let fp_profile = entry.path().join("fp-chromium");
+      if fp_profile.is_dir() {
+        prepare_moltskin_profile_guard(&fp_profile);
+      }
+    }
+  }
+  let external_root = if let Ok(local) = std::env::var("LOCALAPPDATA") {
+    if !local.trim().is_empty() {
+      std::path::PathBuf::from(local).join("fingerprint-chromium-external")
+    } else {
+      std::env::temp_dir().join("fingerprint-chromium-external")
+    }
+  } else {
+    std::env::temp_dir().join("fingerprint-chromium-external")
+  };
+  if let Ok(entries) = std::fs::read_dir(&external_root) {
+    for entry in entries.flatten() {
+      let name = entry.file_name().to_string_lossy().to_string();
+      let path = entry.path();
+      if path.is_dir() && (name.starts_with("account-") || name == "default") {
+        prepare_moltskin_profile_guard(&path);
+      }
+    }
+  }
+}
+
 /// v23：通过 CDP 在账号指纹浏览器页面内执行同源 fetch 得到的响应（用于 Cloudflare 403 兜底代发）。
 #[derive(Debug, Clone)]
 pub struct CdpFetchResponse {
@@ -132,6 +259,10 @@ mod stub {
   }
   pub fn is_external(_uuid: &str) -> bool {
     false
+  }
+  /// v27（问题 #5）：主屏活跃账号集合（非 Windows 无内核贴靠窗口，返回空）。
+  pub fn active_stage_uuids() -> Vec<String> {
+    Vec::new()
   }
   pub fn note_view_state(_uuid: &str, _visible: bool, _rect: Option<(i32, i32, i32, i32)>) {}
   pub fn update_auto_approve(_enabled: bool) {}
@@ -269,6 +400,7 @@ pub async fn launch_account_page(
   _chrome: &std::path::Path,
   _auto_approve: bool,
   _enable_cdp: bool,
+  _hidden_startup: bool,
 ) -> Result<(), String> {
   Err("仅 Windows 支持外调 Moltskin 159.0.8154.59 指纹内核".to_string())
 }
@@ -504,7 +636,11 @@ mod imp {
     fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
     fn CloseHandle(h_object: Handle) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn ResumeThread(h_thread: Handle) -> u32;
   }
+
+  /// v27（问题 #4）：CREATE_SUSPENDED —— 新进程主线程挂起启动，等启动屏蔽钩子就绪后再恢复。
+  const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
   /// 结束指定目录下的所有 `chrome.exe`（仅匹配可执行文件路径在 dirs 下的进程，
   /// 不碰用户自己的 Google Chrome）。用于内核版本重装/降级覆盖前释放文件占用。
@@ -696,6 +832,8 @@ mod imp {
     last_cookie_quick_sync_at: Option<Instant>,
     /// 最近一次已知的 Cookie 语义指纹（与账号导入存储一致时跳过回写）。
     cookie_fingerprint: String,
+    /// v27（问题 #2）：最近一次已触发「未变指纹也刷新登录态」的 Cookie 指纹（每个指纹只触发一次）。
+    auth_refresh_fp: String,
     cookie_sync_inflight: bool,
     /// 上一次 SetWindowPos 实际应用的屏幕物理矩形；未变化时跳过 Win32 调用。
     last_applied_rect: Option<(i32, i32, i32, i32)>,
@@ -1058,6 +1196,41 @@ mod imp {
     }
   }
 
+  /// v27（问题 #8）：关闭 Chromium 159 OmniboxEverywhere「从桌面搜索」/任务栏搜索图标与 Lens 引导。
+  /// 若启动参数里已有 `--disable-features=...`，会先读取已有列表再合并为单个参数（同名开关后者覆盖前者），
+  /// 不会丢弃其他已有特性项。
+  fn append_moltskin_disable_features(cmd: &mut Command) {
+    const EXTRA_FEATURES: [&str; 2] = ["OmniboxEverywhere", "IPH_OmniboxEverywhereLensPromo"];
+    let mut features: Vec<String> = Vec::new();
+    let mut had_existing = false;
+    for arg in cmd.get_args() {
+      let Some(text) = arg.to_str() else {
+        continue;
+      };
+      if let Some(value) = text.strip_prefix("--disable-features=") {
+        had_existing = true;
+        for part in value.split(',') {
+          let clean = part.trim();
+          if !clean.is_empty()
+            && !features.iter().any(|f| f.eq_ignore_ascii_case(clean))
+          {
+            features.push(clean.to_string());
+          }
+        }
+      }
+    }
+    let mut added = false;
+    for feature in EXTRA_FEATURES {
+      if !features.iter().any(|f| f.eq_ignore_ascii_case(feature)) {
+        features.push(feature.to_string());
+        added = true;
+      }
+    }
+    if added || !had_existing {
+      cmd.arg(format!("--disable-features={}", features.join(",")));
+    }
+  }
+
   pub fn is_detached(uuid: &str) -> bool {
     let st = lock_state();
     if let Some(inst) = st.accounts.get(uuid) {
@@ -1129,6 +1302,54 @@ mod imp {
   pub fn is_account_pinned_on_stage(uuid: &str) -> bool {
     let st = lock_state();
     uuid_pinned_on_stage(&st, uuid)
+  }
+
+  /// v27（问题 #5）：返回当前主屏活跃账号 UUID 集合（去重后的 Vec）：
+  /// 单窗当前账号 + 2/4 分屏全部占格账号 + pinned_uuids 舞台置顶 + 弹出大窗 detached 账号
+  /// + 协议授权窗口 auth:<uuid> 对应账号 + 待应用弹出模式的账号。供「优化后台」跳过。
+  pub fn active_stage_uuids() -> Vec<String> {
+    let st = lock_state();
+    let mut set: HashSet<String> = HashSet::new();
+    for u in &st.pinned_uuids {
+      let clean = u.trim();
+      if !clean.is_empty() {
+        set.insert(clean.to_string());
+      }
+    }
+    if let Some((u, _)) = &st.single_slot {
+      let clean = u.trim();
+      if !clean.is_empty() {
+        set.insert(clean.to_string());
+      }
+    }
+    for slot in &st.split_slots {
+      let clean = slot.uuid.trim();
+      if !clean.is_empty() {
+        set.insert(clean.to_string());
+      }
+    }
+    for (key, inst) in st.accounts.iter() {
+      if let Some(base) = key.strip_prefix("auth:") {
+        let clean = base.trim();
+        if !clean.is_empty() {
+          set.insert(clean.to_string());
+        }
+      } else if inst.detached {
+        let clean = key.trim();
+        if !clean.is_empty() {
+          set.insert(clean.to_string());
+        }
+      }
+    }
+    for (uuid, detached) in st.pending_detached.iter() {
+      if *detached {
+        let clean = uuid.trim();
+        if !clean.is_empty() {
+          set.insert(clean.to_string());
+        }
+      }
+    }
+    set.into_iter().collect()
   }
 
   /// 更新右侧多开分屏布局：mode = 1 单窗 / 2 二分屏 / 4 四宫格；
@@ -1320,7 +1541,7 @@ mod imp {
   /// 2) 重新注册 Page.addScriptToEvaluateOnNewDocument 的初始化脚本，
   ///    保证之后新加载/跳转的文档也使用新的开关值。
   pub fn update_auto_approve(enabled: bool) {
-    let snapshot: Vec<(String, u16, u32, Option<String>, Option<String>)> = {
+    let snapshot: Vec<(String, u16, u32, PathBuf, Option<String>, Option<String>)> = {
       let mut st = lock_state();
       st.auto_approve_enabled = enabled;
       st
@@ -1332,6 +1553,7 @@ mod imp {
             u.clone(),
             i.cdp_port,
             i.pid,
+            i.profile_dir.clone(),
             i.target_id.clone(),
             i.script_id.clone(),
           )
@@ -1349,11 +1571,14 @@ mod imp {
       else {
         return;
       };
-      for (uuid, port, pid, target_id, old_id) in snapshot {
+      for (uuid, port, pid, profile_dir, target_id, old_id) in snapshot {
+        let fp_profile = profile_dir.join("fp-chromium");
+        let port = effective_cdp_port(port, &fp_profile);
         if let Some((new_target, new_script)) = cdp_apply_auto_approve(
           &client,
           pid,
           port,
+          &fp_profile,
           target_id.as_deref(),
           old_id.as_deref(),
           enabled,
@@ -1450,6 +1675,7 @@ mod imp {
     };
     std::fs::create_dir_all(&external_dir)
       .map_err(|e| format!("创建外部指纹浏览器资料目录失败: {e}"))?;
+    crate::fp_browser::prepare_moltskin_profile_guard(&external_dir);
     let mut cmd = Command::new(&chrome);
     // 工作目录固定到 chrome.exe 所在目录：保证能找到同目录的 DLL 与 crashpad handler。
     if let Some(parent) = chrome.parent() {
@@ -1463,6 +1689,7 @@ mod imp {
     // --fingerprint=* / --use-angle=gl / --disable-spoofing=gpu，也不传 --moltskin-screen-metrics）。
     append_moltskin_base_args(&mut cmd, &external_dir);
     append_moltskin_fingerprint_args(&mut cmd, seed);
+    append_moltskin_disable_features(&mut cmd);
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
     // 不传 --disable-blink-features=AutomationControlled（Moltskin 已内置 --moltskin-hide-webdriver 反检测），
@@ -1475,8 +1702,8 @@ mod imp {
     append_moltskin_proxy_args(&mut cmd, proxy_url);
     cmd.arg(clean);
     // 独立窗口，不纳入主窗口贴靠/休眠管理，也不加入主进程 Job（主程序退出后仍可继续浏览）。
-    cmd
-      .spawn()
+    // v27（问题 #4）：同样使用挂起启动流程（此窗口需要正常显示，因此不登记启动屏蔽）。
+    let _ = spawn_moltskin_chrome(&mut cmd, false, false, false)
       .map_err(|e| format!("用指纹内核打开外部链接失败: {e}"))?;
     Ok(true)
   }
@@ -1518,6 +1745,7 @@ mod imp {
     let external_dir = external_kernel_profile_root().join(format!("account-{clean_uuid}"));
     std::fs::create_dir_all(&external_dir)
       .map_err(|e| format!("创建外部指纹浏览器资料目录失败: {e}"))?;
+    crate::fp_browser::prepare_moltskin_profile_guard(&external_dir);
     let key = crate::fp_browser::auth_instance_key(clean_uuid);
     // 同一账号已有旧授权窗口时先关闭，避免同资料目录重复拉起冲突。
     close_account(&key);
@@ -1534,6 +1762,7 @@ mod imp {
     // v26：Moltskin 159 基础 + 指纹/反检测参数（由账号 FP # 种子确定性派生）。
     append_moltskin_base_args(&mut cmd, &external_dir);
     append_moltskin_fingerprint_args(&mut cmd, seed);
+    append_moltskin_disable_features(&mut cmd);
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
     cmd.arg("--disable-crash-reporter");
@@ -1542,13 +1771,10 @@ mod imp {
     cmd.arg("--window-position=-30000,-30000");
     append_moltskin_proxy_args(&mut cmd, proxy_url);
     cmd.arg(format!("--app={clean_url}"));
-    let child = cmd
-      .spawn()
+    // v27（问题 #4）：挂起启动 → 登记启动屏蔽并等 WinEvent 钩子就绪 → 挂 Job → 恢复主线程。
+    let child = spawn_moltskin_chrome(&mut cmd, false, true, true)
       .map_err(|e| format!("启动授权指纹浏览器失败: {e}"))?;
     let pid = child.id();
-    // v19：授权窗口同样先屏蔽 Shell 自显，等贴靠定位完成后才显示。
-    arm_launch_hide(pid);
-    crate::platform::assign_child_to_kill_on_close_job(&child);
     let main_hwnd = app
       .get_window("main")
       .and_then(|w| w.hwnd().ok())
@@ -1584,6 +1810,7 @@ mod imp {
           last_cookie_sig: String::new(),
           last_cookie_quick_sync_at: None,
           cookie_fingerprint: String::new(),
+          auth_refresh_fp: String::new(),
           cookie_sync_inflight: false,
           last_applied_rect: None,
           last_pos_attempt: None,
@@ -2318,18 +2545,221 @@ mod imp {
     None
   }
 
-  /// 校验端口确实由本账号记录的浏览器进程（expected_pid）监听；不匹配一律拒绝连接。
-  fn verify_cdp_owner(expected_pid: u32, port: u16) -> Result<(), String> {
+  /// v27（问题 #1）：读取 fp-chromium 资料目录下的 `DevToolsActivePort` 第一行，
+  /// 拿到 Chromium 159 实际监听的 CDP 端口（处理 `TCPServerSocketFactoryWithPortFallback`
+  /// 在预设端口被占用时静默改用随机端口的情况）。
+  fn read_devtools_active_port(fp_profile: &Path) -> Option<u16> {
+    let raw = std::fs::read_to_string(fp_profile.join("DevToolsActivePort")).ok()?;
+    let first = raw.lines().next()?.trim().trim_start_matches('\u{feff}');
+    let port = first.parse::<u16>().ok()?;
+    if port != 0 {
+      Some(port)
+    } else {
+      None
+    }
+  }
+
+  /// v27：给定启动时请求的端口与 fp-chromium 资料目录，返回 Chrome 实际监听端口。
+  fn effective_cdp_port(requested_port: u16, fp_profile: &Path) -> u16 {
+    if requested_port == 0 {
+      return 0;
+    }
+    read_devtools_active_port(fp_profile).unwrap_or(requested_port)
+  }
+
+  /// v27（问题 #1）：返回指定 PID 的可执行文件完整路径。
+  fn process_image_path(pid: u32) -> Option<String> {
+    unsafe {
+      let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+      if h.is_null() {
+        return None;
+      }
+      let mut buf = [0u16; 1024];
+      let mut len = buf.len() as u32;
+      let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+      CloseHandle(h);
+      if ok == 0 || len == 0 {
+        return None;
+      }
+      Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+  }
+
+  #[repr(C)]
+  struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    _pad: u32,
+    buffer: *const u16,
+  }
+
+  #[link(name = "ntdll")]
+  extern "system" {
+    fn NtQueryInformationProcess(
+      process_handle: Handle,
+      process_information_class: u32,
+      process_information: *mut c_void,
+      process_information_length: u32,
+      return_length: *mut u32,
+    ) -> i32;
+  }
+
+  const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+  const PROCESS_COMMAND_LINE_INFORMATION_CLASS: u32 = 60;
+  const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+
+  /// v27（问题 #1）：读取指定 PID 的完整命令行（Windows 8.1+ ProcessCommandLineInformation）。
+  fn process_command_line(pid: u32) -> Option<String> {
+    unsafe {
+      let mut h = OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION,
+        0,
+        pid,
+      );
+      if h.is_null() {
+        h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+      }
+      if h.is_null() {
+        return None;
+      }
+      let mut buf = vec![0u8; 2048];
+      let mut ret: u32 = 0;
+      let status = NtQueryInformationProcess(
+        h,
+        PROCESS_COMMAND_LINE_INFORMATION_CLASS,
+        buf.as_mut_ptr() as *mut c_void,
+        buf.len() as u32,
+        &mut ret,
+      );
+      if status == STATUS_BUFFER_TOO_SMALL && (ret as usize) > buf.len() {
+        buf = vec![0u8; ret as usize + 64];
+        let retry = NtQueryInformationProcess(
+          h,
+          PROCESS_COMMAND_LINE_INFORMATION_CLASS,
+          buf.as_mut_ptr() as *mut c_void,
+          buf.len() as u32,
+          &mut ret,
+        );
+        if retry < 0 {
+          CloseHandle(h);
+          return None;
+        }
+      } else if status < 0 {
+        CloseHandle(h);
+        return None;
+      }
+      CloseHandle(h);
+      if buf.len() < std::mem::size_of::<UnicodeString>() {
+        return None;
+      }
+      let us = &*(buf.as_ptr() as *const UnicodeString);
+      let chars = us.length as usize / 2;
+      if chars == 0 || us.buffer.is_null() {
+        return None;
+      }
+      let base = buf.as_ptr() as usize;
+      let ptr = us.buffer as usize;
+      let offset = ptr.checked_sub(base)?;
+      if offset + us.length as usize > buf.len() {
+        return None;
+      }
+      let slice = std::slice::from_raw_parts(buf.as_ptr().add(offset) as *const u16, chars);
+      Some(String::from_utf16_lossy(slice))
+    }
+  }
+
+  /// v27（问题 #1）：构建 子 PID -> 父 PID 映射（Toolhelp32 进程快照）。
+  fn process_parent_map() -> HashMap<u32, u32> {
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    unsafe {
+      let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if snap.is_null() || snap as isize == INVALID_HANDLE_VALUE_ISIZE {
+        return map;
+      }
+      let mut entry: ProcessEntry32W = std::mem::zeroed();
+      entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+      let mut has_entry = Process32FirstW(snap, &mut entry) != 0;
+      while has_entry {
+        map.insert(entry.th32_process_id, entry.th32_parent_process_id);
+        has_entry = Process32NextW(snap, &mut entry) != 0;
+      }
+      CloseHandle(snap);
+    }
+    map
+  }
+
+  /// v27（问题 #1）：判断 listener_pid 是否属于 expected_pid 的子孙进程树。
+  fn pid_belongs_to_spawn_tree(listener_pid: u32, expected_pid: u32) -> bool {
+    if listener_pid == expected_pid {
+      return true;
+    }
+    let parents = process_parent_map();
+    let mut cur = listener_pid;
+    for _ in 0..32 {
+      let Some(&parent) = parents.get(&cur) else {
+        break;
+      };
+      if parent == 0 || parent == cur {
+        break;
+      }
+      if parent == expected_pid {
+        return true;
+      }
+      cur = parent;
+    }
+    false
+  }
+
+  fn normalize_win_path(raw: &str) -> String {
+    raw
+      .trim()
+      .trim_matches('"')
+      .replace('/', "\\")
+      .trim_end_matches('\\')
+      .to_ascii_lowercase()
+  }
+
+  /// 校验端口确实由本账号的 chrome.exe 进程监听（v27 放宽）：
+  /// 监听 PID 必须是 `chrome.exe`，且（PID == 本次 spawn 进程，或命令行 `--user-data-dir` 匹配本账号 fp-chromium，
+  /// 或属于本次 spawn 的进程树）；不匹配一律拒绝连接。
+  fn verify_cdp_owner(expected_pid: u32, port: u16, fp_profile: &Path) -> Result<(), String> {
     if port == 0 || expected_pid == 0 {
       return Err("CDP 端口或进程标识无效".to_string());
     }
-    match port_listener_pid(port) {
-      Some(pid) if pid == expected_pid => Ok(()),
-      Some(pid) => Err(format!(
-        "CDP 端口 {port} 归属校验失败（监听 PID {pid}，期望 {expected_pid}）"
-      )),
-      None => Err(format!("CDP 端口 {port} 未被目标浏览器进程监听")),
+    let Some(pid) = port_listener_pid(port) else {
+      return Err(format!("CDP 端口 {port} 未被目标浏览器进程监听"));
+    };
+    let image_is_chrome = process_image_path(pid)
+      .map(|p| {
+        let clean = p.replace('/', "\\").to_ascii_lowercase();
+        clean.ends_with("\\chrome.exe") || clean == "chrome.exe"
+      })
+      .unwrap_or(false);
+    if pid == expected_pid {
+      if process_image_path(pid).is_some() && !image_is_chrome {
+        return Err(format!("CDP 端口 {port} 监听进程不是 chrome.exe"));
+      }
+      return Ok(());
     }
+    if !image_is_chrome {
+      return Err(format!(
+        "CDP 端口 {port} 归属校验失败（监听 PID {pid} 不是 chrome.exe）"
+      ));
+    }
+    let want_dir = normalize_win_path(&fp_profile.to_string_lossy());
+    let cmdline_match = process_command_line(pid)
+      .map(|cmd| {
+        let normalized = cmd.replace('/', "\\").replace('"', "").to_ascii_lowercase();
+        !want_dir.is_empty()
+          && normalized.contains(&format!("--user-data-dir={want_dir}"))
+      })
+      .unwrap_or(false);
+    if cmdline_match || pid_belongs_to_spawn_tree(pid, expected_pid) {
+      return Ok(());
+    }
+    Err(format!(
+      "CDP 端口 {port} 归属校验失败（监听 PID {pid}，期望 {expected_pid}）"
+    ))
   }
 
   /// 只允许连接回环地址 127.0.0.1 上、且端口与目标 CDP 端口一致的 WebSocket 调试地址。
@@ -3204,6 +3634,39 @@ mod imp {
   /// WinEvent 钩子在 EVENT_OBJECT_SHOW 的第一时间（通常在第一帧绘制前）把窗口隐藏
   /// 并记下 HWND，轮询线程完成 WS_POPUP 剥框 + 实测裁剪 + SetWindowRgn 校验后才允许显示。
   static LAUNCH_HIDE_PIDS: OnceLock<Mutex<HashMap<u32, isize>>> = OnceLock::new();
+  /// v27（问题 #4）：WinEvent 钩子安装就绪信号（condvar），供启动线程在恢复挂起主线程前同步等待。
+  static LAUNCH_HIDE_READY: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+
+  fn launch_hide_ready() -> &'static (Mutex<bool>, std::sync::Condvar) {
+    LAUNCH_HIDE_READY.get_or_init(|| (Mutex::new(false), std::sync::Condvar::new()))
+  }
+
+  fn mark_launch_hide_ready() {
+    let (lock, cv) = launch_hide_ready();
+    if let Ok(mut ready) = lock.lock() {
+      *ready = true;
+      cv.notify_all();
+    }
+  }
+
+  fn wait_launch_hide_ready() {
+    let (lock, cv) = launch_hide_ready();
+    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while !*ready {
+      let remain = deadline.saturating_duration_since(Instant::now());
+      if remain.is_zero() {
+        break;
+      }
+      let (guard, timeout) = cv
+        .wait_timeout(ready, remain)
+        .unwrap_or_else(|e| e.into_inner());
+      ready = guard;
+      if timeout.timed_out() {
+        break;
+      }
+    }
+  }
 
   fn launch_hide_map() -> &'static Mutex<HashMap<u32, isize>> {
     LAUNCH_HIDE_PIDS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -3316,12 +3779,15 @@ mod imp {
   }
 
   /// 启动一次后台钩子线程：全局监听 EVENT_OBJECT_SHOW（只对已 arm 的 pid 生效）。
+  /// v27（问题 #4）：同步阻塞直到 SetWinEventHook 安装成功（或超时），确保挂起中的 chrome.exe
+  /// 被恢复运行前屏蔽钩子已就绪，不再给 Chrome 首帧「先显示再隐藏」的闪现机会。
   fn ensure_launch_hide_hook() {
     static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
     if HOOK_STARTED.swap(true, Ordering::SeqCst) {
+      wait_launch_hide_ready();
       return;
     }
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
       .name("command-room-fp-launch-hide".to_string())
       .spawn(|| {
         unsafe {
@@ -3336,8 +3802,10 @@ mod imp {
           );
           if hook.is_null() {
             HOOK_STARTED.store(false, Ordering::SeqCst);
+            mark_launch_hide_ready();
             return;
           }
+          mark_launch_hide_ready();
           let mut msg: Msg = std::mem::zeroed();
           while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -3346,6 +3814,45 @@ mod imp {
           UnhookWinEvent(hook);
         }
       });
+    if spawned.is_err() {
+      HOOK_STARTED.store(false, Ordering::SeqCst);
+      mark_launch_hide_ready();
+      return;
+    }
+    wait_launch_hide_ready();
+  }
+
+  /// v27（问题 #4）：挂起启动 Moltskin chrome.exe —— `CREATE_SUSPENDED` 创建进程后，
+  /// 先登记启动屏蔽并同步等待 WinEvent 钩子安装完成（可选 `STARTUPINFO.wShowWindow=SW_HIDE`，
+  /// 仅用于隐藏协议兜底内核），再挂 Job Object 并恢复主线程，杜绝「首帧先显示再被隐藏」的透明/空白窗口闪现。
+  /// 绝不使用屏外 `-30000` 坐标去跑可见/Turnstile 页面。
+  fn spawn_moltskin_chrome(
+    cmd: &mut Command,
+    hidden_startup: bool,
+    arm_hide: bool,
+    assign_job: bool,
+  ) -> Result<Child, String> {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::{ChildExt, CommandExt};
+    cmd.creation_flags(CREATE_SUSPENDED);
+    if hidden_startup {
+      cmd.show_window(SW_HIDE as u16);
+    }
+    let child = cmd
+      .spawn()
+      .map_err(|e| format!("启动 Moltskin 159.0.8154.59 指纹内核失败: {e}"))?;
+    let pid = child.id();
+    if arm_hide {
+      arm_launch_hide(pid);
+      wait_launch_hide_ready();
+    }
+    if assign_job {
+      crate::platform::assign_child_to_kill_on_close_job(&child);
+    }
+    unsafe {
+      ResumeThread(child.main_thread_handle().as_raw_handle() as Handle);
+    }
+    Ok(child)
   }
 
   fn ensure_poller() {
@@ -3376,6 +3883,7 @@ mod imp {
           String,
           u16,
           u32,
+          PathBuf,
           Option<String>,
           Option<(i32, i32)>,
           Option<String>,
@@ -3552,6 +4060,7 @@ mod imp {
                     uuid.clone(),
                     inst.cdp_port,
                     inst.pid,
+                    inst.profile_dir.clone(),
                     inst.target_id.clone(),
                     send_fit,
                     inst.fit_script_id.clone(),
@@ -3651,17 +4160,26 @@ mod imp {
               }
             }
             if inst.hwnd == 0 {
+              // v27（问题 #4）：还未找到 Chrome 窗口（包括无舞台 hole 的隐藏协议兜底内核）时保持 8ms 高频，
+              // 第一时间发现并隐藏窗口。
+              fast_next = true;
               continue;
             }
             let hwnd = inst.hwnd as Hwnd;
-            if inst.hwnd == 0
-              || (!inst.shown && effective_rect.is_some())
+            if (!inst.shown && effective_rect.is_some())
+              // v27（问题 #4）：隐藏实例（含无舞台 hole 的隐藏协议兜底内核）刚拉起 3 秒内同样保持 8ms 高频，
+              // 确保第一时间隐藏/稳定窗口；之后回落到 33ms，避免长期空转。
+              || (!inst.shown
+                && inst
+                  .last_pos_attempt
+                  .map(|t| t.elapsed() < Duration::from_secs(3))
+                  .unwrap_or(false))
               || inst
                 .crop_settle_until
                 .map(|t| now < t)
                 .unwrap_or(false)
             {
-              // v17：还没找到窗口或首次贴靠之前，以 8ms 高频轮询尽快完成隐藏→摆位→裁剪→显示，减少闪跳。
+              // v17：首次贴靠之前，以 8ms 高频轮询尽快完成隐藏→摆位→裁剪→显示，减少闪跳。
               // v19：刚剥成 WS_POPUP / 刚显示后的 crop 稳定期同样保持 8ms 高频，及时重套被重置的裁剪区。
               fast_next = true;
             }
@@ -3950,11 +4468,21 @@ mod imp {
           }
         }
         // v13：异步下发 CDP 等比缩放适配（拆到状态锁外，避免阻塞 33ms 轮询）。
-        for (uuid, port, pid, target_id, fit_viewport, old_script_id, mark_viewport) in viewport_updates
+        for (uuid, port, pid, profile_dir, target_id, fit_viewport, old_script_id, mark_viewport) in
+          viewport_updates
         {
           tauri::async_runtime::spawn(async move {
-            let (ok, new_script_id) =
-              cdp_apply_fit(pid, port, target_id.as_deref(), fit_viewport, old_script_id).await;
+            let fp_profile = profile_dir.join("fp-chromium");
+            let port = effective_cdp_port(port, &fp_profile);
+            let (ok, new_script_id) = cdp_apply_fit(
+              pid,
+              port,
+              &fp_profile,
+              target_id.as_deref(),
+              fit_viewport,
+              old_script_id,
+            )
+            .await;
             let mut st = lock_state();
             if let Some(inst) = st.accounts.get_mut(&uuid) {
               inst.viewport_inflight = false;
@@ -3997,6 +4525,7 @@ mod imp {
                 &chrome,
                 auto,
                 relaunch_split,
+                false,
               )
               .await
               .is_ok()
@@ -4025,11 +4554,29 @@ mod imp {
           for (uuid, port, pid, provider_id, profile_dir, target_id, expected_fp, epoch) in to_check {
             let app_task = app.clone();
             tauri::async_runtime::spawn(async move {
+              let fp_profile = profile_dir.join("fp-chromium");
+              // v27（问题 #1）：以 DevToolsActivePort 实际监听端口为准（Chromium 159 端口回退）。
+              let actual_port = if port != 0 {
+                effective_cdp_port(port, &fp_profile)
+              } else {
+                0
+              };
               // v23/v24：带 CDP 实例取完整 CDP Cookie（权威，先校验端口归属）；零 CDP 实例从磁盘解密，
-              // 必须「目标服务域名范围内完整（无 v20/无解密失败）且含认证 Cookie」才允许回写。
-              let (specs, authoritative, usable) = if port != 0 {
-                match cdp_fetch_cookies(pid, port, target_id.as_deref()).await {
-                  Ok(s) => (s, true, true),
+              // v27：只要目标服务域名内至少解出一个认证 Cookie 就按 merge-only 合并同步，
+              // 不因个别无关/辅助 Cookie 的 v20/v24 或解密失败整批放弃（WARN 记录跳过统计）。
+              let (specs, authoritative, usable) = if actual_port != 0 {
+                match cdp_fetch_cookies(pid, actual_port, &fp_profile, target_id.as_deref()).await {
+                  Ok(s) => {
+                    if actual_port != port {
+                      let mut st = lock_state();
+                      if let Some(inst) = st.accounts.get_mut(&uuid) {
+                        if inst.pid == pid {
+                          inst.cdp_port = actual_port;
+                        }
+                      }
+                    }
+                    (s, true, true)
+                  }
                   Err(err) => {
                     crate::observability::log_event(
                       "WARN",
@@ -4041,13 +4588,25 @@ mod imp {
                 }
               } else {
                 match read_fp_chromium_cookies_from_disk(&profile_dir, &provider_id) {
-                  Ok(read) if read.is_complete() => (read.specs, false, true),
+                  Ok(read) if read.is_usable() => {
+                    if !read.is_complete() {
+                      crate::observability::log_event(
+                        "WARN",
+                        "cookie",
+                        &format!(
+                          "磁盘 Cookie 快照不完整但含有效认证 Cookie，按 merge-only 合并同步（{provider_id} / {uuid}：目标域 v20={} 解密失败={}，已解密 {} 条）",
+                          read.v20_skipped, read.failed_decrypt, read.specs.len()
+                        ),
+                      );
+                    }
+                    (read.specs, false, true)
+                  }
                   Ok(read) => {
                     crate::observability::log_event(
                       "WARN",
                       "cookie",
                       &format!(
-                        "磁盘 Cookie 快照不完整（{provider_id} / {uuid}：目标域 v20={} 解密失败={}），跳过一次回写等待下次完整快照",
+                        "磁盘 Cookie 快照缺少可解密的认证 Cookie（{provider_id} / {uuid}：目标域 v20={} 解密失败={}），跳过一次回写",
                         read.v20_skipped, read.failed_decrypt
                       ),
                     );
@@ -4079,19 +4638,45 @@ mod imp {
               };
               if !filtered.is_empty() && cookie_session_epoch(&uuid) == epoch {
                 let fp = cookie_specs_fingerprint(&filtered);
-                let changed = {
+                let has_auth_cookie = filtered
+                  .iter()
+                  .any(|c| crate::platform::is_auth_cookie_name(&c.name));
+                let mgr_opt = app_task
+                  .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+                  .map(|s| s.inner().clone());
+                let mut auth_not_authed = false;
+                if let Some(mgr_ref) = &mgr_opt {
+                  let locked = mgr_ref.inner.lock().await;
+                  auth_not_authed = locked
+                    .store
+                    .accounts
+                    .iter()
+                    .find(|a| a.provider_id.as_str() == provider_id.as_str() && a.uuid == uuid)
+                    .map(|a| a.auth_state != crate::storage::AuthState::Authenticated)
+                    .unwrap_or(false);
+                }
+                let (changed, auth_refresh_pending) = {
                   let st = lock_state();
-                  st.accounts.get(&uuid).is_some_and(|i| {
-                    i.cookie_fingerprint == expected_fp && i.cookie_fingerprint != fp
-                  })
+                  st.accounts
+                    .get(&uuid)
+                    .map(|i| {
+                      (
+                        i.cookie_fingerprint == expected_fp && i.cookie_fingerprint != fp,
+                        i.auth_refresh_fp != fp,
+                      )
+                    })
+                    .unwrap_or((false, false))
                 };
-                if changed {
-                  if let Some(mgr) = app_task
-                    .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
-                  {
-                    let mgr = mgr.inner().clone();
+                if let Some(mgr) = mgr_opt {
+                  if changed {
                     if mgr
-                      .sync_cookies_to_account(&app_task, &provider_id, &uuid, filtered.clone(), authoritative)
+                      .sync_cookies_to_account(
+                        &app_task,
+                        &provider_id,
+                        &uuid,
+                        filtered.clone(),
+                        authoritative,
+                      )
                       .await
                       .is_ok()
                       && cookie_session_epoch(&uuid) == epoch
@@ -4100,12 +4685,27 @@ mod imp {
                       {
                         let mut st = lock_state();
                         if let Some(inst) = st.accounts.get_mut(&uuid) {
-                          inst.cookie_fingerprint = fp;
+                          inst.cookie_fingerprint = fp.clone();
+                          inst.auth_refresh_fp = fp;
                         }
                       }
                       // 同步成功后立刻用最新 Cookie 校验登录态并点亮绿点（覆盖所有网页类别）。
                       refresh_auth_after_cookie_sync(&app_task, &mgr, &provider_id, &uuid);
                     }
+                  } else if auth_not_authed
+                    && has_auth_cookie
+                    && auth_refresh_pending
+                    && cookie_session_epoch(&uuid) == epoch
+                  {
+                    // v27（问题 #2）：指纹未变但账号仍非 Authenticated 且已读到有效认证 Cookie：
+                    // 每个 Cookie 指纹只补触发一次登录态刷新，避免首次登录/导入后卡在 Unknown。
+                    {
+                      let mut st = lock_state();
+                      if let Some(inst) = st.accounts.get_mut(&uuid) {
+                        inst.auth_refresh_fp = fp;
+                      }
+                    }
+                    refresh_auth_after_cookie_sync(&app_task, &mgr, &provider_id, &uuid);
                   }
                 }
               }
@@ -4198,10 +4798,11 @@ mod imp {
     client: &reqwest::Client,
     expected_pid: u32,
     port: u16,
+    fp_profile: &Path,
     preferred_target: Option<&str>,
   ) -> Option<(String, String)> {
     // v24：连接前先校验端口确实由该账号的浏览器进程监听，避免本机无关进程抢占端口冒充 CDP。
-    verify_cdp_owner(expected_pid, port).ok()?;
+    verify_cdp_owner(expected_pid, port, fp_profile).ok()?;
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let resp = client.get(&list_url).send().await.ok()?;
     let val = resp.json::<serde_json::Value>().await.ok()?;
@@ -4250,11 +4851,13 @@ mod imp {
     client: &reqwest::Client,
     expected_pid: u32,
     port: u16,
+    fp_profile: &Path,
     preferred_target: Option<&str>,
     old_script_id: Option<&str>,
     enabled: bool,
   ) -> Option<(String, Option<String>)> {
-    let (target_id, ws_url) = cdp_pick_page(client, expected_pid, port, preferred_target).await?;
+    let (target_id, ws_url) =
+      cdp_pick_page(client, expected_pid, port, fp_profile, preferred_target).await?;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
       .await
       .ok()?;
@@ -4377,6 +4980,7 @@ mod imp {
   async fn cdp_apply_fit(
     expected_pid: u32,
     port: u16,
+    fp_profile: &Path,
     preferred_target: Option<&str>,
     fit: Option<(i32, i32)>,
     old_script_id: Option<String>,
@@ -4388,7 +4992,9 @@ mod imp {
     else {
       return (false, old_script_id);
     };
-    let Some((_target, ws_url)) = cdp_pick_page(&client, expected_pid, port, preferred_target).await else {
+    let Some((_target, ws_url)) =
+      cdp_pick_page(&client, expected_pid, port, fp_profile, preferred_target).await
+    else {
       return (false, old_script_id);
     };
     let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url.as_str()).await else {
@@ -4455,16 +5061,88 @@ mod imp {
     (ok, new_id)
   }
 
+  /// v27（问题 #1）：CDP 引导失败/导航后仍白板的兜底——仅当该账号实例仍是本次启动的进程时，
+  /// 干净结束并以 `entry_url` 直接重新拉起（cookies=&[]、不启用 CDP、不注入自动审批），绝不停在白板。
+  #[allow(clippy::too_many_arguments)]
+  async fn restart_account_direct_after_bootstrap(
+    app: &AppHandle,
+    expected_pid: u32,
+    uuid: &str,
+    provider_id: &str,
+    account_profile_dir: &Path,
+    chrome: &Path,
+    proxy_url: Option<&url::Url>,
+    entry_url: &str,
+  ) {
+    let same_instance = {
+      let st = lock_state();
+      st.accounts
+        .get(uuid)
+        .map(|inst| inst.pid == expected_pid)
+        .unwrap_or(false)
+    };
+    if !same_instance {
+      return;
+    }
+    let _ = sleep_account(uuid);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    match launch_account_page(
+      app,
+      uuid,
+      provider_id,
+      account_profile_dir,
+      proxy_url,
+      entry_url,
+      &[],
+      chrome,
+      false,
+      false,
+      false,
+    )
+    .await
+    {
+      Ok(()) => {
+        crate::observability::log_event(
+          "INFO",
+          "fp",
+          &format!("白板兜底：已干净重启并直接以入口地址加载（{uuid}）"),
+        );
+        if let Some(mgr) =
+          app.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+        {
+          let mgr = mgr.inner().clone();
+          mgr.recompute_desktop_bounds(app).await;
+        }
+        let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": uuid }));
+      }
+      Err(err) => {
+        crate::observability::log_event(
+          "WARN",
+          "fp",
+          &format!("白板兜底重启失败（{uuid}）：{err}"),
+        );
+      }
+    }
+  }
+
   /// v16：只在确实需要时做一次短连接 CDP 引导（写入待同步 Cookie / 开启自动审批）；
   /// 普通启动（无需写 Cookie、自动审批关闭）直接以 `--app=<entry_url>` 打开，完全不碰 CDP，
   /// 不调用 `Page.enable` / `Network.enable` / `Runtime.enable`，避免被 Cloudflare Turnstile 判为自动化。
   /// `navigate`：仅当窗口以 `--app=data:text/html,` 空白页启动（需要先写 Cookie 再跳转）时为 true。
+  /// v27（问题 #1）：以 `<fp-chromium>/DevToolsActivePort` 实际监听端口为准（Chromium 159 端口回退），
+  /// 放宽端口归属校验；失败全部写 WARN 日志；Page.navigate 后确认离开 about:blank，失败则直接重启兜底。
+  #[allow(clippy::too_many_arguments)]
   async fn cdp_bootstrap(
+    app: &AppHandle,
     expected_pid: u32,
-    port: u16,
+    requested_port: u16,
     entry_url: &str,
     cookie_values: Vec<serde_json::Value>,
-    profile_dir: &Path,
+    fp_profile: &Path,
+    account_profile_dir: &Path,
+    provider_id: &str,
+    chrome: &Path,
+    proxy_url: Option<&url::Url>,
     marker_value: Option<String>,
     uuid: &str,
     navigate: bool,
@@ -4475,16 +5153,26 @@ mod imp {
       .timeout(Duration::from_millis(1200))
       .build()
     else {
+      crate::observability::log_event(
+        "WARN",
+        "fp",
+        &format!("CDP 引导创建客户端失败（{uuid}）"),
+      );
       return;
     };
-    let list_url = format!("http://127.0.0.1:{port}/json/list");
     let mut ws_url: Option<String> = None;
     let mut page_target_id: Option<String> = None;
+    let mut effective_port: u16 = requested_port;
+    let mut last_fail = String::from("CDP 尚未就绪");
     for _ in 0..80 {
-      if verify_cdp_owner(expected_pid, port).is_err() {
+      let actual_port = effective_cdp_port(requested_port, fp_profile);
+      effective_port = actual_port;
+      if let Err(err) = verify_cdp_owner(expected_pid, actual_port, fp_profile) {
+        last_fail = err;
         tokio::time::sleep(Duration::from_millis(200)).await;
         continue;
       }
+      let list_url = format!("http://127.0.0.1:{actual_port}/json/list");
       if let Ok(resp) = client.get(&list_url).send().await {
         if let Ok(val) = resp.json::<serde_json::Value>().await {
           if let Some(arr) = val.as_array() {
@@ -4496,7 +5184,7 @@ mod imp {
               let Some(u) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
                 continue;
               };
-              if !is_loopback_cdp_ws_url(u, port) {
+              if !is_loopback_cdp_ws_url(u, actual_port) {
                 continue;
               }
               let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -4544,10 +5232,44 @@ mod imp {
       tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let Some(ws_url) = ws_url else {
+      crate::observability::log_event(
+        "WARN",
+        "fp",
+        &format!(
+          "CDP 引导未能连接（{uuid}，port={effective_port}）：{last_fail}"
+        ),
+      );
+      restart_account_direct_after_bootstrap(
+        app,
+        expected_pid,
+        uuid,
+        provider_id,
+        account_profile_dir,
+        chrome,
+        proxy_url,
+        entry_url,
+      )
+      .await;
       return;
     };
     let target_id_for_ws = page_target_id;
     let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url.as_str()).await else {
+      crate::observability::log_event(
+        "WARN",
+        "fp",
+        &format!("CDP WebSocket 连接失败（{uuid}，port={effective_port}）"),
+      );
+      restart_account_direct_after_bootstrap(
+        app,
+        expected_pid,
+        uuid,
+        provider_id,
+        account_profile_dir,
+        chrome,
+        proxy_url,
+        entry_url,
+      )
+      .await;
       return;
     };
     let target_id: Option<String> = target_id_for_ws.clone();
@@ -4624,30 +5346,104 @@ mod imp {
         .await;
       }
     }
-    if target_id.is_some() || script_id.is_some() {
+    if target_id.is_some() || script_id.is_some() || effective_port != requested_port {
       let mut st = lock_state();
       if let Some(inst) = st.accounts.get_mut(uuid) {
-        inst.target_id = target_id.clone();
-        if let Some(sid) = script_id.clone() {
-          inst.script_id = Some(sid);
+        if inst.pid == expected_pid {
+          if effective_port != requested_port {
+            inst.cdp_port = effective_port;
+          }
+          if target_id.is_some() {
+            inst.target_id = target_id.clone();
+          }
+          if let Some(sid) = script_id.clone() {
+            inst.script_id = Some(sid);
+          }
         }
       }
     }
+    let mut navigate_ok = true;
     if navigate {
-      let _ = cdp_call(
+      match cdp_call(
         &mut ws,
         6,
         "Page.navigate",
         serde_json::json!({ "url": entry_url }),
       )
-      .await;
+      .await
+      {
+        Err(err) => {
+          navigate_ok = false;
+          crate::observability::log_event(
+            "WARN",
+            "fp",
+            &format!("CDP Page.navigate 失败（{uuid}）：{err}"),
+          );
+        }
+        Ok(_) => {
+          // v27（问题 #1）：轮询 /json/list 确认目标页面已经离开 about:blank / data: 白板。
+          let mut reached = false;
+          for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let list_url = format!("http://127.0.0.1:{effective_port}/json/list");
+            if let Ok(resp) = client.get(&list_url).send().await {
+              if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = val.as_array() {
+                  let matched = arr.iter().any(|item| {
+                    let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if ty != "page" {
+                      return false;
+                    }
+                    if let Some(tid) = target_id.as_deref() {
+                      if item.get("id").and_then(|v| v.as_str()) != Some(tid) {
+                        return false;
+                      }
+                    }
+                    let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    !url.is_empty()
+                      && !url.starts_with("about:")
+                      && !url.starts_with("data:")
+                  });
+                  if matched {
+                    reached = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          if !reached {
+            navigate_ok = false;
+            crate::observability::log_event(
+              "WARN",
+              "fp",
+              &format!(
+                "CDP 导航后页面仍停留在 about:blank（{uuid}，port={effective_port}）"
+              ),
+            );
+          }
+        }
+      }
     }
     let _ = ws.close(None).await;
-    if injected {
+    if navigate_ok && injected {
       if let Some(marker) = marker_value {
-        let path = profile_dir.join(".command_room_cookie_sync");
+        let path = fp_profile.join(".command_room_cookie_sync");
         let _ = std::fs::write(path, marker);
       }
+    }
+    if !navigate_ok {
+      restart_account_direct_after_bootstrap(
+        app,
+        expected_pid,
+        uuid,
+        provider_id,
+        account_profile_dir,
+        chrome,
+        proxy_url,
+        entry_url,
+      )
+      .await;
     }
   }
 
@@ -4719,6 +5515,7 @@ mod imp {
   async fn cdp_fetch_cookies(
     expected_pid: u32,
     port: u16,
+    fp_profile: &Path,
     preferred_target: Option<&str>,
   ) -> Result<Vec<ImportedCookieSpec>, String> {
     let client = reqwest::Client::builder()
@@ -4726,7 +5523,8 @@ mod imp {
       .timeout(Duration::from_millis(1500))
       .build()
       .map_err(|e| format!("创建 CDP 客户端失败: {e}"))?;
-    let (target_id, ws_url) = cdp_pick_page(&client, expected_pid, port, preferred_target)
+    let (target_id, ws_url) =
+      cdp_pick_page(&client, expected_pid, port, fp_profile, preferred_target)
       .await
       .ok_or_else(|| "CDP 页面不可用（端口归属校验未通过或未就绪）".to_string())?;
     let _ = target_id;
@@ -4821,18 +5619,36 @@ mod imp {
       return;
     };
     // v22/v23：带 CDP 的实例直接走 CDP（完整权威）；零 CDP 单屏只读拷贝 SQLite 并本地解密，
-    // 必须「目标服务域名范围完整」且含认证 Cookie 才允许回写；不完整时若账号处于协议模式，
+    // v27：只要目标服务域内解出至少一个认证 Cookie 就按 merge-only 合并同步；不完整时若账号处于协议模式，
     // 由隐藏 CDP 内核兜底读取，绝不拿残缺 Cookie 覆盖已有登录态。
     let fut = async {
-      let mut authoritative = port != 0;
-      let specs = if port != 0 {
-        match cdp_fetch_cookies(pid, port, target_id.as_deref()).await {
+      let fp_profile = profile_dir.join("fp-chromium");
+      let actual_port = if port != 0 {
+        effective_cdp_port(port, &fp_profile)
+      } else {
+        0
+      };
+      let mut authoritative = actual_port != 0;
+      let specs = if actual_port != 0 {
+        match cdp_fetch_cookies(pid, actual_port, &fp_profile, target_id.as_deref()).await {
           Ok(s) => s,
           Err(_) => return,
         }
       } else {
         match read_fp_chromium_cookies_from_disk(&profile_dir, &provider_id) {
-          Ok(read) if read.is_complete() => read.specs,
+          Ok(read) if read.is_usable() => {
+            if !read.is_complete() {
+              crate::observability::log_event(
+                "WARN",
+                "cookie",
+                &format!(
+                  "磁盘 Cookie 快照不完整但含有效认证 Cookie，按 merge-only 合并同步（{provider_id} / {uuid}：目标域 v20={} 解密失败={}）",
+                  read.v20_skipped, read.failed_decrypt
+                ),
+              );
+            }
+            read.specs
+          }
           _ => match rescue_protocol_specs(&app, uuid, &provider_id).await {
             Ok(s) => {
               authoritative = true;
@@ -4857,28 +5673,62 @@ mod imp {
         return;
       }
       let fp = cookie_specs_fingerprint(&filtered);
+      let Some(mgr) = app
+        .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+        .map(|s| s.inner().clone())
+      else {
+        return;
+      };
       if fp == expected_fp {
+        // v27（问题 #2）：指纹未变但账号仍非 Authenticated 且已读到有效认证 Cookie：补触发一次登录态刷新。
+        let has_auth_cookie = filtered
+          .iter()
+          .any(|c| crate::platform::is_auth_cookie_name(&c.name));
+        if has_auth_cookie {
+          let auth_not_authed = {
+            let locked = mgr.inner.lock().await;
+            locked
+              .store
+              .accounts
+              .iter()
+              .find(|a| a.provider_id.as_str() == provider_id.as_str() && a.uuid == uuid)
+              .map(|a| a.auth_state != crate::storage::AuthState::Authenticated)
+              .unwrap_or(false)
+          };
+          let pending = {
+            let st = lock_state();
+            st.accounts
+              .get(uuid)
+              .map(|i| i.auth_refresh_fp != fp)
+              .unwrap_or(false)
+          };
+          if auth_not_authed && pending && cookie_session_epoch(uuid) == epoch {
+            {
+              let mut st = lock_state();
+              if let Some(inst) = st.accounts.get_mut(uuid) {
+                inst.auth_refresh_fp = fp;
+              }
+            }
+            refresh_auth_after_cookie_sync(&app, &mgr, &provider_id, uuid);
+          }
+        }
         return;
       }
-      if let Some(mgr) =
-        app.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+      if mgr
+        .sync_cookies_to_account(&app, &provider_id, uuid, filtered.clone(), authoritative)
+        .await
+        .is_ok()
+        && cookie_session_epoch(uuid) == epoch
       {
-        let mgr = mgr.inner().clone();
-        if mgr
-          .sync_cookies_to_account(&app, &provider_id, uuid, filtered.clone(), authoritative)
-          .await
-          .is_ok()
-          && cookie_session_epoch(uuid) == epoch
+        write_cookie_sync_marker(&profile_dir, &filtered);
         {
-          write_cookie_sync_marker(&profile_dir, &filtered);
-          {
-            let mut st = lock_state();
-            if let Some(inst) = st.accounts.get_mut(uuid) {
-              inst.cookie_fingerprint = fp;
-            }
+          let mut st = lock_state();
+          if let Some(inst) = st.accounts.get_mut(uuid) {
+            inst.cookie_fingerprint = fp.clone();
+            inst.auth_refresh_fp = fp;
           }
-          refresh_auth_after_cookie_sync(&app, &mgr, &provider_id, uuid);
         }
+        refresh_auth_after_cookie_sync(&app, &mgr, &provider_id, uuid);
       }
     };
     let _ = tokio::time::timeout(Duration::from_millis(9000), fut).await;
@@ -5049,11 +5899,20 @@ mod imp {
     scoped_rows: usize,
     failed_decrypt: usize,
     v20_skipped: usize,
+    /// v27（问题 #2）：目标服务允许域名内是否至少成功解出了一个认证类 Cookie。
+    scoped_auth_decrypted: bool,
   }
 
   impl DiskCookieRead {
+    /// 逐字节完整性（仅用于 WARN 统计日志）。
     fn is_complete(&self) -> bool {
       self.failed_decrypt == 0 && self.v20_skipped == 0
+    }
+
+    /// v27（问题 #2）：可用判定——不再因个别 v20/v24 或辅助 Cookie 解密失败整批放弃；
+    /// 只要目标服务域内解出至少一个认证 Cookie，就将成功解出的全部 Cookie 按 merge-only 合并同步。
+    fn is_usable(&self) -> bool {
+      self.scoped_auth_decrypted
     }
   }
 
@@ -5243,6 +6102,7 @@ mod imp {
       let mut scoped_rows = 0usize;
       let mut failed_decrypt = 0usize;
       let mut v20_skipped = 0usize;
+      let mut scoped_auth_decrypted = false;
       let mut specs = Vec::new();
       for r in rows {
         let in_scope = cookie_host_in_scope(&r.host_key, &scoped_hosts);
@@ -5286,6 +6146,9 @@ mod imp {
         {
           continue;
         }
+        if in_scope && crate::platform::is_auth_cookie_name(&r.name) {
+          scoped_auth_decrypted = true;
+        }
         specs.push(ImportedCookieSpec {
           name: r.name.trim().to_string(),
           value: final_value,
@@ -5307,6 +6170,7 @@ mod imp {
         scoped_rows,
         failed_decrypt,
         v20_skipped,
+        scoped_auth_decrypted,
       })
     })();
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -5317,6 +6181,7 @@ mod imp {
   async fn cdp_reload_page(
     expected_pid: u32,
     port: u16,
+    fp_profile: &Path,
     preferred_target: Option<&str>,
   ) -> Result<(), String> {
     let client = reqwest::Client::builder()
@@ -5324,7 +6189,8 @@ mod imp {
       .timeout(Duration::from_millis(1200))
       .build()
       .map_err(|e| format!("创建 CDP 客户端失败: {e}"))?;
-    let (_target_id, ws_url) = cdp_pick_page(&client, expected_pid, port, preferred_target)
+    let (_target_id, ws_url) =
+      cdp_pick_page(&client, expected_pid, port, fp_profile, preferred_target)
       .await
       .ok_or_else(|| "CDP 页面不可用（端口归属校验未通过或未就绪）".to_string())?;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
@@ -5351,15 +6217,30 @@ mod imp {
     if clean.is_empty() {
       return Err("缺少账号 UUID".to_string());
     }
-    let (running, port, pid, target_id, was_detached) = {
+    let (running, port, pid, target_id, was_detached, running_profile_dir) = {
       let st = lock_state();
       match st.accounts.get(clean) {
-        Some(inst) => (true, inst.cdp_port, inst.pid, inst.target_id.clone(), inst.detached),
-        None => (false, 0, 0, None, false),
+        Some(inst) => (
+          true,
+          inst.cdp_port,
+          inst.pid,
+          inst.target_id.clone(),
+          inst.detached,
+          Some(inst.profile_dir.clone()),
+        ),
+        None => (false, 0, 0, None, false, None),
       }
     };
     if running && port != 0 {
-      if cdp_reload_page(pid, port, target_id.as_deref()).await.is_ok() {
+      let fp_profile = running_profile_dir
+        .as_ref()
+        .map(|d| d.join("fp-chromium"))
+        .unwrap_or_default();
+      let actual_port = effective_cdp_port(port, &fp_profile);
+      if cdp_reload_page(pid, actual_port, &fp_profile, target_id.as_deref())
+        .await
+        .is_ok()
+      {
         resync_account(clean);
         let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": clean }));
         return Ok(());
@@ -5433,6 +6314,7 @@ mod imp {
       &chrome,
       auto_approve_for_page,
       enable_cdp,
+      false,
     )
     .await?;
     // 新实例由后续轮询按当前前端上报的单窗/分屏矩形贴靠显示；立即重算一次布局并通知前端重测。
@@ -5506,10 +6388,13 @@ mod imp {
     chrome: &Path,
     auto_approve: bool,
     enable_cdp: bool,
+    hidden_startup: bool,
   ) -> Result<(), String> {
     let fp_profile = profile_dir.join("fp-chromium");
     std::fs::create_dir_all(&fp_profile)
       .map_err(|e| format!("创建指纹内核独立资料目录失败: {e}"))?;
+    // v27（问题 #6/#8）：启动前预处理 profile（阻止外部扩展弹窗 + 关闭 OmniboxEverywhere 从桌面搜索）。
+    crate::fp_browser::prepare_moltskin_profile_guard(&fp_profile);
     // 先算好需要注入的 Cookie（首次同步到独立资料目录；已同步过则为空）。
     let cookie_values: Vec<serde_json::Value> = cookies.iter().filter_map(cookie_to_cdp).collect();
     let cookie_fingerprint = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
@@ -5541,6 +6426,8 @@ mod imp {
 
     // 同一账号如已有旧的指纹浏览器进程，先结束再以最新资料重启
     close_account(uuid);
+    // v27（问题 #1）：清掉上一轮遗留的 DevToolsActivePort，避免误读旧端口。
+    let _ = std::fs::remove_file(fp_profile.join("DevToolsActivePort"));
     // v26：只做原生 .manifest / 核心 DLL 缺失保护，绝不改写 chrome.exe 内嵌 RT_MANIFEST。
     ensure_moltskin_manifest(chrome)?;
 
@@ -5558,6 +6445,7 @@ mod imp {
     append_moltskin_base_args(&mut cmd, &fp_profile);
     // v26：Moltskin 指纹与反检测参数（由账号 FP # 种子确定性派生；不传 --moltskin-screen-metrics）。
     append_moltskin_fingerprint_args(&mut cmd, seed);
+    append_moltskin_disable_features(&mut cmd);
     // 单屏普通网页绝不带 --remote-debugging-port（只在确实需要 CDP 的分屏/自动审批/Cookie 注入时开启）。
     if use_cdp {
       cmd.arg(format!("--remote-debugging-port={port}"));
@@ -5593,16 +6481,10 @@ mod imp {
       cmd.arg(entry_url.trim());
     }
 
-    let child = cmd
-      .spawn()
-      .map_err(|e| format!("启动 Moltskin 159.0.8154.59 指纹内核失败: {e}"))?;
+    // v27（问题 #4）：挂起启动 → 登记启动屏蔽并等 WinEvent 钩子就绪 → 挂 Job（KILL_ON_JOB_CLOSE）
+    // → 恢复主线程，杜绍首帧先显示再隐藏的透明/空白窗口闪现；hidden_startup 仅用于协议兜底隐藏内核。
+    let child = spawn_moltskin_chrome(&mut cmd, hidden_startup, true, true)?;
     let pid = child.id();
-    // v19：Chrome 普通窗口一露头就由 WinEvent 钩子隐藏并登记 HWND，
-    // 轮询线程完成 WS_POPUP 剥框 + 实测裁剪 + 区域校验后才允许显示（根治跳大窗）。
-    arm_launch_hide(pid);
-    // 把 chrome.exe 挂到主进程创建的 Job Object（KILL_ON_JOB_CLOSE）：
-    // 哪怕主程序崩溃/被任务管理器强杀，系统也会自动结束外部 chrome.exe，避免残留。
-    crate::platform::assign_child_to_kill_on_close_job(&child);
 
     let main_hwnd = app
       .get_window("main")
@@ -5646,6 +6528,7 @@ mod imp {
           last_cookie_sig: String::new(),
           last_cookie_quick_sync_at: None,
           cookie_fingerprint: initial_cookie_fp,
+          auth_refresh_fp: String::new(),
           cookie_sync_inflight: false,
           last_applied_rect: None,
           last_pos_attempt: None,
@@ -5676,16 +6559,26 @@ mod imp {
 
     // v16：只在需要写 Cookie 或开启自动审批时才做一次短连接 CDP 引导；否则完全不接触 CDP。
     if use_cdp && (need_cookie_inject || auto_approve) {
+      let app_for_bootstrap = app.clone();
       let entry_owned = entry_url.to_string();
-      let profile_owned = fp_profile.clone();
+      let fp_profile_owned = fp_profile.clone();
+      let account_profile_owned = profile_dir.to_path_buf();
+      let provider_owned = provider_id.to_string();
+      let chrome_owned = chrome.to_path_buf();
+      let proxy_owned = proxy_url.cloned();
       let uuid_owned = uuid.to_string();
       tauri::async_runtime::spawn(async move {
         cdp_bootstrap(
+          &app_for_bootstrap,
           pid,
           port,
           &entry_owned,
           inject_values,
-          &profile_owned,
+          &fp_profile_owned,
+          &account_profile_owned,
+          &provider_owned,
+          &chrome_owned,
+          proxy_owned.as_ref(),
           marker_value,
           &uuid_owned,
           need_cookie_inject,
@@ -5797,6 +6690,7 @@ mod imp {
     uuid: &str,
     provider_id: &str,
   ) -> Option<Vec<ImportedCookieSpec>> {
+    let fp_profile = profile_dir.join("fp-chromium");
     let inst_info = {
       let st = lock_state();
       st.accounts
@@ -5805,7 +6699,10 @@ mod imp {
     };
     if let Some((port, pid, target_id)) = inst_info {
       if port != 0 && pid != 0 {
-        if let Ok(specs) = cdp_fetch_cookies(pid, port, target_id.as_deref()).await {
+        let actual_port = effective_cdp_port(port, &fp_profile);
+        if let Ok(specs) =
+          cdp_fetch_cookies(pid, actual_port, &fp_profile, target_id.as_deref()).await
+        {
           let filtered = filter_cookies_for_provider(&specs, provider_id);
           if !filtered.is_empty() {
             return Some(filtered);
@@ -5814,7 +6711,7 @@ mod imp {
       }
     }
     match read_fp_chromium_cookies_from_disk(profile_dir, provider_id) {
-      Ok(read) if read.is_complete() => {
+      Ok(read) if read.is_usable() => {
         let filtered = filter_cookies_for_provider(&read.specs, provider_id);
         if filtered.is_empty() {
           None
@@ -5847,8 +6744,12 @@ mod imp {
       )
     };
     let lightweight = account_lightweight_flag(uuid).await.unwrap_or(false);
+    let fp_profile = profile_dir.join("fp-chromium");
     if port != 0 && pid != 0 && lightweight && !account_visibly_displayed(uuid) {
-      if let Ok(specs) = cdp_fetch_cookies(pid, port, target_id.as_deref()).await {
+      let actual_port = effective_cdp_port(port, &fp_profile);
+      if let Ok(specs) =
+        cdp_fetch_cookies(pid, actual_port, &fp_profile, target_id.as_deref()).await
+      {
         let filtered = filter_cookies_for_provider(&specs, provider_id);
         let header = cookie_header_from_specs(&filtered, entry_url);
         if !header.trim().is_empty() {
@@ -5857,7 +6758,7 @@ mod imp {
       }
     }
     match read_fp_chromium_cookies_from_disk(&profile_dir, provider_id) {
-      Ok(read) if read.is_complete() => {
+      Ok(read) if read.is_usable() => {
         let filtered = filter_cookies_for_provider(&read.specs, provider_id);
         let header = cookie_header_from_specs(&filtered, entry_url);
         if header.trim().is_empty() {
@@ -5874,8 +6775,9 @@ mod imp {
   /// 安全加固 #5 硬性守卫：仅当 lightweight_chat=true 且该账号网页窗口当前未显示在屏幕上
   /// （单窗/2 分屏/4 分屏没有它的网页 hole、未 shown、未弹出大窗）时才允许；等待短暂隐藏过渡，
   /// 绝不向可见网页窗口挂 CDP、导航或重启，守住防跳窗与 Turnstile 零干扰。
-  /// 返回 (CDP 端口, 浏览器进程 PID)。
-  async fn ensure_protocol_cdp_port(app: &AppHandle, uuid: &str) -> Result<(u16, u32), String> {
+  /// v27：返回 (CDP 端口, 浏览器进程 PID, 是否本次新拉起)。
+  /// 新拉起时使用挂起启动 + SW_HIDE + 隐藏槽位，绝不把可见/Turnstile 页面放到屏外坐标。
+  async fn ensure_protocol_cdp_port(app: &AppHandle, uuid: &str) -> Result<(u16, u32, bool), String> {
     let mgr = app
       .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
       .map(|s| s.inner().clone())
@@ -5926,7 +6828,7 @@ mod imp {
       let st = lock_state();
       if let Some(inst) = st.accounts.get(uuid) {
         if inst.cdp_port != 0 && inst.pid != 0 {
-          return Ok((inst.cdp_port, inst.pid));
+          return Ok((inst.cdp_port, inst.pid, false));
         }
       }
     }
@@ -5938,6 +6840,7 @@ mod imp {
       let _ = sleep_account(uuid);
     }
     // 不注入 Cookie、不开自动审批，只开 CDP；同资料目录会保留浏览器自己的登录 Cookie。
+    // v27（问题 #4）：隐藏协议兜底内核以 SW_HIDE + 挂起启动，不放到屏外 -30000 坐标。
     launch_account_page(
       app,
       uuid,
@@ -5948,6 +6851,7 @@ mod imp {
       &[],
       &chrome,
       false,
+      true,
       true,
     )
     .await?;
@@ -5963,13 +6867,14 @@ mod imp {
       let _ = sleep_account(uuid);
       return Err("检测到账号已在网页窗口显示，已放弃协议兜底".to_string());
     }
-    Ok((port, pid))
+    Ok((port, pid, true))
   }
 
   /// 带重试地等待刚拉起的 CDP 内核就绪并读取全部 Cookie。
   async fn cdp_fetch_cookies_wait(
     expected_pid: u32,
     port: u16,
+    fp_profile: &Path,
     target_id: Option<&str>,
   ) -> Result<Vec<ImportedCookieSpec>, String> {
     let mut last_err = String::from("CDP 尚未就绪");
@@ -5978,7 +6883,8 @@ mod imp {
       if Instant::now() >= deadline {
         break;
       }
-      match cdp_fetch_cookies(expected_pid, port, target_id).await {
+      let actual_port = effective_cdp_port(port, fp_profile);
+      match cdp_fetch_cookies(expected_pid, actual_port, fp_profile, target_id).await {
         Ok(s) if !s.is_empty() => return Ok(s),
         Ok(_) => last_err = "CDP Cookie 为空".to_string(),
         Err(e) => last_err = e,
@@ -5988,25 +6894,45 @@ mod imp {
     Err(last_err)
   }
 
+  fn active_instance_fp_profile(uuid: &str) -> PathBuf {
+    let st = lock_state();
+    st.accounts
+      .get(uuid)
+      .map(|i| i.profile_dir.join("fp-chromium"))
+      .unwrap_or_default()
+  }
+
   async fn rescue_protocol_specs(
     app: &AppHandle,
     uuid: &str,
     _provider_id: &str,
   ) -> Result<Vec<ImportedCookieSpec>, String> {
-    let (port, pid) = ensure_protocol_cdp_port(app, uuid).await?;
-    cdp_fetch_cookies_wait(pid, port, None).await
+    let (port, pid, fresh) = ensure_protocol_cdp_port(app, uuid).await?;
+    let fp_profile = active_instance_fp_profile(uuid);
+    let res = cdp_fetch_cookies_wait(pid, port, &fp_profile, None).await;
+    // v27（问题 #4）：为本次兜底临时拉起的隐藏内核读完即休眠，不留 5 分钟。
+    if fresh {
+      let _ = sleep_account(uuid);
+    }
+    res
   }
 
   /// v23：协议模式缺少有效 Cookie（比如 v22 已被覆盖）时的兜底：
   /// 拉起/复用隐藏 CDP 内核，直接把浏览器里真实登录着的 Cookie 构造成协议请求头。
+  /// v27（问题 #4）：临时拉起的隐藏内核读完 Cookie 后立即 sleep_account，不再保留 5 分钟。
   pub async fn rescue_protocol_cookie_header(
     app: &AppHandle,
     uuid: &str,
     provider_id: &str,
     entry_url: &str,
   ) -> Option<String> {
-    let (port, pid) = ensure_protocol_cdp_port(app, uuid).await.ok()?;
-    let specs = cdp_fetch_cookies_wait(pid, port, None).await.ok()?;
+    let (port, pid, fresh) = ensure_protocol_cdp_port(app, uuid).await.ok()?;
+    let fp_profile = active_instance_fp_profile(uuid);
+    let specs_res = cdp_fetch_cookies_wait(pid, port, &fp_profile, None).await;
+    if fresh {
+      let _ = sleep_account(uuid);
+    }
+    let specs = specs_res.ok()?;
     let filtered = filter_cookies_for_provider(&specs, provider_id);
     let header = cookie_header_from_specs(&filtered, entry_url);
     if header.trim().is_empty() {
@@ -6077,17 +7003,19 @@ mod imp {
     let app = app_opt
       .or_else(|| APP_HANDLE.get().cloned())
       .ok_or_else(|| "指纹浏览器尚未初始化".to_string())?;
-    let (port, pid) = ensure_protocol_cdp_port(&app, clean).await?;
+    let (port, pid, _fresh) = ensure_protocol_cdp_port(&app, clean).await?;
     // v24（安全加固 #5）：二次校验，绝不对可见网页窗口导航或挂 CDP。
     if account_visibly_displayed(clean) {
       return Err("账号网页窗口正在显示，已拒绝隐藏内核页面代发".to_string());
     }
+    let fp_profile = active_instance_fp_profile(clean);
+    let actual_port = effective_cdp_port(port, &fp_profile);
     let client = reqwest::Client::builder()
       .no_proxy()
       .timeout(Duration::from_millis(1500))
       .build()
       .map_err(|e| format!("创建 CDP 客户端失败: {e}"))?;
-    let (_target_id, ws_url) = cdp_pick_page(&client, pid, port, None)
+    let (_target_id, ws_url) = cdp_pick_page(&client, pid, actual_port, &fp_profile, None)
       .await
       .ok_or_else(|| "CDP 页面不可用（端口归属校验未通过或未就绪）".to_string())?;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())

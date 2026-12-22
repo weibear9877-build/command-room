@@ -551,6 +551,20 @@ async fn batch_set_lightweight_chat(
   mgr.batch_set_lightweight_chat(&app, enabled).await
 }
 
+/// v27（问题 #5）：优化后台 Chromium——保留主屏活跃账号，其余已登录 Hark/Muse 优先转协议，
+/// 并结束所有非活跃账号的后台 chrome.exe 与 WebView2（返回汇总后的快照）。
+#[tauri::command]
+async fn optimize_background_chromium(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<session_manager::OptimizeBackgroundResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以优化后台 Chromium".to_string());
+  }
+  mgr.optimize_background_chromium(&app).await
+}
+
 #[tauri::command]
 async fn send_direct_message(
   app: AppHandle,
@@ -4283,6 +4297,7 @@ pub fn run() {
       set_account_lightweight_chat,
       prewarm_account,
       batch_set_lightweight_chat,
+      optimize_background_chromium,
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,
