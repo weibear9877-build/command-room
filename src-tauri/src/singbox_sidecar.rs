@@ -2242,7 +2242,7 @@ mod desktop_runtime {
   use std::process::{Child, Command, Stdio};
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Mutex, OnceLock};
-  use tauri::{AppHandle, Manager};
+  use tauri::{AppHandle, Emitter, Manager};
 
   struct ManagedChild {
     config_hash: String,
@@ -3178,6 +3178,41 @@ mod desktop_runtime {
     Ok(apply_probe_route_info(result, route_tag, exit_info))
   }
 
+  #[derive(Clone, serde::Serialize)]
+  #[serde(rename_all = "camelCase")]
+  struct PoolNodeTestProgress {
+    node_id: String,
+    label: String,
+    ok: bool,
+    latency_ms: u64,
+    message: String,
+  }
+
+  fn emit_pool_node_test_progress(
+    app: &AppHandle,
+    node_id: &str,
+    label: &str,
+    res: &Result<(u64, String), String>,
+  ) {
+    let payload = match res {
+      Ok((latency_ms, message)) => PoolNodeTestProgress {
+        node_id: node_id.to_string(),
+        label: label.to_string(),
+        ok: true,
+        latency_ms: *latency_ms,
+        message: message.clone(),
+      },
+      Err(err) => PoolNodeTestProgress {
+        node_id: node_id.to_string(),
+        label: label.to_string(),
+        ok: false,
+        latency_ms: 0,
+        message: err.clone(),
+      },
+    };
+    let _ = app.emit("proxy-pool-node-test", payload);
+  }
+
   async fn run_singbox_test_batch(
     app: &AppHandle,
     bin: &PathBuf,
@@ -3190,6 +3225,9 @@ mod desktop_runtime {
       "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
       "http%3A%2F%2Fconnectivitycheck.gstatic.com%2Fgenerate_204",
     ];
+    // v25.2：单节点整体测速截止 6s（并发 8），避免死节点串联 3 个探测 URL 拖到 18s
+    const NODE_TEST_DEADLINE: Duration = Duration::from_secs(6);
+    const NODE_TEST_CONCURRENCY: usize = 8;
 
     let rt_dir = runtime_dir(app)?;
     let mut invalid_results: Vec<(String, String, Result<(u64, String), String>)> = Vec::new();
@@ -3209,7 +3247,9 @@ mod desktop_runtime {
       for (i, reason) in invalid_idx {
         let node = active[i];
         let label = format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name);
-        invalid_results.push((node.id.clone(), label, Err(format!("节点配置无效: {reason}"))));
+        let res: Result<(u64, String), String> = Err(format!("节点配置无效: {reason}"));
+        emit_pool_node_test_progress(app, &node.id, &label, &res);
+        invalid_results.push((node.id.clone(), label, res));
       }
       valid_idx.into_iter().map(|i| active[i]).collect()
     };
@@ -3251,7 +3291,7 @@ mod desktop_runtime {
       .build()
       .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
 
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(NODE_TEST_CONCURRENCY));
     let mut tasks = Vec::with_capacity(valid_nodes.len());
     let bypass_tag = if bypass_iface.is_some() {
       "（已绕过 TUN）"
@@ -3264,52 +3304,61 @@ mod desktop_runtime {
       let cli = client.clone();
       let permit_sem = std::sync::Arc::clone(&sem);
       let suffix = bypass_tag.to_string();
+      let app_ev = app.clone();
       tasks.push(tokio::spawn(async move {
         let _permit = permit_sem.acquire_owned().await;
-        let mut final_res: Result<(u64, String), String> = Err("节点连接超时".to_string());
-        for probe_encoded in PROBE_URLS {
-          let api_url = format!(
-            "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url={probe_encoded}&timeout=6000"
-          );
-          match cli.get(&api_url).send().await {
-            Ok(resp) => {
-              let status = resp.status();
-              let body: Value = resp.json().await.unwrap_or(Value::Null);
-              if status.is_success() {
-                if let Some(delay) = body.get("delay").and_then(|v| v.as_u64()).filter(|d| *d > 0) {
-                  final_res = Ok((delay, format!("节点连通 · 延迟 {delay}ms{suffix}")));
+        let probe = async {
+          let mut final_res: Result<(u64, String), String> = Err("节点连接超时".to_string());
+          for probe_encoded in PROBE_URLS {
+            let api_url = format!(
+              "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url={probe_encoded}&timeout=6000"
+            );
+            match cli.get(&api_url).send().await {
+              Ok(resp) => {
+                let status = resp.status();
+                let body: Value = resp.json().await.unwrap_or(Value::Null);
+                if status.is_success() {
+                  if let Some(delay) = body.get("delay").and_then(|v| v.as_u64()).filter(|d| *d > 0) {
+                    final_res = Ok((delay, format!("节点连通 · 延迟 {delay}ms{suffix}")));
+                    break;
+                  }
+                  final_res = Err("测速未返回有效延迟".to_string());
+                } else {
+                  let msg = body
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                  final_res = if status.as_u16() == 504 || msg.eq_ignore_ascii_case("Timeout") {
+                    Err("节点连接超时".to_string())
+                  } else if !msg.is_empty() {
+                    Err(format!("节点不可用: {msg}"))
+                  } else {
+                    Err(format!("节点不可用 (HTTP {})", status.as_u16()))
+                  };
+                }
+              }
+              Err(err) => {
+                let is_connect = err.is_connect();
+                final_res = if err.is_timeout() {
+                  Err("本地测速响应超时".to_string())
+                } else if is_connect {
+                  Err("本地测速进程连接失败".to_string())
+                } else {
+                  Err(format!("测速请求失败: {}", err.without_url()))
+                };
+                if is_connect {
                   break;
                 }
-                final_res = Err("测速未返回有效延迟".to_string());
-              } else {
-                let msg = body
-                  .get("message")
-                  .and_then(|v| v.as_str())
-                  .unwrap_or("");
-                final_res = if status.as_u16() == 504 || msg.eq_ignore_ascii_case("Timeout") {
-                  Err("节点连接超时".to_string())
-                } else if !msg.is_empty() {
-                  Err(format!("节点不可用: {msg}"))
-                } else {
-                  Err(format!("节点不可用 (HTTP {})", status.as_u16()))
-                };
-              }
-            }
-            Err(err) => {
-              let is_connect = err.is_connect();
-              final_res = if err.is_timeout() {
-                Err("本地测速响应超时".to_string())
-              } else if is_connect {
-                Err("本地测速进程连接失败".to_string())
-              } else {
-                Err(format!("测速请求失败: {}", err.without_url()))
-              };
-              if is_connect {
-                break;
               }
             }
           }
-        }
+          final_res
+        };
+        let final_res = match tokio::time::timeout(NODE_TEST_DEADLINE, probe).await {
+          Ok(res) => res,
+          Err(_) => Err("节点连接超时".to_string()),
+        };
+        emit_pool_node_test_progress(&app_ev, &node_id, &label, &final_res);
         (node_id, label, final_res)
       }));
     }

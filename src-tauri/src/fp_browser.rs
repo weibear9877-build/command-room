@@ -922,6 +922,250 @@ mod imp {
     cands.into_iter().find(|p| p.is_file())
   }
 
+  /// v25.2：Apostate 155 官方 zip 的 `chrome.exe` 内嵌清单强制依赖 SxS 程序集 `155.0.8059.31`，
+  /// 但压缩包漏打了同目录 `155.0.8059.31.manifest`，缺失时 Windows 启动会报 `os error 14001`。
+  /// 该外部文件是 SxS **程序集清单**（Microsoft schema：只允许 assemblyIdentity / file /
+  /// dependency 等，**不能**放 `<application>`/`<windowsSettings>`/`<dpiAware>`，放进去会被
+  /// SxS 加载器拒绝再次触发 14001），所以这里严格按 Chromium 官方
+  /// `version_assembly_manifest.template` 写极简合法版本；若旧文件不合法（缺 chrome_elf.dll、
+  /// 缺 assemblyIdentity，或被误加 `<application>`）则覆盖修复为极简合法版。
+  /// DPI 声明改写到 chrome.exe 内嵌 application manifest 资源（见 ensure_apostate_dpi_manifest）。
+  pub fn ensure_apostate_manifest(chrome_exe: &Path) {
+    let Some(dir) = chrome_exe.parent() else {
+      return;
+    };
+    if !chrome_exe.is_file() {
+      return;
+    }
+    let new_dir = crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME;
+    let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
+    let is_apostate_dir = dir
+      .file_name()
+      .and_then(|n| n.to_str())
+      .map(|n| n.eq_ignore_ascii_case(new_dir))
+      .unwrap_or(false)
+      || std::fs::read_to_string(dir.join("build").join("MANIFEST.lock"))
+        .map(|lock| lock.contains(pinned_tag))
+        .unwrap_or(false);
+    if !is_apostate_dir {
+      return;
+    }
+    let manifest_path = dir.join(format!("{pinned_tag}.manifest"));
+    let need_write = match std::fs::read_to_string(&manifest_path) {
+      Ok(existing) => !apostate_assembly_manifest_is_valid(&existing, pinned_tag),
+      Err(_) => true,
+    };
+    if need_write {
+      let manifest = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n  <assemblyIdentity name=\"{pinned_tag}\" version=\"{pinned_tag}\" type=\"win32\"/>\n  <file name=\"chrome_elf.dll\"/>\n</assembly>\n"
+      );
+      match std::fs::write(&manifest_path, manifest.as_bytes()) {
+        Ok(()) => crate::observability::log_event(
+          "INFO",
+          "fp",
+          &format!(
+            "已写入 Apostate 155 SxS 程序集清单：{}",
+            manifest_path.display()
+          ),
+        ),
+        Err(err) => crate::observability::log_event(
+          "WARN",
+          "fp",
+          &format!(
+            "写入 Apostate 155 SxS 程序集清单失败（{}）：{err}",
+            manifest_path.display()
+          ),
+        ),
+      }
+    }
+    ensure_apostate_dpi_manifest(chrome_exe);
+  }
+
+  /// 校验外部 `155.0.8059.31.manifest` 是否为极简合法 SxS 程序集清单（Chromium 官方模板）。
+  fn apostate_assembly_manifest_is_valid(text: &str, pinned_tag: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_root = lower.contains("<assembly") && lower.contains("</assembly>");
+    let has_identity = lower.contains("assemblyidentity")
+      && (lower.contains(&format!("name='{pinned_tag}'"))
+        || lower.contains(&format!("name=\"{pinned_tag}\"")))
+      && (lower.contains(&format!("version='{pinned_tag}'"))
+        || lower.contains(&format!("version=\"{pinned_tag}\"")));
+    let has_elf = lower.contains("<file") && lower.contains("chrome_elf.dll");
+    // SxS 程序集清单不能包含 <application>（否则再次 os error 14001）
+    let no_app = !lower.contains("<application");
+    has_root && has_identity && has_elf && no_app
+  }
+
+  // ---------- v25.2：内嵌 application manifest 资源读写（kernel32） ----------
+  // 说明：Apostate 155 的 chrome.exe 内嵌清单只有 trustInfo / Common-Controls / compatibility
+  // 和 155.0.8059.31 依赖，**没有** `<application>/<windowsSettings>/<dpiAware|dpiAwareness>`；
+  // 实测 chrome.exe / chrome.dll / chrome_elf.dll 均不静态导入 user32/gdi32，Chromium 运行时
+  // EnableHighDPISupport() 可能因 IsUser32AndGdi32Available() 为 false 而跳过，进程保持
+  // DPI unaware，在 125%/150% 高分屏被 Windows 位图拉伸 → 整屏发糊。这里按 Microsoft
+  // 官方 application manifest 写法给内嵌 RT_MANIFEST 资源补上 PerMonitorV2 声明。
+  const RT_MANIFEST_RESOURCE_TYPE: u32 = 24;
+  const RT_MANIFEST_RESOURCE_ID: u32 = 1;
+  const LOAD_LIBRARY_AS_DATAFILE_FLAG: u32 = 0x0000_0002;
+
+  #[link(name = "kernel32")]
+  extern "system" {
+    fn LoadLibraryExW(lp_file_name: *const u16, h_file: Handle, dw_flags: u32) -> Handle;
+    fn FreeLibrary(h_lib_module: Handle) -> i32;
+    fn FindResourceW(h_module: Handle, lp_name: *const u16, lp_type: *const u16) -> *mut c_void;
+    fn LoadResource(h_module: Handle, h_res_info: *mut c_void) -> Handle;
+    fn LockResource(h_res_data: Handle) -> *mut c_void;
+    fn SizeofResource(h_module: Handle, h_res_info: *mut c_void) -> u32;
+    fn EnumResourceLanguagesW(
+      h_module: Handle,
+      lp_type: *const u16,
+      lp_name: *const u16,
+      lp_enum_func: Option<
+        unsafe extern "system" fn(Handle, *const u16, *const u16, u16, isize) -> Bool,
+      >,
+      l_param: isize,
+    ) -> Bool;
+    fn BeginUpdateResourceW(p_file_name: *const u16, b_delete_existing_resources: Bool) -> Handle;
+    fn UpdateResourceW(
+      h_update: Handle,
+      lp_type: *const u16,
+      lp_name: *const u16,
+      w_language: u16,
+      lp_data: *mut c_void,
+      cb: u32,
+    ) -> Bool;
+    fn EndUpdateResourceW(h_update: Handle, f_discard: Bool) -> Bool;
+  }
+
+  fn read_embedded_manifest(exe: &Path) -> Option<(Vec<u8>, u16)> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = exe
+      .as_os_str()
+      .encode_wide()
+      .chain(std::iter::once(0))
+      .collect();
+    unsafe {
+      let hmod = LoadLibraryExW(
+        wide.as_ptr(),
+        std::ptr::null_mut(),
+        LOAD_LIBRARY_AS_DATAFILE_FLAG,
+      );
+      if hmod.is_null() {
+        return None;
+      }
+      let name = RT_MANIFEST_RESOURCE_ID as usize as *const u16;
+      let typ = RT_MANIFEST_RESOURCE_TYPE as usize as *const u16;
+      let hres = FindResourceW(hmod, name, typ);
+      let mut out = None;
+      if !hres.is_null() {
+        let size = SizeofResource(hmod, hres);
+        let hdata = LoadResource(hmod, hres);
+        if size > 0 && !hdata.is_null() {
+          let ptr = LockResource(hdata) as *const u8;
+          if !ptr.is_null() {
+            let bytes = std::slice::from_raw_parts(ptr, size as usize).to_vec();
+            unsafe extern "system" fn lang_cb(
+              _h: Handle,
+              _t: *const u16,
+              _n: *const u16,
+              w_language: u16,
+              l_param: isize,
+            ) -> Bool {
+              let slot = l_param as *mut u16;
+              if !slot.is_null() && *slot == 0 {
+                *slot = w_language;
+              }
+              1
+            }
+            let mut found_lang: u16 = 0;
+            EnumResourceLanguagesW(
+              hmod,
+              typ,
+              name,
+              Some(lang_cb),
+              &mut found_lang as *mut u16 as isize,
+            );
+            out = Some((bytes, if found_lang != 0 { found_lang } else { 0x0409 }));
+          }
+        }
+      }
+      FreeLibrary(hmod);
+      out
+    }
+  }
+
+  fn update_embedded_manifest(exe: &Path, lang: u16, bytes: &[u8]) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = exe
+      .as_os_str()
+      .encode_wide()
+      .chain(std::iter::once(0))
+      .collect();
+    unsafe {
+      let hupd = BeginUpdateResourceW(wide.as_ptr(), 0);
+      if hupd.is_null() {
+        return false;
+      }
+      let updated = UpdateResourceW(
+        hupd,
+        RT_MANIFEST_RESOURCE_TYPE as usize as *const u16,
+        RT_MANIFEST_RESOURCE_ID as usize as *const u16,
+        lang,
+        bytes.as_ptr() as *mut c_void,
+        bytes.len() as u32,
+      ) != 0;
+      let committed = EndUpdateResourceW(hupd, if updated { 0 } else { 1 }) != 0;
+      updated && committed
+    }
+  }
+
+  /// v25.2：给 Apostate 155 的 `chrome.exe` 内嵌 application manifest 补 `PerMonitorV2` DPI 声明。
+  /// 已有 DPI 声明、格式不符预期或 exe 被占用（正在运行）时一律不改动；
+  /// 写入后回读资源确认，绝不向外部 SxS 程序集清单写入 `<application>`。
+  fn ensure_apostate_dpi_manifest(chrome_exe: &Path) {
+    let Some((orig, lang)) = read_embedded_manifest(chrome_exe) else {
+      return;
+    };
+    let text = String::from_utf8_lossy(&orig);
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("dpiaware") || lower.contains("dpiawareness") {
+      return;
+    }
+    let Some(pos) = lower.rfind("</assembly>") else {
+      return;
+    };
+    if !lower.contains("<assembly") || !lower.contains("155.0.8059.31") {
+      return;
+    }
+    const DPI_BLOCK: &str = "\n  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n    <windowsSettings>\n      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\n      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2, PerMonitor</dpiAwareness>\n    </windowsSettings>\n  </application>\n";
+    let mut patched = Vec::with_capacity(orig.len() + DPI_BLOCK.len());
+    patched.extend_from_slice(&orig[..pos]);
+    patched.extend_from_slice(DPI_BLOCK.as_bytes());
+    patched.extend_from_slice(&orig[pos..]);
+    if update_embedded_manifest(chrome_exe, lang, &patched) {
+      let ok = read_embedded_manifest(chrome_exe)
+        .map(|(b, _)| {
+          String::from_utf8_lossy(&b)
+            .to_ascii_lowercase()
+            .contains("dpiawareness")
+        })
+        .unwrap_or(false);
+      crate::observability::log_event(
+        if ok { "INFO" } else { "WARN" },
+        "fp",
+        &format!(
+          "Apostate 155 内嵌 DPI 清单补写{}",
+          if ok { "成功（PerMonitorV2）" } else { "后回读校验失败" }
+        ),
+      );
+    } else {
+      crate::observability::log_event(
+        "INFO",
+        "fp",
+        "暂时无法写入 Apostate 155 内嵌 DPI 清单（chrome.exe 可能正在运行），下次启动前重试",
+      );
+    }
+  }
+
   /// 由账号 UUID 确定性生成正整数指纹种子（10000 ~ 999,999,999）。
   pub fn seed_for_uuid(uuid: &str) -> u32 {
     let mut h: u32 = 2166136261;
@@ -1316,6 +1560,7 @@ mod imp {
     let Some(chrome) = resolve_chrome(Path::new("")) else {
       return Ok(false);
     };
+    ensure_apostate_manifest(&chrome);
     let root = external_kernel_profile_root();
     // 按账号固定：资料目录使用 account-<uuid>（与指纹种子无关，不随换种子漂移）；
     // 指纹种子优先读该账号资料目录里保存的 .fp_seed_override（resolve_seed），
@@ -1340,6 +1585,10 @@ mod imp {
     if let Some(parent) = chrome.parent() {
       cmd.current_dir(parent);
     }
+    // v25.2：静音非官方 Chromium 的 "Google API keys are missing" 提示条（环境变量，不是 CLI 参数）。
+    cmd.env("GOOGLE_API_KEY", "no");
+    cmd.env("GOOGLE_DEFAULT_CLIENT_ID", "no");
+    cmd.env("GOOGLE_DEFAULT_CLIENT_SECRET", "no");
     cmd.arg(format!("--user-data-dir={}", external_dir.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
@@ -1411,7 +1660,13 @@ mod imp {
     let key = crate::fp_browser::auth_instance_key(clean_uuid);
     // 同一账号已有旧授权窗口时先关闭，避免同资料目录重复拉起冲突。
     close_account(&key);
+    // v25.2：旧进程关闭后再补 SxS 程序集清单 + 内嵌 DPI 清单（避免 chrome.exe 被占用写不进去）。
+    ensure_apostate_manifest(&chrome);
     let mut cmd = Command::new(&chrome);
+    // v25.2：静音非官方 Chromium 的 "Google API keys are missing" 提示条（环境变量，不是 CLI 参数）。
+    cmd.env("GOOGLE_API_KEY", "no");
+    cmd.env("GOOGLE_DEFAULT_CLIENT_ID", "no");
+    cmd.env("GOOGLE_DEFAULT_CLIENT_SECRET", "no");
     if let Some(parent) = chrome.parent() {
       cmd.current_dir(parent);
     }
@@ -2005,6 +2260,7 @@ mod imp {
       return Err(err);
     }
     write_kernel_tag(&target_dir, pinned_tag);
+    ensure_apostate_manifest(&target_dir.join("chrome.exe"));
     emit_kernel_progress(
       app,
       "done",
@@ -5459,12 +5715,18 @@ mod imp {
 
     // 同一账号如已有旧的指纹浏览器进程，先结束再以最新资料重启
     close_account(uuid);
+    // v25.2：旧进程关闭后再补 SxS 程序集清单 + 内嵌 DPI 清单（避免 chrome.exe 被占用写不进去）。
+    ensure_apostate_manifest(chrome);
 
     let mut cmd = Command::new(chrome);
     // 工作目录固定到 chrome.exe 所在目录：保证能找到同目录 DLL 与 crashpad handler。
     if let Some(parent) = chrome.parent() {
       cmd.current_dir(parent);
     }
+    // v25.2：静音非官方 Chromium 的 "Google API keys are missing" 提示条（环境变量，不是 CLI 参数）。
+    cmd.env("GOOGLE_API_KEY", "no");
+    cmd.env("GOOGLE_DEFAULT_CLIENT_ID", "no");
+    cmd.env("GOOGLE_DEFAULT_CLIENT_SECRET", "no");
     cmd.arg(format!("--user-data-dir={}", fp_profile.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
