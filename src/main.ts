@@ -629,6 +629,8 @@ type ModalMode =
       translationTargetLang: string;
       translationSecondaryLang: string;
       translationMuseUuids: string[];
+      domesticDirectEnabled: boolean;
+      domesticDirectRules: string;
       error?: string;
       saving?: boolean;
     }
@@ -10709,6 +10711,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : "";
 
     const networkTabHtml = `
+      <div class="setting-field">
+        <label class="setting-row" for="modal-domestic-direct-checkbox">
+          <span class="setting-label">${tHtml("国内网站直连（内核浏览按规则分流）")}</span>
+          <input id="modal-domestic-direct-checkbox" class="setting-checkbox" type="checkbox" ${modal.domesticDirectEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        <div class="modal-hint">${tHtml("默认关闭。开启后，仅命中下方规则的国内/局域网域名绕过上游代理直接连接（即时生效）；仅影响出口 IP，不修改 Chromium 启动参数与指纹种子、UA、Canvas/WebGL 等任何浏览器指纹。免密 HTTP 代理账号在该开关开启后于下一次打开/刷新账号时改走直连分流。")}</div>
+        <div class="modal-desc" style="margin:10px 0 4px;">${tHtml("直连域名规则（分号 / 逗号 / 换行分隔）")}</div>
+        <textarea id="modal-domestic-direct-rules" class="modal-input" rows="4" spellcheck="false" style="width:100%;min-height:84px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;resize:vertical;" placeholder="localhost;127.0.0.1;&lt;local&gt;;*.cn;*.qq.com;*.baidu.com;..." ${saving ? "disabled" : ""}>${escapeHtml(modal.domesticDirectRules)}</textarea>
+        <div class="modal-hint" style="margin-top:4px;">${tHtml("规则示例：域名（含子域名）、*.example.com、.cn、localhost、IP，或 <local> 表示局域网/无点主机名（如 http://nas:5000）。修改后点击保存即刻生效。")}</div>
+      </div>
       ${supportsProxy ? `
       <div class="setting-field">
         <div class="setting-field-head">
@@ -22093,6 +22105,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       translationEngine: state.settings.translationEngine || "free",
       translationTargetLang: state.settings.translationTargetLang || "zh-CN",
       translationSecondaryLang: state.settings.translationSecondaryLang || "en",
+      domesticDirectEnabled: Boolean(state.settings.domesticDirectEnabled),
+      domesticDirectRules: state.settings.domesticDirectRules || "",
       translationMuseUuids: [...(state.settings.translationMuseUuids ?? [])],
     };
     await setModal(openingModal);
@@ -26136,6 +26150,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.autoApprove = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-domestic-direct-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.domesticDirectEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLTextAreaElement>("#modal-domestic-direct-rules")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      modal.domesticDirectRules = (ev.currentTarget as HTMLTextAreaElement).value;
+    }
+  });
   document.querySelector<HTMLSelectElement>("#modal-translation-engine")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.translationEngine = (ev.currentTarget as HTMLSelectElement).value;
@@ -28439,6 +28463,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           translationTargetLang: currentModal.translationTargetLang,
           translationSecondaryLang: currentModal.translationSecondaryLang,
           translationMuseUuids: currentModal.translationMuseUuids,
+          domesticDirectEnabled: currentModal.domesticDirectEnabled,
+          domesticDirectRules: currentModal.domesticDirectRules,
         });
         if (saved && bridgeChanged) {
           try {

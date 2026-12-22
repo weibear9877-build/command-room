@@ -353,6 +353,8 @@ export interface AppSettings {
   translationTargetLang?: string;
   translationSecondaryLang?: string;
   translationMuseUuids?: string[];
+  domesticDirectEnabled?: boolean;
+  domesticDirectRules?: string;
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
