@@ -2073,7 +2073,6 @@ mod imp {
   /// - 下载后按官方 manifest SHA-256 校验，再解压安装到独立的 `apostate-155/` 子目录（不覆写/不删除旧 fingerprint-chromium 目录）；
   /// - 安装完成后写入 `<内核目录>\.fp_kernel_tag = 155.0.8059.31`。
   pub async fn install_kernel(app: &AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
-    let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
     let display = crate::fp_browser::FP_KERNEL_DISPLAY_NAME;
     let existing = check_kernel_status();
     if existing.installed && !existing.needs_upgrade {
@@ -2081,17 +2080,12 @@ mod imp {
       return Ok(existing);
     }
     let upgrading = existing.installed;
-    emit_kernel_progress(
-      app,
-      "resolving",
-      0,
-      0,
-      if upgrading {
-        &format!("正在准备安装/升级指纹内核 {display}…")
-      } else {
-        &format!("正在获取指纹内核 {display}…")
-      },
-    );
+    let resolving_msg = if upgrading {
+      format!("正在准备安装/升级指纹内核 {display}…")
+    } else {
+      format!("正在获取指纹内核 {display}…")
+    };
+    emit_kernel_progress(app, "resolving", 0, 0, &resolving_msg);
     // 走系统/环境变量代理（reqwest 默认读取系统代理与 HTTPS_PROXY 等环境变量），总超时 20 分钟。
     let client = crate::platform::new_reqwest_client_builder()
       .user_agent(FP_HTML_USER_AGENT)
