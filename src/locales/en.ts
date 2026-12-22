@@ -1298,7 +1298,7 @@ export const english = {
   "指纹内核 {0} 安装完成：{1}": "Fingerprint kernel {0} installed: {1}",
   "检测到本机指纹内核为旧版（{0}）。是否立即一键安装/升级为 {1}？（会先关闭正在运行的指纹浏览器，保留账号资料与 Cookie）": "Outdated fingerprint kernel detected ({0}). Install/upgrade to {1} now? (Running fingerprint browsers will be closed; account profiles and cookies are kept)",
   "未检测到指纹内核（{0}）。是否现在从官方 Release 直链自动下载并校验安装？\n{1}\n（如国内下载慢，可点「取消」改选本地已下载的 zip 手动导入）": "Fingerprint kernel ({0}) not found. Download and verify it from the official release link now?\n{1}\n(If the download is slow, click Cancel to import a locally downloaded zip manually)",
-  "自动下载安装失败：{0}\n\n是否改为选择本地已下载的 {1} zip 手动导入安装？（可从 Google Drive「指纹内核_Apostate155」备份拿包）": "Automatic download failed: {0}\n\nChoose a local {1} zip to import manually instead? (You can get the backup from Google Drive 「指纹内核_Apostate155」)",
+  "自动下载安装失败：{0}\n\n是否改为选择本地已下载的 {1} zip 手动导入安装？（可从 Google Drive「指纹内核_Moltskin159」备份拿包）": "Automatic download failed: {0}\n\nChoose a local {1} zip to import manually instead? (You can get the backup from Google Drive 「指纹内核_Moltskin159」)",
   "是否改为选择本地已下载的 {0} zip（{1}）手动导入安装？": "Import a locally downloaded {0} zip ({1}) manually instead?",
   "请选择本地的 {0} 压缩包…": "Choose the local {0} archive…",
   "手动导入指纹内核失败：{0}": "Manual fingerprint kernel import failed: {0}",
