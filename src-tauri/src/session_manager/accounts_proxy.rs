@@ -524,10 +524,17 @@ impl SessionManager {
           .as_ref()
           .map(|l| format!(" ({l})"))
           .unwrap_or_default();
+        // v29（问题 #6）：绿色探测结果框里直接展示出口 IP 的时区（如 · 时区 Asia/Tokyo）。
+        let tz_part = tz
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(|t| format!(" · 时区 {t}"))
+          .unwrap_or_default();
         result.exit_ip = Some(ip.clone());
         result.exit_location = loc;
         result.timezone = tz;
-        result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}", result.message);
+        result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}{tz_part}", result.message);
       } else {
         result.message = format!("{route_tag} · {}", result.message);
       }
@@ -592,10 +599,17 @@ impl SessionManager {
         .as_ref()
         .map(|l| format!(" ({l})"))
         .unwrap_or_default();
+      // v29（问题 #6）：绿色探测结果框里直接展示出口 IP 的时区（如 · 时区 Asia/Tokyo）。
+      let tz_part = tz
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!(" · 时区 {t}"))
+        .unwrap_or_default();
       result.exit_ip = Some(ip.clone());
       result.exit_location = loc;
       result.timezone = tz;
-      result.message = format!("{} · 出口 {ip}{loc_part}", result.message);
+      result.message = format!("{} · 出口 {ip}{loc_part}{tz_part}", result.message);
     }
     Ok(result)
   }
@@ -762,7 +776,7 @@ impl SessionManager {
       && crate::fp_browser::is_running(&uuid)
       && crate::fp_browser::is_account_pinned_on_stage(&uuid)
     {
-      let _ = crate::fp_browser::sleep_account(&uuid);
+      let _ = crate::fp_browser::sleep_account_sync(&uuid);
       let single_screen = crate::fp_browser::split_mode() <= 1;
       let _ = self
         .ensure_fp_account_running(app, provider_id.as_str(), &uuid, single_screen)
@@ -1945,6 +1959,41 @@ impl SessionManager {
     key: &AccountKey,
     allowed_hosts: Vec<String>,
   ) -> Result<Vec<platform::ImportedCookieSpec>, String> {
+    // v29（问题 #2）：指纹内核启用后，后台 Cookie 同步不再回写共享 WebView2；
+    // 此处优先从 fp-chromium 实时读取该账号最新 Cookie（带 CDP 走 CDP，零 CDP 读磁盘解密），
+    // 按 allowed_hosts 过滤返回，保证 Cue / 小豆等仍读请求头的协议账号能拿到最新登录态。
+    // （账号网页窗口正钉在舞台上显示时不走 CDP，避免接触可见窗口的 Turnstile。）
+    let profile_dir_hint = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.join("profiles").join(&key.uuid)
+    };
+    if crate::fp_browser::resolve_chrome(&profile_dir_hint).is_some()
+      && !(crate::fp_browser::is_running(&key.uuid)
+        && crate::fp_browser::is_account_pinned_on_stage(&key.uuid))
+    {
+      if let Some(specs) = crate::fp_browser::live_cookie_specs(
+        &profile_dir_hint,
+        &key.uuid,
+        key.provider_id.as_str(),
+      )
+      .await
+      {
+        let filtered: Vec<platform::ImportedCookieSpec> = specs
+          .into_iter()
+          .filter(|c| {
+            let host = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+            !host.is_empty()
+              && (allowed_hosts.is_empty()
+                || allowed_hosts
+                  .iter()
+                  .any(|allowed| crate::providers::host_matches(&host, allowed)))
+          })
+          .collect();
+        if !filtered.is_empty() {
+          return Ok(filtered);
+        }
+      }
+    }
     let Some((profile_dir, uuid, webview, permit)) = self
       .resolve_or_create_windows_cookie_webview(app, key, "sync-cookie")
       .await?
@@ -2001,6 +2050,16 @@ impl SessionManager {
     {
       let _ = url;
       let parsed_uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
+      // v29（问题 #1）：指纹内核启用时，同时把显式导入的 Cookie 放进按 uuid 的待注入队列，
+      // 让该账号的 fp-chromium 启动/刷新时经 cdp_bootstrap 只注入这批属于自己的 Cookie
+      // （不再从共享 WebView2 读回）；WebView2 存储照旧写入，保证 Cue / 小豆等仍读 WebView2 的
+      // 协议请求头与云备份得到保持。
+      #[cfg(windows)]
+      {
+        if crate::fp_browser::resolve_chrome(profile_dir).is_some() {
+          crate::fp_browser::set_pending_imported_cookies(&key.uuid, specs);
+        }
+      }
       #[cfg(not(windows))]
       let tauri_cookies = specs
         .iter()
@@ -2502,29 +2561,45 @@ impl SessionManager {
     // 即使本次快照不完整或只读到噪声 Cookie，也不会把旧的有效登录 Cookie 删掉。
     // v27（问题 #2）：WebView2 回写失败（如写入校验失败）不得阻塞后续流程：
     // 记录 WARN 后仍清协议缓存、更新指纹并触发 refresh_auth_after_cookie_sync（协议侧直读 fp-chromium）。
-    let win_cold_summary = match self
-      .write_imported_cookies_to_store(
-        app,
-        &key,
-        &url,
-        &proxy_raw,
-        &profile_dir,
-        &filtered,
-        &[],
-      )
-      .await
-    {
-      Ok(summary) => summary,
-      Err(err) => {
-        crate::observability::log_event(
-          "WARN",
-          "cookie",
-          &format!(
-            "WebView2 Cookie 回写失败（{} / {uuid}）：{err}；已跳过回写并继续以 fp-chromium/协议缓存同步登录态",
-            provider_id.as_str()
-          ),
-        );
-        None
+    // v29（问题 #2）：指纹内核启用时，跳过向共享 about:blank WebView2 回写 Cookie
+    // （避开跨进程卡顿与跨账号 Cookie 污染）；协议缓存失效、指纹更新与登录态刷新照常执行。
+    let skip_shared_webview_write = crate::fp_browser::resolve_chrome(&profile_dir).is_some();
+    let win_cold_summary = if skip_shared_webview_write {
+      crate::observability::log_event(
+        "INFO",
+        "cookie",
+        &format!(
+          "指纹内核已启用：跳过向共享 WebView2 回写 Cookie（{} / {uuid}，{} 条）",
+          provider_id.as_str(),
+          filtered.len()
+        ),
+      );
+      None
+    } else {
+      match self
+        .write_imported_cookies_to_store(
+          app,
+          &key,
+          &url,
+          &proxy_raw,
+          &profile_dir,
+          &filtered,
+          &[],
+        )
+        .await
+      {
+        Ok(summary) => summary,
+        Err(err) => {
+          crate::observability::log_event(
+            "WARN",
+            "cookie",
+            &format!(
+              "WebView2 Cookie 回写失败（{} / {uuid}）：{err}；已跳过回写并继续以 fp-chromium/协议缓存同步登录态",
+              provider_id.as_str()
+            ),
+          );
+          None
+        }
       }
     };
     self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));

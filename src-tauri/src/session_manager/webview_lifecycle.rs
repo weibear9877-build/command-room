@@ -2360,9 +2360,11 @@ impl SessionManager {
             let _ = webview.navigate(blank);
           }
         }
-        let cookies = platform::read_windows_cookie_specs(webview, Vec::new())
-          .await
-          .unwrap_or_default();
+        // v29（问题 #1）：指纹内核启用时绝不读取共享 WebView2 的 Cookie（不再把其他账号的
+        // 共享 Cookie 塞进 fp_browser 的启动注入，也不再因此把全新无 Cookie 账号逼到
+        // about:blank + CDP 注入而白屏）。显式导入的 Cookie 已按 uuid 存入 fp_browser 待注入队列，
+        // 由 launch_account_page 启动时自行并入。
+        let cookies: Vec<platform::ImportedCookieSpec> = Vec::new();
         // v16：普通宽屏单屏不开启 CDP（避免触发 Cloudflare Turnstile 等风控）；
         // 仅当主窗口较窄（CSS 宽 < 1000px，右侧 hole 可能 < 760 需要缩小时）才启用 CDP。
         // v17：自动审批脚本只在「已登录」的账号页面才注入（登录页/人机验证页绝不带 CDP，
@@ -2716,14 +2718,14 @@ impl SessionManager {
           return Ok(true);
         }
         // CDP 策略不符（例如宽屏单屏旧实例带 CDP）：干净重启。
-        let _ = crate::fp_browser::sleep_account(&uuid);
+        let _ = crate::fp_browser::sleep_account_sync(&uuid);
       } else if has_cdp {
         // 分屏格已带 CDP：直接复用并强制重贴显示。
         crate::fp_browser::resync_account(&uuid);
         self.recompute_desktop_bounds(app).await;
         return Ok(true);
       } else {
-        let _ = crate::fp_browser::sleep_account(&uuid);
+        let _ = crate::fp_browser::sleep_account_sync(&uuid);
       }
     } else {
       // v22：backend switch_account_internal 可能刚在后台冷启动该账号（attach 任务尚未拉起 chrome.exe）：
@@ -2748,7 +2750,7 @@ impl SessionManager {
           self.recompute_desktop_bounds(app).await;
           return Ok(true);
         }
-        let _ = crate::fp_browser::sleep_account(&uuid);
+        let _ = crate::fp_browser::sleep_account_sync(&uuid);
       }
     }
     let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) else {
@@ -2847,15 +2849,8 @@ impl SessionManager {
         }
       }
     }
-    let cookies = match webview_label
-      .as_deref()
-      .and_then(|label| app.get_webview(label))
-    {
-      Some(wv) => platform::read_windows_cookie_specs(&wv, Vec::new())
-        .await
-        .unwrap_or_default(),
-      None => Vec::new(),
-    };
+    // v29（问题 #1）：同 navigate_desktop_account——指纹内核启用时绝不读取共享 WebView2 的 Cookie。
+    let cookies: Vec<platform::ImportedCookieSpec> = Vec::new();
     let Ok(url) = Url::parse(&entry_url) else {
       return;
     };

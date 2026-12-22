@@ -387,14 +387,17 @@ impl SessionManager {
       // v23：优先直接读取 fp-chromium 内核里的最新完整 Cookie 构造请求头（带 CDP 走 CDP；零 CDP 仅用
       // 完整磁盘解密快照），不再依赖 WebView2 存储来回倒一手，避开 v22 的损坏覆盖链路。
       let mut fresh: Option<String> = None;
-      if key.provider_id.is_hark() || key.provider_id.is_muse() {
+      // v29（问题 #2）：指纹内核启用后后台同步不再回写共享 WebView2；除 Cue / 小豆（已在函数开头单独处理）
+      // 外的所有账号都先直接读 fp-chromium 内最新 Cookie（零 CDP 只读磁盘解密）；读不到认证 Cookie 时
+      // 再回落原有 WebView2 读取路径（自动兼容未接内核的环境）。
+      if !key.provider_id.is_cue() && !key.provider_id.is_xiaodou() {
         fresh =
           crate::fp_browser::protocol_cookie_header(&key.uuid, &provider_str, &entry_url_str).await;
         let fresh_has_auth = fresh
           .as_deref()
           .map(crate::protocol_client::cookie_header_has_auth)
           .unwrap_or(false);
-        if !fresh_has_auth {
+        if !fresh_has_auth && (key.provider_id.is_hark() || key.provider_id.is_muse()) {
           // 仅当该账号处于协议模式（lightweight_chat=true）且当前活跃或内核已在运行时，
           // 才允许用隐藏 CDP 内核兜底读取，绝不打断正在网页模式显示的窗口。
           let allow_rescue = {

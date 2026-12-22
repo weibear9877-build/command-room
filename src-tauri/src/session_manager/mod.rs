@@ -3197,7 +3197,8 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn close_warm_entry(app: &AppHandle, entry: WarmDesktopEntry) {
-    crate::fp_browser::close_account(&entry.account_key.uuid);
+    // v29（问题 #4）：清理非活跃 warm_pool 条目的内核时用异步回收，不阻塞调用线程（切号/换格零卡顿）。
+    crate::fp_browser::close_account_async(&entry.account_key.uuid);
     entry.alive_flag.store(false, Ordering::SeqCst);
     if entry.readiness.borrow().is_ok() {
       let _ = entry.readiness.send_replace(Err("该账号页面已关闭".to_string()));
