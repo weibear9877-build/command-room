@@ -5064,7 +5064,7 @@ mod imp {
   /// v27（问题 #1）：CDP 引导失败/导航后仍白板的兜底——仅当该账号实例仍是本次启动的进程时，
   /// 干净结束并以 `entry_url` 直接重新拉起（cookies=&[]、不启用 CDP、不注入自动审批），绝不停在白板。
   #[allow(clippy::too_many_arguments)]
-  async fn restart_account_direct_after_bootstrap(
+  fn restart_account_direct_after_bootstrap(
     app: &AppHandle,
     expected_pid: u32,
     uuid: &str,
@@ -5085,8 +5085,9 @@ mod imp {
       return;
     }
     let _ = sleep_account(uuid);
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    match launch_account_page(
+    std::thread::sleep(Duration::from_millis(120));
+    // v27：直接调用同步内核启动函数（不 await 自身异步包装），避开异步 future 递归导致的 !Send。
+    match launch_account_page_sync(
       app,
       uuid,
       provider_id,
@@ -5098,9 +5099,7 @@ mod imp {
       false,
       false,
       false,
-    )
-    .await
-    {
+    ) {
       Ok(()) => {
         crate::observability::log_event(
           "INFO",
@@ -5111,7 +5110,10 @@ mod imp {
           app.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
         {
           let mgr = mgr.inner().clone();
-          mgr.recompute_desktop_bounds(app).await;
+          let app_c = app.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr.recompute_desktop_bounds(&app_c).await;
+          });
         }
         let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": uuid }));
       }
@@ -5248,8 +5250,7 @@ mod imp {
         chrome,
         proxy_url,
         entry_url,
-      )
-      .await;
+      );
       return;
     };
     let target_id_for_ws = page_target_id;
@@ -5268,8 +5269,7 @@ mod imp {
         chrome,
         proxy_url,
         entry_url,
-      )
-      .await;
+      );
       return;
     };
     let target_id: Option<String> = target_id_for_ws.clone();
@@ -5442,8 +5442,7 @@ mod imp {
         chrome,
         proxy_url,
         entry_url,
-      )
-      .await;
+      );
     }
   }
 
@@ -6378,6 +6377,37 @@ mod imp {
   }
 
   pub async fn launch_account_page(
+    app: &AppHandle,
+    uuid: &str,
+    provider_id: &str,
+    profile_dir: &Path,
+    proxy_url: Option<&url::Url>,
+    entry_url: &str,
+    cookies: &[ImportedCookieSpec],
+    chrome: &Path,
+    auto_approve: bool,
+    enable_cdp: bool,
+    hidden_startup: bool,
+  ) -> Result<(), String> {
+    launch_account_page_sync(
+      app,
+      uuid,
+      provider_id,
+      profile_dir,
+      proxy_url,
+      entry_url,
+      cookies,
+      chrome,
+      auto_approve,
+      enable_cdp,
+      hidden_startup,
+    )
+  }
+
+  /// v27：内核启动本体（同步）；异步包装 `launch_account_page` 仅转发到此，
+  /// 白板兜底重启也调用此函数，避免异步 future 自引用导致 `!Send`。
+  #[allow(clippy::too_many_arguments)]
+  fn launch_account_page_sync(
     app: &AppHandle,
     uuid: &str,
     provider_id: &str,
