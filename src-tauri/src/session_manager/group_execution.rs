@@ -34,6 +34,7 @@ impl SessionManager {
             && !member_key.provider_id.is_cue()
             && !member_key.provider_id.is_xiaodou()
             && !member_key.provider_id.is_muse()
+            && !member_key.provider_id.is_hark()
             && !member_key.provider_id.is_gemini()
           {
             Err(if cfg!(not(desktop)) {
@@ -236,6 +237,7 @@ impl SessionManager {
           || member_key.provider_id.is_dot()
           || member_key.provider_id.is_gemini()
           || member_key.provider_id.is_muse()
+          || member_key.provider_id.is_hark()
         {
           self
             .update_group_message_state(
@@ -273,6 +275,7 @@ impl SessionManager {
         || member_key.provider_id.is_dot()
         || member_key.provider_id.is_gemini()
         || member_key.provider_id.is_muse()
+        || member_key.provider_id.is_hark()
       {
         let msg = if member_key.provider_id.is_cue() {
           "未读取到 Cue 登录凭据，请重新授权"
@@ -751,7 +754,8 @@ impl SessionManager {
           || member_key.provider_id.is_xiaodou()
           || member_key.provider_id.is_dot()
           || member_key.provider_id.is_gemini()
-          || (member_key.provider_id.is_muse() && !reason.contains("CVM"))
+          || ((member_key.provider_id.is_muse() || member_key.provider_id.is_hark())
+            && !reason.contains("CVM"))
         {
           self
             .update_group_message_state(

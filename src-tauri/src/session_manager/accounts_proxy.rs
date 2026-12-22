@@ -316,6 +316,17 @@ impl SessionManager {
         let _ = self
           .refresh_lightweight_account_status(app, created_key.clone(), false)
           .await;
+      } else if created_key.provider_id.is_hark() || created_key.provider_id.is_muse() {
+        // v27（问题 #2）：新建带 Cookie 导入的 Hark/Muse 账号立即校验登录态，不再停在 AuthState::Unknown。
+        let _ = self
+          .refresh_lightweight_account_status_after_sync(app, created_key.clone())
+          .await;
+        #[cfg(desktop)]
+        if win_cold_summary.is_none() {
+          self
+            .refresh_account_cookie_expiry(app, created_key.clone(), true)
+            .await;
+        }
       } else {
         #[cfg(desktop)]
         if win_cold_summary.is_none() {
@@ -2270,6 +2281,13 @@ impl SessionManager {
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
       }
+      if provider_id.is_hark() || provider_id.is_muse() {
+        // v27（问题 #2）：导入 Cookie 后立即按最新 Cookie 校验 Hark/Muse 登录态（不再停在 Unknown，
+        // 首登/导入后自动出现绿点与「协议 | 网页」切换）。
+        let _ = self
+          .refresh_lightweight_account_status_after_sync(app, key.clone())
+          .await;
+      }
 
       if was_active || was_warm {
         let _ = self.reload_account(app, raw_provider, raw_uuid).await?;
@@ -2313,6 +2331,12 @@ impl SessionManager {
         let snap = self.refresh_lightweight_account_status(app, key, true).await?;
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
+      }
+      if provider_id.is_hark() || provider_id.is_muse() {
+        // v27（问题 #2）：移动端同样在导入 Cookie 后立即刷新 Hark/Muse 登录态。
+        let _ = self
+          .refresh_lightweight_account_status_after_sync(app, key.clone())
+          .await;
       }
       let snap = {
         let mut locked = self.inner.lock().await;
@@ -2459,7 +2483,9 @@ impl SessionManager {
     let cookie_hint = platform::extract_identity_hint_from_cookies(&filtered);
     // v23：clear_hosts 传空 → 写入只合并/覆盖同 key Cookie，严禁清空既有登录态；
     // 即使本次快照不完整或只读到噪声 Cookie，也不会把旧的有效登录 Cookie 删掉。
-    let win_cold_summary = self
+    // v27（问题 #2）：WebView2 回写失败（如写入校验失败）不得阻塞后续流程：
+    // 记录 WARN 后仍清协议缓存、更新指纹并触发 refresh_auth_after_cookie_sync（协议侧直读 fp-chromium）。
+    let win_cold_summary = match self
       .write_imported_cookies_to_store(
         app,
         &key,
@@ -2469,7 +2495,21 @@ impl SessionManager {
         &filtered,
         &[],
       )
-      .await?;
+      .await
+    {
+      Ok(summary) => summary,
+      Err(err) => {
+        crate::observability::log_event(
+          "WARN",
+          "cookie",
+          &format!(
+            "WebView2 Cookie 回写失败（{} / {uuid}）：{err}；已跳过回写并继续以 fp-chromium/协议缓存同步登录态",
+            provider_id.as_str()
+          ),
+        );
+        None
+      }
+    };
     self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
     if provider_id.is_muse() {
@@ -2507,12 +2547,18 @@ impl SessionManager {
       }
       locked.persist_or_notify(MessageWrites::Unchanged);
       self.mark_store_dirty();
-      locked.notice = Some(format!(
-        "已自动同步指纹浏览器最新 Cookie（{} 条）到协议聊天登录态",
-        filtered.len()
-      ));
       Self::snapshot_from_locked(&locked)
     };
+    // v27（问题 #3）：后台自动 Cookie 同步完全静默，只写 INFO 日志，不再往顶条提示（避免顶条/进度闪烁）。
+    crate::observability::log_event(
+      "INFO",
+      "cookie",
+      &format!(
+        "已自动同步指纹浏览器最新 Cookie（{} 条）到协议聊天登录态（{} / {uuid}）",
+        filtered.len(),
+        provider_id.as_str()
+      ),
+    );
     self.emit_snapshot(app, &snap);
     self.schedule_auth_cloud_push(app);
     Ok(true)
@@ -2825,4 +2871,120 @@ impl SessionManager {
     self.mark_store_dirty();
     Ok(Self::snapshot_from_locked(&locked))
   }
+
+  /// v27（问题 #5）：「优化后台」——保留主屏活跃账号（当前单窗 / 2/4 分屏 / 置顶舞台 / 弹出大窗 / 协议授权窗口），
+  /// 其余非活跃账号：已登录的 Hark/Muse 优先切换为原生协议模式（lightweight_chat=true，持久化），
+  /// 然后结束所有非活跃账号的指纹浏览器 chrome.exe（含隐藏协议兜底内核）并关闭非活跃后台 WebView2。
+  pub async fn optimize_background_chromium(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<OptimizeBackgroundResult, String> {
+    let mut active_uuids: HashSet<String> = crate::fp_browser::active_stage_uuids()
+      .into_iter()
+      .map(|u| u.trim().to_string())
+      .filter(|u| !u.is_empty())
+      .collect();
+    {
+      let locked = self.inner.lock().await;
+      if let Some(slot) = &locked.active_slot {
+        let clean = slot.account_key.uuid.trim();
+        if !clean.is_empty() {
+          active_uuids.insert(clean.to_string());
+        }
+      }
+    }
+
+    let mut converted_to_protocol = 0usize;
+    let mut closed_warm_views = 0usize;
+    let mut sleep_targets: Vec<String> = Vec::new();
+    #[cfg(desktop)]
+    let mut warm_to_close: Vec<WarmDesktopEntry> = Vec::new();
+
+    {
+      let mut locked = self.inner.lock().await;
+      let mut changed = false;
+      for acc in locked.store.accounts.iter_mut() {
+        let clean = acc.uuid.trim().to_string();
+        if clean.is_empty() || active_uuids.contains(&clean) {
+          continue;
+        }
+        if (acc.provider_id.is_hark() || acc.provider_id.is_muse())
+          && (acc.auth_state == AuthState::Authenticated || acc.lightweight_chat)
+          && !acc.lightweight_chat
+        {
+          acc.lightweight_chat = true;
+          converted_to_protocol += 1;
+          changed = true;
+        }
+        sleep_targets.push(clean);
+      }
+      if changed {
+        locked.persist_metadata()?;
+        self.mark_store_dirty();
+      }
+      // 清掉所有非活跃账号的待打开 URL（转协议或关闭后台后不再需要自动重开）。
+      locked
+        .pending_open_urls
+        .retain(|k, _| active_uuids.contains(&base_account_key(k).uuid));
+      // 关闭非活跃账号的后台 WebView2（warm_pool）。
+      #[cfg(desktop)]
+      {
+        let mut remove_keys: Vec<AccountKey> = Vec::new();
+        for key in locked.warm_pool.keys() {
+          let base_uuid = base_account_key(key).uuid;
+          if active_uuids.contains(&base_uuid) {
+            continue;
+          }
+          remove_keys.push(key.clone());
+          if !base_uuid.is_empty() && !sleep_targets.iter().any(|u| u == &base_uuid) {
+            sleep_targets.push(base_uuid);
+          }
+        }
+        for key in remove_keys {
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            warm_to_close.push(entry);
+            closed_warm_views += 1;
+          }
+        }
+        if closed_warm_views > 0 {
+          Self::apply_desktop_layout_locked(app, &locked);
+        }
+      }
+    }
+
+    // 先结束所有非活跃账号的 chrome.exe（含隐藏协议兜底内核），再关闭其后台 WebView2（close_warm_entry
+    // 内部会再调 close_account，先 sleep 可保证 closed_chrome 计数准确）。
+    let mut closed_chrome = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    for uuid in sleep_targets {
+      if !seen.insert(uuid.clone()) {
+        continue;
+      }
+      if let Ok(true) = crate::fp_browser::sleep_account(&uuid) {
+        closed_chrome += 1;
+      }
+    }
+
+    #[cfg(desktop)]
+    for entry in warm_to_close {
+      Self::close_warm_entry(app, entry);
+    }
+
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(format!(
+        "已优化后台：{} 个账号转为协议模式，结束 {} 个后台内核，关闭 {} 个后台网页视图",
+        converted_to_protocol, closed_chrome, closed_warm_views
+      ));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(OptimizeBackgroundResult {
+      converted_to_protocol,
+      closed_chrome,
+      closed_warm_views,
+      snapshot: snap,
+    })
+  }
+
 }

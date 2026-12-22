@@ -1149,6 +1149,10 @@ impl SessionManager {
     if provider_id.is_dot() && !enabled {
       self.cancel_pending_dot_oauth_for_uuid(&uuid);
     }
+    if enabled {
+      // v27（问题 #5）：开启协议模式后兜底结束该账号的指纹浏览器 chrome.exe，协议模式绝不残留 Chrome。
+      let _ = crate::fp_browser::sleep_account(&uuid);
+    }
     self.emit_snapshot(app, &snap);
     if !enabled && is_active {
       return self.switch_account_internal(app, key, true).await;

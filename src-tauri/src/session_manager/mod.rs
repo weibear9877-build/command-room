@@ -103,6 +103,16 @@ pub struct DesktopWebviewRectSpec {
   pub zoom_percent: Option<u16>,
 }
 
+/// v27（问题 #5）：「优化后台 Chromium」命令返回值（含统计与最新快照）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizeBackgroundResult {
+  pub converted_to_protocol: usize,
+  pub closed_chrome: usize,
+  pub closed_warm_views: usize,
+  pub snapshot: ManagerSnapshot,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
@@ -2850,6 +2860,17 @@ impl SessionManager {
     }
     #[cfg(desktop)]
     {
+      // v27（问题 #6/#8）：启动时批量预处理存量 Moltskin profile
+      // （阻止外部扩展弹窗 + 关闭 Chromium 159 OmniboxEverywhere「从桌面搜索」）。
+      {
+        let app_data_dir = {
+          let locked = self.inner.lock().await;
+          locked.app_data_dir.clone()
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+          crate::fp_browser::prepare_all_moltskin_profiles(&app_data_dir);
+        });
+      }
       let initial_shortcut = {
         let locked = self.inner.lock().await;
         locked.store.settings.global_shortcut.clone()

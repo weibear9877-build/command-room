@@ -2390,6 +2390,7 @@ impl SessionManager {
           &chrome,
           auto_approve_for_page,
           single_narrow,
+          false,
         )
         .await?;
         if crate::fp_browser::should_show_fp_active_notice() {
@@ -2755,6 +2756,7 @@ impl SessionManager {
       &chrome,
       auto_approve_for_page,
       want_enable_cdp,
+      false,
     )
     .await
     .map_err(|e| format!("拉起指纹浏览器失败：{e}"))?;
@@ -2863,6 +2865,7 @@ impl SessionManager {
       &chrome,
       auto_approve,
       single_narrow,
+      false,
     )
     .await
     .is_ok()
