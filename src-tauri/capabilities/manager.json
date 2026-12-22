@@ -51,6 +51,7 @@
     "allow-set-account-lightweight-chat",
     "allow-prewarm-account",
     "allow-batch-set-lightweight-chat",
+    "allow-optimize-background-chromium",
     "allow-send-direct-message",
     "allow-resolve-direct-approval",
     "allow-clear-direct-chat",
