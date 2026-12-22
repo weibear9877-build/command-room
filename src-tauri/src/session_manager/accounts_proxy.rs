@@ -1272,14 +1272,24 @@ impl SessionManager {
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let pid_str = provider_id.as_str().to_string();
-    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+    // v25.2：手动节点同样并发 8、单节点 6s 截止，避免个别死节点卡住整批
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
     let mut tasks = Vec::with_capacity(proxies.len());
     for proxy in proxies {
       let resolved = platform::resolve_proxy_url_template(&proxy, &pid_str, "probe000", Some("probe"));
       let permit_sem = Arc::clone(&sem);
       tasks.push(tokio::spawn(async move {
         let _permit = permit_sem.acquire_owned().await;
-        match platform::test_proxy_node_latency(&resolved).await {
+        let probe_res = match tokio::time::timeout(
+          std::time::Duration::from_secs(6),
+          platform::test_proxy_node_latency(&resolved),
+        )
+        .await
+        {
+          Ok(inner) => inner,
+          Err(_) => Err("测速超时".to_string()),
+        };
+        match probe_res {
           Ok(res) => ProxyPoolNodeTestResult {
             node_id: None,
             proxy,
