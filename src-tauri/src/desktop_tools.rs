@@ -508,10 +508,12 @@ pub fn build_webview_desktop_bridge_js(
     }}
 
     function postToNative(requestId, rawJson, approved) {{
+      // v24（安全加固 #1）：页面/URL 传来的 approved 标记一律不再发送/信任，
+      // 是否需要确认与最终放行只由原生后端校验真实待审批 request_id 并弹出系统确认框决定。
+      void approved;
       if (isDesktop) {{
         try {{
           var url = 'command-room-desktop://action?id=' + encodeURIComponent(requestId)
-            + '&approved=' + (approved ? '1' : '0')
             + '&payload=' + encodeURIComponent(toUrlSafeB64(rawJson));
           window.location.href = url;
           return true;
@@ -519,15 +521,14 @@ pub fn build_webview_desktop_bridge_js(
       }}
       var payloadStr = JSON.stringify({{
         requestId: requestId,
-        rawJson: rawJson,
-        approved: !!approved
+        rawJson: rawJson
       }});
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.commandRoomDesktop) {{
         window.webkit.messageHandlers.commandRoomDesktop.postMessage(payloadStr);
         return true;
       }}
       if (window.__commandRoomDesktop && typeof window.__commandRoomDesktop.postAction === 'function') {{
-        window.__commandRoomDesktop.postAction(requestId, rawJson, !!approved);
+        window.__commandRoomDesktop.postAction(requestId, rawJson, false);
         return true;
       }}
       return false;

@@ -814,6 +814,13 @@ pub struct AppSettings {
   pub translation_secondary_lang: String,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub translation_muse_uuids: Vec<String>,
+  /// v24：国内/局域网域名直连开关（默认关闭）。开启后由本地代理桥按规则将命中域名的流量
+  /// 绕过上游代理直连，仅影响出口 IP，不改动任何 Chromium 启动参数或指纹种子。
+  #[serde(default)]
+  pub domestic_direct_enabled: bool,
+  /// v24：国内直连域名规则（分号/逗号/换行分隔；支持 `*.example.com`、`.cn`、`<local>`、IP 等）。
+  #[serde(default = "default_domestic_direct_rules")]
+  pub domestic_direct_rules: String,
 }
 
 impl Default for AppSettings {
@@ -852,8 +859,54 @@ impl Default for AppSettings {
       translation_target_lang: default_translation_target_lang(),
       translation_secondary_lang: default_translation_secondary_lang(),
       translation_muse_uuids: Vec::new(),
+      domestic_direct_enabled: false,
+      domestic_direct_rules: default_domestic_direct_rules(),
     }
   }
+}
+
+/// v24：内置常用国内/局域网直连域名规则（仅在「国内网站直连」开关开启时生效）。
+pub fn default_domestic_direct_rules() -> String {
+  [
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "<local>",
+    "*.cn",
+    "*.qq.com",
+    "*.weixin.qq.com",
+    "*.baidu.com",
+    "*.taobao.com",
+    "*.tmall.com",
+    "*.jd.com",
+    "*.alipay.com",
+    "*.bilibili.com",
+    "*.zhihu.com",
+    "*.douyin.com",
+    "*.bytedance.com",
+    "*.163.com",
+    "*.126.com",
+    "*.sina.com.cn",
+    "*.weibo.com",
+    "*.aliyun.com",
+    "*.aliyuncs.com",
+    "*.myqcloud.com",
+    "*.feishu.cn",
+    "*.dingtalk.com",
+    "*.deepseek.com",
+    "*.moonshot.cn",
+    "*.bigmodel.cn",
+    "*.doubao.com",
+    "*.kimi.com",
+    "*.xiaohongshu.com",
+    "*.meituan.com",
+    "*.ctrip.com",
+    "*.amap.com",
+    "*.csdn.net",
+    "*.gitee.com",
+    "*.oschina.net",
+  ]
+  .join(";")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2416,6 +2469,20 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    }
+    if let Some(enabled) = settings_obj
+      .get("domesticDirectEnabled")
+      .or_else(|| settings_obj.get("domestic_direct_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.domestic_direct_enabled = enabled;
+    }
+    if let Some(rules) = settings_obj
+      .get("domesticDirectRules")
+      .or_else(|| settings_obj.get("domestic_direct_rules"))
+      .and_then(|v| v.as_str())
+    {
+      settings.domestic_direct_rules = rules.chars().take(16_000).collect();
     }
     if let Some(relay_val) = settings_obj
       .get("relayProxy")

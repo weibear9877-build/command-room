@@ -122,6 +122,18 @@ mod stub {
   pub fn close_account(_uuid: &str) {}
   pub fn close_all() {}
   pub async fn flush_cookie_sync(_uuid: &str) {}
+  /// v24：从 148 内核实时读取账号 Cookie（非 Windows 无实现）。
+  pub async fn live_cookie_specs(
+    _profile_dir: &Path,
+    _uuid: &str,
+    _provider_id: &str,
+  ) -> Option<Vec<crate::platform::ImportedCookieSpec>> {
+    None
+  }
+  /// v24：作废旧 Cookie 同步任务（非 Windows 无实现）。
+  pub fn invalidate_cookie_session(_uuid: &str) {}
+  /// v24：注销账号内核会话（非 Windows 无实现）。
+  pub fn purge_account_kernel_session(_uuid: &str) {}
   /// v23：记录主窗口 AppHandle（非 Windows 无实现）。
   pub fn set_app_handle(_app: &tauri::AppHandle) {}
   /// v23：直接读取 fp-chromium 完整 Cookie 并构造入口 URL 的协议请求头（非 Windows 无实现）。
@@ -660,6 +672,12 @@ mod imp {
     last_visible_at: Instant,
     /// 最近一次检查指纹浏览器 Cookie 变化的时间。
     last_cookie_check_at: Instant,
+    /// v24：快速文件指纹检查（每 ~1.5 秒）的时间与上一次 Cookies 数据库签名（大小 + mtime）。
+    /// 登录成功写入 Cookie 后 Cookies / -wal 变化会立刻触发一次同步，无需等满 10 秒。
+    last_cookie_quick_check_at: Instant,
+    last_cookie_sig: String,
+    /// v24：上次因文件变化强制即时同步的时间（节流，避免浏览过程中频繁读库）。
+    last_cookie_quick_sync_at: Option<Instant>,
     /// 最近一次已知的 Cookie 语义指纹（与账号导入存储一致时跳过回写）。
     cookie_fingerprint: String,
     cookie_sync_inflight: bool,
@@ -750,11 +768,68 @@ mod imp {
   const FP_IDLE_SLEEP_SECS: u64 = 300;
   /// 指纹浏览器 Cookie 变化检测间隔。
   const FP_COOKIE_SYNC_INTERVAL_SECS: u64 = 10;
+  /// v24：Cookies 数据库文件签名快速检查间隔（登录后尽快发现变化）。
+  const FP_COOKIE_QUICK_CHECK_MS: u64 = 1500;
+  /// v24：两次即时同步之间的最小间隔（节流，避免浏览过程中频繁读库/挂 CDP）。
+  const FP_COOKIE_QUICK_SYNC_MIN_GAP_MS: u64 = 4000;
 
   static STATE: OnceLock<Mutex<SharedState>> = OnceLock::new();
   static ACTIVE_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
   /// v23：全局保存一次 AppHandle，供协议模式兜底拉起隐藏 CDP 内核时使用。
   static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+  /// v24：账号会话代号；用户退出登录/清理会话/删除账号时递增，使清空之前已经开始或
+  /// 尚未完成的 Cookie 同步任务立即失效，绝不把旧登录态又合并回写回来。
+  static SESSION_EPOCHS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+  fn session_epochs() -> &'static Mutex<HashMap<String, u64>> {
+    SESSION_EPOCHS.get_or_init(|| Mutex::new(HashMap::new()))
+  }
+
+  fn cookie_session_epoch(uuid: &str) -> u64 {
+    session_epochs()
+      .lock()
+      .ok()
+      .and_then(|m| m.get(uuid.trim()).copied())
+      .unwrap_or(0)
+  }
+
+  /// v24：让该账号之前发出的 Cookie 同步任务全部作废（退出登录/清理会话时调用）。
+  pub fn invalidate_cookie_session(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    if let Ok(mut map) = session_epochs().lock() {
+      let entry = map.entry(clean.to_string()).or_insert(0);
+      *entry = entry.wrapping_add(1);
+    }
+  }
+
+  /// 删除该账号在外部指纹浏览器目录 `account-<uuid>` 中的授权/登录资料。
+  pub fn clear_external_profile(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    let dir = external_kernel_profile_root().join(format!("account-{clean}"));
+    if dir.exists() {
+      let _ = std::fs::remove_dir_all(&dir);
+    }
+  }
+
+  /// v24（安全加固 #6）：彻底注销该账号的内核会话——结束 148 内核与协议授权窗口、
+  /// 清掉其外置授权资料目录（account-<uuid>），并作废旧 Cookie 同步任务。
+  /// WebView2 资料目录与 fp-chromium 资料目录由调用方随后整体删除。
+  pub fn purge_account_kernel_session(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    invalidate_cookie_session(clean);
+    close_account(clean);
+    close_auth_window(clean);
+    clear_external_profile(clean);
+  }
 
   pub fn set_app_handle(app: &AppHandle) {
     let _ = APP_HANDLE.set(app.clone());
@@ -1114,14 +1189,22 @@ mod imp {
   /// 2) 重新注册 Page.addScriptToEvaluateOnNewDocument 的初始化脚本，
   ///    保证之后新加载/跳转的文档也使用新的开关值。
   pub fn update_auto_approve(enabled: bool) {
-    let snapshot: Vec<(String, u16, Option<String>, Option<String>)> = {
+    let snapshot: Vec<(String, u16, u32, Option<String>, Option<String>)> = {
       let mut st = lock_state();
       st.auto_approve_enabled = enabled;
       st
         .accounts
         .iter()
         .filter(|(_, i)| i.cdp_port != 0)
-        .map(|(u, i)| (u.clone(), i.cdp_port, i.target_id.clone(), i.script_id.clone()))
+        .map(|(u, i)| {
+          (
+            u.clone(),
+            i.cdp_port,
+            i.pid,
+            i.target_id.clone(),
+            i.script_id.clone(),
+          )
+        })
         .collect()
     };
     if snapshot.is_empty() {
@@ -1135,9 +1218,10 @@ mod imp {
       else {
         return;
       };
-      for (uuid, port, target_id, old_id) in snapshot {
+      for (uuid, port, pid, target_id, old_id) in snapshot {
         if let Some((new_target, new_script)) = cdp_apply_auto_approve(
           &client,
+          pid,
           port,
           target_id.as_deref(),
           old_id.as_deref(),
@@ -1372,6 +1456,9 @@ mod imp {
           profile_dir: profile_dir.map(|p| p.to_path_buf()).unwrap_or_default(),
           last_visible_at: Instant::now(),
           last_cookie_check_at: Instant::now(),
+          last_cookie_quick_check_at: Instant::now(),
+          last_cookie_sig: String::new(),
+          last_cookie_quick_sync_at: None,
           cookie_fingerprint: String::new(),
           cookie_sync_inflight: false,
           last_applied_rect: None,
@@ -1929,6 +2016,98 @@ mod imp {
       .ok()
       .and_then(|l| l.local_addr().ok())
       .map(|a| a.port())
+  }
+
+  // ---------- v24（安全加固 #4）：CDP 端口归属校验，防本机无关进程抢占端口冒充 ----------
+  #[repr(C)]
+  struct MibTcpRowOwnerPid {
+    state: u32,
+    local_addr: u32,
+    local_port: u32,
+    remote_addr: u32,
+    remote_port: u32,
+    owning_pid: u32,
+  }
+
+  #[link(name = "iphlpapi")]
+  extern "system" {
+    fn GetExtendedTcpTable(
+      p_tcp_table: *mut c_void,
+      pdw_size: *mut u32,
+      b_order: i32,
+      ul_af: u32,
+      table_class: i32,
+      reserved: u32,
+    ) -> u32;
+  }
+
+  /// 返回监听指定 TCP 端口（仅 127.0.0.1 回环）的进程 PID。
+  fn port_listener_pid(port: u16) -> Option<u32> {
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_LISTENER: i32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut size: u32 = 0;
+    unsafe {
+      let rc = GetExtendedTcpTable(
+        std::ptr::null_mut(),
+        &mut size,
+        0,
+        AF_INET,
+        TCP_TABLE_OWNER_PID_LISTENER,
+        0,
+      );
+      if rc != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+        return None;
+      }
+      let mut buf = vec![0u8; size as usize];
+      let rc = GetExtendedTcpTable(
+        buf.as_mut_ptr() as *mut c_void,
+        &mut size,
+        0,
+        AF_INET,
+        TCP_TABLE_OWNER_PID_LISTENER,
+        0,
+      );
+      if rc != 0 || buf.len() < 4 {
+        return None;
+      }
+      let count = *(buf.as_ptr() as *const u32) as usize;
+      let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+      let rows_ptr = buf.as_ptr().add(4) as *const MibTcpRowOwnerPid;
+      let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+      for i in 0..count {
+        if (i + 1) * row_size + 4 > buf.len() {
+          break;
+        }
+        let row = &*rows_ptr.add(i);
+        let p_local = (((row.local_port & 0xFF) << 8) | ((row.local_port >> 8) & 0xFF)) as u16;
+        if p_local == port && row.local_addr == loopback {
+          return Some(row.owning_pid);
+        }
+      }
+    }
+    None
+  }
+
+  /// 校验端口确实由本账号记录的浏览器进程（expected_pid）监听；不匹配一律拒绝连接。
+  fn verify_cdp_owner(expected_pid: u32, port: u16) -> Result<(), String> {
+    if port == 0 || expected_pid == 0 {
+      return Err("CDP 端口或进程标识无效".to_string());
+    }
+    match port_listener_pid(port) {
+      Some(pid) if pid == expected_pid => Ok(()),
+      Some(pid) => Err(format!(
+        "CDP 端口 {port} 归属校验失败（监听 PID {pid}，期望 {expected_pid}）"
+      )),
+      None => Err(format!("CDP 端口 {port} 未被目标浏览器进程监听")),
+    }
+  }
+
+  /// 只允许连接回环地址 127.0.0.1 上、且端口与目标 CDP 端口一致的 WebSocket 调试地址。
+  fn is_loopback_cdp_ws_url(ws_url: &str, port: u16) -> bool {
+    url::Url::parse(ws_url).ok().is_some_and(|u| {
+      u.scheme() == "ws" && u.host_str() == Some("127.0.0.1") && u.port() == Some(port)
+    })
   }
 
   fn fnv_hash(text: &str) -> String {
@@ -2958,7 +3137,8 @@ mod imp {
         loop {
         std::thread::sleep(Duration::from_millis(wait_ms));
         let mut fast_next = false;
-        let mut to_check: Vec<(String, u16, String, PathBuf, Option<String>, String)> = Vec::new();
+        let mut to_check: Vec<(String, u16, u32, String, PathBuf, Option<String>, String, u64)> =
+          Vec::new();
         let mut sleeping: Vec<String> = Vec::new();
         let mut to_dock_targets: Vec<DockTarget> = Vec::new();
         let mut relaunch_detached: Vec<(String, String, PathBuf, Option<String>, String)> =
@@ -2966,6 +3146,7 @@ mod imp {
         let mut viewport_updates: Vec<(
           String,
           u16,
+          u32,
           Option<String>,
           Option<(i32, i32)>,
           Option<String>,
@@ -3141,6 +3322,7 @@ mod imp {
                   viewport_updates.push((
                     uuid.clone(),
                     inst.cdp_port,
+                    inst.pid,
                     inst.target_id.clone(),
                     send_fit,
                     inst.fit_script_id.clone(),
@@ -3163,6 +3345,27 @@ mod imp {
                 continue;
               }
             }
+            // v24：每 ~1.5 秒比对一次 fp-chromium Cookies 数据库（含 -wal）大小与修改时间；
+            // 登录成功写入 Cookie 后立刻触发一次即时同步，不必等满 10 秒轮询。
+            if !is_auth && inst.last_cookie_quick_check_at.elapsed() >= Duration::from_millis(FP_COOKIE_QUICK_CHECK_MS) {
+              inst.last_cookie_quick_check_at = now;
+              let sig = cookie_db_signature(&inst.profile_dir);
+              if !sig.is_empty() && sig != inst.last_cookie_sig {
+                inst.last_cookie_sig = sig;
+                let can_quick_sync = inst
+                  .last_cookie_quick_sync_at
+                  .map(|t| t.elapsed() >= Duration::from_millis(FP_COOKIE_QUICK_SYNC_MIN_GAP_MS))
+                  .unwrap_or(true);
+                if can_quick_sync
+                  && !inst.cookie_sync_inflight
+                  && inst.last_cookie_check_at.elapsed()
+                    < Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS)
+                {
+                  inst.last_cookie_check_at = now - Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS);
+                  inst.last_cookie_quick_sync_at = Some(now);
+                }
+              }
+            }
             // v22：零 CDP 单屏（cdp_port == 0）也每 10 秒检查一次：不走 CDP，而是只读拷贝
             // fp-chromium 的 Cookies SQLite 并在本地解密读取，登录后能自动同步 Cookie 与亮绿点。
             if (inst.cdp_port != 0 || !is_auth)
@@ -3175,10 +3378,12 @@ mod imp {
               to_check.push((
                 uuid.clone(),
                 inst.cdp_port,
+                inst.pid,
                 inst.provider_id.clone(),
                 inst.profile_dir.clone(),
                 inst.target_id.clone(),
                 inst.cookie_fingerprint.clone(),
+                cookie_session_epoch(uuid),
               ));
             }
             if inst.hwnd != 0 && unsafe { IsWindow(inst.hwnd as Hwnd) } == 0 {
@@ -3516,11 +3721,11 @@ mod imp {
           }
         }
         // v13：异步下发 CDP 等比缩放适配（拆到状态锁外，避免阻塞 33ms 轮询）。
-        for (uuid, port, target_id, fit_viewport, old_script_id, mark_viewport) in viewport_updates
+        for (uuid, port, pid, target_id, fit_viewport, old_script_id, mark_viewport) in viewport_updates
         {
           tauri::async_runtime::spawn(async move {
             let (ok, new_script_id) =
-              cdp_apply_fit(port, target_id.as_deref(), fit_viewport, old_script_id).await;
+              cdp_apply_fit(pid, port, target_id.as_deref(), fit_viewport, old_script_id).await;
             let mut st = lock_state();
             if let Some(inst) = st.accounts.get_mut(&uuid) {
               inst.viewport_inflight = false;
@@ -3588,21 +3793,45 @@ mod imp {
         }
         // 每 ~10 秒检测一次指纹浏览器 Cookie 变化，有变化时回写到账号导入存储（协议聊天登录态）。
         if let Some(app) = app_opt {
-          for (uuid, port, provider_id, profile_dir, target_id, expected_fp) in to_check {
+          for (uuid, port, pid, provider_id, profile_dir, target_id, expected_fp, epoch) in to_check {
             let app_task = app.clone();
             tauri::async_runtime::spawn(async move {
-              // v23：带 CDP 实例取完整 CDP Cookie（权威）；零 CDP 实例从磁盘只读解密，
-              // 必须「完整（无 v20/无解密失败）且含认证 Cookie」才允许回写，绝不拿残缺/噪声集合覆盖已有登录态。
+              // v23/v24：带 CDP 实例取完整 CDP Cookie（权威，先校验端口归属）；零 CDP 实例从磁盘解密，
+              // 必须「目标服务域名范围内完整（无 v20/无解密失败）且含认证 Cookie」才允许回写。
               let (specs, authoritative, usable) = if port != 0 {
-                match cdp_fetch_cookies(port, target_id.as_deref()).await {
+                match cdp_fetch_cookies(pid, port, target_id.as_deref()).await {
                   Ok(s) => (s, true, true),
-                  Err(_) => (Vec::new(), true, false),
+                  Err(err) => {
+                    crate::observability::log_event(
+                      "WARN",
+                      "cookie",
+                      &format!("CDP 读取 Cookie 失败（{provider_id} / {uuid}）：{err}"),
+                    );
+                    (Vec::new(), true, false)
+                  }
                 }
               } else {
-                match read_fp_chromium_cookies_from_disk(&profile_dir) {
+                match read_fp_chromium_cookies_from_disk(&profile_dir, &provider_id) {
                   Ok(read) if read.is_complete() => (read.specs, false, true),
-                  Ok(_) => (Vec::new(), false, false),
-                  Err(_) => (Vec::new(), false, false),
+                  Ok(read) => {
+                    crate::observability::log_event(
+                      "WARN",
+                      "cookie",
+                      &format!(
+                        "磁盘 Cookie 快照不完整（{provider_id} / {uuid}：目标域 v20={} 解密失败={}），跳过一次回写等待下次完整快照",
+                        read.v20_skipped, read.failed_decrypt
+                      ),
+                    );
+                    (Vec::new(), false, false)
+                  }
+                  Err(err) => {
+                    crate::observability::log_event(
+                      "WARN",
+                      "cookie",
+                      &format!("读取磁盘 Cookie 失败（{provider_id} / {uuid}）：{err}"),
+                    );
+                    (Vec::new(), false, false)
+                  }
                 }
               };
               let filtered = if usable {
@@ -3619,7 +3848,7 @@ mod imp {
               } else {
                 filtered
               };
-              if !filtered.is_empty() {
+              if !filtered.is_empty() && cookie_session_epoch(&uuid) == epoch {
                 let fp = cookie_specs_fingerprint(&filtered);
                 let changed = {
                   let st = lock_state();
@@ -3636,6 +3865,7 @@ mod imp {
                       .sync_cookies_to_account(&app_task, &provider_id, &uuid, filtered.clone(), authoritative)
                       .await
                       .is_ok()
+                      && cookie_session_epoch(&uuid) == epoch
                     {
                       write_cookie_sync_marker(&profile_dir, &filtered);
                       {
@@ -3644,7 +3874,7 @@ mod imp {
                           inst.cookie_fingerprint = fp;
                         }
                       }
-                      // 同步成功后立刻用最新 Cookie 校验协议登录态，让 Hark / Muse 绿点自动亮起。
+                      // 同步成功后立刻用最新 Cookie 校验登录态并点亮绿点（覆盖所有网页类别）。
                       refresh_auth_after_cookie_sync(&app_task, &mgr, &provider_id, &uuid);
                     }
                   }
@@ -3737,9 +3967,12 @@ mod imp {
 
   async fn cdp_pick_page(
     client: &reqwest::Client,
+    expected_pid: u32,
     port: u16,
     preferred_target: Option<&str>,
   ) -> Option<(String, String)> {
+    // v24：连接前先校验端口确实由该账号的浏览器进程监听，避免本机无关进程抢占端口冒充 CDP。
+    verify_cdp_owner(expected_pid, port).ok()?;
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let resp = client.get(&list_url).send().await.ok()?;
     let val = resp.json::<serde_json::Value>().await.ok()?;
@@ -3756,6 +3989,9 @@ mod imp {
       let Some(ws) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
         continue;
       };
+      if !is_loopback_cdp_ws_url(ws, port) {
+        continue;
+      }
       let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
       if ty == "page" {
         if preferred_target == Some(id.as_str()) {
@@ -3783,12 +4019,13 @@ mod imp {
   /// 对运行中的指纹浏览器页面更新自动审批开关：替换新文档注入脚本并立即生效。
   async fn cdp_apply_auto_approve(
     client: &reqwest::Client,
+    expected_pid: u32,
     port: u16,
     preferred_target: Option<&str>,
     old_script_id: Option<&str>,
     enabled: bool,
   ) -> Option<(String, Option<String>)> {
-    let (target_id, ws_url) = cdp_pick_page(client, port, preferred_target).await?;
+    let (target_id, ws_url) = cdp_pick_page(client, expected_pid, port, preferred_target).await?;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
       .await
       .ok()?;
@@ -3909,6 +4146,7 @@ mod imp {
   /// - None：弹出大窗 / 隐藏 / 切回原生，移除脚本并清除 zoom 恢复 1:1。
   /// 返回 (是否成功, 新的新文档脚本 identifier)。
   async fn cdp_apply_fit(
+    expected_pid: u32,
     port: u16,
     preferred_target: Option<&str>,
     fit: Option<(i32, i32)>,
@@ -3921,7 +4159,7 @@ mod imp {
     else {
       return (false, old_script_id);
     };
-    let Some((_target, ws_url)) = cdp_pick_page(&client, port, preferred_target).await else {
+    let Some((_target, ws_url)) = cdp_pick_page(&client, expected_pid, port, preferred_target).await else {
       return (false, old_script_id);
     };
     let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url.as_str()).await else {
@@ -3993,6 +4231,7 @@ mod imp {
   /// 不调用 `Page.enable` / `Network.enable` / `Runtime.enable`，避免被 Cloudflare Turnstile 判为自动化。
   /// `navigate`：仅当窗口以 `--app=data:text/html,` 空白页启动（需要先写 Cookie 再跳转）时为 true。
   async fn cdp_bootstrap(
+    expected_pid: u32,
     port: u16,
     entry_url: &str,
     cookie_values: Vec<serde_json::Value>,
@@ -4013,6 +4252,10 @@ mod imp {
     let mut ws_url: Option<String> = None;
     let mut page_target_id: Option<String> = None;
     for _ in 0..80 {
+      if verify_cdp_owner(expected_pid, port).is_err() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        continue;
+      }
       if let Ok(resp) = client.get(&list_url).send().await {
         if let Ok(val) = resp.json::<serde_json::Value>().await {
           if let Some(arr) = val.as_array() {
@@ -4024,6 +4267,9 @@ mod imp {
               let Some(u) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
                 continue;
               };
+              if !is_loopback_cdp_ws_url(u, port) {
+                continue;
+              }
               let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
               let id = item
                 .get("id")
@@ -4242,6 +4488,7 @@ mod imp {
 
   /// 通过 CDP `Network.getAllCookies` 拉取指纹浏览器当前的全部 Cookie 并转为导入格式。
   async fn cdp_fetch_cookies(
+    expected_pid: u32,
     port: u16,
     preferred_target: Option<&str>,
   ) -> Result<Vec<ImportedCookieSpec>, String> {
@@ -4250,9 +4497,9 @@ mod imp {
       .timeout(Duration::from_millis(1500))
       .build()
       .map_err(|e| format!("创建 CDP 客户端失败: {e}"))?;
-    let (target_id, ws_url) = cdp_pick_page(&client, port, preferred_target)
+    let (target_id, ws_url) = cdp_pick_page(&client, expected_pid, port, preferred_target)
       .await
-      .ok_or_else(|| "CDP 页面不可用".to_string())?;
+      .ok_or_else(|| "CDP 页面不可用（端口归属校验未通过或未就绪）".to_string())?;
     let _ = target_id;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
       .await
@@ -4331,29 +4578,31 @@ mod imp {
           (
             app.clone(),
             i.cdp_port,
+            i.pid,
             i.provider_id.clone(),
             i.profile_dir.clone(),
             i.target_id.clone(),
             i.cookie_fingerprint.clone(),
+            cookie_session_epoch(uuid),
           )
         })
       })
     };
-    let Some((app, port, provider_id, profile_dir, target_id, expected_fp)) = info else {
+    let Some((app, port, pid, provider_id, profile_dir, target_id, expected_fp, epoch)) = info else {
       return;
     };
     // v22/v23：带 CDP 的实例直接走 CDP（完整权威）；零 CDP 单屏只读拷贝 SQLite 并本地解密，
-    // 必须完整且含认证 Cookie 才允许回写；不完整（如 v20 App-Bound）时若账号处于协议模式，
+    // 必须「目标服务域名范围完整」且含认证 Cookie 才允许回写；不完整时若账号处于协议模式，
     // 由隐藏 CDP 内核兜底读取，绝不拿残缺 Cookie 覆盖已有登录态。
     let fut = async {
       let mut authoritative = port != 0;
       let specs = if port != 0 {
-        match cdp_fetch_cookies(port, target_id.as_deref()).await {
+        match cdp_fetch_cookies(pid, port, target_id.as_deref()).await {
           Ok(s) => s,
           Err(_) => return,
         }
       } else {
-        match read_fp_chromium_cookies_from_disk(&profile_dir) {
+        match read_fp_chromium_cookies_from_disk(&profile_dir, &provider_id) {
           Ok(read) if read.is_complete() => read.specs,
           _ => match rescue_protocol_specs(&app, uuid, &provider_id).await {
             Ok(s) => {
@@ -4364,6 +4613,9 @@ mod imp {
           },
         }
       };
+      if cookie_session_epoch(uuid) != epoch {
+        return;
+      }
       let filtered = filter_cookies_for_provider(&specs, &provider_id);
       if filtered.is_empty() {
         return;
@@ -4387,6 +4639,7 @@ mod imp {
           .sync_cookies_to_account(&app, &provider_id, uuid, filtered.clone(), authoritative)
           .await
           .is_ok()
+          && cookie_session_epoch(uuid) == epoch
         {
           write_cookie_sync_marker(&profile_dir, &filtered);
           {
@@ -4402,8 +4655,8 @@ mod imp {
     let _ = tokio::time::timeout(Duration::from_millis(9000), fut).await;
   }
 
-  /// v22：Cookie 回写成功后，立刻用最新 Cookie 按协议接口校验一次登录态（Hark / Muse），
-  /// 让已登录的绿点与「协议 | 网页」切换控件在零 CDP 单屏下自动出现。
+  /// v22/v24：Cookie 回写成功后，立刻用最新 Cookie 按对应服务接口校验登录态（覆盖全部支持 Cookie 的类别：
+  /// Hark / Muse / 小豆 / Dot / Gemini / Cue），让登录后的绿点与「协议 | 网页」切换控件自动出现。
   /// 注意：必须通过独立任务（spawn）执行，不能在本 await 链里直接 await——
   /// 协议校验链路会反向调用 fp_browser::flush_cookie_sync，直接 await 会形成异步递归（E0733）。
   fn refresh_auth_after_cookie_sync(
@@ -4415,19 +4668,25 @@ mod imp {
     let Some(pid) = crate::providers::ProviderId::parse(provider_id) else {
       return;
     };
-    if !pid.is_hark() && !pid.is_muse() {
+    if pid.is_custom() {
+      // 自定义网站账号恒为已登录态，无需接口校验。
       return;
     }
-    let key = crate::storage::AccountKey {
-      provider_id: pid,
-      uuid: uuid.to_string(),
-    };
+    let uuid_owned = uuid.to_string();
     let app = app.clone();
     let mgr = std::sync::Arc::clone(mgr);
     tauri::async_runtime::spawn(async move {
-      let _ = mgr
-        .refresh_lightweight_account_status(&app, key, false)
-        .await;
+      if pid.is_cue() {
+        let _ = mgr.refresh_cue_account_status(&app, &uuid_owned).await;
+      } else {
+        let key = crate::storage::AccountKey {
+          provider_id: pid,
+          uuid: uuid_owned,
+        };
+        let _ = mgr
+          .refresh_lightweight_account_status_after_sync(&app, key)
+          .await;
+      }
     });
   }
 
@@ -4551,12 +4810,14 @@ mod imp {
     }
   }
 
-  /// v23：从磁盘 SQLite 解密得到的 Cookie 快照及其完整性。
-  /// 只要存在任何无法解密的加密 Cookie（例如 Chromium v20 App-Bound）或解密失败，
-  /// `is_complete()` 就为 false，调用方严禁用这种不完整快照覆盖/清空已有登录 Cookie。
+  /// v23/v24：从磁盘 SQLite 解密得到的 Cookie 快照及其完整性（按目标服务允许域名口径）。
+  /// `failed_decrypt` / `v20_skipped` 只统计落在目标服务允许域名内的 Cookie，
+  /// 无关第三方域名的 v20 不再阻塞 Hark/Muse 等服务的同步；目标域内出现任何无法解密项即视为不完整。
+  #[derive(Default)]
   struct DiskCookieRead {
     specs: Vec<ImportedCookieSpec>,
     total_rows: usize,
+    scoped_rows: usize,
     failed_decrypt: usize,
     v20_skipped: usize,
   }
@@ -4567,24 +4828,126 @@ mod imp {
     }
   }
 
-  /// v22：零 CDP 单屏（宽屏普通窗口，未开 --remote-debugging-port）下读取 fp-chromium 当前 Cookie：
-  /// 把 `fp-chromium/Network/Cookies` 连同 -wal/-shm 只读拷贝到临时目录，用 Local State 的 DPAPI 主密钥
-  /// 解密每条 v10/v11 Cookie，全程不接触 CDP / 调试端口，不会给登录页或 Turnstile 带入自动化痕迹。
-  /// v23：显式识别 v20/v24 App-Bound 加密并回报完整性，交给上层决定是否回写（绝不静默丢 Cookie 覆盖）。
-  fn read_fp_chromium_cookies_from_disk(profile_dir: &Path) -> Result<DiskCookieRead, String> {
-    let fp_profile = profile_dir.join("fp-chromium");
-    // Chromium 默认资料目录为 <user-data-dir>/Default，Cookies 在 Default/Network/Cookies；
-    // 同时兼容少数扁平目录布局。
-    let db_path = [
+  fn cookie_db_candidates(fp_profile: &Path) -> Vec<PathBuf> {
+    vec![
       fp_profile.join("Default").join("Network").join("Cookies"),
       fp_profile.join("Default").join("Cookies"),
       fp_profile.join("Network").join("Cookies"),
       fp_profile.join("Cookies"),
     ]
-    .into_iter()
-    .find(|p| p.is_file())
-    .ok_or_else(|| "fp-chromium Cookies 数据库尚未生成".to_string())?;
+  }
+
+  fn find_cookie_db(profile_dir: &Path) -> Option<PathBuf> {
+    cookie_db_candidates(&profile_dir.join("fp-chromium"))
+      .into_iter()
+      .find(|p| p.is_file())
+  }
+
+  fn path_file_sig(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+      .modified()
+      .ok()
+      .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+      .map(|d| d.as_millis())
+      .unwrap_or(0);
+    Some((meta.len(), mtime))
+  }
+
+  fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
+    let mut os = db.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+  }
+
+  /// v24：Cookies 数据库（主库 + -wal）的大小/mtime 签名，用于快速发现登录后 Cookie 变化。
+  fn cookie_db_signature(profile_dir: &Path) -> String {
+    let Some(db) = find_cookie_db(profile_dir) else {
+      return String::new();
+    };
+    let mut parts = Vec::new();
+    for (label, path) in [("db", db.clone()), ("wal", sidecar_path(&db, "-wal"))] {
+      if let Some((len, mtime)) = path_file_sig(&path) {
+        parts.push(format!("{label}:{len}:{mtime}"));
+      }
+    }
+    parts.join("|")
+  }
+
+  /// v24（安全加固 #7）：稳定拷贝 Cookies 主库 + -wal 到临时目录：
+  /// 拷贝前后比对源文件大小与修改时间，仍在变化则短暂重试；只拷主库与 -wal，不拷 -shm，
+  /// 以读写方式打开临时副本让 SQLite 自行回放 -wal 并重建 -shm。
+  fn copy_cookie_db_stable(src_db: &Path, dst_db: &Path) -> Result<(), String> {
+    let src_wal = sidecar_path(src_db, "-wal");
+    let dst_wal = sidecar_path(dst_db, "-wal");
+    let dst_shm = sidecar_path(dst_db, "-shm");
+    let _ = std::fs::remove_file(&dst_shm);
+    let mut last_err = String::new();
+    for attempt in 0..6 {
+      let before = (path_file_sig(src_db), path_file_sig(&src_wal));
+      let copy_res = std::fs::copy(src_db, dst_db)
+        .map_err(|e| format!("复制 Cookies 数据库失败: {e}"))
+        .and_then(|_| {
+          if src_wal.is_file() {
+            std::fs::copy(&src_wal, &dst_wal)
+              .map(|_| ())
+              .map_err(|e| format!("复制 Cookies WAL 失败: {e}"))
+          } else {
+            let _ = std::fs::remove_file(&dst_wal);
+            Ok(())
+          }
+        });
+      let after = (path_file_sig(src_db), path_file_sig(&src_wal));
+      let dst_ok = match before.0 {
+        Some((len, _)) => path_file_sig(dst_db).map(|(l, _)| l) == Some(len),
+        None => false,
+      } && match before.1 {
+        Some((len, _)) => path_file_sig(&dst_wal).map(|(l, _)| l) == Some(len),
+        None => true,
+      };
+      match copy_res {
+        Ok(()) if before == after && dst_ok => return Ok(()),
+        Ok(()) => {
+          last_err = "Cookies 数据库在拷贝过程中持续变化".to_string();
+        }
+        Err(err) => {
+          last_err = err;
+        }
+      }
+      if attempt < 5 {
+        std::thread::sleep(Duration::from_millis(35 + attempt as u64 * 25));
+      }
+    }
+    Err(last_err)
+  }
+
+  fn cookie_host_in_scope(host: &str, hosts: &[String]) -> bool {
+    if hosts.is_empty() {
+      return true;
+    }
+    let clean = host.trim().trim_start_matches('.').to_ascii_lowercase();
+    !clean.is_empty()
+      && hosts
+        .iter()
+        .any(|allowed| crate::providers::host_matches(&clean, allowed))
+  }
+
+  /// v22/v24：零 CDP 单屏（宽屏普通窗口，未开 --remote-debugging-port）下读取 fp-chromium 当前 Cookie：
+  /// 稳定拷贝 `Cookies` 与 `-wal` 到临时目录后以读写方式打开（让 SQLite 正确回放 WAL），
+  /// 用 Local State 的 DPAPI 主密钥解密每条 v10/v11 Cookie，全程不接触 CDP / 调试端口。
+  /// v24（安全加固 #7）：完整性按目标服务允许域名口径判断；SQL 读取错误一律如实返回 Err，
+  /// 绝不把读取失败伪装成「0 行完整」。
+  fn read_fp_chromium_cookies_from_disk(
+    profile_dir: &Path,
+    provider_id: &str,
+  ) -> Result<DiskCookieRead, String> {
+    let fp_profile = profile_dir.join("fp-chromium");
+    let db_path = cookie_db_candidates(&fp_profile)
+      .into_iter()
+      .find(|p| p.is_file())
+      .ok_or_else(|| "fp-chromium Cookies 数据库尚未生成".to_string())?;
     let key = load_fp_chromium_master_key(&fp_profile)?;
+    let scoped_hosts = provider_cookie_hosts(provider_id);
     let tmp_dir = std::env::temp_dir().join(format!(
       "command_room_fp_cookie_db_{}",
       uuid::Uuid::new_v4().simple()
@@ -4592,28 +4955,25 @@ mod imp {
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
     let dst = tmp_dir.join("Cookies");
     let read_res = (|| -> Result<DiskCookieRead, String> {
-      std::fs::copy(&db_path, &dst).map_err(|e| format!("复制 Cookies 数据库失败: {e}"))?;
-      for suffix in ["-wal", "-shm"] {
-        let mut sidecar_os = db_path.as_os_str().to_os_string();
-        sidecar_os.push(suffix);
-        let sidecar_src = PathBuf::from(sidecar_os);
-        if sidecar_src.is_file() {
-          let mut dst_os = dst.as_os_str().to_os_string();
-          dst_os.push(suffix);
-          let _ = std::fs::copy(&sidecar_src, PathBuf::from(dst_os));
-        }
-      }
+      copy_cookie_db_stable(&db_path, &dst)?;
+      // v24：读写方式打开临时副本（非只读），SQLite 才能回放 -wal 并重建 -shm。
       let conn = rusqlite::Connection::open_with_flags(
         &dst,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
       )
       .map_err(|e| format!("打开 Cookies 数据库失败: {e}"))?;
-      let db_version: i64 = conn
-        .query_row("SELECT value FROM meta WHERE key='version'", [], |row| {
+      let db_version: i64 = match conn.query_row(
+        "SELECT value FROM meta WHERE key='version'",
+        [],
+        |row| {
           let raw: String = row.get(0)?;
           Ok(raw.parse::<i64>().unwrap_or(0))
-        })
-        .unwrap_or(0);
+        },
+      ) {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+        Err(e) => return Err(format!("读取 Cookies 元数据失败: {e}")),
+      };
       let mut stmt = conn
         .prepare(
           "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_httponly, is_secure, samesite FROM cookies",
@@ -4630,7 +4990,7 @@ mod imp {
         is_secure: i64,
         samesite: i64,
       }
-      let rows: Vec<RawCookieRow> = stmt
+      let mapped = stmt
         .query_map([], |row| {
           Ok(RawCookieRow {
             host_key: row.get(0)?,
@@ -4641,19 +5001,26 @@ mod imp {
             expires_utc: row.get(5)?,
             is_httponly: row.get(6)?,
             is_secure: row.get(7)?,
-            samesite: row.get(8).unwrap_or(-1),
+            samesite: row.get::<_, Option<i64>>(8)?.unwrap_or(-1),
           })
         })
-        .map_err(|e| format!("读取 Cookies 失败: {e}"))?
-        .flatten()
-        .collect();
+        .map_err(|e| format!("读取 Cookies 失败: {e}"))?;
+      let mut rows: Vec<RawCookieRow> = Vec::new();
+      for row in mapped {
+        rows.push(row.map_err(|e| format!("逐行读取 Cookies 失败: {e}"))?);
+      }
       let now_secs = (crate::storage::now_ms() / 1000) as i64;
       let total_rows = rows.len();
+      let mut scoped_rows = 0usize;
       let mut failed_decrypt = 0usize;
       let mut v20_skipped = 0usize;
       let mut specs = Vec::new();
       for r in rows {
-        // v23：先判断过期，再解密，避免把已过期行误计为解密失败。
+        let in_scope = cookie_host_in_scope(&r.host_key, &scoped_hosts);
+        if in_scope {
+          scoped_rows += 1;
+        }
+        // 先判断过期，再解密，避免把已过期行误计为解密失败。
         let max_age_secs = if r.expires_utc <= 0 {
           None
         } else {
@@ -4667,13 +5034,17 @@ mod imp {
           r.value
         } else if !r.encrypted_value.is_empty() {
           if r.encrypted_value.starts_with(b"v20") || r.encrypted_value.starts_with(b"v24") {
-            v20_skipped += 1;
+            if in_scope {
+              v20_skipped += 1;
+            }
             continue;
           }
           match decrypt_chromium_cookie_value(&key, &r.encrypted_value, &r.host_key, db_version) {
             Some(v) => v,
             None => {
-              failed_decrypt += 1;
+              if in_scope {
+                failed_decrypt += 1;
+              }
               continue;
             }
           }
@@ -4704,6 +5075,7 @@ mod imp {
       Ok(DiskCookieRead {
         specs,
         total_rows,
+        scoped_rows,
         failed_decrypt,
         v20_skipped,
       })
@@ -4713,15 +5085,19 @@ mod imp {
   }
 
   /// v22：通过已有 CDP 实例发送 Page.reload（不调用 Page.enable / Runtime.enable，短连接即关）。
-  async fn cdp_reload_page(port: u16, preferred_target: Option<&str>) -> Result<(), String> {
+  async fn cdp_reload_page(
+    expected_pid: u32,
+    port: u16,
+    preferred_target: Option<&str>,
+  ) -> Result<(), String> {
     let client = reqwest::Client::builder()
       .no_proxy()
       .timeout(Duration::from_millis(1200))
       .build()
       .map_err(|e| format!("创建 CDP 客户端失败: {e}"))?;
-    let (_target_id, ws_url) = cdp_pick_page(&client, port, preferred_target)
+    let (_target_id, ws_url) = cdp_pick_page(&client, expected_pid, port, preferred_target)
       .await
-      .ok_or_else(|| "CDP 页面不可用".to_string())?;
+      .ok_or_else(|| "CDP 页面不可用（端口归属校验未通过或未就绪）".to_string())?;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
       .await
       .map_err(|e| format!("CDP 连接失败: {e}"))?;
@@ -4746,15 +5122,15 @@ mod imp {
     if clean.is_empty() {
       return Err("缺少账号 UUID".to_string());
     }
-    let (running, port, target_id, was_detached) = {
+    let (running, port, pid, target_id, was_detached) = {
       let st = lock_state();
       match st.accounts.get(clean) {
-        Some(inst) => (true, inst.cdp_port, inst.target_id.clone(), inst.detached),
-        None => (false, 0, None, false),
+        Some(inst) => (true, inst.cdp_port, inst.pid, inst.target_id.clone(), inst.detached),
+        None => (false, 0, 0, None, false),
       }
     };
     if running && port != 0 {
-      if cdp_reload_page(port, target_id.as_deref()).await.is_ok() {
+      if cdp_reload_page(pid, port, target_id.as_deref()).await.is_ok() {
         resync_account(clean);
         let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": clean }));
         return Ok(());
@@ -5037,6 +5413,9 @@ mod imp {
           profile_dir: profile_dir.to_path_buf(),
           last_visible_at: Instant::now(),
           last_cookie_check_at: Instant::now(),
+          last_cookie_quick_check_at: Instant::now(),
+          last_cookie_sig: String::new(),
+          last_cookie_quick_sync_at: None,
           cookie_fingerprint: initial_cookie_fp,
           cookie_sync_inflight: false,
           last_applied_rect: None,
@@ -5073,6 +5452,7 @@ mod imp {
       let uuid_owned = uuid.to_string();
       tauri::async_runtime::spawn(async move {
         cdp_bootstrap(
+          pid,
           port,
           &entry_owned,
           inject_values,
@@ -5145,31 +5525,109 @@ mod imp {
       .join("; ")
   }
 
-  /// v23：直接从 fp-chromium 读取该账号当前最新 Cookie 生成入口 URL 的请求头。
-  /// - 带 CDP 的实例：直接 Network.getAllCookies（完整含 httpOnly，权威）；
-  /// - 零 CDP 实例：仅当磁盘解密完整（无 v20/无失败项）且非空时使用。
+  /// v24：判断该账号当前是否正显示在右侧舞台的网页窗口中（单窗/2/4 分屏有真实网页 hole，
+  /// 或窗口已 shown / 弹出大窗）。安全加固 #5：为 true 时协议兜底一律不得挂 CDP、导航或重启该窗口。
+  fn account_visibly_displayed(uuid: &str) -> bool {
+    let st = lock_state();
+    if let Some(inst) = st.accounts.get(uuid) {
+      if inst.shown || inst.detached {
+        return true;
+      }
+    }
+    if st.single_slot.as_ref().is_some_and(|(u, _)| u == uuid) {
+      return true;
+    }
+    st.split_slots.iter().any(|s| s.uuid == uuid)
+  }
+
+  /// 读取账号当前是否处于协议模式（lightweight_chat）。
+  async fn account_lightweight_flag(uuid: &str) -> Option<bool> {
+    let app = {
+      let st = lock_state();
+      st.app.clone().or_else(|| APP_HANDLE.get().cloned())
+    }?;
+    let mgr = app
+      .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()?
+      .inner()
+      .clone();
+    let locked = mgr.inner.lock().await;
+    locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.uuid == uuid)
+      .map(|a| a.lightweight_chat)
+  }
+
+  /// v24：从该账号 148 内核实时读取最新 Cookie（供「复制 Cookie」使用）：
+  /// - 内核实例带 CDP：先校验端口归属再走 Network.getAllCookies（完整含 httpOnly）；
+  /// - 零 CDP 或 CDP 失败：读取完整磁盘解密快照（按目标服务域名口径完整）。
+  /// 不启动新进程、不向可见网页窗口挂 CDP。
+  pub async fn live_cookie_specs(
+    profile_dir: &Path,
+    uuid: &str,
+    provider_id: &str,
+  ) -> Option<Vec<ImportedCookieSpec>> {
+    let inst_info = {
+      let st = lock_state();
+      st.accounts
+        .get(uuid)
+        .map(|i| (i.cdp_port, i.pid, i.target_id.clone()))
+    };
+    if let Some((port, pid, target_id)) = inst_info {
+      if port != 0 && pid != 0 {
+        if let Ok(specs) = cdp_fetch_cookies(pid, port, target_id.as_deref()).await {
+          let filtered = filter_cookies_for_provider(&specs, provider_id);
+          if !filtered.is_empty() {
+            return Some(filtered);
+          }
+        }
+      }
+    }
+    match read_fp_chromium_cookies_from_disk(profile_dir, provider_id) {
+      Ok(read) if read.is_complete() => {
+        let filtered = filter_cookies_for_provider(&read.specs, provider_id);
+        if filtered.is_empty() {
+          None
+        } else {
+          Some(filtered)
+        }
+      }
+      _ => None,
+    }
+  }
+
+  /// v23/v24：直接从 fp-chromium 读取该账号当前最新 Cookie 生成入口 URL 的请求头。
+  /// - 协议模式（lightweight_chat=true）且网页窗口未显示、带 CDP 的实例：Network.getAllCookies（完整含 httpOnly，权威）；
+  /// - 其它情况（零 CDP 或网页模式/可见窗口）：只读目标服务域名口径完整的磁盘解密快照，
+  ///   绝不向正在网页模式登录/过人机验证的可见窗口挂 CDP。
   /// 不依赖 WebView2 存储来回倒一手，避免 v22 那种“写入损坏再读错”的链路。
   pub async fn protocol_cookie_header(
     uuid: &str,
     provider_id: &str,
     entry_url: &str,
   ) -> Option<String> {
-    let (port, target_id, profile_dir) = {
+    let (port, pid, target_id, profile_dir) = {
       let st = lock_state();
       let inst = st.accounts.get(uuid)?;
-      (inst.cdp_port, inst.target_id.clone(), inst.profile_dir.clone())
+      (
+        inst.cdp_port,
+        inst.pid,
+        inst.target_id.clone(),
+        inst.profile_dir.clone(),
+      )
     };
-    if port != 0 {
-      if let Ok(specs) = cdp_fetch_cookies(port, target_id.as_deref()).await {
+    let lightweight = account_lightweight_flag(uuid).await.unwrap_or(false);
+    if port != 0 && pid != 0 && lightweight && !account_visibly_displayed(uuid) {
+      if let Ok(specs) = cdp_fetch_cookies(pid, port, target_id.as_deref()).await {
         let filtered = filter_cookies_for_provider(&specs, provider_id);
         let header = cookie_header_from_specs(&filtered, entry_url);
         if !header.trim().is_empty() {
           return Some(header);
         }
       }
-      return None;
     }
-    match read_fp_chromium_cookies_from_disk(&profile_dir) {
+    match read_fp_chromium_cookies_from_disk(&profile_dir, provider_id) {
       Ok(read) if read.is_complete() => {
         let filtered = filter_cookies_for_provider(&read.specs, provider_id);
         let header = cookie_header_from_specs(&filtered, entry_url);
@@ -5183,17 +5641,12 @@ mod imp {
     }
   }
 
-  /// v23：协议模式下将零 CDP 实例重启为「隐藏 + 带 CDP」的指纹内核（同一资料目录与登录态），
-  /// 仅在账号处于协议模式（lightweight_chat=true，网页窗口本就隐藏）时允许，绝不打断正在显示的网页窗口。
-  async fn ensure_protocol_cdp_port(app: &AppHandle, uuid: &str) -> Result<u16, String> {
-    {
-      let st = lock_state();
-      if let Some(inst) = st.accounts.get(uuid) {
-        if inst.cdp_port != 0 {
-          return Ok(inst.cdp_port);
-        }
-      }
-    }
+  /// v23/v24：协议模式下将零 CDP 实例重启为「隐藏 + 带 CDP」的指纹内核（同一资料目录与登录态）。
+  /// 安全加固 #5 硬性守卫：仅当 lightweight_chat=true 且该账号网页窗口当前未显示在屏幕上
+  /// （单窗/2 分屏/4 分屏没有它的网页 hole、未 shown、未弹出大窗）时才允许；等待短暂隐藏过渡，
+  /// 绝不向可见网页窗口挂 CDP、导航或重启，守住防跳窗与 Turnstile 零干扰。
+  /// 返回 (CDP 端口, 浏览器进程 PID)。
+  async fn ensure_protocol_cdp_port(app: &AppHandle, uuid: &str) -> Result<(u16, u32), String> {
     let mgr = app
       .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
       .map(|s| s.inner().clone())
@@ -5208,7 +5661,7 @@ mod imp {
         .cloned()
         .ok_or_else(|| "未找到对应的账号记录".to_string())?;
       if !acc.lightweight_chat {
-        return Err("账号当前为网页模式，不切换调试端口".to_string());
+        return Err("账号当前为网页模式，已拒绝在网页窗口挂调试端口或重启".to_string());
       }
       let spec = crate::providers::resolve_provider(&acc.provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
@@ -5228,6 +5681,26 @@ mod imp {
         spec.info.entry_url.clone(),
       )
     };
+    // 切到协议模式后的过渡帧里网页窗口可能还没隐藏：最多等 1.5 秒。
+    for _ in 0..15 {
+      if !account_visibly_displayed(uuid) {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if account_visibly_displayed(uuid) {
+      return Err(
+        "账号网页窗口正在屏幕上显示，已拒绝后台挂调试端口/重启（防干扰登录与人机验证）".to_string(),
+      );
+    }
+    {
+      let st = lock_state();
+      if let Some(inst) = st.accounts.get(uuid) {
+        if inst.cdp_port != 0 && inst.pid != 0 {
+          return Ok((inst.cdp_port, inst.pid));
+        }
+      }
+    }
     let chrome = resolve_chrome(&profile_dir).ok_or_else(|| {
       "未检测到 fingerprint-chromium 指纹内核，请先安装指纹内核".to_string()
     })?;
@@ -5249,19 +5722,24 @@ mod imp {
       true,
     )
     .await?;
-    let port = lock_state()
+    let (port, pid) = lock_state()
       .accounts
       .get(uuid)
-      .map(|i| i.cdp_port)
-      .unwrap_or(0);
-    if port == 0 {
+      .map(|i| (i.cdp_port, i.pid))
+      .unwrap_or((0, 0));
+    if port == 0 || pid == 0 {
       return Err("未分配到 CDP 调试端口".to_string());
     }
-    Ok(port)
+    if account_visibly_displayed(uuid) {
+      let _ = sleep_account(uuid);
+      return Err("检测到账号已在网页窗口显示，已放弃协议兜底".to_string());
+    }
+    Ok((port, pid))
   }
 
   /// 带重试地等待刚拉起的 CDP 内核就绪并读取全部 Cookie。
   async fn cdp_fetch_cookies_wait(
+    expected_pid: u32,
     port: u16,
     target_id: Option<&str>,
   ) -> Result<Vec<ImportedCookieSpec>, String> {
@@ -5271,7 +5749,7 @@ mod imp {
       if Instant::now() >= deadline {
         break;
       }
-      match cdp_fetch_cookies(port, target_id).await {
+      match cdp_fetch_cookies(expected_pid, port, target_id).await {
         Ok(s) if !s.is_empty() => return Ok(s),
         Ok(_) => last_err = "CDP Cookie 为空".to_string(),
         Err(e) => last_err = e,
@@ -5286,8 +5764,8 @@ mod imp {
     uuid: &str,
     _provider_id: &str,
   ) -> Result<Vec<ImportedCookieSpec>, String> {
-    let port = ensure_protocol_cdp_port(app, uuid).await?;
-    cdp_fetch_cookies_wait(port, None).await
+    let (port, pid) = ensure_protocol_cdp_port(app, uuid).await?;
+    cdp_fetch_cookies_wait(pid, port, None).await
   }
 
   /// v23：协议模式缺少有效 Cookie（比如 v22 已被覆盖）时的兜底：
@@ -5298,8 +5776,8 @@ mod imp {
     provider_id: &str,
     entry_url: &str,
   ) -> Option<String> {
-    let port = ensure_protocol_cdp_port(app, uuid).await.ok()?;
-    let specs = cdp_fetch_cookies_wait(port, None).await.ok()?;
+    let (port, pid) = ensure_protocol_cdp_port(app, uuid).await.ok()?;
+    let specs = cdp_fetch_cookies_wait(pid, port, None).await.ok()?;
     let filtered = filter_cookies_for_provider(&specs, provider_id);
     let header = cookie_header_from_specs(&filtered, entry_url);
     if header.trim().is_empty() {
@@ -5370,15 +5848,19 @@ mod imp {
     let app = app_opt
       .or_else(|| APP_HANDLE.get().cloned())
       .ok_or_else(|| "指纹浏览器尚未初始化".to_string())?;
-    let port = ensure_protocol_cdp_port(&app, clean).await?;
+    let (port, pid) = ensure_protocol_cdp_port(&app, clean).await?;
+    // v24（安全加固 #5）：二次校验，绝不对可见网页窗口导航或挂 CDP。
+    if account_visibly_displayed(clean) {
+      return Err("账号网页窗口正在显示，已拒绝隐藏内核页面代发".to_string());
+    }
     let client = reqwest::Client::builder()
       .no_proxy()
       .timeout(Duration::from_millis(1500))
       .build()
       .map_err(|e| format!("创建 CDP 客户端失败: {e}"))?;
-    let (_target_id, ws_url) = cdp_pick_page(&client, port, None)
+    let (_target_id, ws_url) = cdp_pick_page(&client, pid, port, None)
       .await
-      .ok_or_else(|| "CDP 页面不可用".to_string())?;
+      .ok_or_else(|| "CDP 页面不可用（端口归属校验未通过或未就绪）".to_string())?;
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str())
       .await
       .map_err(|e| format!("CDP 连接失败: {e}"))?;

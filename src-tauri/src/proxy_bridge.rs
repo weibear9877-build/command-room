@@ -16,6 +16,85 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 const POOL_FAIL_THRESHOLD: u8 = 2;
 const POOL_COOLDOWN: Duration = Duration::from_secs(60);
 
+// ---------- v24：国内/局域网域名直连分流（即时生效，不改 Chromium 启动参数/指纹种子） ----------
+static DOMESTIC_DIRECT_ENABLED: AtomicBool = AtomicBool::new(false);
+static DOMESTIC_DIRECT_RULES: OnceLock<std::sync::RwLock<Vec<String>>> = OnceLock::new();
+
+fn domestic_rules_store() -> &'static std::sync::RwLock<Vec<String>> {
+  DOMESTIC_DIRECT_RULES.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+fn parse_domestic_direct_rules(raw: &str) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  for part in raw.split(|c: char| {
+    c == ';' || c == ',' || c == '\n' || c == '\r' || c == '\t' || c == ' ' || c == '，' || c == '；'
+  }) {
+    let mut rule = part.trim().to_ascii_lowercase();
+    if rule.is_empty() {
+      continue;
+    }
+    if let Some(rest) = rule.strip_prefix("*.") {
+      rule = format!("*.{rest}");
+    }
+    if !out.contains(&rule) {
+      out.push(rule);
+    }
+  }
+  out
+}
+
+/// 更新国内直连开关与规则（App 启动与设置保存时调用；代理桥每次建连即时读取）。
+pub fn set_domestic_direct_config(enabled: bool, rules: &str) {
+  let parsed = parse_domestic_direct_rules(rules);
+  {
+    let mut guard = domestic_rules_store()
+      .write()
+      .unwrap_or_else(|e| e.into_inner());
+    *guard = parsed;
+  }
+  DOMESTIC_DIRECT_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub fn is_domestic_direct_enabled() -> bool {
+  DOMESTIC_DIRECT_ENABLED.load(Ordering::SeqCst)
+}
+
+fn host_matches_rule(host: &str, rule: &str) -> bool {
+  let rule = rule.trim().to_ascii_lowercase();
+  if rule.is_empty() {
+    return false;
+  }
+  if rule == "<local>" {
+    return !host.contains('.') || host == "localhost" || host.ends_with(".local");
+  }
+  if let Some(suffix) = rule.strip_prefix("*.").or_else(|| rule.strip_prefix('.')) {
+    if suffix.is_empty() {
+      return false;
+    }
+    return host == suffix || host.ends_with(&format!(".{suffix}"));
+  }
+  host == rule || host.ends_with(&format!(".{rule}"))
+}
+
+/// 判断目标主机是否命中「国内网站直连」规则（开关关闭时恒为 false）。
+pub fn domestic_direct_for_host(raw_host: &str) -> bool {
+  if !DOMESTIC_DIRECT_ENABLED.load(Ordering::SeqCst) {
+    return false;
+  }
+  let host = raw_host
+    .trim()
+    .trim_matches(['[', ']'])
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
+  if host.is_empty() {
+    return false;
+  }
+  let guard = domestic_rules_store()
+    .read()
+    .unwrap_or_else(|e| e.into_inner());
+  guard.iter().any(|rule| host_matches_rule(&host, rule))
+}
+
 struct BridgeEntry {
   local_url: url::Url,
   shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -580,6 +659,10 @@ fn needs_local_bridge(proxy: &url::Url) -> bool {
 
 pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
   if !needs_local_bridge(upstream) {
+    // v24：开启「国内网站直连」后，免密 HTTP 代理也统一改走本地代理桥，以便按域名分流直连。
+    if is_domestic_direct_enabled() && matches!(upstream.scheme(), "http" | "https") {
+      return resolve_http_proxy_bridge(upstream, false);
+    }
     return Ok(upstream.clone());
   }
   resolve_http_proxy_bridge(upstream, false)
@@ -1083,6 +1166,99 @@ async fn finish_tunnel(
   Ok(())
 }
 
+fn request_target_host(method: &str, target: &str) -> Option<(String, u16)> {
+  if method.eq_ignore_ascii_case("CONNECT") {
+    split_host_port(target, 443).ok()
+  } else if let Ok(u) = url::Url::parse(target) {
+    let host = u.host_str()?.trim_matches(['[', ']']).to_string();
+    Some((host, u.port_or_known_default().unwrap_or(80)))
+  } else {
+    None
+  }
+}
+
+/// v24：命中「国内网站直连」规则时，绕过上游代理直接连接目标主机（CONNECT 隧道或明文 HTTP 转发）。
+async fn handle_domestic_direct(
+  mut client: TcpStream,
+  method: &str,
+  target: &str,
+  head_str: &str,
+  version: &str,
+  extra_bytes: &[u8],
+) -> Result<(), String> {
+  let Some((host, port)) = request_target_host(method, target) else {
+    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+    return Err("直连分流目标地址无效".to_string());
+  };
+  let connect_res = tokio::time::timeout(
+    CONNECT_TIMEOUT,
+    TcpStream::connect((host.as_str(), port)),
+  )
+  .await;
+  let remote = match connect_res {
+    Ok(Ok(stream)) => stream,
+    Ok(Err(err)) => {
+      let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+      return Err(format!("国内直连目标主机失败: {err}"));
+    }
+    Err(_) => {
+      let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+      return Err("直连目标主机超时".to_string());
+    }
+  };
+  let _ = remote.set_nodelay(true);
+  if method.eq_ignore_ascii_case("CONNECT") {
+    return finish_tunnel(client, Box::new(remote), true, Vec::new(), extra_bytes).await;
+  }
+  let Ok(parsed_target) = url::Url::parse(target) else {
+    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+    return Err("直连分流请求地址无效".to_string());
+  };
+  let mut path_and_query = parsed_target.path().to_string();
+  if path_and_query.is_empty() {
+    path_and_query.push('/');
+  }
+  if let Some(q) = parsed_target.query() {
+    path_and_query.push('?');
+    path_and_query.push_str(q);
+  }
+  let mut rebuilt = format!("{method} {path_and_query} {version}\r\n");
+  let mut has_host = false;
+  for line in head_str.split("\r\n").skip(1).take_while(|line| !line.is_empty()) {
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
+      continue;
+    }
+    if lower.starts_with("host:") {
+      has_host = true;
+    }
+    rebuilt.push_str(line);
+    rebuilt.push_str("\r\n");
+  }
+  if !has_host {
+    let host_hdr = if port == 80 {
+      host.clone()
+    } else {
+      format!("{host}:{port}")
+    };
+    rebuilt.push_str(&format!("Host: {host_hdr}\r\n"));
+  }
+  rebuilt.push_str("\r\n");
+  let mut remote = remote;
+  remote
+    .write_all(rebuilt.as_bytes())
+    .await
+    .map_err(|e| format!("直连发送请求失败: {e}"))?;
+  if !extra_bytes.is_empty() {
+    remote
+      .write_all(extra_bytes)
+      .await
+      .map_err(|e| format!("直连发送请求体失败: {e}"))?;
+  }
+  let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+  Ok(())
+}
+
 async fn handle_client(mut client: TcpStream, upstream: url::Url, public_only: bool) -> Result<(), String> {
   let _ = client.set_nodelay(true);
   let (buf, head_end) = tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut client))
@@ -1098,6 +1274,13 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url, public_only: b
 
   if public_only {
     return handle_public_media_request(client, &upstream, head_str, method, target, extra_bytes).await;
+  }
+
+  // v24：开启「国内网站直连」时，命中规则的域名直接绕过上游代理连接（即时生效）。
+  if let Some((host, _)) = request_target_host(method, target) {
+    if domestic_direct_for_host(&host) {
+      return handle_domestic_direct(client, method, target, head_str, version, extra_bytes).await;
+    }
   }
 
   match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
@@ -1255,6 +1438,13 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let target = parts.next().ok_or_else(|| "缺少请求目标".to_string())?;
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
+
+  // v24：代理池账号同样遵守「国内网站直连」规则（即时生效，即使池内节点全部不可用也可直连国内域名）。
+  if let Some((host, _)) = request_target_host(method, target) {
+    if domestic_direct_for_host(&host) {
+      return handle_domestic_direct(client, method, target, head_str, version, extra_bytes).await;
+    }
+  }
 
   let (candidates, proxies_snapshot) = {
     let mut guard = state.write().await;
@@ -1478,5 +1668,24 @@ mod tests {
     assert_eq!(resolved.port(), Some(7890));
     assert_eq!(resolved.username(), "alice");
     assert_eq!(resolved.password(), Some("s3cr3t"));
+  }
+
+  #[test]
+  fn domestic_direct_rules_match_domestic_and_local_hosts_only() {
+    let rules = parse_domestic_direct_rules(&crate::storage::default_domestic_direct_rules());
+    assert!(rules.iter().any(|r| host_matches_rule("www.baidu.com", r)));
+    assert!(rules.iter().any(|r| host_matches_rule("api.deepseek.com", r)));
+    assert!(rules.iter().any(|r| host_matches_rule("news.sina.com.cn", r)));
+    assert!(rules.iter().any(|r| host_matches_rule("localhost", r)));
+    assert!(rules.iter().any(|r| host_matches_rule("printer.local", r)));
+    assert!(rules.iter().any(|r| host_matches_rule("127.0.0.1", r)));
+    assert!(!rules.iter().any(|r| host_matches_rule("muse.ai", r)));
+    assert!(!rules.iter().any(|r| host_matches_rule("notqq.com", r)));
+    assert!(!rules.iter().any(|r| host_matches_rule("docs.google.com", r)));
+    let custom = parse_domestic_direct_rules("*.example.com, foo.cn；BAR.org\n*.example.com");
+    assert_eq!(custom, vec!["*.example.com", "foo.cn", "bar.org"]);
+    assert!(host_matches_rule("example.com", "*.example.com"));
+    assert!(host_matches_rule("a.b.example.com", "*.example.com"));
+    assert!(!host_matches_rule("badexample.com", "*.example.com"));
   }
 }

@@ -4172,45 +4172,50 @@ pub async fn write_windows_cookie_specs(
       let result = (|| {
         let core = view.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?;
         let manager = core.CookieManager()?;
+        // v24：逐条写入，单条辅助 Cookie 被 WebView2 拒绝不再中止整批（只要关键登录 Cookie 成功即可）。
         let apply_all = move |mgr: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CookieManager,
                               items: Vec<ImportedCookieSpec>|
-              -> Result<(), windows::core::Error> {
+              -> Vec<String> {
           let now = (crate::storage::now_ms() / 1000) as i64;
-          let mut cookies = Vec::with_capacity(items.len());
+          let mut failed: Vec<String> = Vec::new();
           for spec in items {
-            let cookie = mgr.CreateCookie(
-              &HSTRING::from(&spec.name),
-              &HSTRING::from(&spec.value),
-              &HSTRING::from(&spec.domain),
-              &HSTRING::from(&spec.path),
-            )?;
-            let max_age = spec
-              .max_age_secs
-              .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
-              .clamp(60, 365 * 86_400);
-            cookie.SetExpires((now + max_age) as f64)?;
-            cookie.SetIsSecure(spec.secure)?;
-            cookie.SetIsHttpOnly(spec.http_only)?;
-            let same_site = match spec.same_site.as_deref() {
-              Some("lax") => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX),
-              Some("strict") => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT),
-              Some("none") => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE),
-              _ => None,
-            };
-            if let Some(same_site) = same_site {
-              cookie.SetSameSite(same_site)?;
+            let name = spec.name.clone();
+            let one = (|| -> Result<(), windows::core::Error> {
+              let cookie = mgr.CreateCookie(
+                &HSTRING::from(&spec.name),
+                &HSTRING::from(&spec.value),
+                &HSTRING::from(&spec.domain),
+                &HSTRING::from(&spec.path),
+              )?;
+              let max_age = spec
+                .max_age_secs
+                .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
+                .clamp(60, 365 * 86_400);
+              cookie.SetExpires((now + max_age) as f64)?;
+              cookie.SetIsSecure(spec.secure)?;
+              cookie.SetIsHttpOnly(spec.http_only)?;
+              let same_site = match spec.same_site.as_deref() {
+                Some("lax") => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX),
+                Some("strict") => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT),
+                Some("none") => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE),
+                _ => None,
+              };
+              if let Some(same_site) = same_site {
+                cookie.SetSameSite(same_site)?;
+              }
+              mgr.AddOrUpdateCookie(&cookie)?;
+              Ok(())
+            })();
+            if let Err(err) = one {
+              failed.push(format!("{name}: {err}"));
             }
-            cookies.push(cookie);
           }
-          for cookie in cookies {
-            mgr.AddOrUpdateCookie(&cookie)?;
-          }
-          Ok(())
+          failed
         };
 
         if replace_conflicts.is_empty() && clear_hosts_owned.is_empty() {
-          apply_all(&manager, pending_specs)?;
-          let _ = sender.send(Ok(()));
+          let failed = apply_all(&manager, pending_specs);
+          let _ = sender.send(Ok::<Vec<String>, String>(failed));
           return Ok::<(), windows::core::Error>(());
         }
 
@@ -4219,20 +4224,27 @@ pub async fn write_windows_cookie_specs(
         manager.GetCookies(
           PCWSTR::null(),
           &GetCookiesCompletedHandler::create(Box::new(move |status, existing_list| {
-            let step = (|| {
-              status?;
+            let step = (|| -> Result<Vec<String>, String> {
+              status.map_err(|error| format!("读取已有 Cookie 失败: {error}"))?;
               if let Some(list) = existing_list {
                 let mut count = 0;
-                list.Count(&mut count)?;
+                list
+                  .Count(&mut count)
+                  .map_err(|error| format!("读取已有 Cookie 失败: {error}"))?;
                 for index in 0..count {
-                  let old = list.GetValueAtIndex(index)?;
+                  let old = list
+                    .GetValueAtIndex(index)
+                    .map_err(|error| format!("读取已有 Cookie 失败: {error}"))?;
                   let mut raw = PWSTR::null();
-                  old.Name(&mut raw)?;
+                  old.Name(&mut raw)
+                    .map_err(|error| format!("读取已有 Cookie 失败: {error}"))?;
                   let name = take_pwstr(raw);
-                  old.Domain(&mut raw)?;
+                  old.Domain(&mut raw)
+                    .map_err(|error| format!("读取已有 Cookie 失败: {error}"))?;
                   let domain = take_pwstr(raw).to_ascii_lowercase();
                   let dom_clean = domain.trim_start_matches('.');
-                  old.Path(&mut raw)?;
+                  old.Path(&mut raw)
+                    .map_err(|error| format!("读取已有 Cookie 失败: {error}"))?;
                   let path = take_pwstr(raw);
                   let clear_by_host = clear_hosts_owned
                     .iter()
@@ -4242,9 +4254,9 @@ pub async fn write_windows_cookie_specs(
                   }
                 }
               }
-              apply_all(&mgr_cb, pending_specs.clone())
+              Ok(apply_all(&mgr_cb, pending_specs.clone()))
             })();
-            let _ = completed.send(step.map_err(|error| format!("写入 Cookie 失败: {error}")));
+            let _ = completed.send(step);
             Ok(())
           })),
         )
@@ -4254,43 +4266,110 @@ pub async fn write_windows_cookie_specs(
       }
     })
     .map_err(|error| format!("访问 Windows WebView2 失败: {error}"))?;
-  tokio::time::timeout(std::time::Duration::from_secs(6), receiver.recv())
+  let write_failed = tokio::time::timeout(std::time::Duration::from_secs(6), receiver.recv())
     .await
     .map_err(|_| "写入账号 Cookie 超时".to_string())?
     .ok_or_else(|| "写入账号 Cookie 中断".to_string())??;
-
-  let written = read_windows_cookie_specs(webview, Vec::new()).await?;
-  let written_by_scope: std::collections::HashMap<_, _> = written
+  let critical_write_failed: Vec<String> = write_failed
     .iter()
-    .map(|cookie| {
-      let path = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
-      ((cookie.name.as_str(), cookie.domain.as_str(), path), cookie)
-    })
+    .filter(|msg| is_critical_sync_cookie_name(msg.split(':').next().unwrap_or("")))
+    .cloned()
     .collect();
-  let mut expected_by_scope = std::collections::HashMap::new();
-  for spec in specs {
-    let path = if spec.path.is_empty() { "/" } else { spec.path.as_str() };
-    expected_by_scope.insert(
-      (spec.name.as_str(), spec.domain.to_ascii_lowercase(), path),
-      spec,
+  if !critical_write_failed.is_empty() {
+    return Err(format!(
+      "关键 Cookie 写入 Windows 隔离资料失败: {}",
+      critical_write_failed.join("; ")
+    ));
+  }
+  if !write_failed.is_empty() {
+    crate::observability::log_event(
+      "WARN",
+      "cookie",
+      &format!(
+        "部分辅助 Cookie 写入被拒绝（已忽略，不阻断登录态）：{}",
+        write_failed.join("; ")
+      ),
     );
   }
-  if expected_by_scope.iter().any(|((name, domain, path), spec)| {
-    written_by_scope
-      .get(&(*name, domain.as_str(), *path))
-      .is_none_or(|cookie| {
-        cookie.value != spec.value
-          || cookie.secure != spec.secure
-          || cookie.http_only != spec.http_only
-          || spec
-            .same_site
-            .as_ref()
-            .is_some_and(|same_site| cookie.same_site.as_ref() != Some(same_site))
+
+  let written = read_windows_cookie_specs(webview, Vec::new()).await?;
+  let written_by_scope: std::collections::HashMap<(String, String, String), &ImportedCookieSpec> =
+    written
+      .iter()
+      .map(|cookie| {
+        let path = if cookie.path.is_empty() {
+          "/"
+        } else {
+          cookie.path.as_str()
+        };
+        let domain = cookie
+          .domain
+          .trim()
+          .trim_start_matches('.')
+          .to_ascii_lowercase();
+        ((cookie.name.clone(), domain, path.to_string()), cookie)
       })
-  }) {
-    return Err("部分 Cookie 未写入 Windows 隔离资料".to_string());
+      .collect();
+  let mut expected_by_scope: std::collections::HashMap<(String, String, String), &ImportedCookieSpec> =
+    std::collections::HashMap::new();
+  for spec in specs {
+    let path = if spec.path.is_empty() { "/" } else { spec.path.as_str() };
+    let domain = spec
+      .domain
+      .trim()
+      .trim_start_matches('.')
+      .to_ascii_lowercase();
+    expected_by_scope.insert((spec.name.clone(), domain, path.to_string()), spec);
+  }
+  if written_by_scope.is_empty() && !expected_by_scope.is_empty() {
+    return Err("Cookie 写入后回读为空".to_string());
+  }
+  let has_critical_expected = expected_by_scope
+    .keys()
+    .any(|(name, _, _)| is_critical_sync_cookie_name(name));
+  let mut critical_missing: Vec<String> = Vec::new();
+  let mut auxiliary_missing: Vec<String> = Vec::new();
+  for ((name, domain, path), spec) in expected_by_scope.iter() {
+    let lookup = (name.clone(), domain.clone(), path.clone());
+    let mismatch = written_by_scope
+      .get(&lookup)
+      .is_none_or(|cookie| {
+        cookie.value != spec.value || cookie.secure != spec.secure || cookie.http_only != spec.http_only
+      });
+    if !mismatch {
+      continue;
+    }
+    let label = format!("{name}@{domain}{path}");
+    if is_critical_sync_cookie_name(name) || !has_critical_expected {
+      critical_missing.push(label);
+    } else {
+      auxiliary_missing.push(label);
+    }
+  }
+  if !critical_missing.is_empty() {
+    return Err(format!(
+      "部分关键 Cookie 未写入 Windows 隔离资料: {}",
+      critical_missing.join(", ")
+    ));
+  }
+  if !auxiliary_missing.is_empty() {
+    crate::observability::log_event(
+      "WARN",
+      "cookie",
+      &format!(
+        "部分辅助 Cookie 回读不一致（已忽略，不影响登录态）：{}",
+        auxiliary_missing.join(", ")
+      ),
+    );
   }
   Ok(())
+}
+
+/// v24：Cookie 回写时“关键登录 Cookie”判定（认证类 Cookie 或 Cloudflare 放行 Cookie）。
+#[cfg(windows)]
+fn is_critical_sync_cookie_name(name: &str) -> bool {
+  let lower = name.trim().to_ascii_lowercase();
+  is_auth_cookie_name(&lower) || lower == "cf_clearance"
 }
 
 #[cfg(windows)]
@@ -4509,8 +4588,30 @@ pub async fn delete_desktop_profile(
     let _ = (app, parsed);
     let profile_dir = app_data_dir.join("profiles").join(uuid_str);
     if profile_dir.exists() {
-      std::fs::remove_dir_all(&profile_dir)
-        .map_err(|e| format!("清理资料目录被占用或失败: {e}"))?;
+      // v24：退出登录/删除账号彻底清理会话时，chrome 子进程可能刚被结束、文件句柄尚未释放，
+      // 小幅重试避免残留旧 WebView2 / fp-chromium Cookie 让登出后旧登录态复活。
+      let mut last_err: Option<std::io::Error> = None;
+      for attempt in 0..8 {
+        match std::fs::remove_dir_all(&profile_dir) {
+          Ok(()) => {
+            last_err = None;
+            break;
+          }
+          Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            last_err = None;
+            break;
+          }
+          Err(err) => {
+            last_err = Some(err);
+            if attempt < 7 {
+              std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+          }
+        }
+      }
+      if let Some(err) = last_err {
+        return Err(format!("清理资料目录被占用或失败: {err}"));
+      }
     }
     Ok(())
   }

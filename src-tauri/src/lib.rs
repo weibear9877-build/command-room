@@ -1682,6 +1682,8 @@ async fn update_app_settings(
   translation_target_lang: Option<String>,
   translation_secondary_lang: Option<String>,
   translation_muse_uuids: Option<Vec<String>>,
+  domestic_direct_enabled: Option<bool>,
+  domestic_direct_rules: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改应用设置".to_string());
@@ -1713,6 +1715,8 @@ async fn update_app_settings(
       translation_target_lang,
       translation_secondary_lang,
       translation_muse_uuids,
+      domestic_direct_enabled,
+      domestic_direct_rules,
     )
     .await
 }

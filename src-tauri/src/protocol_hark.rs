@@ -489,7 +489,7 @@ pub async fn fetch_account_status(
     .map(ToString::to_string);
 
   let (mut quota_text, mut quota_percent, mut quota_detail) = (None, None, None);
-  if let Ok((code, b_headers, b_text)) = hark_get_text(
+  if let Ok((code, _b_headers, b_text)) = hark_get_text(
     &client,
     cookie_header,
     &format!("{HARK_API_BASE}/billing/summary"),
@@ -497,14 +497,15 @@ pub async fn fetch_account_status(
   )
   .await
   {
-    if code == 401 {
-      return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-    }
-    if code == 403 {
-      // 403 是风控/Cloudflare 拦截，不能当成登录过期把绿点置灰；仅返回不降级提示。
-      return ProtocolOutcome::FallbackWebView(hark_403_message(&b_headers, &b_text));
-    }
-    if (200..300).contains(&code) {
+    if code == 401 || code == 403 {
+      // v24：get-session 已确认会话有效；/billing/summary 的 401/403 只代表额度接口受限或受风控，
+      // 不能因此把刚登录的账号降级成 FallbackWebView（那样会永远不亮绿点）。跳过额度，保留已登录状态。
+      crate::observability::log_event(
+        "WARN",
+        "protocol",
+        &format!("Hark billing/summary 返回 {code}，跳过额度但保持会话已登录"),
+      );
+    } else if (200..300).contains(&code) {
       if let Ok(bill_val) = serde_json::from_str::<Value>(&b_text) {
         if let Some((qt, qp, qd)) = parse_hark_billing_summary(&bill_val) {
           quota_text = qt;
