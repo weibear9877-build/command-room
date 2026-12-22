@@ -6491,6 +6491,24 @@ body,
   min-height: 112px;
 }
 
+.pool-sub-url-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pool-sub-url-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 64px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  resize: vertical;
+  white-space: pre;
+  overflow-x: auto;
+}
+
 .pool-bypass-tun-row {
   display: flex;
   align-items: center;
