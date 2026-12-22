@@ -1326,6 +1326,11 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", external_dir.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
+    // v24.1：fingerprint-chromium 148 Windows（Issue #88）在 Cloudflare Turnstile 下
+    // 走默认 ANGLE(D3D11) 会报 eglCreateContext 失败；改用 ANGLE GL 后端规避，
+    // 保留 GPU 指纹伪装（不加 --disable-gpu / --disable-spoofing=gpu / swiftshader）。
+    #[cfg(target_os = "windows")]
+    cmd.arg("--use-angle=gl");
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
@@ -1401,6 +1406,11 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", external_dir.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
+    // v24.1：fingerprint-chromium 148 Windows（Issue #88）在 Cloudflare Turnstile 下
+    // 走默认 ANGLE(D3D11) 会报 eglCreateContext 失败；改用 ANGLE GL 后端规避，
+    // 保留 GPU 指纹伪装（不加 --disable-gpu / --disable-spoofing=gpu / swiftshader）。
+    #[cfg(target_os = "windows")]
+    cmd.arg("--use-angle=gl");
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
@@ -5321,6 +5331,11 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", fp_profile.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
+    // v24.1：fingerprint-chromium 148 Windows（Issue #88）在 Cloudflare Turnstile 下
+    // 走默认 ANGLE(D3D11) 会报 eglCreateContext 失败；改用 ANGLE GL 后端规避，
+    // 保留 GPU 指纹伪装（不加 --disable-gpu / --disable-spoofing=gpu / swiftshader）。
+    #[cfg(target_os = "windows")]
+    cmd.arg("--use-angle=gl");
     if use_cdp {
       cmd.arg(format!("--remote-debugging-port={port}"));
       cmd.arg("--remote-allow-origins=*");
