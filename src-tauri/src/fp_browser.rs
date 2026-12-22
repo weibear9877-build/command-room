@@ -1,8 +1,8 @@
-//! 内核级指纹浏览器（fingerprint-chromium）外调 + 右侧区域贴靠嵌合。
+//! 内核级指纹浏览器（Apostate 155 指纹内核，可执行文件 `chrome.exe`）外调 + 右侧区域贴靠嵌合。
 //!
 //! 设计目标（Windows 桌面端）：
 //! 1. 每个账号的网页不再加载进共用指纹的系统 WebView2，而是拉起本机
-//!    `fingerprint-chromium`（`chrome.exe`），带：
+//!    `Apostate` 指纹内核（`chrome.exe`），带：
 //!      - `--user-data-dir=<账号资料目录>/fp-chromium`（独立配置目录）
 //!      - `--fingerprint=<由账号 UUID 确定的整数种子>`（同一账号固定、不同账号不同）
 //!      - `--proxy-server=<账号代理>`（经内置代理桥接，带鉴权的代理也能用）
@@ -21,13 +21,24 @@
 //!
 //! 说明：非 Windows 平台只提供空实现，保证其他端可以正常编译。
 
-/// 本版固定使用的稳定指纹内核版本。
-/// 注意：adryfish/fingerprint-chromium 150.0.7871.186 存在官方未修复的严重 Bug（Issue #94/#95/#115）：
-/// 开启 `--fingerprint=<seed>` 后网页一旦调用 Canvas getImageData / toDataURL / WebGL readPixels
-/// 渲染进程必崩（Crashpad_NotConnectedToHandler）；148.0.7778.215 无此问题。
-pub const FP_KERNEL_PINNED_TAG: &str = "148.0.7778.215";
+/// 本版固定使用的指纹内核版本（v25 换核）：Apostate 155.0.8059.31（Chromium 155）。
+/// 来源：heretic-tech/apostate v0.5.1 Release 的 Windows x64 官方包（实测压缩包内为 chrome.exe）。
+/// Apostate 155 使用真实 D3D11 GPU 家族（Windows NVIDIA / Intel Direct3D 11），
+/// 不需要 148 时代为绕过 Turnstile 故障而加的 ANGLE/GPU 规避开关（v24.1/v24.2 的临时开关已全部移除）。
+pub const FP_KERNEL_PINNED_TAG: &str = "155.0.8059.31";
+/// 界面/提示显示名（含内核品牌与版本）。
+pub const FP_KERNEL_DISPLAY_NAME: &str = "Apostate 155.0.8059.31";
+/// Apostate 官方 GitHub 仓库与 Release tag（实测 v0.5.1 → 155.0.8059.31）。
+pub const FP_KERNEL_RELEASE_REPO: &str = "heretic-tech/apostate";
+pub const FP_KERNEL_RELEASE_TAG: &str = "v0.5.1";
 /// 对应版本 GitHub Release 中实测存在的 Windows x64 zip 资产文件名。
-pub const FP_KERNEL_PINNED_WIN64_ZIP: &str = "ungoogled-chromium_148.0.7778.215-1.1_windows_x64.zip";
+pub const FP_KERNEL_PINNED_WIN64_ZIP: &str = "apostate-155.0.8059.31-windows-x64.zip";
+/// 官方 Windows x64 下载直链（v0.5.1 Release 资产，实测可用）。
+pub const FP_KERNEL_PINNED_DOWNLOAD_URL: &str = "https://github.com/heretic-tech/apostate/releases/download/v0.5.1/apostate-155.0.8059.31-windows-x64.zip";
+/// 官方 manifest 中的 SHA-256（下载后与手动导入 zip 均按此校验）。
+pub const FP_KERNEL_PINNED_SHA256: &str = "8e55e44fb7f58619461e1d42a947446dcc08a2b46493c420c8e62ae27ab9c7e5";
+/// 新内核独立安装子目录名（不覆写、不删除旧的 fingerprint-chromium 148 目录，便于回退/并存）。
+pub const FP_KERNEL_INSTALL_DIR_NAME: &str = "apostate-155";
 
 /// 指纹内核（fingerprint-chromium）状态，供前端按钮展示与提示。
 #[derive(Clone, serde::Serialize)]
@@ -41,9 +52,9 @@ pub struct FpKernelStatus {
   pub supported: bool,
   /// 已安装内核的版本标记（`.fp_kernel_tag` 内容；旧版/手动安装可能为 None）。
   pub version: Option<String>,
-  /// 本版固定使用的稳定内核版本（148，无 Canvas 崩溃 Bug）。
+  /// 本版固定使用的内核版本（Apostate 155.0.8059.31）。
   pub pinned_version: String,
-  /// 已安装但版本标记不是 pinned_version（例如有 Bug 的 150 版），需要一键重装/降级覆盖。
+  /// 已安装但版本标记不是 pinned_version（例如旧 148 fingerprint-chromium 或手动安装无标记），需要一键安装/升级。 
   pub needs_upgrade: bool,
 }
 
@@ -226,7 +237,7 @@ mod stub {
     }
   }
   pub async fn install_kernel(_app: &tauri::AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
-    Err("仅 Windows 支持安装 fingerprint-chromium 指纹内核".to_string())
+    Err("仅 Windows 支持安装 Apostate 155.0.8059.31 指纹内核".to_string())
   }
 }
 
@@ -254,7 +265,7 @@ pub async fn launch_account_page(
   _auto_approve: bool,
   _enable_cdp: bool,
 ) -> Result<(), String> {
-  Err("仅 Windows 支持外调 fingerprint-chromium".to_string())
+  Err("仅 Windows 支持外调 Apostate 155.0.8059.31 指纹内核".to_string())
 }
 
 #[cfg(windows)]
@@ -866,12 +877,12 @@ mod imp {
 
   // ---------- 浏览器路径 / 种子 ----------
 
-  /// 查找本机 `fingerprint-chromium` 的 chrome.exe：
+  /// 查找本机指纹内核的 chrome.exe（v25 起优先 Apostate 155 的 `apostate-155` 安装目录）：
   /// 1. 环境变量 `COMMAND_ROOM_FP_CHROMIUM`（可直接指向 chrome.exe）
-  /// 2. 指挥室程序目录：`fingerprint-chromium\chrome.exe`、`chrome.exe`
-  /// 3. 账号数据目录：`<app_data>\fingerprint-chromium\chrome.exe`、`<app_data>\chrome.exe`
-  /// 4. `%LOCALAPPDATA%\fingerprint-chromium\chrome.exe`
-  /// 5. `C:\Program Files\fingerprint-chromium\chrome.exe`、`C:\fingerprint-chromium\chrome.exe`
+  /// 2. 指挥室程序目录：`apostate-155\chrome.exe`（再回退旧的 `fingerprint-chromium\chrome.exe`、`chrome.exe`）
+  /// 3. 账号数据目录：`<app_data>\apostate-155\chrome.exe`（再回退旧目录）
+  /// 4. `%LOCALAPPDATA%\apostate-155\chrome.exe`（再回退旧的 `fingerprint-chromium`）
+  /// 5. `C:\Program Files\apostate-155\chrome.exe` 及旧版位置
   pub fn resolve_chrome(profile_dir: &Path) -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("COMMAND_ROOM_FP_CHROMIUM") {
       let p = PathBuf::from(raw.trim().trim_matches('"'));
@@ -879,9 +890,11 @@ mod imp {
         return Some(p);
       }
     }
+    let new_dir = crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME;
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
       if let Some(dir) = exe.parent() {
+        cands.push(dir.join(new_dir).join("chrome.exe"));
         cands.push(dir.join("fingerprint-chromium").join("chrome.exe"));
         cands.push(dir.join("fingerprint-chromium").join("fingerprint-chromium.exe"));
         cands.push(dir.join("chrome.exe"));
@@ -890,17 +903,21 @@ mod imp {
     }
     // profile_dir = <app_data>/profiles/<uuid> → app_data = parent().parent()
     if let Some(app_data) = profile_dir.parent().and_then(|p| p.parent()) {
+      cands.push(app_data.join(new_dir).join("chrome.exe"));
       cands.push(app_data.join("fingerprint-chromium").join("chrome.exe"));
       cands.push(app_data.join("chrome.exe"));
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
+      cands.push(PathBuf::from(&local).join(new_dir).join("chrome.exe"));
       cands.push(
         PathBuf::from(&local)
           .join("fingerprint-chromium")
           .join("chrome.exe"),
       );
     }
+    cands.push(PathBuf::from(format!(r"C:\Program Files\{new_dir}\chrome.exe")));
     cands.push(PathBuf::from(r"C:\Program Files\fingerprint-chromium\chrome.exe"));
+    cands.push(PathBuf::from(format!(r"C:\{new_dir}\chrome.exe")));
     cands.push(PathBuf::from(r"C:\fingerprint-chromium\chrome.exe"));
     cands.into_iter().find(|p| p.is_file())
   }
@@ -1326,12 +1343,6 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", external_dir.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
-    // v24.2：fingerprint-chromium 148.0.7778.215 Windows（Issue #88）的 GPU 伪装已损坏，
-    // 会引发 Cloudflare Turnstile 验证故障（v24.1 的 --use-angle=gl 实测仍故障）；
-    // 仅禁用 GPU 伪装以修复验证，完整保留 CPU 核数 / 内存 / Canvas / 音频 / 字体 /
-    // ClientRects / UA / 种子等其余全部指纹伪装。
-    #[cfg(target_os = "windows")]
-    cmd.arg("--disable-spoofing=gpu");
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
@@ -1407,12 +1418,6 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", external_dir.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
-    // v24.2：fingerprint-chromium 148.0.7778.215 Windows（Issue #88）的 GPU 伪装已损坏，
-    // 会引发 Cloudflare Turnstile 验证故障（v24.1 的 --use-angle=gl 实测仍故障）；
-    // 仅禁用 GPU 伪装以修复验证，完整保留 CPU 核数 / 内存 / Canvas / 音频 / 字体 /
-    // ClientRects / UA / 种子等其余全部指纹伪装。
-    #[cfg(target_os = "windows")]
-    cmd.arg("--disable-spoofing=gpu");
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
@@ -1507,19 +1512,43 @@ mod imp {
   // ---------- 指纹内核检测 / 一键下载安装 ----------
 
   fn kernel_install_dir() -> PathBuf {
+    let new_dir = crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME;
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
       if !local.trim().is_empty() {
-        return PathBuf::from(local).join("fingerprint-chromium");
+        return PathBuf::from(local).join(new_dir);
       }
     }
     std::env::current_exe()
       .ok()
-      .and_then(|p| p.parent().map(|d| d.join("fingerprint-chromium")))
-      .unwrap_or_else(|| PathBuf::from("fingerprint-chromium"))
+      .and_then(|p| p.parent().map(|d| d.join(new_dir)))
+      .unwrap_or_else(|| PathBuf::from(new_dir))
+  }
+
+  /// v25：内核安装目标目录。
+  /// 只有当前生效的内核本来就位于 `apostate-155` 目录（程序目录 / 数据目录 / `%LOCALAPPDATA%`）时才就地更新；
+  /// 旧的 `fingerprint-chromium`（148）目录一律不覆写、不删除，留给用户随时回退。
+  fn kernel_target_dir(existing: &crate::fp_browser::FpKernelStatus) -> PathBuf {
+    let new_dir = crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME;
+    if let Some(parent) = existing
+      .path
+      .as_ref()
+      .map(PathBuf::from)
+      .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+      let is_new_dir = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case(new_dir))
+        .unwrap_or(false);
+      if is_new_dir {
+        return parent;
+      }
+    }
+    kernel_install_dir()
   }
 
   /// 内核版本标记文件：`<内核目录>\.fp_kernel_tag`，内容为安装时的版本号
-  /// （本版固定写 `148.0.7778.215`）。旧版为 150 或有 Bug 的安装可能没有该文件或写成 150。
+  /// （本版固定写 `155.0.8059.31`）。
   fn kernel_tag_path(dir: &Path) -> PathBuf {
     dir.join(".fp_kernel_tag")
   }
@@ -1549,7 +1578,7 @@ mod imp {
     let version = dir_path.as_deref().and_then(read_kernel_tag);
     let pinned = crate::fp_browser::FP_KERNEL_PINNED_TAG.to_string();
     let installed = found.is_some();
-    // 已安装但不是本版固定的 148 稳定版（比如旧的 150 版，或无标记的手动安装）→ 建议一键重装/降级。
+    // 已安装但不是本版固定的 Apostate 155.0.8059.31（例如旧 148 fingerprint-chromium 或无标记的手动安装）→ 建议一键安装/升级。
     let needs_upgrade = installed && version.as_deref() != Some(pinned.as_str());
     crate::fp_browser::FpKernelStatus {
       installed,
@@ -1604,7 +1633,7 @@ mod imp {
     Ok(())
   }
 
-  const FP_RELEASE_REPO: &str = "adryfish/fingerprint-chromium";
+  const FP_RELEASE_REPO: &str = crate::fp_browser::FP_KERNEL_RELEASE_REPO;
   const FP_HTML_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -1617,8 +1646,8 @@ mod imp {
   }
 
   /// 从 GitHub `releases/latest` 页面最终跳转地址里取版本 tag，
-  /// 例如 `https://github.com/adryfish/fingerprint-chromium/releases/tag/150.0.7871.186` → `150.0.7871.186`。
-  /// （现已改为固定安装 148.0.7778.215 稳定版，保留此解析函数备用。）
+  /// 例如 `https://github.com/heretic-tech/apostate/releases/tag/v0.5.1` → `v0.5.1`。
+  /// （现已改为固定安装 Apostate 155.0.8059.31，保留此解析函数备用。）
   #[allow(dead_code)]
   fn parse_latest_release_tag(final_url: &str) -> Option<String> {
     let parsed = url::Url::parse(final_url).ok()?;
@@ -1827,107 +1856,77 @@ mod imp {
     Ok(downloaded)
   }
 
-  /// 一键下载安装固定稳定版 fingerprint-chromium（Windows x64，148.0.7778.215）：
-  /// - 不再使用 `releases/latest`（当前最新 150.0.7871.186 开启 `--fingerprint` 后网页调用
-  ///   Canvas getImageData/toDataURL 或 WebGL readPixels 渲染进程必崩：Crashpad_NotConnectedToHandler）；
-  /// - 请求 `releases/expanded_assets/148.0.7778.215` 解析 Windows x64 zip，
-  ///   解析失败则直接用实测存在的直链 `.../releases/download/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_windows_x64.zip`；
-  /// - 如果已安装旧版（无 `.fp_kernel_tag` 或不是 148），先结束运行中的指纹内核 chrome.exe，再解压覆盖；
-  /// - 安装完成后写入 `<内核目录>\.fp_kernel_tag = 148.0.7778.215`。
-  pub async fn install_kernel(app: &AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
-    let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
-    let existing = check_kernel_status();
-    if existing.installed && !existing.needs_upgrade {
-      emit_kernel_progress(app, "done", 0, 0, "指纹内核已是稳定版 148.0.7778.215");
-      return Ok(existing);
-    }
-    let upgrading = existing.installed;
-    emit_kernel_progress(
-      app,
-      "resolving",
-      0,
-      0,
-      if upgrading {
-        "正在准备重装指纹内核 148.0.7778.215 稳定版…"
-      } else {
-        "正在获取指纹内核 148.0.7778.215 稳定版…"
-      },
-    );
-    // 走系统/环境变量代理（reqwest 默认读取系统代理与 HTTPS_PROXY 等环境变量），总超时 20 分钟。
-    let client = crate::platform::new_reqwest_client_builder()
-      .user_agent(FP_HTML_USER_AGENT)
-      .connect_timeout(Duration::from_secs(30))
-      .timeout(Duration::from_secs(1200))
-      .build()
-      .map_err(|e| format!("创建下载客户端失败: {e}"))?;
-    let assets_url = format!(
-      "https://github.com/{FP_RELEASE_REPO}/releases/expanded_assets/{pinned_tag}"
-    );
-    let mut resolved_url: Option<String> = None;
-    if let Ok(assets_resp) = client
-      .get(&assets_url)
-      .header("Accept", "text/html,application/xhtml+xml")
-      .send()
-      .await
-    {
-      if assets_resp.status().is_success() {
-        if let Ok(html) = assets_resp.text().await {
-          let links = parse_release_asset_links(&html);
-          resolved_url = pick_windows_x64_zip(&links);
-        }
+  /// 计算文件 SHA-256 十六进制（小写）；分块读取避免大安装包整包进内存。
+  fn file_sha256_hex(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(|e| format!("打开内核压缩包失败: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+      let n = file
+        .read(&mut buf)
+        .map_err(|e| format!("读取内核压缩包失败: {e}"))?;
+      if n == 0 {
+        break;
       }
+      hasher.update(&buf[..n]);
     }
-    let download_url = resolved_url.unwrap_or_else(|| {
-      format!(
-        "https://github.com/{FP_RELEASE_REPO}/releases/download/{pinned_tag}/{}",
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+      let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+  }
+
+  /// v25：校验内核 zip 的 SHA-256 与 Apostate 155.0.8059.31 官方 manifest 一致。
+  fn verify_kernel_zip_sha256(path: &Path) -> Result<(), String> {
+    let expected = crate::fp_browser::FP_KERNEL_PINNED_SHA256;
+    let actual = file_sha256_hex(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+      return Err(format!(
+        "{} 压缩包 SHA-256 校验失败（期望 {expected}，实际 {actual}）；请确认使用的是官方 {} Windows x64 zip（{}）",
+        crate::fp_browser::FP_KERNEL_DISPLAY_NAME,
+        crate::fp_browser::FP_KERNEL_DISPLAY_NAME,
         crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP
-      )
-    });
-    let asset_name = download_url
-      .rsplit('/')
-      .next()
-      .unwrap_or("fingerprint-chromium.zip")
-      .to_string();
-    // 覆盖安装时写回当前生效的内核目录（可能与默认 %LOCALAPPDATA% 目录不同），否则用默认安装目录。
-    let target_dir = existing
-      .path
-      .as_ref()
-      .map(PathBuf::from)
-      .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-      .unwrap_or_else(kernel_install_dir);
-    if let Some(parent) = target_dir.parent() {
-      std::fs::create_dir_all(parent)
-        .map_err(|e| format!("创建内核安装目录失败: {e}"))?;
+      ));
     }
-    let tmp_dir = target_dir.with_file_name(format!(
-      "fingerprint-chromium-download-{}",
+    Ok(())
+  }
+
+  /// v25：解压已校验的归档并安装到独立的 `apostate-155` 目录。
+  /// 只清理/写入目标 `apostate-155` 目录，绝不覆写或删除旧的 `fingerprint-chromium`（148）目录。
+  async fn install_kernel_archive(
+    app: &AppHandle,
+    zip_path: &Path,
+    asset_name: &str,
+    downloaded: u64,
+    upgrading: bool,
+    target_dir: PathBuf,
+  ) -> Result<crate::fp_browser::FpKernelStatus, String> {
+    let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
+    if let Some(parent) = target_dir.parent() {
+      std::fs::create_dir_all(parent).map_err(|e| format!("创建内核安装目录失败: {e}"))?;
+    }
+    let extract_root = target_dir.with_file_name(format!(
+      "{}-extract-{}",
+      crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME,
       std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-    let zip_path = tmp_dir.join("fp-chromium.zip");
-    let extract_dir = tmp_dir.join("extract");
-    std::fs::create_dir_all(&extract_dir)
+    let _ = std::fs::remove_dir_all(&extract_root);
+    std::fs::create_dir_all(&extract_root)
       .map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-    let download_result = match download_file(app, &client, &download_url, &zip_path)
-      .await
-      .map_err(|e| format!("下载 {asset_name} 失败: {e}"))
-    {
-      Ok(n) => n,
-      Err(err) => {
-        emit_kernel_progress(app, "error", 0, 0, &err);
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(err);
-      }
-    };
     emit_kernel_progress(
       app,
       "extracting",
-      download_result,
-      download_result,
+      downloaded,
+      downloaded,
       "正在解压指纹内核…",
     );
-    // 覆盖安装/降级前必须先停掉运行中的指纹内核 chrome.exe（仅限内核目录下的进程，不动用户自己的 Chrome）。
+    // 安装/升级前先停掉运行中的指纹内核 chrome.exe（仅限内核目录下的进程，不动用户自己的 Chrome）。
     close_all();
     let mut kill_dirs: Vec<PathBuf> = vec![target_dir.clone(), kernel_install_dir()];
     if let Some(existing_dir) = resolve_chrome(Path::new(""))
@@ -1937,7 +1936,9 @@ mod imp {
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
       if !local.trim().is_empty() {
-        kill_dirs.push(PathBuf::from(local).join("fingerprint-chromium"));
+        let local_root = PathBuf::from(local);
+        kill_dirs.push(local_root.join(crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME));
+        kill_dirs.push(local_root.join("fingerprint-chromium"));
       }
     }
     kill_dirs.sort();
@@ -1947,26 +1948,30 @@ mod imp {
       crate::observability::log_event(
         "INFO",
         "fp",
-        &format!("重装指纹内核 {pinned_tag} 前已停止 {killed} 个指纹内核 chrome.exe 进程"),
+        &format!("安装指纹内核 {pinned_tag} 前已停止 {killed} 个指纹内核 chrome.exe 进程"),
       );
       tokio::time::sleep(Duration::from_millis(700)).await;
     }
     let finalize = (|| -> Result<(), String> {
-      let file = std::fs::File::open(&zip_path)
-        .map_err(|e| format!("打开 {asset_name} 下载文件失败: {e}"))?;
+      let file = std::fs::File::open(zip_path)
+        .map_err(|e| format!("打开 {asset_name} 内核压缩包失败: {e}"))?;
       let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("解析内核压缩包失败: {e}"))?;
       archive
-        .extract(&extract_dir)
+        .extract(&extract_root)
         .map_err(|e| format!("解压内核压缩包失败: {e}"))?;
-      let some_chrome = find_chrome_exe_recursive(&extract_dir, 0)
+      let some_chrome = find_chrome_exe_recursive(&extract_root, 0)
         .ok_or_else(|| "解压完成但未找到 chrome.exe".to_string())?;
       let src_root = some_chrome
         .parent()
         .ok_or_else(|| "无法定位 chrome.exe 所在目录".to_string())?
         .to_path_buf();
-      let move_src = if src_root != extract_dir { src_root } else { extract_dir.clone() };
-      // 覆盖旧版：先整体清空旧内核目录（失败则逐项覆盖），并在被占用时重试。
+      let move_src = if src_root != extract_root {
+        src_root
+      } else {
+        extract_root.clone()
+      };
+      // 只清理本次的 apostate-155 目标目录；旧 fingerprint-chromium 目录保持不变。
       if target_dir.exists() {
         let _ = std::fs::remove_dir_all(&target_dir);
       }
@@ -1994,18 +1999,21 @@ mod imp {
       }
       Ok(())
     })();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&extract_root);
     if let Err(err) = finalize {
-      emit_kernel_progress(app, "error", download_result, download_result, &err);
+      emit_kernel_progress(app, "error", downloaded, downloaded, &err);
       return Err(err);
     }
     write_kernel_tag(&target_dir, pinned_tag);
     emit_kernel_progress(
       app,
       "done",
-      download_result,
-      download_result,
-      "指纹内核 148.0.7778.215 稳定版安装完成",
+      downloaded,
+      downloaded,
+      &format!(
+        "指纹内核 {} 安装完成",
+        crate::fp_browser::FP_KERNEL_DISPLAY_NAME
+      ),
     );
     let status = check_kernel_status();
     if status.installed && status.version.as_deref() == Some(pinned_tag) {
@@ -2021,6 +2029,139 @@ mod imp {
         needs_upgrade: false,
       })
     }
+  }
+
+  /// v25：手动导入本地已下载的 Apostate 155.0.8059.31 Windows x64 zip 兜底安装
+  /// （国内网络下载慢时，可先从官方 Release 或 Google Drive「指纹内核_Apostate155」备份拿到 zip）。
+  /// 先校验 SHA-256 与官方 manifest 一致，绝不安装被篡改/损坏的包。
+  pub async fn install_kernel_from_zip(
+    app: &AppHandle,
+    zip_path: &Path,
+  ) -> Result<crate::fp_browser::FpKernelStatus, String> {
+    let display = crate::fp_browser::FP_KERNEL_DISPLAY_NAME;
+    if !zip_path.is_file() {
+      let err = format!("找不到本地内核压缩包：{}", zip_path.display());
+      emit_kernel_progress(app, "error", 0, 0, &err);
+      return Err(err);
+    }
+    emit_kernel_progress(
+      app,
+      "resolving",
+      0,
+      0,
+      &format!("正在校验本地指纹内核压缩包（{display}）…"),
+    );
+    let size = std::fs::metadata(zip_path).map(|m| m.len()).unwrap_or(0);
+    if let Err(err) = verify_kernel_zip_sha256(zip_path) {
+      emit_kernel_progress(app, "error", 0, 0, &err);
+      return Err(err);
+    }
+    let existing = check_kernel_status();
+    let upgrading = existing.installed;
+    let target_dir = kernel_target_dir(&existing);
+    let asset_name = zip_path
+      .file_name()
+      .and_then(|n| n.to_str())
+      .unwrap_or(crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP);
+    install_kernel_archive(app, zip_path, asset_name, size, upgrading, target_dir).await
+  }
+
+  /// 一键下载安装固定版本 Apostate 155.0.8059.31（Windows x64，Chromium 155）：
+  /// - 官方 Release `v0.5.1`：`heretic-tech/apostate`，资产 `apostate-155.0.8059.31-windows-x64.zip`；
+  /// - 优先解析 `releases/expanded_assets/v0.5.1` 的 Windows x64 zip 链接，失败直接用实测官方直链
+  ///   `https://github.com/heretic-tech/apostate/releases/download/v0.5.1/apostate-155.0.8059.31-windows-x64.zip`；
+  /// - 下载后按官方 manifest SHA-256 校验，再解压安装到独立的 `apostate-155/` 子目录（不覆写/不删除旧 fingerprint-chromium 目录）；
+  /// - 安装完成后写入 `<内核目录>\.fp_kernel_tag = 155.0.8059.31`。
+  pub async fn install_kernel(app: &AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
+    let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
+    let display = crate::fp_browser::FP_KERNEL_DISPLAY_NAME;
+    let existing = check_kernel_status();
+    if existing.installed && !existing.needs_upgrade {
+      emit_kernel_progress(app, "done", 0, 0, &format!("指纹内核已是 {display}"));
+      return Ok(existing);
+    }
+    let upgrading = existing.installed;
+    emit_kernel_progress(
+      app,
+      "resolving",
+      0,
+      0,
+      if upgrading {
+        &format!("正在准备安装/升级指纹内核 {display}…")
+      } else {
+        &format!("正在获取指纹内核 {display}…")
+      },
+    );
+    // 走系统/环境变量代理（reqwest 默认读取系统代理与 HTTPS_PROXY 等环境变量），总超时 20 分钟。
+    let client = crate::platform::new_reqwest_client_builder()
+      .user_agent(FP_HTML_USER_AGENT)
+      .connect_timeout(Duration::from_secs(30))
+      .timeout(Duration::from_secs(1200))
+      .build()
+      .map_err(|e| format!("创建下载客户端失败: {e}"))?;
+    let release_tag = crate::fp_browser::FP_KERNEL_RELEASE_TAG;
+    let assets_url =
+      format!("https://github.com/{FP_RELEASE_REPO}/releases/expanded_assets/{release_tag}");
+    let mut resolved_url: Option<String> = None;
+    if let Ok(assets_resp) = client
+      .get(&assets_url)
+      .header("Accept", "text/html,application/xhtml+xml")
+      .send()
+      .await
+    {
+      if assets_resp.status().is_success() {
+        if let Ok(html) = assets_resp.text().await {
+          let links = parse_release_asset_links(&html);
+          resolved_url = pick_windows_x64_zip(&links);
+        }
+      }
+    }
+    let download_url = resolved_url
+      .unwrap_or_else(|| crate::fp_browser::FP_KERNEL_PINNED_DOWNLOAD_URL.to_string());
+    let asset_name = download_url
+      .rsplit('/')
+      .next()
+      .unwrap_or(crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP)
+      .to_string();
+    let target_dir = kernel_target_dir(&existing);
+    if let Some(parent) = target_dir.parent() {
+      std::fs::create_dir_all(parent).map_err(|e| format!("创建内核安装目录失败: {e}"))?;
+    }
+    let tmp_dir = target_dir.with_file_name(format!(
+      "{}-download-{}",
+      crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME,
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+    let zip_path = tmp_dir.join(crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP);
+    let download_result = match download_file(app, &client, &download_url, &zip_path)
+      .await
+      .map_err(|e| format!("下载 {asset_name} 失败: {e}"))
+    {
+      Ok(n) => n,
+      Err(err) => {
+        emit_kernel_progress(app, "error", 0, 0, &err);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+      }
+    };
+    if let Err(err) = verify_kernel_zip_sha256(&zip_path) {
+      emit_kernel_progress(app, "error", download_result, download_result, &err);
+      let _ = std::fs::remove_dir_all(&tmp_dir);
+      return Err(err);
+    }
+    let result = install_kernel_archive(
+      app,
+      &zip_path,
+      &asset_name,
+      download_result,
+      upgrading,
+      target_dir,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
   }
 
   fn free_port() -> Option<u16> {
@@ -5184,7 +5325,7 @@ mod imp {
       )
     };
     let chrome = resolve_chrome(&profile_dir).ok_or_else(|| {
-      "未检测到 fingerprint-chromium 指纹内核，请先安装指纹内核".to_string()
+      "未检测到 Apostate 155.0.8059.31 指纹内核，请先安装指纹内核".to_string()
     })?;
     let url = url::Url::parse(&entry_url).map_err(|e| format!("服务入口地址错误: {e}"))?;
     let want_detached =
@@ -5292,7 +5433,7 @@ mod imp {
   ) -> Result<(), String> {
     let fp_profile = profile_dir.join("fp-chromium");
     std::fs::create_dir_all(&fp_profile)
-      .map_err(|e| format!("创建 fingerprint-chromium 独立资料目录失败: {e}"))?;
+      .map_err(|e| format!("创建指纹内核独立资料目录失败: {e}"))?;
     // 先算好需要注入的 Cookie（首次同步到独立资料目录；已同步过则为空）。
     let cookie_values: Vec<serde_json::Value> = cookies.iter().filter_map(cookie_to_cdp).collect();
     let cookie_fingerprint = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
@@ -5333,12 +5474,6 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", fp_profile.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
-    // v24.2：fingerprint-chromium 148.0.7778.215 Windows（Issue #88）的 GPU 伪装已损坏，
-    // 会引发 Cloudflare Turnstile 验证故障（v24.1 的 --use-angle=gl 实测仍故障）；
-    // 仅禁用 GPU 伪装以修复验证，完整保留 CPU 核数 / 内存 / Canvas / 音频 / 字体 /
-    // ClientRects / UA / 种子等其余全部指纹伪装。
-    #[cfg(target_os = "windows")]
-    cmd.arg("--disable-spoofing=gpu");
     if use_cdp {
       cmd.arg(format!("--remote-debugging-port={port}"));
       cmd.arg("--remote-allow-origins=*");
@@ -5384,7 +5519,7 @@ mod imp {
 
     let child = cmd
       .spawn()
-      .map_err(|e| format!("启动 fingerprint-chromium 失败: {e}"))?;
+      .map_err(|e| format!("启动 Apostate 155.0.8059.31 指纹内核失败: {e}"))?;
     let pid = child.id();
     // v19：Chrome 普通窗口一露头就由 WinEvent 钩子隐藏并登记 HWND，
     // 轮询线程完成 WS_POPUP 剥框 + 实测裁剪 + 区域校验后才允许显示（根治跳大窗）。
@@ -5720,7 +5855,7 @@ mod imp {
       }
     }
     let chrome = resolve_chrome(&profile_dir).ok_or_else(|| {
-      "未检测到 fingerprint-chromium 指纹内核，请先安装指纹内核".to_string()
+      "未检测到 Apostate 155.0.8059.31 指纹内核，请先安装指纹内核".to_string()
     })?;
     let url = url::Url::parse(&entry_url).map_err(|e| format!("服务入口地址错误: {e}"))?;
     if lock_state().accounts.contains_key(uuid) {

@@ -3380,6 +3380,47 @@ async fn install_fp_kernel(app: AppHandle) -> Result<fp_browser::FpKernelStatus,
   fp_browser::install_kernel(&app).await
 }
 
+/// v25：手动导入本地已下载的 Apostate 155.0.8059.31 Windows x64 zip 兜底安装。
+/// 弹出系统文件选择器（仅过滤 .zip），用户取消时返回 Ok(None)。
+#[tauri::command]
+async fn import_fp_kernel_zip(
+  app: AppHandle,
+  webview: tauri::Webview,
+) -> Result<Option<fp_browser::FpKernelStatus>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导入指纹内核压缩包".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app
+      .dialog()
+      .file()
+      .set_parent(&webview.window())
+      .add_filter("Apostate 155.0.8059.31 zip", &["zip"])
+      .pick_file(move |path| {
+        let _ = sender.send(path);
+      });
+    let picked = receiver
+      .await
+      .map_err(|_| "无法打开文件选择器".to_string())?;
+    let Some(file_path) = picked else {
+      return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|e| e.to_string())?;
+    fp_browser::install_kernel_from_zip(&app, &path)
+      .await
+      .map(Some)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = app;
+    Err("当前平台不支持导入指纹内核压缩包".to_string())
+  }
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FpAccountStateInfo {
@@ -4317,6 +4358,7 @@ pub fn run() {
       submit_diagnostic_report,
       check_fp_kernel_status,
       install_fp_kernel,
+      import_fp_kernel_zip,
       get_fp_account_state,
       rotate_fp_seed,
       set_fp_detached,
