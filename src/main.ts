@@ -446,6 +446,7 @@ type ModalMode =
       subFilterDraft: string;
       subNodes: SubscriptionNode[];
       subFetching?: boolean;
+      subImporting?: boolean;
       subError?: string;
       subTestMap?: Record<string, ProxyPoolSubLatency>;
       testing?: boolean;
@@ -12415,7 +12416,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const saving = Boolean(ppModal.saving);
     const testing = Boolean(ppModal.testing);
     const subFetching = Boolean(ppModal.subFetching);
-    const busyPool = saving || testing || subFetching;
+    const subImporting = Boolean(ppModal.subImporting);
+    const busyPool = saving || testing || subFetching || subImporting;
     const editing = Boolean(ppModal.poolId);
     const poolAccounts = state.accounts;
     const providerMap = new Map(state.providers.map((p) => [p.id, localizeProviderShortName(p)]));
@@ -12578,9 +12580,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ${
                   activeTab === "sub"
                     ? `
-                      <div class="sync-inline-row">
-                        <input id="pool-sub-url-input" class="modal-input" maxlength="2048" placeholder="${tHtml("粘贴机场订阅链接（Clash / Base64）或 vless:// / ss:// 节点链接")}" value="${escapeHtml(ppModal.subUrlDraft)}" autocomplete="off" spellcheck="false" ${busyPool ? "disabled" : ""} />
-                        <button id="pool-sub-fetch-btn" class="btn mini-test-btn" type="button" ${busyPool ? "disabled" : ""}>${subFetching ? t("解析中...") : t("拉取解析")}</button>
+                      <div class="pool-sub-url-box">
+                        <textarea id="pool-sub-url-input" class="modal-input pool-sub-url-textarea" rows="3" placeholder="${tHtml("粘贴机场订阅链接（Clash / Base64）或 vless:// / ss:// 节点链接")}" autocomplete="off" spellcheck="false" ${busyPool ? "disabled" : ""}>${escapeHtml(ppModal.subUrlDraft)}</textarea>
+                        <div class="pool-sub-url-actions">
+                          <button id="pool-sub-fetch-btn" class="btn mini-test-btn" type="button" ${busyPool ? "disabled" : ""}>${subFetching ? t("解析中...") : t("拉取解析")}</button>
+                          <button id="pool-sub-import-file-btn" class="btn mini-test-btn" type="button" ${busyPool ? "disabled" : ""}>${subImporting ? t("解析中...") : t("导入文件")}</button>
+                        </div>
                       </div>
                       ${
                         ppModal.subError
@@ -23971,7 +23976,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelectorAll<HTMLButtonElement>("[data-select-pool]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (modal.kind !== "proxy-pool" || modal.saving || modal.subFetching) return;
+        if (modal.kind !== "proxy-pool" || modal.saving || modal.subFetching || modal.subImporting) return;
         const pid = btn.dataset.selectPool;
         const found = (state.proxyPools ?? []).find((p) => p.id === pid);
         if (!found) return;
@@ -24003,7 +24008,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     document.querySelector("#pool-new-tab-btn")?.addEventListener("click", () => {
-      if (modal.kind !== "proxy-pool" || modal.saving || modal.subFetching) return;
+      if (modal.kind !== "proxy-pool" || modal.saving || modal.subFetching || modal.subImporting) return;
       modal = {
         kind: "proxy-pool",
         poolId: null,
@@ -24031,7 +24036,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelectorAll<HTMLButtonElement>("[data-pool-source-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (modal.kind !== "proxy-pool" || modal.saving || modal.testing || modal.subFetching) {
+        if (modal.kind !== "proxy-pool" || modal.saving || modal.testing || modal.subFetching || modal.subImporting) {
           return;
         }
         const tab = btn.dataset.poolSourceTab === "manual" ? "manual" : "sub";
@@ -24042,9 +24047,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-    document.querySelector<HTMLInputElement>("#pool-sub-url-input")?.addEventListener("input", (ev) => {
+    document.querySelector<HTMLTextAreaElement>("#pool-sub-url-input")?.addEventListener("input", (ev) => {
       if (modal.kind === "proxy-pool") {
-        modal.subUrlDraft = (ev.currentTarget as HTMLInputElement).value;
+        modal.subUrlDraft = (ev.currentTarget as HTMLTextAreaElement).value;
         modal.subError = undefined;
         modal.error = undefined;
       }
@@ -24056,7 +24061,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     document.querySelector("#pool-sub-fetch-btn")?.addEventListener("click", async () => {
       const cur = modal;
-      if (cur.kind !== "proxy-pool" || cur.subFetching || cur.saving || cur.testing) return;
+      if (cur.kind !== "proxy-pool" || cur.subFetching || cur.subImporting || cur.saving || cur.testing) return;
       const source = cur.subUrlDraft.trim();
       if (!source) {
         cur.subError = t("请先输入订阅链接或分享节点内容");
@@ -24100,6 +24105,57 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } finally {
         if (modal === cur) {
           cur.subFetching = false;
+          render();
+        }
+      }
+    });
+    document.querySelector("#pool-sub-import-file-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (
+        cur.kind !== "proxy-pool" ||
+        cur.subImporting ||
+        cur.subFetching ||
+        cur.saving ||
+        cur.testing
+      ) {
+        return;
+      }
+      cur.subImporting = true;
+      cur.subError = undefined;
+      cur.error = undefined;
+      render();
+      try {
+        const imported = await invoke<SubscriptionNode[] | null>("import_proxy_pool_nodes_file");
+        if (imported !== null && imported !== undefined) {
+          const terms = cur.subFilterDraft
+            .split(/[|,，\s]+/)
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+          const mapped = imported.map((n) => ({
+            ...n,
+            enabled:
+              n.enabled !== false &&
+              (terms.length === 0 || terms.some((term) => n.name.toLowerCase().includes(term))),
+          }));
+          if (modal === cur) {
+            const merged = cur.subNodes.map((n) => ({ ...n }));
+            mapped.forEach((node) => {
+              const existingIdx = merged.findIndex((n) => n.id === node.id);
+              if (existingIdx >= 0) {
+                merged[existingIdx] = node;
+              } else {
+                merged.push(node);
+              }
+            });
+            cur.subNodes = merged;
+            cur.subTestMap = undefined;
+          }
+        }
+      } catch (err) {
+        if (modal === cur) cur.subError = String(err);
+      } finally {
+        if (modal === cur) {
+          cur.subImporting = false;
           render();
         }
       }
@@ -24255,7 +24311,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#pool-test-btn")?.addEventListener("click", async () => {
       const cur = modal;
-      if (cur.kind !== "proxy-pool" || cur.testing || cur.subFetching) return;
+      if (cur.kind !== "proxy-pool" || cur.testing || cur.subFetching || cur.subImporting) return;
       const targetTab = cur.sourceTab;
       if (targetTab === "sub") {
         if (!cur.subNodes.some((n) => n.enabled)) {
