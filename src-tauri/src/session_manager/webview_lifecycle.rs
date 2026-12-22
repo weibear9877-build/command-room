@@ -2395,7 +2395,7 @@ impl SessionManager {
         if crate::fp_browser::should_show_fp_active_notice() {
           let mut locked = self.inner.lock().await;
           locked.notice = Some(format!(
-            "已启用内核级指纹浏览器 fingerprint-chromium（账号指纹种子 FP #{}，独立资料目录与代理）",
+            "已启用内核级指纹浏览器 Apostate 155.0.8059.31（账号指纹种子 FP #{}，独立资料目录与代理）",
             crate::fp_browser::resolve_seed(&key.uuid, &profile_dir)
           ));
           let snap = Self::snapshot_from_locked(&locked);
@@ -2437,7 +2437,7 @@ impl SessionManager {
         let mut locked = self.inner.lock().await;
         if Self::is_view_instance_valid(&locked, key, view_instance_id) {
           locked.notice = Some(
-            "未检测到 fingerprint-chromium 指纹内核（或内核启动失败）：已不再自动回退 WebView2，请点左下角指纹按钮下载/修复内核后重试".to_string(),
+            "未检测到 Apostate 155.0.8059.31 指纹内核（或内核启动失败）：已不再自动回退 WebView2，请点左下角指纹按钮下载/修复内核后重试".to_string(),
           );
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -2739,7 +2739,7 @@ impl SessionManager {
       }
     }
     let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) else {
-      return Err("未检测到 fingerprint-chromium 指纹内核，请先安装指纹内核".to_string());
+      return Err("未检测到 Apostate 155.0.8059.31 指纹内核，请先安装指纹内核".to_string());
     };
     let Ok(url) = Url::parse(&entry_url) else {
       return Err("服务入口地址无效".to_string());
