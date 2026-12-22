@@ -2218,10 +2218,17 @@ pub(crate) fn apply_probe_route_info(
       .as_ref()
       .map(|l| format!(" ({l})"))
       .unwrap_or_default();
+    // v29（问题 #6）：绿色探测结果框里直接展示出口 IP 的时区（如 · 时区 Asia/Tokyo）。
+    let tz_part = tz
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(|t| format!(" · 时区 {t}"))
+      .unwrap_or_default();
     result.exit_ip = Some(ip.clone());
     result.exit_location = loc;
     result.timezone = tz;
-    result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}", result.message);
+    result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}{tz_part}", result.message);
   } else {
     result.message = format!("{route_tag} · {}", result.message);
   }

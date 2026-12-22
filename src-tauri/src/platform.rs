@@ -5960,12 +5960,114 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
 }
 
 /// v28（问题 #4）：探测代理出口 IP / 归属地 / IANA 时区（ipinfo.io 返回 timezone，如 America/Los_Angeles）。
-pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>, Option<String>)> {
-  let proxy_opt = parse_account_proxy(raw_proxy).ok()?;
-  let mut builder = new_reqwest_client_builder()
+/// 解析 ipinfo.io / ipwho.is 通用的 country + city 为「国家代码 · 城市」展示文案。
+fn format_exit_location(country: &str, city: &str) -> Option<String> {
+  let country = country.trim();
+  let city = city.trim();
+  match (country.is_empty(), city.is_empty()) {
+    (false, false) => Some(format!("{country} · {city}")),
+    (false, true) => Some(country.to_string()),
+    (true, false) => Some(city.to_string()),
+    (true, true) => None,
+  }
+}
+
+/// 解析 ipwho.is 响应体中的 (ip, loc, timezone)。
+fn parse_ipwho_is(val: &serde_json::Value) -> Option<(String, Option<String>, Option<String>)> {
+  if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+    return None;
+  }
+  let ip = val
+    .get("ip")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?
+    .to_string();
+  let country = val
+    .get("country_code")
+    .and_then(|v| v.as_str())
+    .or_else(|| val.get("country").and_then(|v| v.as_str()))
+    .map(str::trim)
+    .unwrap_or("");
+  let city = val
+    .get("city")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .unwrap_or("");
+  let loc = format_exit_location(country, city);
+  let timezone = val
+    .get("timezone")
+    .and_then(|t| {
+      t.get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| t.as_str())
+    })
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(str::to_string);
+  Some((ip, loc, timezone))
+}
+
+/// v29（问题 #6）：直连（不走代理）快速反查出口 IP 的地理位置与时区——当代理侧所有 GeoIP 站点
+/// 都限流/失败、只从 api.ipify.org 拿到 IP 时的兜底（最多 3 秒，ipwho.is → ipinfo.io）。
+async fn lookup_exit_ip_geo_direct(ip: &str) -> Option<(Option<String>, Option<String>)> {
+  let ip = ip.trim();
+  if ip.is_empty() {
+    return None;
+  }
+  let client = new_reqwest_client_builder()
     .user_agent("curl/8.7.1")
     .connect_timeout(std::time::Duration::from_secs(3))
-    .timeout(std::time::Duration::from_millis(3500))
+    .timeout(std::time::Duration::from_secs(3))
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .ok()?;
+  if let Ok(resp) = client.get(format!("https://ipwho.is/{ip}")).send().await {
+    if resp.status().is_success() {
+      if let Ok(val) = resp.json::<serde_json::Value>().await {
+        if let Some((_, loc, timezone)) = parse_ipwho_is(&val) {
+          if loc.is_some() || timezone.is_some() {
+            return Some((loc, timezone));
+          }
+        }
+      }
+    }
+  }
+  if let Ok(resp) = client.get(format!("https://ipinfo.io/{ip}/json")).send().await {
+    if resp.status().is_success() {
+      if let Ok(val) = resp.json::<serde_json::Value>().await {
+        let has_ip = val
+          .get("ip")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .is_some_and(|s| !s.is_empty());
+        if has_ip {
+          let country = val.get("country").and_then(|v| v.as_str()).unwrap_or("");
+          let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
+          let loc = format_exit_location(country, city);
+          let timezone = val
+            .get("timezone")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+          if loc.is_some() || timezone.is_some() {
+            return Some((loc, timezone));
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>, Option<String>)> {
+  let proxy_opt = parse_account_proxy(raw_proxy).ok()?;
+  // v29（问题 #6）：节点首次连接可能 1800ms+，超时从 3500ms 放宽到 5000ms。
+  let mut builder = new_reqwest_client_builder()
+    .user_agent("curl/8.7.1")
+    .connect_timeout(std::time::Duration::from_secs(5))
+    .timeout(std::time::Duration::from_millis(5000))
     .redirect(reqwest::redirect::Policy::none());
   if let Some(ref proxy_url) = proxy_opt {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
@@ -5978,14 +6080,9 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     if resp.status().is_success() {
       if let Ok(val) = resp.json::<serde_json::Value>().await {
         if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-          let country = val.get("country").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-          let city = val.get("city").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-          let loc = match (country.is_empty(), city.is_empty()) {
-            (false, false) => Some(format!("{country} · {city}")),
-            (false, true) => Some(country.to_string()),
-            (true, false) => Some(city.to_string()),
-            (true, true) => None,
-          };
+          let country = val.get("country").and_then(|v| v.as_str()).unwrap_or("");
+          let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
+          let loc = format_exit_location(country, city);
           let timezone = val
             .get("timezone")
             .and_then(|v| v.as_str())
@@ -5993,6 +6090,17 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
             .filter(|s| !s.is_empty())
             .map(str::to_string);
           return Some((ip.to_string(), loc, timezone));
+        }
+      }
+    }
+  }
+
+  // v29（问题 #6）：新增 ipwho.is GeoIP 回退（返回 country_code / city / timezone.id，如 Asia/Tokyo）。
+  if let Ok(resp) = client.get("https://ipwho.is/").send().await {
+    if resp.status().is_success() {
+      if let Ok(val) = resp.json::<serde_json::Value>().await {
+        if let Some(parsed) = parse_ipwho_is(&val) {
+          return Some(parsed);
         }
       }
     }
@@ -6028,7 +6136,10 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     if resp.status().is_success() {
       if let Ok(val) = resp.json::<serde_json::Value>().await {
         if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-          return Some((ip.to_string(), None, None));
+          // v29（问题 #6）：代理侧 GeoIP 全部失败/限流时，对拿到的出口 IP 做一次直连 3 秒反查，
+          // 保证仍能解出 (loc, timezone)（如 35.76.233.56 → JP · Tokyo / Asia/Tokyo）。
+          let (loc, timezone) = lookup_exit_ip_geo_direct(ip).await.unwrap_or((None, None));
+          return Some((ip.to_string(), loc, timezone));
         }
       }
     }

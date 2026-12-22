@@ -260,6 +260,9 @@ mod stub {
   pub fn sleep_account(_uuid: &str) -> Result<bool, String> {
     Ok(false)
   }
+  pub fn sleep_account_sync(_uuid: &str) -> Result<bool, String> {
+    Ok(false)
+  }
   pub fn rotate_seed(_uuid: &str, _profile_dir: &Path) -> Result<u32, String> {
     Err("仅 Windows 支持换新指纹".to_string())
   }
@@ -273,7 +276,20 @@ mod stub {
   pub fn note_view_state(_uuid: &str, _visible: bool, _rect: Option<(i32, i32, i32, i32)>) {}
   pub fn update_auto_approve(_enabled: bool) {}
   pub fn close_account(_uuid: &str) {}
+  pub fn close_account_async(_uuid: &str) {}
   pub fn close_all() {}
+  /// v29（问题 #7）：非 Windows 无贴靠轮询线程，空实现。
+  pub fn wake_poller() {}
+  /// v29（问题 #1）：非 Windows 无指纹内核待注入 Cookie 队列，空实现。
+  pub fn set_pending_imported_cookies(
+    _uuid: &str,
+    _specs: &[crate::platform::ImportedCookieSpec],
+  ) {
+  }
+  pub fn pending_imported_cookies_for(_uuid: &str) -> Vec<crate::platform::ImportedCookieSpec> {
+    Vec::new()
+  }
+  pub fn clear_pending_imported_cookies(_uuid: &str) {}
   pub async fn flush_cookie_sync(_uuid: &str) {}
   /// v24：从 148 内核实时读取账号 Cookie（非 Windows 无实现）。
   pub async fn live_cookie_specs(
@@ -957,6 +973,58 @@ mod imp {
   /// v24：账号会话代号；用户退出登录/清理会话/删除账号时递增，使清空之前已经开始或
   /// 尚未完成的 Cookie 同步任务立即失效，绝不把旧登录态又合并回写回来。
   static SESSION_EPOCHS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+  /// v29（问题 #1）：指纹内核启用时，显式导入的 Cookie 不再写入共享 WebView2，而是按账号 uuid
+  /// 暂存在这里，等该账号的 fp-chromium 下次启动时经 cdp_bootstrap 仅注入这批属于自己的 Cookie。
+  static PENDING_IMPORTED_COOKIES: OnceLock<Mutex<HashMap<String, Vec<ImportedCookieSpec>>>> =
+    OnceLock::new();
+  /// v29（问题 #7）：贴靠轮询线程的即时唤醒信号（Mutex<代数> + Condvar）。
+  static POLLER_WAKE: OnceLock<(Mutex<u64>, std::sync::Condvar)> = OnceLock::new();
+
+  fn pending_imported_cookies_map() -> &'static Mutex<HashMap<String, Vec<ImportedCookieSpec>>> {
+    PENDING_IMPORTED_COOKIES.get_or_init(|| Mutex::new(HashMap::new()))
+  }
+
+  pub fn set_pending_imported_cookies(uuid: &str, specs: &[ImportedCookieSpec]) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    if let Ok(mut map) = pending_imported_cookies_map().lock() {
+      if specs.is_empty() {
+        map.remove(clean);
+      } else {
+        map.insert(clean.to_string(), specs.to_vec());
+      }
+    }
+  }
+
+  pub fn pending_imported_cookies_for(uuid: &str) -> Vec<ImportedCookieSpec> {
+    pending_imported_cookies_map()
+      .lock()
+      .ok()
+      .and_then(|map| map.get(uuid.trim()).cloned())
+      .unwrap_or_default()
+  }
+
+  pub fn clear_pending_imported_cookies(uuid: &str) {
+    if let Ok(mut map) = pending_imported_cookies_map().lock() {
+      map.remove(uuid.trim());
+    }
+  }
+
+  fn poller_wake_slot() -> &'static (Mutex<u64>, std::sync::Condvar) {
+    POLLER_WAKE.get_or_init(|| (Mutex::new(0), std::sync::Condvar::new()))
+  }
+
+  /// v29（问题 #7）：立即唤醒贴靠轮询线程（布局/侧栏/抽屉/弹窗/拉起变化时 0ms 响应，不再等 33ms）。
+  pub fn wake_poller() {
+    if let Some(slot) = POLLER_WAKE.get() {
+      if let Ok(mut gen) = slot.0.lock() {
+        *gen = gen.wrapping_add(1);
+      }
+      slot.1.notify_all();
+    }
+  }
 
   fn session_epochs() -> &'static Mutex<HashMap<String, u64>> {
     SESSION_EPOCHS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1457,6 +1525,9 @@ mod imp {
       st.layout_gen = st.layout_gen.wrapping_add(1);
       LAYOUT_GEN_ATOMIC.store(st.layout_gen, Ordering::SeqCst);
     }
+    drop(st);
+    // v29（问题 #7）：分屏/单窗布局一变立刻唤醒轮询线程，0ms 重贴对齐。
+    wake_poller();
   }
 
   /// v11：协议账号外部 OAuth 授权窗口的前端舞台矩形（CSS 像素）。
@@ -1486,6 +1557,8 @@ mod imp {
         view: (vw, vh),
       },
     );
+    drop(st);
+    wake_poller();
   }
 
   /// v11：把 CSS 像素矩形（相对前端视口）换算为主窗口客户区内的物理像素矩形。
@@ -1557,6 +1630,8 @@ mod imp {
         inst.last_visible_at = Instant::now();
       }
     }
+    drop(st);
+    wake_poller();
   }
 
   /// 指挥室界面切换“自动审批”开关时，把新状态推送到所有运行中的指纹浏览器页面：
@@ -1629,8 +1704,11 @@ mod imp {
 
   /// v28（问题 #3）：优雅结束账号内核进程——先投递 WM_CLOSE 让 Chromium 正常退出并把
   /// 内存 Cookie 刷入 SQLite，最多等 ~1200ms；超时再回退 child.kill()。
-  /// 隐藏协议兑底内核（hidden_rescue）或尚未拿到窗口句柄时直接快速结束。
-  fn terminate_chrome_gracefully(inst: &mut AccountInstance) {
+  /// 隐藏协议兜底内核（hidden_rescue）或尚未拿到窗口句柄时直接快速结束。
+  /// v29（问题 #4）：`wait_sync` 为 false 时不阻塞调用线程——投递 WM_CLOSE 后由一个小后台线程
+  /// 轮询 try_wait() 最多 1500ms（等 Chrome 把 Cookie 刷盘），超时才 kill；调用方（已经移出
+  /// 状态表并释放锁）立刻返回，切号/换格/缩分屏零 UI 卡顿。
+  fn terminate_chrome_gracefully(mut inst: AccountInstance, wait_sync: bool) {
     disarm_launch_hide(inst.pid);
     if inst.hwnd != 0 && inst.shown {
       unsafe {
@@ -1638,34 +1716,85 @@ mod imp {
       }
     }
     let hwnd = inst.hwnd as Hwnd;
-    if inst.hwnd != 0 && !inst.hidden_rescue && unsafe { IsWindow(hwnd) } != 0 {
+    let can_graceful_close =
+      inst.hwnd != 0 && !inst.hidden_rescue && unsafe { IsWindow(hwnd) } != 0;
+    if wait_sync {
+      if can_graceful_close {
+        unsafe {
+          PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+          match inst.child.try_wait() {
+            Ok(Some(_)) => break,
+            _ => std::thread::sleep(Duration::from_millis(50)),
+          }
+        }
+      }
+      if inst.child.try_wait().ok().flatten().is_none() {
+        let _ = inst.child.kill();
+      }
+      let _ = inst.child.wait();
+      return;
+    }
+    // v29（问题 #4）：后台异步回收。WM_CLOSE 在当前线程立即投递（非阻塞），随后由后台小线程等刷盘。
+    if can_graceful_close {
       unsafe {
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
       }
-      let deadline = Instant::now() + Duration::from_millis(1200);
-      while Instant::now() < deadline {
-        match inst.child.try_wait() {
-          Ok(Some(_)) => break,
-          _ => std::thread::sleep(Duration::from_millis(50)),
+    }
+    let child_slot = std::sync::Arc::new(Mutex::new(Some(inst.child)));
+    let child_slot_thread = std::sync::Arc::clone(&child_slot);
+    let spawned = std::thread::Builder::new()
+      .name("command-room-fp-reaper".to_string())
+      .spawn(move || {
+        let Some(mut child) = child_slot_thread.lock().ok().and_then(|mut g| g.take()) else {
+          return;
+        };
+        if can_graceful_close {
+          let deadline = Instant::now() + Duration::from_millis(1500);
+          loop {
+            match child.try_wait() {
+              Ok(Some(_)) => return,
+              _ => {
+                if Instant::now() >= deadline {
+                  break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+              }
+            }
+          }
         }
+        let _ = child.kill();
+        let _ = child.wait();
+      });
+    if spawned.is_err() {
+      if let Some(mut child) = child_slot.lock().ok().and_then(|mut g| g.take()) {
+        let _ = child.kill();
+        let _ = child.wait();
       }
     }
-    if inst.child.try_wait().ok().flatten().is_none() {
-      let _ = inst.child.kill();
-    }
-    let _ = inst.child.wait();
   }
 
+  fn take_account_for_close(uuid: &str) -> Option<AccountInstance> {
+    let mut st = lock_state();
+    if uuid.starts_with("auth:") {
+      st.auth_views.remove(uuid.trim_start_matches("auth:"));
+    }
+    st.accounts.remove(uuid)
+  }
+
+  /// 同步关闭（等待旧 Chrome 退出释放资料目录锁）——供「同一 uuid 立刻重新拉起」前使用。
   pub fn close_account(uuid: &str) {
-    let removed = {
-      let mut st = lock_state();
-      if uuid.starts_with("auth:") {
-        st.auth_views.remove(uuid.trim_start_matches("auth:"));
-      }
-      st.accounts.remove(uuid)
-    };
-    if let Some(mut inst) = removed {
-      terminate_chrome_gracefully(&mut inst);
+    if let Some(inst) = take_account_for_close(uuid) {
+      terminate_chrome_gracefully(inst, true);
+    }
+  }
+
+  /// v29（问题 #4）：异步关闭（被替换 / 切走 / 清理非活跃标签时使用，不阻塞调用线程）。
+  pub fn close_account_async(uuid: &str) {
+    if let Some(inst) = take_account_for_close(uuid) {
+      terminate_chrome_gracefully(inst, false);
     }
   }
 
@@ -3611,6 +3740,7 @@ mod imp {
         let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": uuid }));
       }
     }
+    wake_poller();
     Ok(detached)
   }
 
@@ -3619,10 +3749,25 @@ mod imp {
   /// v28（问题 #3）：先投递 WM_CLOSE 等 Chromium 把内存 Cookie 刷入磁盘，再回退强杀。
   pub fn sleep_account(uuid: &str) -> Result<bool, String> {
     let removed = lock_state().accounts.remove(uuid);
-    let Some(mut inst) = removed else {
+    let Some(inst) = removed else {
       return Ok(false);
     };
-    terminate_chrome_gracefully(&mut inst);
+    terminate_chrome_gracefully(inst, false);
+    crate::observability::log_event(
+      "INFO",
+      "fp",
+      &format!("休眠账号指纹浏览器（{uuid}），已排队优雅关闭 chrome.exe 释放内存"),
+    );
+    Ok(true)
+  }
+
+  /// v29（问题 #4）：同步休眠——需要立刻以同一资料目录重新拉起该账号时使用（等旧进程退出释放锁）。
+  pub fn sleep_account_sync(uuid: &str) -> Result<bool, String> {
+    let removed = lock_state().accounts.remove(uuid);
+    let Some(inst) = removed else {
+      return Ok(false);
+    };
+    terminate_chrome_gracefully(inst, true);
     crate::observability::log_event(
       "INFO",
       "fp",
@@ -3640,6 +3785,8 @@ mod imp {
       inst.should_show_prev = false;
       inst.crop_settle_until = Some(Instant::now() + Duration::from_millis(500));
     }
+    drop(st);
+    wake_poller();
   }
 
   /// v22：让轮询线程立即对该账号做一次完整重贴（重新校验样式/裁剪区/显示）。
@@ -3654,6 +3801,8 @@ mod imp {
       inst.force_resync = true;
       inst.crop_settle_until = Some(Instant::now() + Duration::from_millis(700));
     }
+    drop(st);
+    wake_poller();
   }
 
   /// 「换新指纹」：关闭该账号运行中的 chrome.exe，清理缓存（保留 Cookie/登录资料），
@@ -3952,9 +4101,23 @@ mod imp {
         unsafe {
           let _ = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
         }
+        let wake_slot = poller_wake_slot();
+        let mut last_wake_gen: u64 = wake_slot.0.lock().map(|g| *g).unwrap_or(0);
         let mut wait_ms: u64 = 8;
         loop {
-        std::thread::sleep(Duration::from_millis(wait_ms));
+        // v29（问题 #7）：用 Condvar 可唤醒等待替代固定 sleep(33ms)——布局/弹窗/侧栏/抽屉变化
+        // 调用 wake_poller() 时立即（0ms）进入下一帧重贴，不再苦等 33ms。
+        {
+          let mut gen_guard = wake_slot.0.lock().unwrap_or_else(|e| e.into_inner());
+          if *gen_guard == last_wake_gen {
+            let (g, _) = wake_slot
+              .1
+              .wait_timeout(gen_guard, Duration::from_millis(wait_ms))
+              .unwrap_or_else(|e| e.into_inner());
+            gen_guard = g;
+          }
+          last_wake_gen = *gen_guard;
+        }
         let mut fast_next = false;
         let mut to_check: Vec<(String, u16, u32, String, PathBuf, Option<String>, String, u64)> =
           Vec::new();
@@ -4566,9 +4729,10 @@ mod imp {
           }
         }
         // v28（问题 #7）：不在主屏显示的账号页立即优雅关闭（WM_CLOSE 刷 Cookie，超时再强杀）。
-        for (uuid, mut inst) in sleeping_removed {
+        // v29（问题 #4）：后台异步回收，不阻塞轮询线程（0ms 返回，后台小线程等 WM_CLOSE 刷盘）。
+        for (uuid, inst) in sleeping_removed {
           let elapsed_ms = inst.launched_at.elapsed().as_millis();
-          terminate_chrome_gracefully(&mut inst);
+          terminate_chrome_gracefully(inst, false);
           crate::observability::log_event(
             "INFO",
             "fp",
@@ -4673,6 +4837,7 @@ mod imp {
               // v23/v24：带 CDP 实例取完整 CDP Cookie（权威，先校验端口归属）；零 CDP 实例从磁盘解密，
               // v27：只要目标服务域名内至少解出一个认证 Cookie 就按 merge-only 合并同步，
               // 不因个别无关/辅助 Cookie 的 v20/v24 或解密失败整批放弃（WARN 记录跳过统计）。
+              let mut cdp_read_failed = false;
               let (specs, authoritative, usable) = if actual_port != 0 {
                 match cdp_fetch_cookies(pid, actual_port, &fp_profile, target_id.as_deref()).await {
                   Ok(s) => {
@@ -4687,6 +4852,7 @@ mod imp {
                     (s, true, true)
                   }
                   Err(err) => {
+                    cdp_read_failed = true;
                     crate::observability::log_event(
                       "WARN",
                       "cookie",
@@ -4832,6 +4998,13 @@ mod imp {
               let mut st = lock_state();
               if let Some(inst) = st.accounts.get_mut(&uuid) {
                 inst.cookie_sync_inflight = false;
+                if cdp_read_failed {
+                  // v29（问题 #3）：刚拉起/刷新时 CDP 可能尚未就绪，~3 秒后重试一次，
+                  // 让分屏（带 CDP）实例也能尽快刷新登录态而不必苦等 10 秒。
+                  inst.last_cookie_check_at = Instant::now()
+                    - Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS)
+                    + Duration::from_secs(3);
+                }
               }
             });
           }
@@ -5205,7 +5378,7 @@ mod imp {
       return;
     }
     let relaunch_timezone = same_instance.1;
-    let _ = sleep_account(uuid);
+    let _ = sleep_account_sync(uuid);
     std::thread::sleep(Duration::from_millis(120));
     // v27：直接调用同步内核启动函数（不 await 自身异步包装），避开异步 future 递归导致的 !Send。
     match launch_account_page_sync(
@@ -6370,7 +6543,10 @@ mod imp {
         None => (false, 0, 0, None, false, None),
       }
     };
-    if running && port != 0 {
+    // v29（问题 #1）：显式导入的新 Cookie 还在 fp_browser 待注入队列时，不能只做 CDP Page.reload，
+    // 需要走下面的干净重启（sleep_account_sync + launch_account_page）才能经 cdp_bootstrap 注入新 Cookie。
+    let pending_import = pending_imported_cookies_for(clean);
+    if running && port != 0 && pending_import.is_empty() {
       let fp_profile = running_profile_dir
         .as_ref()
         .map(|d| d.join("fp-chromium"))
@@ -6428,7 +6604,7 @@ mod imp {
     let want_detached =
       was_detached || lock_state().pending_detached.get(clean).copied().unwrap_or(false);
     if running {
-      let _ = sleep_account(clean);
+      let _ = sleep_account_sync(clean);
     }
     if want_detached {
       lock_state().pending_detached.insert(clean.to_string(), true);
@@ -6570,8 +6746,20 @@ mod imp {
       .map_err(|e| format!("创建指纹内核独立资料目录失败: {e}"))?;
     // v27（问题 #6/#8）：启动前预处理 profile（阻止外部扩展弹窗 + 关闭 OmniboxEverywhere 从桌面搜索）。
     crate::fp_browser::prepare_moltskin_profile_guard(&fp_profile);
+    // v29（问题 #1）：把该账号显式导入、暂存在 fp_browser 待注入队列里的 Cookie 并入本次启动
+    // （从不读取共享 WebView2；没导入过的全新账号这里为空 → 直接打开 entry_url，零 CDP、零白板）。
+    let mut effective_cookies: Vec<ImportedCookieSpec> = cookies.to_vec();
+    let pending_cookies = pending_imported_cookies_for(uuid);
+    if !pending_cookies.is_empty() {
+      for pc in pending_cookies {
+        effective_cookies
+          .retain(|c| !(c.name == pc.name && c.domain == pc.domain && c.path == pc.path));
+        effective_cookies.push(pc);
+      }
+    }
     // 先算好需要注入的 Cookie（首次同步到独立资料目录；已同步过则为空）。
-    let cookie_values: Vec<serde_json::Value> = cookies.iter().filter_map(cookie_to_cdp).collect();
+    let cookie_values: Vec<serde_json::Value> =
+      effective_cookies.iter().filter_map(cookie_to_cdp).collect();
     let cookie_fingerprint = fnv_hash(&serde_json::to_string(&cookie_values).unwrap_or_default());
     let marker_path = fp_profile.join(".command_room_cookie_sync");
     let already_synced = std::fs::read_to_string(&marker_path)
@@ -6677,7 +6865,18 @@ mod imp {
       .map(|h| h.0 as isize)
       .unwrap_or(0);
 
-    let initial_cookie_fp = cookie_specs_fingerprint(&filter_cookies_for_provider(cookies, provider_id));
+    let initial_cookie_fp =
+      cookie_specs_fingerprint(&filter_cookies_for_provider(&effective_cookies, provider_id));
+    // v29（问题 #3）：该账号 fp-chromium Cookies 数据库已存在且本次没有要注入的新 Cookie 时，
+    // 把 last_cookie_check_at 回拨一个完整轮询周期，让轮询线程启动后立刻同步一次 Cookie 并刷新
+    // auth_state（点 ↻ 刷新后「协议 | 网页」按钮立即出现，无需等 10 秒或再点一次刷新）。
+    let initial_cookie_check_at = if effective_cookies.is_empty()
+      && find_cookie_db(profile_dir).is_some()
+    {
+      Instant::now() - Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS)
+    } else {
+      Instant::now()
+    };
 
     {
       let mut st = lock_state();
@@ -6708,7 +6907,7 @@ mod imp {
           provider_id: provider_id.to_string(),
           profile_dir: profile_dir.to_path_buf(),
           last_visible_at: Instant::now(),
-          last_cookie_check_at: Instant::now(),
+          last_cookie_check_at: initial_cookie_check_at,
           last_cookie_quick_check_at: Instant::now(),
           last_cookie_sig: String::new(),
           last_cookie_quick_sync_at: None,
@@ -6740,7 +6939,11 @@ mod imp {
         },
       );
     }
+    // v29（问题 #1）：待注入 Cookie 已在本实例启动参数/引导中消费，清掉队列避免下次重复注入。
+    clear_pending_imported_cookies(uuid);
     ensure_poller();
+    // v29（问题 #7）：新实例登记后立刻唤醒轮询线程。
+    wake_poller();
     // 在主窗口线程内安装窗口子类化：拖动/缩放主窗口时同步毫秒级刷新所有贴靠中的
     // chrome.exe 窗口坐标（0 延迟跟手），同时保留 33ms 轮询作为兜底。
     if main_hwnd != 0 {
@@ -7030,7 +7233,8 @@ mod imp {
     })?;
     let url = url::Url::parse(&entry_url).map_err(|e| format!("服务入口地址错误: {e}"))?;
     if lock_state().accounts.contains_key(uuid) {
-      let _ = sleep_account(uuid);
+      // 同一 uuid 即将以同一资料目录重新拉起隐藏内核：同步等待旧进程释放锁。
+      let _ = sleep_account_sync(uuid);
     }
     // 不注入 Cookie、不开自动审批，只开 CDP；同资料目录会保留浏览器自己的登录 Cookie。
     // v27（问题 #4）：隐藏协议兜底内核以 SW_HIDE + 挂起启动，不放到屏外 -30000 坐标。
