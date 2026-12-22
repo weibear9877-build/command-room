@@ -4319,6 +4319,8 @@ function syncDesktopNoticeAutoDismiss(state: ManagerSnapshot): void {
 function renderDesktopNoticeToast(state: ManagerSnapshot): string {
   const rawText = state.notice?.trim();
   if (!rawText) return "";
+  // v27（问题 #3）：后台指纹浏览器 Cookie 自动同步提示完全静默；防御式过滤历史/其他路径残留的同类文案。
+  if (rawText.includes("已自动同步") && rawText.includes("到协议聊天登录态")) return "";
   const text = tBackend(rawText);
   const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(rawText);
   return `
@@ -5304,6 +5306,9 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         <button id="fp-kernel-btn" class="wx-rail-util-btn ${fpKernelInstalled === true && !fpKernelNeedsUpgrade ? "kernel-installed" : fpKernelInstalled === false ? "kernel-missing" : fpKernelInstalled === true && fpKernelNeedsUpgrade ? "kernel-needs-upgrade" : ""}" title="${tHtml("指纹内核状态 / 下载")}" type="button" ${fpKernelBusy ? "disabled" : ""}>
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg>
           <span id="fp-kernel-dot" class="fp-kernel-dot" aria-hidden="true"></span>
+        </button>
+        <button id="optimize-bg-btn" class="wx-rail-util-btn" title="${tHtml("优化后台：非主屏账号转协议并关闭后台 Chromium")}" aria-label="${tHtml("优化后台")}" type="button">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4L9 15"/><path d="M14 3l7 7"/><path d="M9 11l4 4"/><path d="M7 13l4 4"/><path d="M3 21c1.2-2.4 2.8-4 5-5"/></svg>
         </button>
         <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
           ${ICON_SETTINGS}
@@ -9328,11 +9333,14 @@ async function callCommand(
     saveScrollPosition();
     if (optimisticTarget) {
       optimisticSwitching = optimisticTarget;
-      if (snapshot) {
+      if (cmd === "switch_account") {
+        // v27（问题 #3）：切换账号时保留上一个舞台 DOM 与顶栏，不立即清空 activeAccount 重绘，
+        // 等后端返回新快照后一次性切换，避免顶条闪烁与进度占位闪现。
+      } else if (snapshot) {
         snapshot = { ...snapshot, activeAccount: null };
+        render();
+        restoreScrollPosition();
       }
-      render();
-      restoreScrollPosition();
     }
     try {
       const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
@@ -15939,7 +15947,10 @@ function renderNativeDirectStageCard(
 }
 
 function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): string {
-  const switchingKey = effectiveSwitchingKey(state);
+  // v27（问题 #3）：仅当后台已确认进入切换态（switchingAccount）时显示切换占位；
+  // 乐观切换（optimisticSwitching）阶段保留上一个账号的舞台内容，避免清空舞台、顶条闪烁。
+  const switchingKey =
+    state.switchingAccount ?? (state.activeAccount ? null : optimisticSwitching);
   const switchingAcc = switchingKey
     ? state.accounts.find(
         (a) => a.providerId === switchingKey.providerId && a.uuid === switchingKey.uuid
@@ -15959,7 +15970,6 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
           </div>
           <div class="placeholder-title">${tHtml("正在加载「{0}」", escapeHtml(targetName))}</div>
           <div class="placeholder-desc">${tHtml("首次打开正在渲染 {0} 页面，加载完成后再次切换将瞬间直达…", escapeHtml(localizeProviderShortName(provider)))}</div>
-          <div class="progress-track"><div class="progress-bar"></div></div>
         </div>
       </main>
     `;
@@ -20178,6 +20188,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       updateFpKernelButton();
     })
     .catch(() => {});
+
+  document.querySelector("#optimize-bg-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none") return;
+    const confirmText = t(
+      "优化后台 Chromium？\n\n• 主屏幕正在使用的账号（当前单窗 / 2/4 分屏 / 弹出大窗 / 授权窗口）保持不变；\n• 其余已登录的 Hark / Muse 账号将切换为原生协议模式（不再保留后台 Chrome 标签）；\n• 其余后台网页标签与隐藏内核将全部关闭，再次点开账号时会重新打开。\n\n不会清除任何账号 Cookie 与资料。继续？"
+    );
+    const ok = typeof window.confirm === "function" ? window.confirm(confirmText) : true;
+    if (!ok) return;
+    try {
+      const out = await invoke<{
+        convertedToProtocol: number;
+        closedChrome: number;
+        closedWarmViews: number;
+        snapshot: ManagerSnapshot;
+      }>("optimize_background_chromium");
+      if (out?.snapshot && acceptSnapshot(out.snapshot)) {
+        syncViewModeFromSnapshot(snapshot!);
+      }
+      render();
+      restoreScrollPosition();
+    } catch (err) {
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: String(err) };
+        rerenderPreservingScroll();
+      }
+    }
+  });
 
   document.querySelector("#settings-update-btn")?.addEventListener("click", async () => {
     await setModal({ kind: "update" });
@@ -25545,11 +25582,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uuid = btn.dataset.reloadUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(btn, provider.id);
-      const isActive =
-        snapshot?.activeAccount?.providerId === targetPid &&
-        snapshot?.activeAccount?.uuid === uuid;
-      const optimistic = isActive ? { providerId: targetPid, uuid } : null;
-      await callCommand("reload_account", { providerId: targetPid, uuid }, optimistic);
+      // v27（问题 #3）：刷新账号页面不再传 optimisticTarget，避免清空舞台并闪现进度占位/顶条闪烁。
+      await callCommand("reload_account", { providerId: targetPid, uuid }, null);
     });
   });
 

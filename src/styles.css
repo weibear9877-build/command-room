@@ -1694,11 +1694,12 @@ body,
 }
 
 .progress-bar {
-  width: 45%;
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: linear-gradient(90deg, #60a5fa, var(--primary));
-  animation: maam-progress 1.1s ease-in-out infinite;
+  /* v27（问题 #3）：禁止进度条来回闪烁动画，仅静态展示，避免用户看到「闪进度」。 */
+  animation: none;
 }
 
 .mobile-shell .account-list {
