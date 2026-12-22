@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-optimize-background-chromium"
+description = "Enables the optimize_background_chromium command without any pre-configured scope."
+commands.allow = ["optimize_background_chromium"]
+
+[[permission]]
+identifier = "deny-optimize-background-chromium"
+description = "Denies the optimize_background_chromium command without any pre-configured scope."
+commands.deny = ["optimize_background_chromium"]
