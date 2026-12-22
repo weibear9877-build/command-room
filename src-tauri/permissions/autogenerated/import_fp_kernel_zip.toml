@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-fp-kernel-zip"
+description = "Enables the import_fp_kernel_zip command without any pre-configured scope."
+commands.allow = ["import_fp_kernel_zip"]
+
+[[permission]]
+identifier = "deny-import-fp-kernel-zip"
+description = "Denies the import_fp_kernel_zip command without any pre-configured scope."
+commands.deny = ["import_fp_kernel_zip"]
