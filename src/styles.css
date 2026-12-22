@@ -16768,3 +16768,83 @@ body.wx-split-dragging {
 .wx-desktop .wx-split-pick-item:disabled:hover {
   border-color: transparent;
 }
+
+/* ---------- v28（问题 #4）：弹窗「同步节点时区」按钮与提示 ---------- */
+.preset-chip.sync-tz-chip {
+  border-color: var(--primary, #4f7cff);
+  color: var(--primary, #4f7cff);
+  font-weight: 640;
+}
+.preset-chip.sync-tz-chip:hover:not(:disabled) {
+  background: var(--primary-soft, rgba(79, 124, 255, 0.12));
+}
+.modal-hint.timezone-sync-hint {
+  margin-top: 2px;
+  color: var(--primary, #4f7cff);
+  font-weight: 560;
+}
+
+/* ---------- v28（问题 #5）：分屏窗格选中态（点窗格标题选中，顶栏 2分屏 / 单屏 按选中切换） ---------- */
+.wx-split-sel-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--primary, #4f7cff);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+.wx-desktop .wx-split-cell.selected {
+  border-color: var(--primary, #4f7cff);
+  box-shadow: 0 0 0 1px var(--primary, #4f7cff) inset, 0 1px 6px rgba(79, 124, 255, 0.18);
+}
+.wx-desktop .wx-split-cell.selected > .wx-split-pane-head {
+  background: var(--primary-soft, rgba(79, 124, 255, 0.12));
+}
+
+/* ---------- v28（问题 #6）：左侧会话指针捕获拖拽 → 替换右侧窗格 ---------- */
+.fp-conv-dragging {
+  opacity: 0.5;
+}
+body.fp-conv-drag-active {
+  user-select: none !important;
+  cursor: grabbing;
+}
+.fp-pane-drop-hover {
+  outline: 2px solid var(--primary, #4f7cff) !important;
+  outline-offset: -2px;
+  box-shadow: 0 0 0 2px rgba(79, 124, 255, 0.28) inset !important;
+}
+.fp-conv-drag-pill {
+  position: fixed;
+  z-index: 99999;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(17, 24, 39, 0.92);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+.fp-conv-drag-pill.over-target {
+  background: var(--primary, #4f7cff);
+}
+.fp-conv-drag-pill.over-target[data-target]:not([data-target=""])::after {
+  content: "· " attr(data-target);
+  font-weight: 500;
+  opacity: 0.92;
+}

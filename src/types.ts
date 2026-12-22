@@ -389,6 +389,7 @@ export interface ProxyTestResult {
   message: string;
   exitIp?: string;
   exitLocation?: string;
+  timezone?: string;
   routeLabel?: string;
 }
 

@@ -293,6 +293,10 @@ type AccountDraft = {
   proxyTesting?: boolean;
   proxyRotating?: boolean;
   proxyTestResult?: ProxyTestResult | null;
+  /** v28（问题 #4）：上次测速查 IP 时的代理/节点选择键（用于判断已有探测结果时区是否匹配当前选择）。 */
+  proxyTestKey?: string;
+  /** v28（问题 #4）：「同步节点时区」的提示文案。 */
+  timezoneSyncMessage?: string;
   confirmClear?: boolean;
   lightweightChat?: boolean;
 };
@@ -307,6 +311,21 @@ const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
   { label: "上海", value: "Asia/Shanghai" },
   { label: "UTC", value: "UTC" },
 ];
+
+/** v28（问题 #4）：当前弹窗代理/代理池节点选择键（用于判断测速结果时区是否对应当前选择）。 */
+function accountModalProxyKey(m: {
+  proxyDraft: string;
+  proxyPoolIdDraft: string;
+  proxyPoolNodeIdDraft: string;
+  proxyViaRelayDraft?: boolean;
+}): string {
+  return [
+    m.proxyPoolIdDraft.trim(),
+    m.proxyPoolNodeIdDraft.trim(),
+    m.proxyDraft.trim(),
+    m.proxyViaRelayDraft ? "1" : "0",
+  ].join("|");
+}
 
 type ProxyPoolNodeTestResult = {
   nodeId?: string;
@@ -2867,6 +2886,10 @@ let fpSplitMode: FpSplitMode = 1;
 // 长度 = fpSplitMode，每个元素为 "providerId:uuid" 或空字符串
 let fpSplitSlots: string[] = [];
 let fpSplitActiveSlot = 0;
+/** v28（问题 #5）：分屏格选择（按点击顺序，最多 2 个）：
+ *  - 4 分屏：点窗格标题选中/取消，选第 3 个时替换最早选中的那个；点顶栏「2分屏」用这两个选中格切换；
+ *  - 2 分屏：点窗格标题选中该 1 格；点顶栏「单屏」直接展示该选中格的账号。 */
+let fpSplitSelectedSlots: number[] = [];
 let lastSyncedFpSplitKey = "";
 let fpSplitSyncRaf: number | null = null;
 let fpSplitBootstrapped = false;
@@ -3217,6 +3240,316 @@ async function activateFpSplitAccount(providerId: string, uuid: string): Promise
   let target = emptyIdx >= 0 ? emptyIdx : fpSplitActiveSlot;
   if (!(target >= 0 && target < fpSplitSlots.length)) target = 0;
   await placeFpSplitAccount(target, providerId, uuid);
+}
+
+// ---------- v28（问题 #6）：指针捕获拖拽左侧会话 → 替换右侧任意窗格（单屏 / 2 分屏 / 4 分屏） ----------
+// 原生贴靠的 Chrome HWND 盖在 WebView2 上方，会吞掉网页区域的 HTML5 drop 事件；
+// 因此用 pointerdown + setPointerCapture + pointermove/pointerup，并用 getBoundingClientRect()
+// 命中右侧窗格矩形（移动 > 6px 才开始拖拽，普通点击不受影响）。
+type FpPaneDropTarget = { kind: "single" } | { kind: "slot"; index: number };
+
+type FpConvDragPayload =
+  | { kind: "account"; providerId: ProviderId; uuid: string; label: string }
+  | { kind: "group"; groupId: string; label: string };
+
+let fpConvDrag: {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  payload: FpConvDragPayload;
+  sourceEl: HTMLElement;
+  active: boolean;
+  hoverTarget: FpPaneDropTarget | null;
+  hoverEl: HTMLElement | null;
+  pill: HTMLElement | null;
+} | null = null;
+
+function fpPaneElementForTarget(target: FpPaneDropTarget | null): HTMLElement | null {
+  if (!target) return null;
+  if (target.kind === "slot") {
+    return document.querySelector<HTMLElement>(
+      `.wx-split-grid .wx-split-cell[data-fp-slot-index="${target.index}"]`
+    );
+  }
+  return (
+    document.querySelector<HTMLElement>(".wx-webview-mount-hole") ??
+    document.querySelector<HTMLElement>(".wx-stage-body") ??
+    document.querySelector<HTMLElement>(".wx-stage")
+  );
+}
+
+function fpPaneHitTest(x: number, y: number): FpPaneDropTarget | null {
+  if (!snapshot || snapshot.platform !== "windows") return null;
+  if (fpSplitMode > 1) {
+    const cells = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        ".wx-split-grid .wx-split-cell[data-fp-slot-index]"
+      )
+    );
+    for (const cell of cells) {
+      const r = cell.getBoundingClientRect();
+      if (r.width <= 1 || r.height <= 1) continue;
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+        const idx = Number(cell.dataset.fpSlotIndex);
+        if (Number.isFinite(idx)) return { kind: "slot", index: idx };
+      }
+    }
+    return null;
+  }
+  const hole = document.querySelector<HTMLElement>(".wx-webview-mount-hole");
+  if (hole) {
+    const r = hole.getBoundingClientRect();
+    if (r.width > 1 && r.height > 1 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      return { kind: "single" };
+    }
+  }
+  const stage =
+    document.querySelector<HTMLElement>(".wx-stage-body") ??
+    document.querySelector<HTMLElement>(".wx-stage");
+  if (stage) {
+    const r = stage.getBoundingClientRect();
+    if (r.width > 1 && r.height > 1 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      return { kind: "single" };
+    }
+  }
+  return null;
+}
+
+function fpConvDragClearHover(): void {
+  document
+    .querySelectorAll<HTMLElement>(".fp-pane-drop-hover")
+    .forEach((el) => el.classList.remove("fp-pane-drop-hover"));
+  if (fpConvDrag) {
+    fpConvDrag.hoverTarget = null;
+    fpConvDrag.hoverEl = null;
+  }
+}
+
+function fpConvDragCleanup(): void {
+  fpConvDragClearHover();
+  if (fpConvDrag?.pill) fpConvDrag.pill.remove();
+  if (fpConvDrag) fpConvDrag.sourceEl.classList.remove("fp-conv-dragging");
+  document.body.classList.remove("fp-conv-drag-active");
+  fpConvDrag = null;
+}
+
+/** 把被拖动到右侧窗格的会话落地：分屏格 → 替换该格；单屏 → 切换右侧单屏账号/群聊。 */
+async function fpDropConversationOnPane(
+  target: FpPaneDropTarget,
+  payload: FpConvDragPayload
+): Promise<void> {
+  if (!snapshot || snapshot.platform !== "windows") return;
+  if (payload.kind === "group") {
+    // 群聊需要整屏展示：拖到任意窗格均切到单屏并打开该群聊。
+    if (fpSplitMode > 1) {
+      fpSplitMode = 1;
+      fpSplitSlots = [];
+      fpSplitActiveSlot = 0;
+      fpSplitSelectedSlots = [];
+      lastSyncedFpSplitKey = "";
+      saveFpSplitLayout();
+      render();
+      forceFpLayoutResync();
+    }
+    clearUnreadForTarget(unreadKeyForGroup(payload.groupId));
+    touchChatActivity(`group:${payload.groupId}`);
+    viewMode = "groups";
+    await callCommand("select_group_chat", { groupId: payload.groupId });
+    return;
+  }
+  const { providerId, uuid } = payload;
+  if (target.kind === "slot" && fpSplitMode > 1) {
+    if (!Number.isFinite(target.index) || target.index < 0 || target.index >= fpSplitSlots.length) {
+      return;
+    }
+    await placeFpSplitAccount(target.index, providerId, uuid);
+    return;
+  }
+  // 单屏：直接切换为该账号（等同于点击左侧账号）。
+  const acc = snapshot.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+  if (usesNativeDirectStage(acc)) cueStageError = "";
+  clearUnreadForTarget(unreadKeyForAccount(providerId, uuid));
+  touchChatActivity(
+    providerId === "api" || providerId === "cli" ? `ext:${uuid}` : `acc:${providerId}:${uuid}`
+  );
+  directTopicsOpen = false;
+  viewMode = "provider";
+  if (
+    snapshot.activeAccount?.providerId === providerId &&
+    snapshot.activeAccount?.uuid === uuid &&
+    !snapshot.activeGroupId
+  ) {
+    rerenderPreservingScroll();
+    return;
+  }
+  const alreadyWarm = snapshot.warmAccounts.some(
+    (k) => k.providerId === providerId && k.uuid === uuid
+  );
+  await callCommand(
+    "switch_account",
+    { providerId, uuid },
+    alreadyWarm || usesNativeDirectStage(acc) ? null : { providerId, uuid }
+  );
+}
+
+let fpConvDragInstalled = false;
+function installFpConvPaneDrag(): void {
+  if (fpConvDragInstalled) return;
+  fpConvDragInstalled = true;
+  document.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0 || !ev.isPrimary) return;
+    if (!snapshot || snapshot.platform !== "windows") return;
+    if (modal.kind !== "none") return;
+    if (fpConvDrag) return;
+    const target = ev.target as HTMLElement | null;
+    if (!target) return;
+    if (
+      target.closest(
+        "button, a, input, textarea, select, .reorder-stack, .mob-drag-handle, [data-desktop-pin-id], .wx-chat-del-btn, .wx-row-op-btn, .inline-relogin-btn, .wx-split-grid, .wx-stage"
+      )
+    ) {
+      return;
+    }
+    const row = target.closest<HTMLElement>(
+      ".wx-chat-row[data-chat-entry-id], .account-row[data-switch-uuid], .wx-contact-row[data-switch-uuid]"
+    );
+    if (!row) return;
+    if (row.closest(".wx-stage, .wx-split-grid, .wx-mobile-chat-list")) return;
+    let payload: FpConvDragPayload | null = null;
+    if (row.dataset.selectGroupId) {
+      const gid = row.dataset.selectGroupId;
+      const g = snapshot.groupChats.find((x) => x.id === gid);
+      payload = { kind: "group", groupId: gid, label: (g?.name || "").trim() || t("群聊") };
+    } else if (row.dataset.switchUuid) {
+      const uuid = row.dataset.switchUuid;
+      const pid = resolveElementProviderId(row, snapshot.selectedProviderId);
+      const acc = snapshot.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
+      payload = {
+        kind: "account",
+        providerId: pid,
+        uuid,
+        label: acc ? localizeAccountAlias(acc.alias) : t("账号"),
+      };
+    }
+    if (!payload) return;
+    fpConvDrag = {
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      payload,
+      sourceEl: row,
+      active: false,
+      hoverTarget: null,
+      hoverEl: null,
+      pill: null,
+    };
+  });
+
+  document.addEventListener("pointermove", (ev) => {
+    const drag = fpConvDrag;
+    if (!drag || ev.pointerId !== drag.pointerId) return;
+    if (!drag.active) {
+      const dx = ev.clientX - drag.startX;
+      const dy = ev.clientY - drag.startY;
+      if (Math.sqrt(dx * dx + dy * dy) <= 6) return;
+      // 左栏可排序的行（draggable="true"）：竖直拖动仍交给原有原生排序拖拽；
+      // 只有向右横向拖动才启动「拖到右侧窗格替换」的指针捕获拖拽。
+      const nativeDraggable = drag.sourceEl.getAttribute("draggable") === "true";
+      const rightward = dx > 0 && Math.abs(dx) >= Math.abs(dy);
+      if (nativeDraggable && !rightward) {
+        fpConvDrag = null;
+        return;
+      }
+      drag.active = true;
+      try {
+        drag.sourceEl.setPointerCapture(ev.pointerId);
+      } catch {
+      }
+      drag.sourceEl.classList.add("fp-conv-dragging");
+      document.body.classList.add("fp-conv-drag-active");
+      const pill = document.createElement("div");
+      pill.className = "fp-conv-drag-pill";
+      pill.textContent = drag.payload.label;
+      document.body.appendChild(pill);
+      drag.pill = pill;
+    }
+    ev.preventDefault();
+    if (drag.pill) {
+      drag.pill.style.left = `${ev.clientX + 14}px`;
+      drag.pill.style.top = `${ev.clientY + 14}px`;
+    }
+    const hit = fpPaneHitTest(ev.clientX, ev.clientY);
+    const prev = drag.hoverTarget;
+    const same =
+      (hit?.kind ?? "") === (prev?.kind ?? "") &&
+      (hit?.kind !== "slot" ||
+        (prev?.kind === "slot" && (hit as { index: number }).index === prev.index));
+    if (!same) {
+      fpConvDragClearHover();
+      drag.hoverTarget = hit;
+      drag.hoverEl = fpPaneElementForTarget(hit);
+      if (drag.hoverEl) drag.hoverEl.classList.add("fp-pane-drop-hover");
+    }
+    if (drag.pill) {
+      drag.pill.classList.toggle("over-target", Boolean(hit));
+      drag.pill.dataset.target = hit
+        ? hit.kind === "slot"
+          ? t("松开替换第 {0} 格", String(hit.index + 1))
+          : t("松开替换当前屏幕")
+        : "";
+    }
+  });
+
+  const finish = async (ev: PointerEvent, cancelled: boolean) => {
+    const drag = fpConvDrag;
+    if (!drag || ev.pointerId !== drag.pointerId) return;
+    const wasActive = drag.active;
+    const payload = drag.payload;
+    const target = drag.hoverTarget;
+    try {
+      drag.sourceEl.releasePointerCapture(ev.pointerId);
+    } catch {
+    }
+    fpConvDragCleanup();
+    if (!wasActive || cancelled || !target) return;
+    // 拖拽结束后短时间内屏蔽普通点击，避免行点击事件又触发一次切换。
+    suppressMobileRowClickUntilMs = Date.now() + 320;
+    await fpDropConversationOnPane(target, payload);
+  };
+  document.addEventListener(
+    "pointerup",
+    (ev) => {
+      void finish(ev, false);
+    },
+    true
+  );
+  document.addEventListener(
+    "pointercancel",
+    (ev) => {
+      void finish(ev, true);
+    },
+    true
+  );
+  // 向右拖向右侧窗格时取消原生 HTML5 拖放（避免抢夺指针捕获）；竖直拖拽仍保留左栏原有排序/置顶能力。
+  document.addEventListener(
+    "dragstart",
+    (ev) => {
+      const drag = fpConvDrag;
+      if (!drag) return;
+      const dx = ev.clientX - drag.startX;
+      const dy = ev.clientY - drag.startY;
+      const movedEnough = Math.sqrt(dx * dx + dy * dy) > 4;
+      const rightward = dx > 0 && Math.abs(dx) >= Math.abs(dy) && movedEnough;
+      if (drag.active || rightward) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      } else if (!drag.active) {
+        // 交给原生排序拖拽处理。
+        fpConvDrag = null;
+      }
+    },
+    true
+  );
 }
 
 /** v12：主窗口无边框（Windows decorations=false）四边与四角拖拽缩放。
@@ -6840,6 +7173,9 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
       : undefined;
     const prov = acc ? state.providers.find((p) => p.id === acc.providerId) : undefined;
     const active = i === fpSplitActiveSlot;
+    // v28（问题 #5）：窗格选中态（4 分屏可选 2 个；2 分屏选 1 个；点顶栏 2分屏/单屏时按选中格切换）。
+    const selected = fpSplitSelectedSlots.includes(i);
+    const selectedOrder = selected ? fpSplitSelectedSlots.indexOf(i) + 1 : 0;
     const detached = acc ? Boolean(fpDetachedByUuid.get(acc.uuid)) : false;
     const pickerOpen = fpSplitPickerSlot === i;
     const presence = acc ? resolveAccountPresence(state, acc) : null;
@@ -6887,8 +7223,9 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
     // 不再显示「网页隔离」徽章；所有内容单行对齐、不折行。
     // v15：协议账号顶栏显示「服务名 · 协议」，不显示 FP # / 指纹按钮，只保留「选号 + × 清空该格」。
     cells.push(`
-      <div class="wx-split-cell ${active ? "active" : ""} ${acc ? "has-account" : "empty"}" data-fp-slot-index="${i}">
-        <div class="wx-split-cell-bar wx-split-pane-head" data-fp-slot-select="${i}">
+      <div class="wx-split-cell ${active ? "active" : ""} ${selected ? "selected" : ""} ${acc ? "has-account" : "empty"}" data-fp-slot-index="${i}">
+        <div class="wx-split-cell-bar wx-split-pane-head" data-fp-slot-select="${i}" title="${tHtml("点击选中该窗格（用于顶栏「2分屏 / 单屏」快速切换）")}">
+          ${selected ? `<span class="wx-split-sel-badge" title="${tHtml("已选窗格 {0}", String(selectedOrder))}">✓${selectedOrder}</span>` : ""}
           ${acc && presence ? `<span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>` : ""}
           <span class="wx-split-cell-index">${i + 1}</span>
           <span class="wx-split-cell-name" title="${acc ? escapeHtml(alias) : ""}">${escapeHtml(alias)}</span>
@@ -9297,6 +9634,12 @@ async function setModal(
     }
   }
   render();
+  // v28（问题 #1）：弹窗关闭（如新建账号后 setModal({kind:"none"})）时，立即解除贴靠抑制、
+  // 重测单窗/分屏几何并让内核窗口马上重新贴靠显示，避免新建无 Cookie 账号因时机问题变白板。
+  if (next.kind === "none" && wasOverlay && snapshot && snapshot.platform === "windows") {
+    lastSyncedFpSplitKey = "";
+    forceFpLayoutResync();
+  }
   if (next.kind === "add" || next.kind === "rename") {
     const input = document.querySelector<HTMLInputElement>("#modal-alias-input");
     if (input) {
@@ -11146,12 +11489,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <label class="modal-desc" for="modal-timezone-input">${tHtml("自定义时区（留空跟随系统）")}</label>
           <input id="modal-timezone-input" class="modal-input" maxlength="64" placeholder="${tHtml("IANA 时区（例如 America/New_York、Asia/Tokyo）")}" value="${escapeHtml(modal.timezoneDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
           <div class="preset-chips">
+            <button class="preset-chip sync-tz-chip" data-timezone-sync="1" type="button" ${saving || proxyTesting ? "disabled" : ""} title="${tHtml("根据当前选择的代理/代理池节点自动探测并填入该节点出口的 IANA 时区")}">${proxyTesting ? t("同步中...") : t("同步节点时区")}</button>
             ${TIMEZONE_PRESETS.map(
               (p) =>
                 `<button class="preset-chip" data-timezone-preset="${escapeHtml(p.value)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t(p.label))}</button>`
             ).join("")}
           </div>
-          <div class="modal-hint">${platform === "windows" ? t("通过 WebView2 原生接口按账号独立生效，留空则使用系统时区。") : t("文档加载前注入该账号独立页面，支持夏令时，留空则使用系统时区。")}</div>
+          ${modal.timezoneSyncMessage ? `<div class="modal-hint timezone-sync-hint" id="timezone-sync-message">${escapeHtml(modal.timezoneSyncMessage)}</div>` : ""}
+          <div class="modal-hint">${platform === "windows" ? t("通过指纹内核独立生效，留空则使用系统时区。") : t("文档加载前注入该账号独立页面，支持夏令时，留空则使用系统时区。")}</div>
           ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "muse") ? `
             <label class="modal-check-row">
               <input id="modal-lightweight-toggle" class="setting-checkbox" type="checkbox" ${modal.lightweightChat ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -20232,11 +20577,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const nextMode: FpSplitMode = raw === 2 ? 2 : raw === 4 ? 4 : 1;
       if (fpSplitMode === nextMode) return;
       const leavingSplitMode = fpSplitMode > 1 && nextMode === 1;
+      // v28（问题 #5）：4 分屏→切换 2 分屏时，优先采用用户在 4 分屏里选中的窗格账号
+      // （按选中顺序；选中 2 个就用这 2 个，只选 1 个则第 2 格回退默认填充）。
+      const selectedOrder = [...fpSplitSelectedSlots];
+      const selectedKeysForTwo =
+        nextMode === 2 && fpSplitMode === 4
+          ? selectedOrder
+              .map((i) => fpSplitSlots[i] || "")
+              .filter((k) => Boolean(parseFpSplitSlotKey(k)))
+          : [];
       // v18：从 2 分屏 / 4 分屏切回单屏时，记住分屏中最后点击/激活的格子账号；
-      // 若该格为空或账号已不存在，则取第一个非空分屏格账号，切回单屏后自动切换过去并显示其页面。
+      // v28：若已选窗格则优先用选中的那 1 格；若该格为空或账号已不存在，则取第一个非空分屏格账号，
+      // 切回单屏后自动切换过去并显示其页面。
       let carryOverKey: { providerId: ProviderId; uuid: string } | null = null;
       if (leavingSplitMode) {
-        const candidateKeys = [fpSplitSlots[fpSplitActiveSlot] || "", ...fpSplitSlots];
+        const selectedKey = selectedOrder.length ? fpSplitSlots[selectedOrder[0]] || "" : "";
+        const candidateKeys = [selectedKey, fpSplitSlots[fpSplitActiveSlot] || "", ...fpSplitSlots];
         for (const k of candidateKeys) {
           const parsed = parseFpSplitSlotKey(k);
           if (!parsed) continue;
@@ -20255,9 +20611,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       fpSplitMode = nextMode;
       fpSplitPickerSlot = -1;
+      fpSplitSelectedSlots = [];
       if (nextMode > 1) {
-        const prev = fpSplitSlots.filter(Boolean);
-        fpSplitSlots = Array.from({ length: nextMode }, (_, i) => prev[i] || "");
+        if (selectedKeysForTwo.length > 0) {
+          // 4→2：把选中窗格的账号带入新的 2 分屏（选中 1 个时第 2 格留空，下面按默认逻辑回填）。
+          fpSplitSlots = [
+            selectedKeysForTwo[0] || "",
+            selectedKeysForTwo[1] || "",
+          ];
+        } else {
+          const prev = fpSplitSlots.filter(Boolean);
+          fpSplitSlots = Array.from({ length: nextMode }, (_, i) => prev[i] || "");
+        }
         const activeAcc = state.activeAccount
           ? state.accounts.find(
               (a) =>
@@ -20277,6 +20642,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } else {
         fpSplitSlots = [];
         fpSplitActiveSlot = 0;
+        fpSplitSelectedSlots = [];
       }
       lastSyncedFpSplitKey = "";
       saveFpSplitLayout();
@@ -20333,7 +20699,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (slotKey) {
         void ensureFpSplitSlotRunning(slotKey);
       }
-      if (fpSplitActiveSlot === idx) return;
+      // v28（问题 #5）：点窗格标题/空白格即选中窗格：
+      // - 4 分屏：最多选 2 个（按点击顺序，选第 3 个时替换最早选中的那个），用于点顶栏「2分屏」直接切到这两个账号；
+      // - 2 分屏：只选这 1 格，用于点顶栏「单屏」直接展示该格账号。
+      if (fpSplitMode === 4) {
+        const pos = fpSplitSelectedSlots.indexOf(idx);
+        if (pos >= 0) {
+          fpSplitSelectedSlots.splice(pos, 1);
+        } else {
+          fpSplitSelectedSlots.push(idx);
+          while (fpSplitSelectedSlots.length > 2) fpSplitSelectedSlots.shift();
+        }
+      } else if (fpSplitMode === 2) {
+        fpSplitSelectedSlots = [idx];
+      }
+      if (fpSplitActiveSlot === idx && fpSplitMode !== 4) {
+        saveFpSplitLayout();
+        render();
+        return;
+      }
       fpSplitActiveSlot = idx;
       saveFpSplitLayout();
       render();
@@ -20379,6 +20763,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
       fpSplitSlots[idx] = "";
       fpSplitPickerSlot = -1;
+      fpSplitSelectedSlots = fpSplitSelectedSlots.filter((s) => s !== idx);
       lastSyncedFpSplitKey = "";
       saveFpSplitLayout();
       render();
@@ -20394,6 +20779,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const parsed = parseFpSplitSlotKey(fpSplitSlots[idx] || "");
       fpSplitSlots[idx] = "";
       fpSplitPickerSlot = -1;
+      fpSplitSelectedSlots = fpSplitSelectedSlots.filter((s) => s !== idx);
       lastSyncedFpSplitKey = "";
       saveFpSplitLayout();
       render();
@@ -26092,8 +26478,80 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       if ((modal.kind !== "add" && modal.kind !== "rename") || modal.saving) return;
       modal.timezoneDraft = btn.dataset.timezonePreset ?? "";
+      modal.timezoneSyncMessage = undefined;
       modal.error = undefined;
       render();
+    });
+  });
+
+  // v28（问题 #4）：「同步节点时区」——优先复用当前选择匹配的探测结果时区，否则自动探测节点出口时区并填入。
+  document.querySelectorAll<HTMLButtonElement>("[data-timezone-sync]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const currentModal = modal;
+      if (
+        (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+        currentModal.saving ||
+        currentModal.proxyTesting
+      ) {
+        return;
+      }
+      const supportsProxy = supportsAccountProxy(state.platform);
+      const poolId = currentModal.proxyPoolIdDraft.trim();
+      const proxyUrl = currentModal.proxyDraft.trim();
+      const probeKey = accountModalProxyKey(currentModal);
+      currentModal.timezoneSyncMessage = undefined;
+      // 1) 当前选择对应的测速结果已包含 IANA 时区：直接填入。
+      const cachedTz = (currentModal.proxyTestResult?.timezone ?? "").trim();
+      if (cachedTz && currentModal.proxyTestKey === probeKey) {
+        currentModal.timezoneDraft = cachedTz;
+        currentModal.timezoneSyncMessage = t("已填入节点时区：{0}", cachedTz);
+        currentModal.error = undefined;
+        render();
+        return;
+      }
+      if (!supportsProxy || (!poolId && !proxyUrl)) {
+        currentModal.timezoneSyncMessage = t("当前未配置代理或代理池节点（系统直连），无法获取节点时区");
+        render();
+        return;
+      }
+      // 2) 自动对该代理/代理池节点执行一次测速查 IP，拿到出口时区后填入。
+      const pid = currentModal.kind === "add" ? currentModal.providerId : currentModal.account.providerId;
+      currentModal.proxyTesting = true;
+      currentModal.proxyTestResult = null;
+      currentModal.error = undefined;
+      currentModal.timezoneSyncMessage = t("正在探测节点时区...");
+      render();
+      try {
+        const res = await invoke<ProxyTestResult>("test_account_proxy", {
+          providerId: pid,
+          proxyUrl,
+          accountUuid: currentModal.kind === "rename" ? currentModal.account.uuid : null,
+          proxyPoolId: poolId || null,
+          proxyPoolNodeId: currentModal.proxyPoolNodeIdDraft.trim() || null,
+          proxyViaRelay: Boolean(currentModal.proxyViaRelayDraft),
+        });
+        if (modal === currentModal) {
+          currentModal.proxyTestResult = res;
+          currentModal.proxyTestKey = probeKey;
+          const tz = (res.timezone ?? "").trim();
+          if (tz) {
+            currentModal.timezoneDraft = tz;
+            currentModal.timezoneSyncMessage = t("已同步节点时区：{0}", tz);
+          } else {
+            currentModal.timezoneSyncMessage = t("节点探测未返回时区信息，请检查代理/节点后重试或手动填写");
+          }
+        }
+      } catch (err) {
+        if (modal === currentModal) {
+          currentModal.error = String(err);
+          currentModal.timezoneSyncMessage = t("节点时区探测失败，请检查代理/节点连接");
+        }
+      } finally {
+        currentModal.proxyTesting = false;
+        if (modal === currentModal) {
+          render();
+        }
+      }
     });
   });
 
@@ -26102,6 +26560,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.proxyPoolIdDraft = (ev.currentTarget as HTMLSelectElement).value;
     modal.proxyPoolNodeIdDraft = "";
     modal.proxyTestResult = null;
+    modal.proxyTestKey = undefined;
+    modal.timezoneSyncMessage = undefined;
     modal.error = undefined;
     render();
   });
@@ -26110,6 +26570,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     modal.proxyPoolNodeIdDraft = (ev.currentTarget as HTMLSelectElement).value;
     modal.proxyTestResult = null;
+    modal.proxyTestKey = undefined;
+    modal.timezoneSyncMessage = undefined;
     modal.error = undefined;
     render();
   });
@@ -26118,6 +26580,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     modal.proxyViaRelayDraft = (ev.currentTarget as HTMLInputElement).checked;
     modal.proxyTestResult = null;
+    modal.proxyTestKey = undefined;
+    modal.timezoneSyncMessage = undefined;
     modal.error = undefined;
     render();
   });
@@ -26181,6 +26645,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       if (modal === currentModal) {
         currentModal.proxyTestResult = res;
+        currentModal.proxyTestKey = accountModalProxyKey(currentModal);
       }
     } catch (err) {
       if (modal === currentModal) {
@@ -28416,9 +28881,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           if (input.id === "modal-proxy-input") {
             modal.proxyDraft = input.value;
             modal.proxyTestResult = null;
+            modal.proxyTestKey = undefined;
+            modal.timezoneSyncMessage = undefined;
             document.querySelector("#proxy-test-result")?.remove();
           } else if (input.id === "modal-timezone-input") {
             modal.timezoneDraft = input.value;
+            modal.timezoneSyncMessage = undefined;
           } else {
             modal.draft = input.value;
           }
@@ -30667,7 +31135,11 @@ async function bootstrap(): Promise<void> {
   };
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
-  if (snapshot.platform === "windows") installWindowEdgeResize();
+  if (snapshot.platform === "windows") {
+    installWindowEdgeResize();
+    // v28（问题 #6）：指针捕获拖拽左侧会话→替换右侧单屏/2分屏/4分屏窗格。
+    installFpConvPaneDrag();
+  }
   // v11：舞台几何兜底守护——每 450ms 重测一次（无变化时前端 key 不变，不会发 IPC），
   // 并在 DPI / 缩放比变化时立即重测；保证任何模式切换 / 最大化还原 / DPI 变化后贴靠矩形总能收敛到位。
   window.setInterval(() => {
