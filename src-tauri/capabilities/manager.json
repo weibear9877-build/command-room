@@ -171,6 +171,7 @@
     "allow-stop-group-relay",
     "allow-check-fp-kernel-status",
     "allow-install-fp-kernel",
+    "allow-import-fp-kernel-zip",
     "allow-get-fp-account-state",
     "allow-rotate-fp-seed",
     "allow-set-fp-detached",
