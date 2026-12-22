@@ -1326,11 +1326,12 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", external_dir.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
-    // v24.1：fingerprint-chromium 148 Windows（Issue #88）在 Cloudflare Turnstile 下
-    // 走默认 ANGLE(D3D11) 会报 eglCreateContext 失败；改用 ANGLE GL 后端规避，
-    // 保留 GPU 指纹伪装（不加 --disable-gpu / --disable-spoofing=gpu / swiftshader）。
+    // v24.2：fingerprint-chromium 148.0.7778.215 Windows（Issue #88）的 GPU 伪装已损坏，
+    // 会引发 Cloudflare Turnstile 验证故障（v24.1 的 --use-angle=gl 实测仍故障）；
+    // 仅禁用 GPU 伪装以修复验证，完整保留 CPU 核数 / 内存 / Canvas / 音频 / 字体 /
+    // ClientRects / UA / 种子等其余全部指纹伪装。
     #[cfg(target_os = "windows")]
-    cmd.arg("--use-angle=gl");
+    cmd.arg("--disable-spoofing=gpu");
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
@@ -1406,11 +1407,12 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", external_dir.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
-    // v24.1：fingerprint-chromium 148 Windows（Issue #88）在 Cloudflare Turnstile 下
-    // 走默认 ANGLE(D3D11) 会报 eglCreateContext 失败；改用 ANGLE GL 后端规避，
-    // 保留 GPU 指纹伪装（不加 --disable-gpu / --disable-spoofing=gpu / swiftshader）。
+    // v24.2：fingerprint-chromium 148.0.7778.215 Windows（Issue #88）的 GPU 伪装已损坏，
+    // 会引发 Cloudflare Turnstile 验证故障（v24.1 的 --use-angle=gl 实测仍故障）；
+    // 仅禁用 GPU 伪装以修复验证，完整保留 CPU 核数 / 内存 / Canvas / 音频 / 字体 /
+    // ClientRects / UA / 种子等其余全部指纹伪装。
     #[cfg(target_os = "windows")]
-    cmd.arg("--use-angle=gl");
+    cmd.arg("--disable-spoofing=gpu");
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-sync");
@@ -5331,11 +5333,12 @@ mod imp {
     cmd.arg(format!("--user-data-dir={}", fp_profile.display()));
     cmd.arg(format!("--fingerprint={seed}"));
     cmd.arg("--fingerprint-platform=windows");
-    // v24.1：fingerprint-chromium 148 Windows（Issue #88）在 Cloudflare Turnstile 下
-    // 走默认 ANGLE(D3D11) 会报 eglCreateContext 失败；改用 ANGLE GL 后端规避，
-    // 保留 GPU 指纹伪装（不加 --disable-gpu / --disable-spoofing=gpu / swiftshader）。
+    // v24.2：fingerprint-chromium 148.0.7778.215 Windows（Issue #88）的 GPU 伪装已损坏，
+    // 会引发 Cloudflare Turnstile 验证故障（v24.1 的 --use-angle=gl 实测仍故障）；
+    // 仅禁用 GPU 伪装以修复验证，完整保留 CPU 核数 / 内存 / Canvas / 音频 / 字体 /
+    // ClientRects / UA / 种子等其余全部指纹伪装。
     #[cfg(target_os = "windows")]
-    cmd.arg("--use-angle=gl");
+    cmd.arg("--disable-spoofing=gpu");
     if use_cdp {
       cmd.arg(format!("--remote-debugging-port={port}"));
       cmd.arg("--remote-allow-origins=*");
