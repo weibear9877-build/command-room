@@ -5,7 +5,7 @@ use crate::protocol_client::{
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -985,10 +985,12 @@ fn json_num(val: &Value, keys: &[&str]) -> Option<f64> {
 }
 
 /// v31.7：Cue 每周额度统一解析结果（剩余百分比 / 已用百分比，均 0..100）。
+/// v31.8：附带 `windowEndMs`（每周额度窗口结束时间，ms），用于显示「约 X天Y小时 后重置」。
 #[derive(Debug, Clone, Copy)]
 struct CueWeeklyQuota {
   remaining_pct: u8,
   used_pct: u8,
+  window_end_ms: Option<u64>,
 }
 
 /// v31.7：在任意 JSON 树里按候选字段名递归取数字（对象逐层下钻、数组逐项；数字字符串也接受）。
@@ -1048,6 +1050,26 @@ fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
     }
     Some(n.round().clamp(0.0, 100.0) as u8)
   };
+  // v31.8：每周额度窗口结束时间（毫秒时间戳）：GetAgentsAvailableCredits / GetAgentsMembership
+  // 都返回 `windowStartMs` / `windowEndMs`（相差 604800000ms = 精确 7 天）。
+  let window_end_ms = cue_json_num_anywhere(
+    val,
+    &[
+      "windowEndMs",
+      "window_end_ms",
+      "weeklyWindowEndMs",
+      "weekly_window_end_ms",
+      "resetAtMs",
+      "reset_at_ms",
+    ],
+  )
+  .filter(|n| n.is_finite() && *n > 1_000_000_000_000.0)
+  .map(|n| n as u64);
+  let mk = |rem_pct: u8, used_pct: u8| CueWeeklyQuota {
+    remaining_pct: rem_pct,
+    used_pct,
+    window_end_ms,
+  };
   if let Some(rem) = cue_json_num_anywhere(
     val,
     &[
@@ -1058,10 +1080,7 @@ fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
     ],
   ) {
     if let Some(rem_pct) = pct_of(rem) {
-      return Some(CueWeeklyQuota {
-        remaining_pct: rem_pct,
-        used_pct: 100u8.saturating_sub(rem_pct),
-      });
+      return Some(mk(rem_pct, 100u8.saturating_sub(rem_pct)));
     }
   }
   if let Some(used) = cue_json_num_anywhere(
@@ -1069,18 +1088,12 @@ fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
     &["usedPercent", "used_percent", "usedPct", "used_pct"],
   ) {
     if let Some(used_pct) = pct_of(used) {
-      return Some(CueWeeklyQuota {
-        remaining_pct: 100u8.saturating_sub(used_pct),
-        used_pct,
-      });
+      return Some(mk(100u8.saturating_sub(used_pct), used_pct));
     }
   }
   if let Some(p) = cue_json_num_anywhere(val, &["percent", "percentage"]) {
     if let Some(rem_pct) = pct_of(p) {
-      return Some(CueWeeklyQuota {
-        remaining_pct: rem_pct,
-        used_pct: 100u8.saturating_sub(rem_pct),
-      });
+      return Some(mk(rem_pct, 100u8.saturating_sub(rem_pct)));
     }
   }
   let remaining = cue_json_num_anywhere(
@@ -1111,10 +1124,7 @@ fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
   if let (Some(rem), Some(tot)) = (remaining, total) {
     if tot > 0.0 && rem >= 0.0 && rem <= tot {
       let rem_pct = ((rem / tot) * 100.0).round().clamp(0.0, 100.0) as u8;
-      return Some(CueWeeklyQuota {
-        remaining_pct: rem_pct,
-        used_pct: 100u8.saturating_sub(rem_pct),
-      });
+      return Some(mk(rem_pct, 100u8.saturating_sub(rem_pct)));
     }
   }
   let used = cue_json_num_anywhere(
@@ -1130,13 +1140,39 @@ fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
   if let (Some(used_amt), Some(tot)) = (used, total) {
     if tot > 0.0 && used_amt >= 0.0 && used_amt <= tot {
       let used_pct = ((used_amt / tot) * 100.0).round().clamp(0.0, 100.0) as u8;
-      return Some(CueWeeklyQuota {
-        remaining_pct: 100u8.saturating_sub(used_pct),
-        used_pct,
-      });
+      return Some(mk(100u8.saturating_sub(used_pct), used_pct));
     }
   }
   None
+}
+
+/// v31.8：把每周额度窗口结束时间（ms）转成「约 X天Y小时 后重置」字样（写入 plan_subtext，
+/// 侧栏 / 悬停提示 / 详情面板沿用现有 planSubtext 展示与 resetText 解析）。
+fn format_cue_weekly_reset(window_end_ms: u64) -> Option<String> {
+  let now = now_ms();
+  if window_end_ms <= now {
+    return Some("每周限额即将重置".to_string());
+  }
+  let secs = (window_end_ms - now) / 1000;
+  let days = secs / 86_400;
+  let hours = (secs % 86_400) / 3_600;
+  let mins = (secs % 3_600) / 60;
+  let zh = if days > 0 {
+    if hours > 0 {
+      format!("每周限额将在 {days}天{hours}小时后重置")
+    } else {
+      format!("每周限额将在 {days}天后重置")
+    }
+  } else if hours > 0 {
+    if mins > 0 {
+      format!("每周限额将在 {hours}小时{mins}分钟后重置")
+    } else {
+      format!("每周限额将在 {hours}小时后重置")
+    }
+  } else {
+    format!("每周限额将在 {}分钟后重置", mins.max(1))
+  };
+  Some(zh)
 }
 
 /// v31.7：把解析出的每周额度百分比组装成与其它平台一致的 QuotaDetail：
@@ -1149,7 +1185,7 @@ fn build_cue_weekly_quota(q: CueWeeklyQuota) -> (Option<String>, Option<u8>, Opt
   let detail = QuotaDetail {
     plan_label: "每周额度".to_string(),
     plan_value: value,
-    plan_subtext: None,
+    plan_subtext: q.window_end_ms.and_then(format_cue_weekly_reset),
     plan_used_percent: Some(used),
     extra_label: None,
     extra_value: None,
@@ -1176,6 +1212,7 @@ fn build_cue_quota(
         return build_cue_weekly_quota(CueWeeklyQuota {
           remaining_pct: rem_pct,
           used_pct: 100u8.saturating_sub(rem_pct),
+          window_end_ms: None,
         });
       }
     }
@@ -1189,6 +1226,7 @@ fn build_cue_quota(
         return build_cue_weekly_quota(CueWeeklyQuota {
           remaining_pct: 0,
           used_pct: 100,
+          window_end_ms: None,
         });
       }
     }
@@ -1537,6 +1575,8 @@ pub async fn list_cue_agents(
   };
 
   let mut agents = parse_cue_agents_list(&list_val);
+  // v31.8：ListAgentsV2 的 id -> name 写入动态 Agent 名字缓存（绝不硬编码 agent 名）。
+  cache_cue_agent_names(&agents);
   if !agents.iter().any(|p| !p.is_channel) {
     if let ProtocolOutcome::Ok(init_val) = cue_rpc_post(
       &client,
@@ -1557,11 +1597,9 @@ pub async fn list_cue_agents(
   // v31.7：Cue 群聊（如「销售员协作群」）不在 ListAgentsV2 响应里，单独调
   // `agents.v1.AgentGroupsService/ListAgentGroups`（先试空对象，失败再用 offset/limit 重试一次）；
   // 每次 RPC 由 cue_rpc_post 自动记录脱敏后的完整 JSON 到抓包缓冲，便于一次对清字段。
+  // v31.8：首次就用 {"offset":0,"limit":100}，避免先打一次空对象触发 HTTP 400 校验错误。
   let mut group_vals: Vec<Value> = Vec::new();
-  for body in [
-    serde_json::json!({}),
-    serde_json::json!({ "offset": 0, "limit": 100 }),
-  ] {
+  for body in [serde_json::json!({ "offset": 0, "limit": 100 })] {
     match cue_rpc_post(
       &client,
       proxy_url,
@@ -1596,6 +1634,7 @@ pub async fn list_cue_agents(
   if added_group {
     agents.sort_by_key(|p| if p.is_manus { 0 } else if !p.is_channel { 1 } else { 2 });
   }
+  cache_cue_agent_names(&agents);
   ProtocolOutcome::Ok(agents)
 }
 
@@ -1706,6 +1745,20 @@ pub struct CueRemoteMessage {
   pub attachments: Vec<(String, Option<String>, Option<String>)>,
   /// v31.5（需求 10）：Cue 群聊（channel）多成员场景下的发送者显示名（字段名容错提取，缺失为 None）。
   pub sender_name: Option<String>,
+  /// v31.8：发送者 Agent 的 id（从 groupMessage.sender.id 或 event.senderId 提取），
+  /// 供上层按动态 agentId -> name 映射补全名字，并在遇到未知 id 时触发 ListAgentsV2 自动刷新。
+  pub sender_agent_id: Option<String>,
+}
+
+/// v31.8：Cue 单次发送里每个 Agent 的独立回复气泡（按 messageEventId 拆分，不再拼成一条）。
+#[derive(Debug, Clone)]
+pub struct CueReplyBubble {
+  pub remote_id: String,
+  pub text: String,
+  pub sender_name: Option<String>,
+  pub sender_agent_id: Option<String>,
+  pub created_at_ms: u64,
+  pub media: Vec<GroupMediaAttachment>,
 }
 
 #[derive(Debug, Clone)]
@@ -1716,6 +1769,173 @@ pub struct CueSendResult {
   pub assistant_remote_id: Option<String>,
   /// v31.5（需求 10）：本次回复事件里能识别到的发送成员显示名（群聊时可能包含；1v1 通常为空）。
   pub sender_name: Option<String>,
+  /// v31.8：按 messageEventId 拆分的独立气泡列表（群聊里多个 Agent 各自一条）。
+  pub bubbles: Vec<CueReplyBubble>,
+}
+
+// ---------- v31.8：Cue Agent 动态名字缓存（agentId -> name，每账号动态抓取，绝不硬编码） ----------
+
+fn cue_agent_name_cache() -> &'static Mutex<HashMap<String, String>> {
+  static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+  CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn clean_cached_agent_name(raw: &str) -> Option<String> {
+  let t = raw.trim();
+  if t.is_empty() || t.eq_ignore_ascii_case("user") || t.eq_ignore_ascii_case("assistant") {
+    None
+  } else {
+    Some(t.chars().take(64).collect())
+  }
+}
+
+/// 把已知 Agent（ListAgentsV2 / 账号本地角色列表）的 agent_uid -> name 写入动态缓存。
+pub fn cache_cue_agent_names(agents: &[crate::storage::CueAgentProfile]) {
+  let Ok(mut map) = cue_agent_name_cache().lock() else {
+    return;
+  };
+  for ag in agents {
+    if ag.is_channel || ag.is_custom {
+      continue;
+    }
+    let id = ag.agent_uid.trim();
+    if id.is_empty() {
+      continue;
+    }
+    if let Some(name) = clean_cached_agent_name(&ag.name) {
+      map.insert(id.to_string(), name);
+    }
+  }
+}
+
+pub fn cache_cue_agent_name_pair(agent_id: &str, name: &str) {
+  let id = agent_id.trim();
+  if id.is_empty() {
+    return;
+  }
+  if let Some(name) = clean_cached_agent_name(name) {
+    if let Ok(mut map) = cue_agent_name_cache().lock() {
+      map.insert(id.to_string(), name);
+    }
+  }
+}
+
+pub fn cached_cue_agent_name(agent_id: &str) -> Option<String> {
+  let id = agent_id.trim();
+  if id.is_empty() {
+    return None;
+  }
+  cue_agent_name_cache()
+    .lock()
+    .ok()
+    .and_then(|map| map.get(id).cloned())
+}
+
+/// 从任意 Cue JSON（sessionView / WS 帧 / groupUpdated invitees）里扫描 `{ agentId, name }`
+/// 与 `invitees: [{ agentId, name }]` 这类结构，把 agentId -> name 记进动态缓存。
+pub fn record_cue_agent_names_from_json(value: &Value) {
+  fn walk(v: &Value, depth: usize, out: &mut Vec<(String, String)>) {
+    if depth > 14 || out.len() >= 64 {
+      return;
+    }
+    match v {
+      Value::Object(map) => {
+        let id = map
+          .get("agentId")
+          .or_else(|| map.get("agent_id"))
+          .and_then(|v| v.as_str());
+        let name = map.get("name").and_then(|v| v.as_str());
+        if let (Some(id), Some(name)) = (id, name) {
+          out.push((id.to_string(), name.to_string()));
+        }
+        for child in map.values() {
+          walk(child, depth + 1, out);
+        }
+      }
+      Value::Array(arr) => {
+        for child in arr {
+          walk(child, depth + 1, out);
+        }
+      }
+      _ => {}
+    }
+  }
+  let mut pairs: Vec<(String, String)> = Vec::new();
+  walk(value, 0, &mut pairs);
+  if pairs.is_empty() {
+    return;
+  }
+  let Ok(mut map) = cue_agent_name_cache().lock() else {
+    return;
+  };
+  for (id, name) in pairs {
+    let id = id.trim();
+    if id.is_empty() {
+      continue;
+    }
+    if let Some(name) = clean_cached_agent_name(&name) {
+      map.insert(id.to_string(), name);
+    }
+  }
+}
+
+fn group_message_obj(ev: &serde_json::Map<String, Value>) -> Option<&serde_json::Map<String, Value>> {
+  ev.get("groupMessage").and_then(|v| v.as_object())
+}
+
+/// v31.8：群聊事件里 `groupMessage.sender.type == "user"` 或顶层 `sender == "user"` 均按用户消息。
+fn event_sender_is_user(ev: &serde_json::Map<String, Value>) -> bool {
+  if ev
+    .get("sender")
+    .and_then(|v| v.as_str())
+    .is_some_and(|s| s.eq_ignore_ascii_case("user"))
+  {
+    return true;
+  }
+  group_message_obj(ev)
+    .and_then(|gm| gm.get("sender"))
+    .and_then(|s| s.as_object())
+    .and_then(|s| s.get("type"))
+    .and_then(|v| v.as_str())
+    .is_some_and(|t| t.eq_ignore_ascii_case("user"))
+}
+
+/// v31.8：提取 assistant 消息的 Agent id：优先 `groupMessage.sender.id`（仅 type == "agent"），
+/// 否则用顶层 `senderId`（1v1 与群聊的 assistant 事件都带，user 消息不会走这里）。
+fn extract_event_sender_agent_id(ev: &serde_json::Map<String, Value>) -> Option<String> {
+  if event_sender_is_user(ev) {
+    return None;
+  }
+  if let Some(gm) = group_message_obj(ev) {
+    if let Some(sender) = gm.get("sender").and_then(|v| v.as_object()) {
+      let t = sender.get("type").and_then(|v| v.as_str()).unwrap_or("");
+      if t.eq_ignore_ascii_case("agent") {
+        if let Some(id) = sender
+          .get("id")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          return Some(id.to_string());
+        }
+      }
+    }
+  }
+  ev
+    .get("senderId")
+    .or_else(|| ev.get("sender_id"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string)
+}
+
+/// v31.8：拿到事件发送者显示名：先找显式 name 字段，再用动态 agentId -> name 缓存。
+fn resolve_event_sender_name(ev: &serde_json::Map<String, Value>) -> (Option<String>, Option<String>) {
+  let agent_id = extract_event_sender_agent_id(ev);
+  let explicit = extract_event_sender_name(ev);
+  let name = explicit.or_else(|| agent_id.as_deref().and_then(cached_cue_agent_name));
+  (agent_id, name)
 }
 
 /// v31.5（需求 10）：从 Cue 聊天事件里提取发送成员显示名（群聊/多 Agent 场景）。
@@ -1878,6 +2098,10 @@ pub(crate) struct CueStreamAccumulator {
   assistant_msg_ids: Vec<String>,
   /// v31.5（需求 10）：按事件/流 id 记录发送成员显示名（群聊多成员发言时区分气泡上方名字）。
   sender_names: BTreeMap<String, String>,
+  /// v31.8：按流 id 记录 Agent id / 创建时间 / 各自的附件（多 Agent 回复拆分气泡用）。
+  sender_agent_ids: BTreeMap<String, String>,
+  stream_ts: BTreeMap<String, u64>,
+  stream_attachments: BTreeMap<String, Vec<(String, Option<String>, Option<String>)>>,
   seen_running: bool,
   settled: bool,
   error_msg: Option<String>,
@@ -1927,7 +2151,13 @@ impl CueStreamAccumulator {
           .and_then(|v| v.as_str())
           .unwrap_or("_default")
           .to_string();
-        if let Some(name) = extract_event_sender_name(ev) {
+        if let Some(id) = extract_event_sender_agent_id(ev) {
+          self.sender_agent_ids.insert(target_id.clone(), id);
+        }
+        if let Some(ts) = ev_ts {
+          self.stream_ts.entry(target_id.clone()).or_insert(ts);
+        }
+        if let Some(name) = resolve_event_sender_name(ev).1 {
           self.sender_names.insert(target_id.clone(), name);
         }
         let chunk = ev
@@ -1950,8 +2180,8 @@ impl CueStreamAccumulator {
         true
       }
       "chat" => {
-        let sender = ev.get("sender").and_then(|v| v.as_str()).unwrap_or("");
-        if sender == "user" {
+        let is_user = event_sender_is_user(ev);
+        if is_user {
           let ev_id = ev.get("id").and_then(|v| v.as_str()).unwrap_or("");
           if self.expected_user_msg_id.as_deref() == Some(ev_id) && !ev_id.is_empty() {
             self.user_msg_acked = true;
@@ -1964,7 +2194,7 @@ impl CueStreamAccumulator {
           }
           return false;
         }
-        if awaiting_ack || stale_before_send || sender.eq_ignore_ascii_case("user") {
+        if awaiting_ack || stale_before_send {
           return false;
         }
         self.record_event_id(ev, top_id);
@@ -1980,13 +2210,22 @@ impl CueStreamAccumulator {
           }
         }
         let msg_id = ev
-          .get("id")
+          .get("messageEventId")
           .and_then(|v| v.as_str())
+          .filter(|s| !s.trim().is_empty())
+          .or_else(|| ev.get("id").and_then(|v| v.as_str()))
           .or(top_id)
           .unwrap_or("_default")
           .to_string();
-        if let Some(name) = extract_event_sender_name(ev) {
+        let (agent_id, resolved_name) = resolve_event_sender_name(ev);
+        if let Some(id) = agent_id {
+          self.sender_agent_ids.insert(msg_id.clone(), id);
+        }
+        if let Some(name) = resolved_name {
           self.sender_names.insert(msg_id.clone(), name);
+        }
+        if let Some(ts) = ev_ts {
+          self.stream_ts.insert(msg_id.clone(), ts);
         }
         let content = extract_event_content(ev);
         let mut changed = false;
@@ -2008,7 +2247,12 @@ impl CueStreamAccumulator {
         for (u, mime, name) in extract_event_attachments(ev) {
           if self.seen_attachments.insert(u.clone()) {
             self.settled = false;
-            self.attachments.push((u, mime, name));
+            self.attachments.push((u.clone(), mime.clone(), name.clone()));
+            self
+              .stream_attachments
+              .entry(msg_id.clone())
+              .or_default()
+              .push((u, mime, name));
             changed = true;
           }
         }
@@ -2069,6 +2313,7 @@ impl CueStreamAccumulator {
   }
 
   pub fn push_frame(&mut self, json_payload: &Value, target_session_id: &str) -> bool {
+    record_cue_agent_names_from_json(json_payload);
     let Some(obj) = json_payload.as_object() else {
       return false;
     };
@@ -2143,7 +2388,45 @@ impl CueStreamAccumulator {
     if let Some(name) = self.sender_names.get(id) {
       return Some(name.clone());
     }
+    if let Some(name) = self
+      .sender_agent_ids
+      .get(id)
+      .and_then(|aid| cached_cue_agent_name(aid))
+    {
+      return Some(name);
+    }
     self.sender_name_any()
+  }
+
+  pub fn sender_agent_id_for(&self, id: &str) -> Option<String> {
+    self.sender_agent_ids.get(id).cloned()
+  }
+
+  /// v31.8：把累计的每个流（每个 messageEventId）拆成独立气泡，供上层每条建一个独立消息记录。
+  pub fn reply_bubbles(&self) -> Vec<CueReplyBubble> {
+    let mut out: Vec<CueReplyBubble> = Vec::new();
+    for id in &self.active_order {
+      let text = self.streams.get(id).map(|s| s.trim().to_string()).unwrap_or_default();
+      let atts = self.stream_attachments.get(id).cloned().unwrap_or_default();
+      if text.is_empty() && atts.is_empty() {
+        continue;
+      }
+      let sender_agent_id = self.sender_agent_ids.get(id).cloned();
+      let sender_name = self
+        .sender_names
+        .get(id)
+        .cloned()
+        .or_else(|| sender_agent_id.as_deref().and_then(cached_cue_agent_name));
+      out.push(CueReplyBubble {
+        remote_id: id.clone(),
+        text,
+        sender_name,
+        sender_agent_id,
+        created_at_ms: self.stream_ts.get(id).copied().unwrap_or(0),
+        media: Vec::new(),
+      });
+    }
+    out
   }
 
   pub fn sender_name_any(&self) -> Option<String> {
@@ -2752,6 +3035,43 @@ pub async fn send_and_stream_reply_with_meta(
     .as_deref()
     .and_then(|id| acc.sender_name_for(id))
     .or_else(|| acc.sender_name_any());
+  // v31.8：按 messageEventId 拆分多个 Agent 的回复，每个气泡单独转媒体。
+  let mut bubbles = acc.reply_bubbles();
+  for bubble in &mut bubbles {
+    if !bubble.media.is_empty() {
+      continue;
+    }
+    let atts = acc
+      .stream_attachments
+      .get(&bubble.remote_id)
+      .cloned()
+      .unwrap_or_default();
+    if !atts.is_empty() {
+      let media = convert_attachments_to_media(
+        proxy_url,
+        cookie_header,
+        &bubble.text,
+        atts,
+      )
+      .await;
+      bubble.media = media;
+    }
+  }
+  if bubbles.is_empty() && (!text.is_empty() || !acc.attachments.is_empty()) {
+    let media = convert_attachments_to_media(proxy_url, cookie_header, &text, acc.attachments.clone()).await;
+    bubbles.push(CueReplyBubble {
+      remote_id: assistant_remote_id
+        .clone()
+        .unwrap_or_else(|| "_default".to_string()),
+      text: text.clone(),
+      sender_name: sender_name.clone(),
+      sender_agent_id: assistant_remote_id
+        .as_deref()
+        .and_then(|id| acc.sender_agent_ids.get(id).cloned()),
+      created_at_ms: 0,
+      media,
+    });
+  }
   let media = convert_attachments_to_media(proxy_url, cookie_header, &text, acc.attachments).await;
 
   ProtocolOutcome::Ok(CueSendResult {
@@ -2764,6 +3084,7 @@ pub async fn send_and_stream_reply_with_meta(
     user_remote_id: acc.expected_user_msg_id,
     assistant_remote_id,
     sender_name,
+    bubbles,
   })
 }
 
@@ -2800,10 +3121,10 @@ fn scan_session_view_node(
         }
       }
       if ev_type == "chat" && !is_pending {
-        let sender = map.get("sender").and_then(|v| v.as_str()).unwrap_or("");
         // v31.6：Cue 群聊（channel）里多成员消息的 sender 可能是成员/Agent 标识（未必是字面 "assistant"），
         // 只要不是 user 的 chat 都按 assistant 气泡展示（用 sender_name 区分成员）。
-        let role = if sender.eq_ignore_ascii_case("user") {
+        // v31.8：groupMessage.sender.type == "user" 也按用户消息处理。
+        let role = if event_sender_is_user(map) {
           Some("user")
         } else {
           Some("assistant")
@@ -2831,6 +3152,7 @@ fn scan_session_view_node(
                 }
               };
               if replace {
+                let (sender_agent_id, sender_name) = resolve_event_sender_name(map);
                 msgs.insert(
                   id.to_string(),
                   CueRemoteMessage {
@@ -2839,7 +3161,8 @@ fn scan_session_view_node(
                     content,
                     created_at_ms: ev_ts,
                     attachments,
-                    sender_name: extract_event_sender_name(map),
+                    sender_name,
+                    sender_agent_id,
                   },
                 );
               }
@@ -2870,6 +3193,7 @@ fn scan_session_view_node(
 }
 
 pub fn parse_session_view_messages(root: &Value) -> (Vec<CueRemoteMessage>, Option<String>) {
+  record_cue_agent_names_from_json(root);
   let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
   let mut latest_event_id: Option<String> = None;
   let mut latest_ts: u64 = 0;
@@ -2954,6 +3278,7 @@ pub async fn fetch_session_messages(
         continue;
       };
       let (msgs, latest_event_id) = parse_session_view_messages(&parsed);
+      record_cue_agent_names_from_json(&parsed);
       // v31.6：把每次 getSessionView 尝试（包括 type=channel 与空结果）脱敏后记入协议抓包缓冲，
       // 方便核对真实的 Cue 群聊历史载荷字段名（sender / senderName / events 结构等）。
       if is_cue_protocol_capture_enabled() {
@@ -3149,6 +3474,7 @@ pub async fn run_cue_session_listener(
                         created_at_ms: delta_ts.get(id).copied().unwrap_or_else(now_ms),
                         attachments: Vec::new(),
                         sender_name: acc.sender_name_for(id),
+                        sender_agent_id: acc.sender_agent_id_for(id),
                       });
                     }
                   }

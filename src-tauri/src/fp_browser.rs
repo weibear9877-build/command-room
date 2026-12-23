@@ -2649,8 +2649,61 @@ mod imp {
   }
 
   /// v11：关闭指定账号的协议外部授权窗口（Cue/Hark/Dot/Gemini 授权完成、取消或超时时调用）。
+  /// v31.8：同步清掉 auth_launch_specs，标明是「程序主动结束」（不是用户点 × 关闭原生大窗），
+  /// 这样 poller 判断「大窗被用户 × 关掉」时就不会误重新拉起。
   pub fn close_auth_window(uuid: &str) {
-    close_account(&crate::fp_browser::auth_instance_key(uuid));
+    let clean = uuid.trim();
+    close_account(&crate::fp_browser::auth_instance_key(clean));
+    if !clean.is_empty() {
+      lock_state().auth_launch_specs.remove(clean);
+      lock_state().pending_native.remove(&crate::fp_browser::auth_instance_key(clean));
+      lock_state().pending_detached.remove(&crate::fp_browser::auth_instance_key(clean));
+    }
+  }
+
+  /// v31.8：授权窗口贴靠启动时的初始位置提示（按前端已上报的 .wx-auth-hole 矩形）。
+  fn auth_launch_window_rect_hint(
+    app: &AppHandle,
+    uuid: &str,
+  ) -> Option<(i32, i32, i32, i32)> {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return None;
+    }
+    let main = app
+      .get_window("main")
+      .and_then(|w| w.hwnd().ok())
+      .map(|h| h.0 as isize)
+      .unwrap_or(0);
+    if main == 0 {
+      return None;
+    }
+    let st = lock_state();
+    let av = st.auth_views.get(clean)?;
+    if !av.visible {
+      return None;
+    }
+    let rect = av.rect?;
+    let (cw, ch) = unsafe {
+      let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      if GetClientRect(main as Hwnd, &mut rc) != 0 {
+        (rc.right - rc.left, rc.bottom - rc.top)
+      } else {
+        return None;
+      }
+    };
+    if cw <= 1 || ch <= 1 {
+      return None;
+    }
+    let (rx, ry, rw, rh) = css_rect_to_phys(rect, av.view, cw, ch)?;
+    let (ox, oy, dpi) = main_client_origin_and_dpi(main as Hwnd);
+    let crop = launch_hint_crop(dpi);
+    Some(dock_target_for(ox, oy, (rx, ry, rw, rh), crop))
   }
 
   pub fn close_all() {
@@ -2838,14 +2891,19 @@ mod imp {
       wait_local_proxy_port_ready(&cmd, Duration::from_millis(2500));
       cmd.arg(clean_url);
     } else {
-      cmd.arg("--window-size=1280,860");
-      // v31.7：不再用 `--window-position=-30000,-30000` 屏外坐标——屏外坐标会让 Chromium 不触发首帧合成，
-      // 授权窗口贴靠进来就是白板。改为默认的屏内位置启动，配合 CREATE_SUSPENDED + WinEvent 隐藏钩子
-      // + WS_EX_LAYERED 透明隐身由轮询线程零闪贴靠（与普通账号 launch_account_page_sync 一致）。
+      // v31.8：贴靠授权窗口改用与普通账号完全一致的启动方式（普通浏览器窗口，不用 `--app=`）：
+      // 实测 `--app=` 无标签栏窗口在隐藏启动后首次贴靠容易一直是白板（弹出大窗后正常）；普通窗口
+      // 由轮询线程通过实测内容区 crop 把标签栏/工具栏裁到外面，与已稳定工作的普通账号路径一致。
+      if let Some((wx, wy, ww, wh)) = auth_launch_window_rect_hint(app, clean_uuid) {
+        cmd.arg(format!("--window-position={wx},{wy}"));
+        cmd.arg(format!("--window-size={ww},{wh}"));
+      } else {
+        cmd.arg("--window-size=1280,860");
+      }
       append_moltskin_proxy_args(&mut cmd, proxy_url);
       // v31.6：与普通账号启动一致，拉起前轻量探测本地代理端口是否已监听就绪（最多 2.5 秒，超时照常拉起）。
       wait_local_proxy_port_ready(&cmd, Duration::from_millis(2500));
-      cmd.arg(format!("--app={clean_url}"));
+      cmd.arg(clean_url);
     }
     // v27（问题 #4）：挂起启动 → 登记启动屏蔽并等 WinEvent 钩子就绪 → 挂 Job → 恢复主线程。
     // v31.5（需求 9）：纯原生大窗直接普通启动（不挂 CREATE_SUSPENDED、不登记 WinEvent 隐藏钩子，
@@ -6195,6 +6253,8 @@ mod imp {
         let mut watchdog_relaunch: Vec<(String, bool)> = Vec::new();
         // v31（需求 2）：主屏应显示但 4 秒仍未贴出（卡死/白板）的实例 → 重启内核自愈（与「刷新」同路径）。
         let mut unshown_relaunch: Vec<(String, String)> = Vec::new();
+        // v31.8：协议授权大窗被用户手动 × 关掉 → 自动收回贴靠重新拉起（终态关闭不会进这里）。
+        let mut auth_redock_relaunch: Vec<String> = Vec::new();
         {
           let mut st = lock_state();
           app_opt = st.app.clone();
@@ -6905,9 +6965,17 @@ mod imp {
               disarm_launch_hide(inst.pid);
               let _ = inst.child.kill();
               let _ = inst.child.wait();
-              // 协议授权窗口退出（完成/失败/被关）：清掉它的前端矩形记录，不自动重拉。
+              // 协议授权窗口退出（完成/失败/被关）：清掉它的前端矩形记录。
+              // v31.8：如果是「弹出大窗」状态被用户手动 × 关掉（auth_launch_specs 仍在，说明不是
+              // close_auth_window / 取消 / 授权完成等程序主动关闭），自动收回贴靠重新拉起。
               if uuid.starts_with("auth:") {
-                st.auth_views.remove(uuid.trim_start_matches("auth:"));
+                let acc_uuid = uuid.trim_start_matches("auth:").to_string();
+                st.auth_views.remove(&acc_uuid);
+                if inst.native_window && st.auth_launch_specs.contains_key(&acc_uuid) {
+                  st.pending_native.remove(&uuid);
+                  st.pending_detached.insert(uuid.clone(), false);
+                  auth_redock_relaunch.push(acc_uuid);
+                }
                 continue;
               }
               // detached=true 的账号被用户手动点大窗 × 关闭导致进程退出：自动收回贴靠并重新拉起。
@@ -7025,6 +7093,26 @@ mod imp {
               } else {
                 let _ = app_c.emit("fp-layout-resync", serde_json::json!({ "uuid": uuid }));
               }
+            });
+          }
+          for acc_uuid in auth_redock_relaunch {
+            let app_c = app.clone();
+            tauri::async_runtime::spawn(async move {
+              crate::observability::log_event(
+                "INFO",
+                "fp",
+                &format!("协议授权大窗被手动关闭，自动收回贴靠并重新拉起（{acc_uuid}）"),
+              );
+              if let Err(err) =
+                crate::fp_browser::reload_auth_window(&app_c, &acc_uuid, false).await
+              {
+                crate::observability::log_event(
+                  "WARN",
+                  "fp",
+                  &format!("授权大窗关闭后自动收回贴靠失败（{acc_uuid}）：{err}"),
+                );
+              }
+              let _ = app_c.emit("fp-auth-redocked", serde_json::json!({ "uuid": acc_uuid }));
             });
           }
           for (uuid, single_screen) in watchdog_relaunch {
