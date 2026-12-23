@@ -2594,6 +2594,8 @@ impl SessionManager {
     enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
     self.protocol_capture.store(enabled, Ordering::SeqCst);
+    // v31.6：同步开关 Cue 协议层（Rust 直连）抓包缓冲，开启时清空旧缓冲。
+    crate::protocol_cue::set_cue_protocol_capture_enabled(enabled);
     #[cfg(desktop)]
     let wv_labels: Vec<String> = {
       let mut locked = self.inner.lock().await;
@@ -2733,10 +2735,31 @@ impl SessionManager {
         }));
       }
 
+      // v31.6：并入 Cue 协议层（Rust 协议直连）抓包：UserInfo / GetAvailableCredits / GetFreeQuota /
+      // ListAgentsV2 / getSessionView（含 Cue 群聊历史）/ Socket.IO 事件帧（均已脱敏）。
+      let cue_entries = crate::protocol_cue::cue_protocol_capture_entries();
+      let cue_entry_count = cue_entries.len();
+      if cue_entry_count > 0 {
+        entry_count += cue_entry_count;
+        captured_views.push(serde_json::json!({
+          "providerId": "cue",
+          "uuid": "protocol-cue-rust",
+          "alias": "Cue 协议层（Rust 协议直连抓包）",
+          "capture": {
+            "url": "https://api.manus.im / wss://api.manus.im/socket.io/",
+            "logs": cue_entries,
+            "scriptHints": [],
+            "scripts": [],
+            "scanDone": true,
+          },
+        }));
+      }
+
       let report = serde_json::json!({
         "exportedAtMs": now_ms(),
         "viewCount": captured_views.len(),
         "entryCount": entry_count,
+        "cueProtocolEntryCount": cue_entry_count,
         "scriptHintCount": script_hint_count,
         "views": captured_views,
       });
