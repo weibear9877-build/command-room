@@ -65,6 +65,143 @@ struct TrayItems {
   quit: tauri::menu::MenuItem<tauri::Wry>,
 }
 
+// ---------- v31.1：主窗口默认启动尺寸 + 窗口大小/位置记忆 ----------
+/// 窗口逻辑位置与逻辑内尺寸（物理像素 / 当前 scale_factor）。保存于 `<app_data_dir>/window-state.json`。
+#[cfg(desktop)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct MainWindowStateFile {
+  x: f64,
+  y: f64,
+  width: f64,
+  height: f64,
+}
+
+#[cfg(desktop)]
+const MAIN_WINDOW_MIN_W: f64 = 760.0;
+#[cfg(desktop)]
+const MAIN_WINDOW_MIN_H: f64 = 520.0;
+
+#[cfg(desktop)]
+fn main_window_state_path(app_data_dir: &std::path::Path) -> std::path::PathBuf {
+  app_data_dir.join("window-state.json")
+}
+
+#[cfg(desktop)]
+fn read_main_window_state(app_data_dir: &std::path::Path) -> Option<MainWindowStateFile> {
+  let raw = std::fs::read_to_string(main_window_state_path(app_data_dir)).ok()?;
+  let parsed: MainWindowStateFile = serde_json::from_str(&raw).ok()?;
+  if parsed.width >= 200.0
+    && parsed.height >= 150.0
+    && parsed.x.is_finite()
+    && parsed.y.is_finite()
+    && parsed.width.is_finite()
+    && parsed.height.is_finite()
+  {
+    Some(parsed)
+  } else {
+    None
+  }
+}
+
+#[cfg(desktop)]
+fn write_main_window_state(app_data_dir: &std::path::Path, state: &MainWindowStateFile) {
+  if let Some(parent) = main_window_state_path(app_data_dir).parent() {
+    let _ = std::fs::create_dir_all(parent);
+  }
+  if let Ok(text) = serde_json::to_string(state) {
+    let _ = std::fs::write(main_window_state_path(app_data_dir), text);
+  }
+}
+
+/// 取主显示器工作区（逻辑像素：x, y, w, h）与 scale_factor；取不到时回退 1280x720 @1.0。
+#[cfg(desktop)]
+fn primary_work_area_logical<R: tauri::Runtime>(app: &tauri::App<R>) -> (f64, f64, f64, f64, f64) {
+  let monitor = app
+    .primary_monitor()
+    .ok()
+    .flatten()
+    .or_else(|| app.available_monitors().ok().and_then(|m| m.into_iter().next()));
+  if let Some(mon) = monitor {
+    let scale = mon.scale_factor().max(0.5);
+    let wa = mon.work_area();
+    let w = wa.size.width as f64 / scale;
+    let h = wa.size.height as f64 / scale;
+    if w > 320.0 && h > 240.0 {
+      return (
+        wa.position.x as f64 / scale,
+        wa.position.y as f64 / scale,
+        w,
+        h,
+        scale,
+      );
+    }
+  }
+  (0.0, 0.0, 1280.0, 720.0, 1.0)
+}
+
+/// v31.1：计算主窗口启动时的逻辑外框位置与逻辑内尺寸。
+/// - 无记忆：按当前显示器工作区自适应缩小默认尺寸（尤其高度），居中且绝不顶任务栏；
+/// - 有记忆：恢复上次保存的大小/位置，并 clamp 到当前显示器工作区以内（拔掉副屏/换分辨率也不会跑丢）。
+#[cfg(desktop)]
+fn compute_main_window_geometry<R: tauri::Runtime>(
+  app: &tauri::App<R>,
+  app_data_dir: &std::path::Path,
+) -> ((f64, f64), (f64, f64)) {
+  let (wx, wy, ww, wh, _scale) = primary_work_area_logical(app);
+  let min_w = MAIN_WINDOW_MIN_W.min(ww - 24.0).max(320.0);
+  let min_h = MAIN_WINDOW_MIN_H.min(wh - 24.0).max(240.0);
+  let saved = read_main_window_state(app_data_dir);
+  let (w, h) = match &saved {
+    Some(s) => (s.width.max(min_w).min(ww), s.height.max(min_h).min(wh)),
+    None => {
+      // 默认：宽度约逻辑 1080（1080p@150% 工作区 1280 时为 1080），高度 = 工作区高 - 100 夹在 520~640
+      // （1080p@150% 逻辑工作区高约 680 → 默认高 580，上下留余量不顶任务栏）。
+      let w = (ww * 0.86).clamp(min_w, 1080.0_f64.min(ww));
+      let h = (wh - 100.0).clamp(min_h, 640.0_f64.min(wh));
+      (w, h)
+    }
+  };
+  let w = w.clamp(min_w.min(ww), ww);
+  let h = h.clamp(min_h.min(wh), wh);
+  let (x, y) = match &saved {
+    Some(s) => (
+      s.x.clamp(wx, wx + (ww - w).max(0.0)),
+      s.y.clamp(wy, wy + (wh - h).max(0.0)),
+    ),
+    None => (
+      wx + ((ww - w) / 2.0).max(0.0),
+      wy + ((wh - h) / 2.0).max(0.0),
+    ),
+  };
+  ((x, y), (w, h))
+}
+
+/// v31.1：立即保存主窗口当前逻辑位置与内尺寸（最小化/最大化状态不覆盖普通尺寸）。
+#[cfg(desktop)]
+fn save_main_window_state_now<R: tauri::Runtime>(
+  win: &tauri::Window<R>,
+  app_data_dir: &std::path::Path,
+) {
+  if win.is_minimized().unwrap_or(false) || win.is_maximized().unwrap_or(false) {
+    return;
+  }
+  let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+  let (pos, size) = match (win.outer_position(), win.inner_size()) {
+    (Ok(p), Ok(s)) => (p, s),
+    _ => return,
+  };
+  let state = MainWindowStateFile {
+    x: pos.x as f64 / scale,
+    y: pos.y as f64 / scale,
+    width: size.width as f64 / scale,
+    height: size.height as f64 / scale,
+  };
+  if state.width < 200.0 || state.height < 150.0 {
+    return;
+  }
+  write_main_window_state(app_data_dir, &state);
+}
+
 #[tauri::command]
 async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
   #[cfg(desktop)]
@@ -553,20 +690,22 @@ async fn batch_set_lightweight_chat(
 
 /// v27（问题 #5）：优化后台 Chromium——保留主屏活跃账号，其余已登录 Hark/Muse 优先转协议，
 /// 并结束所有非活跃账号的后台 chrome.exe 与 WebView2（返回汇总后的快照）。
-/// v31（需求 4）：新增可选 `provider_id`：`None` = 全部分类（原行为）；`Some(pid)` = 仅该分类
-/// （仅转该分类下非主屏已登录账号为协议会话，并只关闭该分类的后台 chrome.exe / warm_pool）。
+/// v31（需求 4）：新增可选 `provider_id`：`None` = 全部分类（原行为）；`Some(pid)` = 仅该分类。
+/// v31.1：新增可选 `provider_ids`（自定义分类列表，优先于单个 `provider_id`）：一次处理列表内多个分类；
+/// 非 Hark/Muse 分类没有内置协议引擎，只安全关闭其非主屏后台内核并计数。
 #[tauri::command]
 async fn optimize_background_chromium(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   provider_id: Option<String>,
+  provider_ids: Option<Vec<String>>,
 ) -> Result<session_manager::OptimizeBackgroundResult, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以优化后台 Chromium".to_string());
   }
   mgr
-    .optimize_background_chromium(&app, provider_id.as_deref())
+    .optimize_background_chromium(&app, provider_id.as_deref(), provider_ids.as_deref())
     .await
 }
 
@@ -4043,9 +4182,14 @@ pub fn run() {
         });
         SessionManager::register_desktop_stop_shortcut(app.handle());
 
+        // v31.1：默认启动窗口按当前显示器工作区自适应缩小（尤其高度），居中不顶任务栏；
+        // 并恢复上次退出时记住的窗口大小/位置（clamp 到当前显示器工作区以内）。
+        let win_state_dir = app.path().app_data_dir()?;
+        let (win_pos, win_size) = compute_main_window_geometry(app, &win_state_dir);
         let main_window_builder = tauri::window::WindowBuilder::new(app, "main")
           .title(APP_TITLE)
-          .inner_size(1240.0, 800.0)
+          .inner_size(win_size.0, win_size.1)
+          .position(win_pos.0, win_pos.1)
           .min_inner_size(760.0, 520.0);
         #[cfg(target_os = "macos")]
         let main_window_builder = main_window_builder
@@ -4202,9 +4346,52 @@ pub fn run() {
         let app_for_resize = app.handle().clone();
         let mgr_for_resize = Arc::clone(&session_mgr);
         let resize_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // v31.1：窗口尺寸/位置记忆的轻节流时间戳（≤ 700ms 写一次磁盘）。
+        let win_state_save_at_closure: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+          Arc::new(std::sync::Mutex::new(None));
         main_window.on_window_event(move |event| match event {
+          tauri::WindowEvent::Moved(_) => {
+            // v31.1：窗口拖动后轻节流保存位置/尺寸。
+            let now = std::time::Instant::now();
+            let due = win_state_save_at_closure
+              .lock()
+              .map(|g| {
+                g.map(|t| now.duration_since(t) >= std::time::Duration::from_millis(700))
+                  .unwrap_or(true)
+              })
+              .unwrap_or(false);
+            if due {
+              if let Ok(mut g) = win_state_save_at_closure.lock() {
+                *g = Some(now);
+              }
+              if let (Some(win), Ok(dir)) =
+                (app_for_resize.get_window("main"), app_for_resize.path().app_data_dir())
+              {
+                save_main_window_state_now(&win, &dir);
+              }
+            }
+          }
           tauri::WindowEvent::Resized(_)
           | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            // v31.1：窗口尺寸变化后轻节流保存位置/尺寸（≤ 700ms 一次）。
+            let now = std::time::Instant::now();
+            let due = win_state_save_at_closure
+              .lock()
+              .map(|g| {
+                g.map(|t| now.duration_since(t) >= std::time::Duration::from_millis(700))
+                  .unwrap_or(true)
+              })
+              .unwrap_or(false);
+            if due {
+              if let Ok(mut g) = win_state_save_at_closure.lock() {
+                *g = Some(now);
+              }
+              if let (Some(win), Ok(dir)) =
+                (app_for_resize.get_window("main"), app_for_resize.path().app_data_dir())
+              {
+                save_main_window_state_now(&win, &dir);
+              }
+            }
             #[cfg(target_os = "macos")]
             if let Some(win) = app_for_resize.get_window("main") {
               let z = mgr_for_resize.ui_zoom_factor();
@@ -4239,6 +4426,12 @@ pub fn run() {
           }
           tauri::WindowEvent::CloseRequested { api, .. } => {
             mgr_for_resize.trigger_telemetry_flush();
+            // v31.1：关闭前立即保存窗口大小/位置（不受节流限制）。
+            if let (Some(win), Ok(dir)) =
+              (app_for_resize.get_window("main"), app_for_resize.path().app_data_dir())
+            {
+              save_main_window_state_now(&win, &dir);
+            }
             if !QUIT_REQUESTED.load(Ordering::SeqCst) && mgr_for_resize.minimize_to_tray_enabled() {
               api.prevent_close();
               mgr_for_resize.set_main_window_focused(false);
@@ -4511,6 +4704,16 @@ pub fn run() {
     .expect("error while building tauri application")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
+        #[cfg(desktop)]
+        {
+          // v31.1：应用退出前再保存一次主窗口大小/位置。
+          if let (Some(win), Ok(dir)) = (
+            app_handle.get_window("main"),
+            app_handle.path().app_data_dir(),
+          ) {
+            save_main_window_state_now(&win, &dir);
+          }
+        }
         #[cfg(desktop)]
         if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
           mgr.shutdown_local_services();

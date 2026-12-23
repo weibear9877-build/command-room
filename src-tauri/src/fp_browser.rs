@@ -235,11 +235,14 @@ pub fn prepare_moltskin_profile_guard(profile_dir: &std::path::Path) {
       // v28（问题 #2）：关闭 Chromium「保存密码？」弹窗与密码泄露检测提示。
       // v31（需求 2）：对齐 Moltskin 官方 launcher 的 _clear_crash_exit_type——上次被强制结束留下的
       // `profile.exit_type=Crashed` 会把 Chrome 启动变成崩溃恢复（可能弹出旧会话白板窗口），这里清成 Normal。
+      // v31.1：连同 `profile.exited_cleanly=true` 一起写，彻底关掉崩溃恢复（否则 Chrome 可能把
+      // 命令行首次导航挂起等会话恢复，表现为停在「无标题」地址栏全选的白页）。
       "credentials_enable_service": false,
       "profile": {
         "password_manager_enabled": false,
         "password_manager_leak_detection": false,
-        "exit_type": "Normal"
+        "exit_type": "Normal",
+        "exited_cleanly": true
       },
       // v30（问题 #6）：关闭 Live Caption（SODA 语音包预下载）与内置翻译模型后台下载。
       "accessibility": {
@@ -571,6 +574,9 @@ mod imp {
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> Bool;
     /// v28（问题 #8）：启动屏蔽阶段给窗口加 0 透明度分层属性，显示前再剥除，彻底消除透明闪现。
     fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> Bool;
+    /// v31.1：弹出大窗居中用——取窗口所在显示器与工作区（避开任务栏）。
+    fn MonitorFromWindow(hwnd: Hwnd, dw_flags: u32) -> isize;
+    fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> Bool;
   }
 
   type Hrgn = *mut c_void;
@@ -582,6 +588,7 @@ mod imp {
   }
 
   #[repr(C)]
+  #[derive(Clone, Copy)]
   struct Rect {
     left: i32,
     top: i32,
@@ -843,6 +850,25 @@ mod imp {
       pv_attribute: *const c_void,
       cb_attribute: u32,
     ) -> i32;
+    /// v31.1：读窗口可见外框（去掉 DWM 隐形缩放边），用于弹出大窗尺寸/位置精确换算。
+    fn DwmGetWindowAttribute(
+      hwnd: Hwnd,
+      dw_attribute: u32,
+      pv_attribute: *mut c_void,
+      cb_attribute: u32,
+    ) -> i32;
+  }
+
+  const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+  const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+  /// Win32 MONITORINFO（cbSize + rcMonitor + rcWork + dwFlags）。
+  #[repr(C)]
+  struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
   }
 
   // ---------- v22：Win32 DPAPI（crypt32 / kernel32）用于本地解密 fp-chromium Cookie 主密钥 ----------
@@ -981,7 +1007,15 @@ mod imp {
     /// v28：上一帧 should_show 状态（发生切换时立即 8ms 高频重贴显示）。
     should_show_prev: bool,
     /// v30（问题 #2）：主屏应显示但一直未 shown（白板）的起始时间；用于贴靠自愈。
+    /// v31.1：保持真实起始时刻，绝不在这里被重置（否则 4 秒重启自愈永远进不去）。
     unshown_since: Option<Instant>,
+    /// v31.1：上一次「贴靠自愈重走流程」的时间（1.5 秒节流，单独记，不再动 unshown_since）。
+    last_unshown_reheal_at: Option<Instant>,
+    /// v31.1：窗口已显示（兜底 crop）但一直测不到 Chrome_RenderWidgetHostHWND 内容子窗口
+    /// （页面还没提交/渲染，停在「无标题」白页）的起始时间；超过 4 秒自动优雅重启内核自愈。
+    content_missing_since: Option<Instant>,
+    /// v31.1：当前帧是否用估算兜底 crop 显示（只用于日志/自愈判断，绝不写入 content_insets）。
+    using_fallback_crop: bool,
     /// v28：拉起时使用的账号时区（IANA，经 TZ 环境变量生效），重启/重新拉起时复用。
     timezone: Option<String>,
     /// v28：实例拉起时间（新拉起账号给前端上报布局的宽限期，避免误回收）。
@@ -1403,6 +1437,97 @@ mod imp {
         cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
         cmd.arg("--webrtc-ip-handling-policy=disable_non_proxied_udp");
       }
+    }
+  }
+
+  /// v31.1：入口 URL 规范化——去掉首尾空白、BOM、零宽字符与包裹引号；缺少协议头时补 https://。
+  /// 只接受 http/https，其它（data:/file: 等）一律返回错误，不把非法参数交给内核。
+  fn sanitize_launch_entry_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw
+      .trim()
+      .trim_matches(|c| c == '\u{feff}' || c == '\u{200b}' || c == '\u{200c}' || c == '\u{200d}')
+      .trim()
+      .trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>')
+      .trim();
+    if trimmed.is_empty() {
+      return Err("入口地址为空".to_string());
+    }
+    let candidate = if trimmed.contains("://") {
+      trimmed.to_string()
+    } else {
+      format!("https://{trimmed}")
+    };
+    let parsed = url::Url::parse(&candidate).map_err(|e| format!("入口地址无效: {e}"))?;
+    match parsed.scheme() {
+      "http" | "https" => {
+        if parsed.host_str().map(str::is_empty).unwrap_or(true) {
+          Err("入口地址缺少主机名".to_string())
+        } else {
+          Ok(parsed.to_string())
+        }
+      }
+      other => Err(format!("不支持的入口地址协议: {other}")),
+    }
+  }
+
+  /// v31.1：拉起 chrome.exe 前，对 `--proxy-server` 指向的本机回环代理端口做一次轻量 TCP 就绪探测。
+  /// 本地代理桥 / sing-box 端口在极端冷启动时序下可能尚未开始 accept，Chrome 首次导航就会
+  /// 卡在「无标题 + 地址栏全选」的 pending 状态（用户手动回车重发一次才立刻出来）。
+  /// 最多等 `timeout` 后无条件继续（绝不阻塞/死锁，也不改变任何代理/指纹参数）。
+  fn wait_local_proxy_port_ready(cmd: &Command, timeout: Duration) -> bool {
+    let mut port: Option<u16> = None;
+    for arg in cmd.get_args() {
+      let Some(text) = arg.to_str() else {
+        continue;
+      };
+      let Some(value) = text.strip_prefix("--proxy-server=") else {
+        continue;
+      };
+      // 支持 host:port、http://host:port、user:pass@host:port 等格式。
+      let after_scheme = value.split_once("://").map(|(_, rest)| rest).unwrap_or(value);
+      let host_port = after_scheme.rsplit('@').next().unwrap_or(after_scheme);
+      let host_port = host_port.split('/').next().unwrap_or(host_port);
+      let (host, port_str) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h.trim_matches(['[', ']']).to_string(), p.to_string()),
+        None => (host_port.to_string(), String::new()),
+      };
+      let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") || host == "[::1]";
+      if is_loopback {
+        if let Ok(p) = port_str.parse::<u16>() {
+          if p > 0 {
+            port = Some(p);
+            break;
+          }
+        }
+      }
+    }
+    let Some(port) = port else {
+      return true;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + timeout;
+    let mut attempts = 0u32;
+    loop {
+      attempts += 1;
+      if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+        if attempts > 1 {
+          crate::observability::log_event(
+            "INFO",
+            "fp",
+            &format!("本地代理端口 127.0.0.1:{port} 就绪（等待 {}ms，第 {attempts} 次探测）", attempts.saturating_sub(1) * 80),
+          );
+        }
+        return true;
+      }
+      if Instant::now() >= deadline {
+        crate::observability::log_event(
+          "WARN",
+          "fp",
+          &format!("本地代理端口 127.0.0.1:{port} 在 {}ms 内未就绪，继续拉起内核（不阻塞）", timeout.as_millis()),
+        );
+        return false;
+      }
+      std::thread::sleep(Duration::from_millis(80));
     }
   }
 
@@ -2544,6 +2669,9 @@ mod imp {
           hidden_rescue: false,
           should_show_prev: false,
           unshown_since: None,
+          last_unshown_reheal_at: None,
+          content_missing_since: None,
+          using_fallback_crop: false,
           timezone: None,
           launched_at: Instant::now(),
         },
@@ -4113,6 +4241,8 @@ mod imp {
   /// - 恢复 DWM 默认圆角/阴影/窗口边。
   fn restore_chrome_frame(hwnd: Hwnd) {
     unsafe {
+      // v31.1：先剥掉贴靠阶段加的 0 透明度分层属性，并彻底清空贴靠裁剪区（SetWindowRgn(NULL)）。
+      strip_layered_exstyle(hwnd);
       clear_dock_region(hwnd);
       let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
       // v20：清掉 WS_POPUP 后绝不再加回去——纯 WS_OVERLAPPEDWINDOW（WS_CAPTION | WS_THICKFRAME |
@@ -4146,6 +4276,10 @@ mod imp {
       if owner_changed {
         SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
       }
+      // v31.1：先把 DWM 属性恢复默认（Win11 圆角、非客户区渲染启用、默认窗口边），
+      // 再发 SWP_FRAMECHANGED 重算非客户区；顺序反了会让 DWM 仍沿用贴靠时的无边框参数，
+      // 出现四周一圈透明/黑边不贴合。
+      restore_dwm_defaults(hwnd);
       if style_changed || ex_changed || owner_changed {
         SetWindowPos(
           hwnd,
@@ -4158,13 +4292,131 @@ mod imp {
         );
       }
       let _ = taskbar_tab_action(hwnd, true);
-      restore_dwm_defaults(hwnd);
-      // v20：SetWindowPos(SWP_FRAMECHANGED) 之后同步重绘整窗（含标题栏/边框/子窗口），立即刷新为原生外框。
+      // 再次确认裁剪区为空（SWP_FRAMECHANGED 后某些系统设置会重建区域），并重绘整窗。
+      clear_dock_region(hwnd);
       let _ = RedrawWindow(
         hwnd,
         std::ptr::null(),
         std::ptr::null_mut(),
         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+      );
+    }
+  }
+
+  /// v31.1：读窗口的 DWM 可见外框（去掉左/右/下约 8 逻辑 px 的隐形缩放边），失败返回 None。
+  fn dwm_extended_frame_bounds(hwnd: Hwnd) -> Option<Rect> {
+    unsafe {
+      let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      let hr = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut rc as *mut Rect) as *mut c_void,
+        std::mem::size_of::<Rect>() as u32,
+      );
+      if hr != 0 || rc.right <= rc.left || rc.bottom <= rc.top {
+        return None;
+      }
+      Some(rc)
+    }
+  }
+
+  /// v31.1：窗口外框与 DWM 可见外框的差值 (l, t, r, b)（= 隐形缩放边宽度），限制在 0~64px 内。
+  fn dwm_frame_insets(hwnd: Hwnd) -> (i32, i32, i32, i32) {
+    unsafe {
+      let mut wr = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      if GetWindowRect(hwnd, &mut wr) == 0 {
+        return (0, 0, 0, 0);
+      }
+      let Some(ext) = dwm_extended_frame_bounds(hwnd) else {
+        return (0, 0, 0, 0);
+      };
+      let clamp_inset = |v: i32| v.clamp(0, 64);
+      (
+        clamp_inset(ext.left - wr.left),
+        clamp_inset(ext.top - wr.top),
+        clamp_inset(wr.right - ext.right),
+        clamp_inset(wr.bottom - ext.bottom),
+      )
+    }
+  }
+
+  /// v31.1：取窗口所在显示器的工作区（物理像素，已排除任务栏）；取不到时回退主屏尺寸。
+  fn monitor_work_area_for_window(hwnd: Hwnd) -> (i32, i32, i32, i32) {
+    unsafe {
+      let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      if mon != 0 {
+        let mut mi = MonitorInfo {
+          cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+          rc_monitor: Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+          },
+          rc_work: Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+          },
+          dw_flags: 0,
+        };
+        if GetMonitorInfoW(mon, &mut mi as *mut MonitorInfo) != 0 {
+          let w = mi.rc_work.right - mi.rc_work.left;
+          let h = mi.rc_work.bottom - mi.rc_work.top;
+          if w > 200 && h > 200 {
+            return (mi.rc_work.left, mi.rc_work.top, w, h);
+          }
+        }
+      }
+      let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
+      let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
+      (0, 0, sw, (sh - 48).max(400))
+    }
+  }
+
+  /// v31.1：弹出大窗后做一次干净的尺寸/重绘刷新——先 +2px 再回原尺寸，强制 Chromium 在边框样式
+  /// 恢复之后重新收到 WM_NCCALCSIZE/WM_SIZE 并重新布局网页内容视口，再补一次 SWP_FRAMECHANGED。
+  fn force_native_frame_relayout(hwnd: Hwnd, rect: Rect) {
+    let w = (rect.right - rect.left).max(1);
+    let h = (rect.bottom - rect.top).max(1);
+    unsafe {
+      SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        rect.left,
+        rect.top,
+        w + 2,
+        h + 2,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+      );
+      SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        rect.left,
+        rect.top,
+        w,
+        h,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+      );
+      SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
       );
     }
   }
@@ -4180,30 +4432,65 @@ mod imp {
     }
   }
 
-  /// 把指定 chrome.exe 窗口弹出为居中 1320x880 的独立大窗（恢复标准边框/标题栏/任务栏图标）。
+  /// 把指定 chrome.exe 窗口弹出为当前显示器工作区内居中的独立大窗（恢复标准边框/标题栏/任务栏图标）。
+  /// v31.1：用 MonitorFromWindow + GetMonitorInfoW 取当前显示器工作区居中，并用
+  /// DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS) 把目标“可见外框”换算成窗口外框，
+  /// 再触发一次干净的尺寸/重绘刷新，确保内容与纯原生窗口边框严丝合缝、无透明缺边/黑框，
+  /// 且绝不残留 WS_POPUP / WS_EX_LAYERED / 裁剪区（不影响过人机）。
   fn pop_out_chrome_window(hwnd: Hwnd, activate: bool) {
-    // v28（问题 #8）：显示前先剥除启动屏蔽阶段的 WS_EX_LAYERED，避免弹窗不可见。
+    // 0) 先隐藏，避免还原边框/重排过程中露出半成品状态。
+    unsafe {
+      ShowWindow(hwnd, SW_HIDE);
+    }
+    // 1) 剥分层属性、清裁剪区、恢复纯原生 WS_OVERLAPPEDWINDOW 边框与 DWM 默认值。
     strip_layered_exstyle(hwnd);
+    clear_dock_region(hwnd);
     restore_chrome_frame(hwnd);
     unsafe {
-      let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
-      let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
-      let w = 1320.min(sw - 80).max(800);
-      let h = 880.min(sh - 100).max(560);
-      let x = ((sw - w) / 2).max(0);
-      let y = ((sh - h) / 2).max(0);
+      let dpi = GetDpiForWindow(hwnd);
+      let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+      let (wx, wy, ww, wh) = monitor_work_area_for_window(hwnd);
+      let work_w_log = (ww as f64) / scale;
+      let work_h_log = (wh as f64) / scale;
+      // 可见外框目标（逻辑像素→物理像素）：约 72% 宽 / 82% 高，夹在 [760,1100] x [520,720] 逻辑 px，
+      // 且不超过工作区 -24px（留出边距、绝不顶任务栏）。
+      let max_w_log = 1100.0_f64.min(work_w_log - 24.0);
+      let min_w_log = 760.0_f64.min(work_w_log - 24.0);
+      let max_h_log = 720.0_f64.min(work_h_log - 24.0);
+      let min_h_log = 520.0_f64.min(work_h_log - 24.0);
+      let vis_w_log = (work_w_log * 0.72).clamp(min_w_log, max_w_log.max(min_w_log));
+      let vis_h_log = (work_h_log * 0.82).clamp(min_h_log, max_h_log.max(min_h_log));
+      let vis_w = (vis_w_log * scale).round().max(320.0) as i32;
+      let vis_h = (vis_h_log * scale).round().max(240.0) as i32;
+      let vis_x = wx + (ww - vis_w) / 2;
+      let vis_y = wy + (wh - vis_h) / 2;
+      let target_ext = Rect {
+        left: vis_x,
+        top: vis_y,
+        right: vis_x + vis_w,
+        bottom: vis_y + vis_h,
+      };
+      // 2) 按当前窗口的 DWM 隐形缩放边把“可见外框”换算成 SetWindowPos 用的窗口外框。
+      let insets = dwm_frame_insets(hwnd);
+      let mut win_rect = Rect {
+        left: target_ext.left - insets.0,
+        top: target_ext.top - insets.1,
+        right: target_ext.right + insets.2,
+        bottom: target_ext.bottom + insets.3,
+      };
+      let show_flags = if activate {
+        SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+      } else {
+        SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE
+      };
       SetWindowPos(
         hwnd,
         std::ptr::null_mut(),
-        x,
-        y,
-        w,
-        h,
-        if activate {
-          SWP_FRAMECHANGED | SWP_SHOWWINDOW
-        } else {
-          SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE
-        },
+        win_rect.left,
+        win_rect.top,
+        win_rect.right - win_rect.left,
+        win_rect.bottom - win_rect.top,
+        show_flags,
       );
       if activate {
         ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -4211,12 +4498,48 @@ mod imp {
       } else {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
       }
-      // v20：显示后再刷一次整窗重绘，确保弹出大窗以纯原生 WS_OVERLAPPEDWINDOW 外观完整呈现。
+      // 3) 显示后强制 Chromium 按恢复后的原生边框做一次干净的尺寸重排 + 整窗重绘。
+      force_native_frame_relayout(hwnd, win_rect);
+      // 4) 重排后重新核对 DWM 可见外框；若与目标有偏差（隐形边随边框变化），再校正一次。
+      if let Some(ext) = dwm_extended_frame_bounds(hwnd) {
+        let dl = target_ext.left - ext.left;
+        let dt = target_ext.top - ext.top;
+        let dr = target_ext.right - ext.right;
+        let db = target_ext.bottom - ext.bottom;
+        if dl != 0 || dt != 0 || dr != 0 || db != 0 {
+          win_rect.left -= dl;
+          win_rect.top -= dt;
+          win_rect.right -= dr;
+          win_rect.bottom -= db;
+          SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            win_rect.left,
+            win_rect.top,
+            win_rect.right - win_rect.left,
+            win_rect.bottom - win_rect.top,
+            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+          );
+        }
+      }
       let _ = RedrawWindow(
         hwnd,
         std::ptr::null(),
         std::ptr::null_mut(),
         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+      );
+      let ext = dwm_extended_frame_bounds(hwnd);
+      let crop = measure_chrome_content_crop(hwnd);
+      crate::observability::log_event(
+        "INFO",
+        "fp",
+        &format!(
+          "弹出大窗（v31.1）：work=({wx},{wy},{}x{}) 可见目标=({},{},{}x{}) 窗口外框=({},{},{}x{}) DWM外框={:?} 实测crop={:?} dpi={dpi}",
+          ww, wh, target_ext.left, target_ext.top, vis_w, vis_h,
+          win_rect.left, win_rect.top, win_rect.right - win_rect.left, win_rect.bottom - win_rect.top,
+          ext.map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)),
+          crop.map(|c| (c.l, c.t, c.r, c.b)),
+        ),
       );
     }
   }
@@ -4825,14 +5148,21 @@ mod imp {
             // 避免新建账号关闭弹窗/首次拉起的时序问题把窗口永远留在隐藏状态；
             // v31：如果 4 秒后仍未贴出来（例如隐藏启动的内核一直没创建出内容子窗口），直接重启内核（与「刷新」同一条已验证可用的路径）。
             if should_show && !inst.shown && !inst.detached {
+              // v31.1：unshown_since 记录「应该显示但还没显示」的真实起始时刻，任何分支都不重置；
+              // 1.5 秒重走贴靠流程用 last_unshown_reheal_at 单独做节流（否则旧的 unshown_since=Some(now)
+              // 会把 4 秒重启自愈变成死代码）。
               let first_unshown = *inst.unshown_since.get_or_insert(now);
-              if first_unshown.elapsed() >= Duration::from_millis(1500) {
+              let reheal_ok = inst
+                .last_unshown_reheal_at
+                .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                .unwrap_or(true);
+              if first_unshown.elapsed() >= Duration::from_millis(1500) && reheal_ok {
+                inst.last_unshown_reheal_at = Some(now);
                 inst.force_resync = true;
                 inst.last_pos_attempt = None;
                 inst.should_show_prev = false;
                 inst.crop_settle_until = None;
                 inst.show_fail_count = 0;
-                inst.unshown_since = Some(now);
                 fast_next = true;
                 crate::observability::log_event(
                   "WARN",
@@ -4845,10 +5175,14 @@ mod imp {
                 && watchdog_allow_action(uuid, Duration::from_secs(6))
               {
                 unshown_relaunch.push((uuid.clone(), inst.provider_id.clone()));
+                // 重启尝试后重新开始计时（真正的节流由 watchdog_allow_action 6 秒保证）。
                 inst.unshown_since = Some(now);
               }
-            } else {
+            } else if !should_show || inst.shown || inst.detached {
               inst.unshown_since = None;
+              if inst.shown || !should_show {
+                inst.last_unshown_reheal_at = None;
+              }
             }
             // v14：仅当页面自身内容横向装不下格子时才等比缩小（不再固定按 760 基准硬缩）。
             // v13 的 z = hole_css_w / 760 在 4 分屏把 Hark 这种本来就支持窄屏的响应式页面也缩成 0.42（一小块）。
@@ -5001,6 +5335,7 @@ mod imp {
                 inst.last_pos_attempt = Some(Instant::now());
                 inst.clip_applied = None;
                 inst.content_insets = None;
+                inst.using_fallback_crop = false;
                 inst.detached_applied = false;
                 // v19：发现窗口的第一时间先隐藏，绝不让 Chrome 自显的完整大窗盖住指挥室。
                 unsafe {
@@ -5050,6 +5385,30 @@ mod imp {
                 inst.clip_applied = None;
               }
               continue;
+            }
+            // v31.1：「无标题」白页自愈——窗口已显示但因兜底 crop 提前露出，仍测不到
+            // Chrome_RenderWidgetHostHWND 内容子窗口（首次导航未提交/渲染进程未起来）超过 4 秒，
+            // 优雅重启内核重新拉起（与「刷新」同一条已验证可用的零 CDP 路径）。
+            if should_show
+              && inst.shown
+              && !inst.detached
+              && !inst.hidden_rescue
+              && inst.content_insets.is_none()
+            {
+              let since = *inst.content_missing_since.get_or_insert(now);
+              if since.elapsed() >= Duration::from_millis(4000)
+                && watchdog_allow_action(uuid, Duration::from_secs(6))
+              {
+                unshown_relaunch.push((uuid.clone(), inst.provider_id.clone()));
+                inst.content_missing_since = None;
+                crate::observability::log_event(
+                  "WARN",
+                  "fp",
+                  &format!("白板自愈：窗口已显示但 4 秒仍未创建网页内容子窗口（页面停在无标题/白页），自动重启内核（{uuid}）"),
+                );
+              }
+            } else {
+              inst.content_missing_since = None;
             }
             if should_show {
               if let Some((rx, ry, rw, rh)) = effective_rect {
@@ -5104,6 +5463,17 @@ mod imp {
                     if let Some(c) = measure_chrome_content_crop(hwnd) {
                       crop_opt = Some(c);
                       inst.content_insets = Some(c);
+                      if inst.using_fallback_crop {
+                        inst.using_fallback_crop = false;
+                        crate::observability::log_event(
+                          "INFO",
+                          "fp",
+                          &format!(
+                            "实测内容区裁剪已生效，不再使用兜底 crop（{uuid}）：l{} t{} r{} b{}",
+                            c.l, c.t, c.r, c.b
+                          ),
+                        );
+                      }
                     }
                   }
                   let crop = match crop_opt {
@@ -5123,8 +5493,22 @@ mod imp {
                           .map(|t| t.elapsed() >= Duration::from_millis(1500))
                           .unwrap_or(false);
                       if waited {
+                        // v31.1：兜底 crop 只用于当前帧显示（并已按它设好裁剪区），
+                        // 绝不写入 inst.content_insets，后续每一帧继续尝试实测内容子窗口；
+                        // 一旦测到真实 Chrome_RenderWidgetHostHWND，立即切回实测 crop 并重贴/重裁。
+                        // （v31 把兜底值永久缓存进 content_insets，导致标签栏/地址栏/左边框再也不缩回去。）
                         let fb = dock_fallback_crop(dpi);
-                        inst.content_insets = Some(fb);
+                        if !inst.using_fallback_crop {
+                          inst.using_fallback_crop = true;
+                          crate::observability::log_event(
+                            "WARN",
+                            "fp",
+                            &format!(
+                              "超过 1.5 秒仍未测到网页内容子窗口，先用兜底 crop 显示并继续每帧实测（{uuid}，t={}）",
+                              fb.t
+                            ),
+                          );
+                        }
                         fb
                       } else {
                         // v19：无论之前是否由我们显示过，都确保 Chrome 窗口处于隐藏状态。
@@ -7436,8 +7820,22 @@ mod imp {
     let fp_profile = profile_dir.join("fp-chromium");
     std::fs::create_dir_all(&fp_profile)
       .map_err(|e| format!("创建指纹内核独立资料目录失败: {e}"))?;
+    // v31.1：先结束同一账号还在运行的旧指纹内核（刷新/自愈重启/分屏切换时），再写 profile 预处理，
+    // 避免旧进程退出时把 Preferences 覆写回 exit_type=Crashed（引发崩溃恢复把首次导航挂起）。
+    close_account(uuid);
+    // v27（问题 #1）：清掉上一轮遗留的 DevToolsActivePort，避免误读旧端口。
+    let _ = std::fs::remove_file(fp_profile.join("DevToolsActivePort"));
     // v27（问题 #6/#8）：启动前预处理 profile（阻止外部扩展弹窗 + 关闭 OmniboxEverywhere 从桌面搜索）。
     crate::fp_browser::prepare_moltskin_profile_guard(&fp_profile);
+    // v31.1：规范化入口 URL（去空白/BOM/零宽/引号，缺协议头补 https://，非法直接报错）。
+    let clean_entry_url = sanitize_launch_entry_url(entry_url)?;
+    if clean_entry_url.trim() != entry_url.trim() {
+      crate::observability::log_event(
+        "INFO",
+        "fp",
+        &format!("入口地址已规范化：{:?} -> {:?}（{uuid}）", entry_url, clean_entry_url),
+      );
+    }
     // v29（问题 #1）：把该账号显式导入、暂存在 fp_browser 待注入队列里的 Cookie 并入本次启动
     // （从不读取共享 WebView2；没导入过的全新账号这里为空 → 直接打开 entry_url，零 CDP、零白板）。
     let mut effective_cookies: Vec<ImportedCookieSpec> = cookies.to_vec();
@@ -7479,10 +7877,6 @@ mod imp {
     };
     let seed = resolve_seed(uuid, profile_dir);
 
-    // 同一账号如已有旧的指纹浏览器进程，先结束再以最新资料重启
-    close_account(uuid);
-    // v27（问题 #1）：清掉上一轮遗留的 DevToolsActivePort，避免误读旧端口。
-    let _ = std::fs::remove_file(fp_profile.join("DevToolsActivePort"));
     // v26：只做原生 .manifest / 核心 DLL 缺失保护，绝不改写 chrome.exe 内嵌 RT_MANIFEST。
     ensure_moltskin_manifest(chrome)?;
 
@@ -7538,12 +7932,14 @@ mod imp {
     }
     // v26：账号代理 + WebRTC 防直连泄露（--force-webrtc-ip-handling-policy=disable_non_proxied_udp）。
     append_moltskin_proxy_args(&mut cmd, proxy_url);
+    // v31.1：拉起前轻量探测本地代理端口是否已监听就绪（最多 2.5 秒，超时不死锁，照常拉起）。
+    wait_local_proxy_port_ready(&cmd, Duration::from_millis(2500));
     // 需要先写 Cookie 时以 about:blank 启动，由短连接 CDP 写入 Cookie 后 Page.navigate 到 entry_url；
     // 否则直接把入口 URL 作为普通窗口的地址打开。
     if need_cookie_inject {
       cmd.arg("about:blank");
     } else {
-      cmd.arg(entry_url.trim());
+      cmd.arg(clean_entry_url.as_str());
     }
 
     // v27（问题 #4）：挂起启动 → 登记启动屏蔽并等 WinEvent 钩子就绪 → 挂 Job（KILL_ON_JOB_CLOSE）
@@ -7624,6 +8020,9 @@ mod imp {
           hidden_rescue: hidden_startup,
           should_show_prev: false,
           unshown_since: None,
+          last_unshown_reheal_at: None,
+          content_missing_since: None,
+          using_fallback_crop: false,
           timezone: timezone
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -7648,7 +8047,7 @@ mod imp {
     // v16：只在需要写 Cookie 或开启自动审批时才做一次短连接 CDP 引导；否则完全不接触 CDP。
     if use_cdp && (need_cookie_inject || auto_approve) {
       let app_for_bootstrap = app.clone();
-      let entry_owned = entry_url.to_string();
+      let entry_owned = clean_entry_url.clone();
       let fp_profile_owned = fp_profile.clone();
       let account_profile_owned = profile_dir.to_path_buf();
       let provider_owned = provider_id.to_string();
