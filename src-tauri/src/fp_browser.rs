@@ -352,6 +352,7 @@ mod stub {
     false
   }
   pub fn prepare_native_detach(_uuid: &str) {}
+  pub fn prepare_new_account_native_window(_uuid: &str) {}
   pub fn prepare_redock(_uuid: &str) {}
   pub fn sleep_account(_uuid: &str) -> Result<bool, String> {
     Ok(false)
@@ -1687,6 +1688,33 @@ mod imp {
       );
       terminate_chrome_gracefully(inst, true);
     }
+    wake_poller();
+  }
+
+  /// v31.3：新建账号（前端「创建并打开」且未粘贴导入 Cookie）直接以 100% 纯原生大窗打开——
+  /// 与 v31.2「弹出大窗」同一套模式：登记来源=单屏（0）、detached=true 与 pending_native 标记，
+  /// 由随后的 launch_account_page 消费：
+  ///   - 保留：独立 fp-chromium 资料目录、--proxy-server（+WebRTC 防直连）、TZ 时区、
+  ///     --moltskin-* 指纹种子与噪声、防 SODA 守卫、3 个静音环境变量、First Run 哨兵；
+  ///   - 跳过：CDP（--remote-debugging-port）、CREATE_SUSPENDED 挂起隐藏、WinEvent 隐藏钩子、
+  ///     WS_POPUP / WS_EX_LAYERED / SetWindowRgn / owner、轮询贴靠与任务栏摘除。
+  /// 若用户创建时主动粘贴了 Cookie，不会调用本函数（仍走原有 Cookie 注入队列流程）。
+  pub fn prepare_new_account_native_window(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    {
+      let mut st = lock_state();
+      st.detached_origin.insert(clean.to_string(), 0);
+      st.pending_detached.insert(clean.to_string(), true);
+      st.pending_native.insert(clean.to_string());
+    }
+    crate::observability::log_event(
+      "INFO",
+      "fp",
+      &format!("新建账号（v31.3）：登记直接以 100% 纯原生大窗打开（{clean}，来源=单屏）"),
+    );
     wake_poller();
   }
 
