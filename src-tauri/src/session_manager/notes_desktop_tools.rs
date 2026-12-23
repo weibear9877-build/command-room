@@ -3059,7 +3059,7 @@ impl SessionManager {
     app: &AppHandle,
     minimize_to_tray: bool,
     prevent_sleep: Option<bool>,
-    telemetry_enabled: Option<bool>,
+    _telemetry_enabled: Option<bool>,
     raw_shortcut: &str,
     auto_approve: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
@@ -3156,7 +3156,8 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
       let next_prevent_sleep = prevent_sleep.unwrap_or(previous.prevent_sleep);
-      let next_telemetry_enabled = telemetry_enabled.unwrap_or(previous.telemetry_enabled);
+      // v31.7：匿名使用统计已删除，遥测恒为关闭。
+      let next_telemetry_enabled = false;
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
       let next_max_warm = max_warm_desktop_views
         .map(normalize_max_warm_desktop_views)

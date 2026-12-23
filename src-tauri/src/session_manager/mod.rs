@@ -1189,7 +1189,9 @@ impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
     crate::observability::init(app_data_dir.clone());
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
-    crate::observability::set_telemetry_enabled(loaded.store.settings.telemetry_enabled);
+    // v31.7：删除「匿名使用统计」后永久停用遥测（旧配置里存着的 true 也强制关闭，不再上传）。
+    loaded.store.settings.telemetry_enabled = false;
+    crate::observability::set_telemetry_enabled(false);
     crate::proxy_bridge::set_domestic_direct_config(
       loaded.store.settings.domestic_direct_enabled,
       &loaded.store.settings.domestic_direct_rules,
