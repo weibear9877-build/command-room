@@ -1322,6 +1322,15 @@ impl SessionManager {
             .iter_mut()
             .find(|lm| lm.remote_id.as_deref() == Some(m.id.as_str()))
           {
+            // v31.5（需求 10）：群聊多成员发言时，若远端事件带发送成员名则同步到本地气泡 sender_name。
+            if m.role == "assistant" {
+              if let Some(name) = m.sender_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if existing.sender_name != name {
+                  existing.sender_name = name.to_string();
+                  dirty = true;
+                }
+              }
+            }
             if existing.status == GroupReplyStatus::Done
               && !clean_text.is_empty()
               && clean_text != existing.content.trim()
@@ -1364,6 +1373,13 @@ impl SessionManager {
           });
           if let Some(lm) = matched_local {
             lm.remote_id = Some(m.id);
+            if m.role == "assistant" {
+              if let Some(name) = m.sender_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if lm.sender_name != name {
+                  lm.sender_name = name.to_string();
+                }
+              }
+            }
             if lm.status == GroupReplyStatus::Done && clean_text.len() > lm.content.trim().len() {
               lm.content = clean_text;
             }
@@ -1400,6 +1416,9 @@ impl SessionManager {
                 target.stage_label = None;
                 target.media = media;
                 target.remote_id = Some(m.id);
+                if let Some(name) = m.sender_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                  target.sender_name = name.to_string();
+                }
                 dirty = true;
                 continue;
               }
@@ -1433,7 +1452,12 @@ impl SessionManager {
               None
             },
             sender_name: if m.role == "assistant" {
-              alias.clone()
+              m.sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| alias.clone())
             } else {
               "我".to_string()
             },
@@ -1978,7 +2002,7 @@ impl SessionManager {
             .find(|a| a.provider_id.is_cue() && a.uuid == uuid)
             .map(|a| a.cue_agents.len())
             .unwrap_or(0);
-          locked.notice = Some(format!("已同步 Cue Agent/角色列表（共 {count} 个）"));
+          locked.notice = Some(format!("已同步 Cue Agent/角色/群聊列表（共 {count} 个）"));
           Self::snapshot_from_locked(&locked)
         };
         self.emit_snapshot(app, &snap);
@@ -2052,7 +2076,11 @@ impl SessionManager {
 
       locked.persist_metadata()?;
       self.mark_store_dirty();
-      locked.notice = Some(format!("已切换 Cue 角色：{}", target_agent.name));
+      locked.notice = Some(format!(
+        "已切换 Cue {}：{}",
+        if target_agent.is_channel { "群聊" } else { "角色" },
+        target_agent.name
+      ));
       (target_agent.is_custom, Self::snapshot_from_locked(&locked))
     };
 
@@ -2147,6 +2175,7 @@ impl SessionManager {
           avatar_url: None,
           is_manus: false,
           is_custom: true,
+          is_channel: false,
           role_prompt,
         });
       }

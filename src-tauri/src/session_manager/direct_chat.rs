@@ -2958,7 +2958,7 @@ impl SessionManager {
         }
       });
 
-      let mut cue_meta: Option<(Option<String>, Option<String>, Option<String>)> = None;
+      let mut cue_meta: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> = None;
       let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
       let outcome_opt = tokio::select! {
         _ = &mut cancel_rx => None,
@@ -3070,7 +3070,12 @@ impl SessionManager {
             .await
             {
               crate::protocol_client::ProtocolOutcome::Ok(res) => {
-                cue_meta = Some((res.last_event_id, res.user_remote_id, res.assistant_remote_id));
+                cue_meta = Some((
+                  res.last_event_id,
+                  res.user_remote_id,
+                  res.assistant_remote_id,
+                  res.sender_name,
+                ));
                 crate::protocol_client::ProtocolOutcome::Ok(res.reply)
               }
               crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
@@ -3131,12 +3136,29 @@ impl SessionManager {
           } else {
             Some(cached_media)
           };
-          if let Some((last_ev_id, user_rid, asst_rid)) = cue_meta {
+          if let Some((last_ev_id, user_rid, asst_rid, asst_sender_name)) = cue_meta {
             let mut locked = mgr.inner.lock().await;
             if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
               c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
                 && c.account_uuid == key.uuid
             }) {
+              let clean_sender_name = asst_sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+              if let Some(ref sname) = clean_sender_name {
+                if let Some(m) = chat.messages.iter_mut().find(|m| m.id == assistant_msg_id) {
+                  m.sender_name = sname.clone();
+                } else {
+                  for topic in &mut chat.archived_topics {
+                    if let Some(m) = topic.messages.iter_mut().find(|m| m.id == assistant_msg_id) {
+                      m.sender_name = sname.clone();
+                      break;
+                    }
+                  }
+                }
+              }
               let in_active_topic = chat.messages.iter().any(|m| m.id == assistant_msg_id);
               if let Some(eid) = last_ev_id {
                 if in_active_topic {

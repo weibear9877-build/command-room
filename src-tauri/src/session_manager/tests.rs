@@ -1581,6 +1581,7 @@
         avatar_url: None,
         is_manus: false,
         is_custom: true,
+        is_channel: false,
         role_prompt: Some("负责方案拆解".to_string()),
       },
       crate::storage::CueAgentProfile {
@@ -1591,6 +1592,7 @@
         avatar_url: None,
         is_manus: false,
         is_custom: true,
+        is_channel: false,
         role_prompt: Some("负责测试用例".to_string()),
       },
     ];
