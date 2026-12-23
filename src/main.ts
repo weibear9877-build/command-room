@@ -5532,8 +5532,19 @@ async function refreshFpAccountUi(uuid: string, opts?: { auth?: boolean }): Prom
         btn.textContent = st.detached ? t("收回贴靠") : t("弹出大窗");
         btn.classList.toggle("active", Boolean(st.detached));
       });
+      const prevDetached = Boolean(fpDetachedByUuid.get(clean));
       fpDetachedByUuid.set(clean, Boolean(st.detached));
       fpAuthDetachedByUuid.delete(clean);
+      // v31.3：单屏舞台「已在新窗口中打开 · 点『收回贴靠』回到主屏」占位随 detached 状态变化重绘（不弹顶条提示）。
+      if (
+        prevDetached !== Boolean(st.detached) &&
+        snapshot &&
+        snapshot.platform === "windows" &&
+        fpSplitMode <= 1 &&
+        snapshot.activeAccount?.uuid === clean
+      ) {
+        render();
+      }
     } else {
       fpAuthDetachedByUuid.set(clean, Boolean(st.detached));
       document.querySelectorAll<HTMLButtonElement>("[data-fp-auth-detach]").forEach((btn) => {
@@ -8136,6 +8147,15 @@ function renderDesktopStageArea(
     const supportsLightweight = supportsLightweightMode(activeAcc);
     const isWindowsFp = state.platform === "windows";
     const activeDupExit = findDuplicateExitIp(state, activeAcc);
+    // v31.3：该账号当前是否处于「纯原生大窗（detached）」状态——右侧单屏舞台显示简洁占位 +
+    // 「收回贴靠」按钮（复用 v31.2 的 detached 状态，不弹顶条提示）。
+    const activeDetached = isWindowsFp && Boolean(fpDetachedByUuid.get(activeAcc.uuid));
+    const detachedPhHtml = activeDetached
+      ? `<div class="wx-fp-detached-ph" data-fp-detached-uuid="${escapeHtml(activeAcc.uuid)}">
+          <div class="wx-fp-detached-ph-title">${tHtml("已在新窗口中打开 · 点『收回贴靠』回到主屏")}</div>
+          <button class="btn primary wx-fp-detached-ph-btn" data-fp-detached-redock="${escapeHtml(activeAcc.uuid)}" data-provider-id="${escapeHtml(activeAcc.providerId)}" type="button">${tHtml("收回贴靠")}</button>
+        </div>`
+      : "";
     // v16：单屏网页顶栏统一用「⚡ 协议 | 网页」分段控件（点「⚡ 协议」切到轻量会话）。
     const modeHtml = supportsLightweight ? renderFpModeSeg(activeAcc, "web") : "";
     return `
@@ -8167,7 +8187,7 @@ function renderDesktopStageArea(
             ${
               isWindowsFp
                 ? `<button id="fp-rotate-btn" class="wx-hdr-btn" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
-            <button id="fp-window-toggle-btn" class="wx-hdr-btn" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠右侧栏")}">${tHtml("弹出大窗")}</button>
+            <button id="fp-window-toggle-btn" class="wx-hdr-btn ${activeDetached ? "active" : ""}" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${activeDetached ? tHtml("把指纹浏览器收回贴靠到右侧栏") : tHtml("弹出为独立大窗口（恢复标准标题栏与边框）")}">${activeDetached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
             <button id="fp-sleep-btn" class="wx-hdr-btn" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("休眠释放：立即结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠释放")}</button>`
                 : ""
             }
@@ -8178,7 +8198,7 @@ function renderDesktopStageArea(
           </div>
         </header>
         <div class="wx-stage-split">
-          ${isWindowsFp && fpSplitMode > 1 ? renderFpSplitStageGrid(state) : `<div class="wx-webview-mount-hole"></div>`}
+          ${isWindowsFp && fpSplitMode > 1 ? renderFpSplitStageGrid(state) : `<div class="wx-webview-mount-hole">${detachedPhHtml}</div>`}
           ${drawerOpen ? renderDesktopDetailDrawer(state, provider, false) : ""}
         </div>
       </main>
@@ -21957,6 +21977,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       btn.title = detached
         ? t("把指纹浏览器收回贴靠到右侧栏")
         : t("弹出为独立大窗口（恢复标准标题栏与边框）");
+      // v31.3：单屏 detached 占位（已在新窗口中打开 · 收回贴靠）随状态同步重绘。
+      fpDetachedByUuid.set(uuid, Boolean(detached));
+      render();
       // 弹出/收回后立即重测单窗可视矩形并同步后端（收回时后端在下一帧强制重贴并重裁标题条）。
       forceFpLayoutResync();
     } catch (err) {
@@ -21964,6 +21987,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } finally {
       btn.disabled = false;
     }
+  });
+
+  // v31.3：单屏舞台「已在新窗口中打开」占位里的「收回贴靠」按钮——与顶栏按钮走同一 set_fp_detached(false) 流程
+  // （优雅 WM_CLOSE 落盘 Cookie → 自动贴回单屏并触发 Cookie 自动同步）。不弹顶条提示。
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-detached-redock]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const uuid = btn.dataset.fpDetachedRedock;
+      const providerId = btn.dataset.providerId;
+      if (!uuid || btn.disabled) return;
+      btn.disabled = true;
+      try {
+        await invoke<boolean>("set_fp_detached", {
+          uuid,
+          providerId,
+          detached: false,
+        });
+        fpDetachedByUuid.set(uuid, false);
+        render();
+        forceFpLayoutResync();
+      } catch (err) {
+        showInlineNotice(t("切换指纹窗口模式失败：{0}", String(err)));
+        btn.disabled = false;
+      }
+    });
   });
 
   document.querySelector("#fp-sleep-btn")?.addEventListener("click", async (ev) => {
