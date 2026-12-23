@@ -202,6 +202,14 @@ pub fn prepare_moltskin_profile_guard(profile_dir: &std::path::Path) {
     }
   }
 
+  // v31.2：全新空资料目录缺少 Chromium 的 `First Run` 哨兵文件时，即使带了 `--no-first-run`，
+  // 首启仍会走进「首次运行」任务路径（欢迎页/首启任务把命令行传入的 URL 吞在地址栏不自动提交，
+  // 表现为「无标题」+ 地址栏全选白页，按回车或二次启动才加载）。这里预先放好空哨兵文件（零指纹风险）。
+  let first_run_sentinel = profile_dir.join("First Run");
+  if !first_run_sentinel.exists() {
+    let _ = std::fs::write(&first_run_sentinel, b"");
+  }
+
   // 1) Local State：关闭 Chromium 159 OmniboxEverywhere「从桌面搜索」/托盘图标/后台常驻。
   let local_state_path = profile_dir.join("Local State");
   let mut local_state = read_json_object(&local_state_path);
@@ -238,6 +246,18 @@ pub fn prepare_moltskin_profile_guard(profile_dir: &std::path::Path) {
       // v31.1：连同 `profile.exited_cleanly=true` 一起写，彻底关掉崩溃恢复（否则 Chrome 可能把
       // 命令行首次导航挂起等会话恢复，表现为停在「无标题」地址栏全选的白页）。
       "credentials_enable_service": false,
+      // v31.2：彻底关掉首启引导/默认浏览器提示/欢迎页（全新资料目录首次拉起时防止首启任务打断初始导航）。
+      "distribution": {
+        "skip_first_run_ui": true,
+        "suppress_first_run_bubble": true,
+        "suppress_first_run_default_browser_prompt": true,
+        "show_welcome_page": false,
+        "make_chrome_default": false
+      },
+      "browser": {
+        "check_default_browser": false,
+        "suppress_first_run_default_browser_prompt": true
+      },
       "profile": {
         "password_manager_enabled": false,
         "password_manager_leak_detection": false,
@@ -327,6 +347,12 @@ mod stub {
     Err("仅 Windows 支持指纹浏览器窗口模式切换".to_string())
   }
   pub fn clear_pending_detached(_uuid: &str) {}
+  pub fn clear_pending_native(_uuid: &str) {}
+  pub fn is_native_window(_uuid: &str) -> bool {
+    false
+  }
+  pub fn prepare_native_detach(_uuid: &str) {}
+  pub fn prepare_redock(_uuid: &str) {}
   pub fn sleep_account(_uuid: &str) -> Result<bool, String> {
     Ok(false)
   }
@@ -560,6 +586,8 @@ mod imp {
     fn EnumChildWindows(hwnd_parent: Hwnd, cb: WndEnumProc, lparam: isize) -> Bool;
     fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
     fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+    /// v31.2：零 CDP 读窗口标题（判断首启导航是否卡在「无标题/Untitled」）。
+    fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
     fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
@@ -979,6 +1007,9 @@ mod imp {
     last_region_relog: Option<Instant>,
     /// 是否处于「弹出独立大窗」状态：为 true 时暂停贴靠控制并恢复标准窗口边框/标题栏。
     detached: bool,
+    /// v31.2：当前实例是否为「100% 纯原生大窗」（弹出大窗优雅重拉）：
+    /// 零 SetWindowRgn / 零 WS_POPUP / 零挂起隐藏 / 零 owner，轮询线程绝不碰它的窗口。
+    native_window: bool,
     /// v11：下一轮询帧强制执行一次完整的重新贴靠（重新剥样式 + 重设裁剪区域 + SWP_FRAMECHANGED）。
     force_resync: bool,
     /// 拉起时使用的代理 URL 字符串（弹出大窗被关闭后自动收回贴靠重拉起时复用）。
@@ -1016,6 +1047,9 @@ mod imp {
     content_missing_since: Option<Instant>,
     /// v31.1：当前帧是否用估算兜底 crop 显示（只用于日志/自愈判断，绝不写入 content_insets）。
     using_fallback_crop: bool,
+    /// v31.2：零 CDP 原生标题检测——窗口标题停在「无标题/Untitled」的起始时间与一次性自愈标记。
+    blank_title_since: Option<Instant>,
+    blank_title_heal_done: bool,
     /// v28：拉起时使用的账号时区（IANA，经 TZ 环境变量生效），重启/重新拉起时复用。
     timezone: Option<String>,
     /// v28：实例拉起时间（新拉起账号给前端上报布局的宽限期，避免误回收）。
@@ -1043,6 +1077,10 @@ mod imp {
     /// 目标账号当前没有运行中的 chrome.exe 时，记录用户点击「弹出大窗/收回贴靠」选择的目标模式，
     /// 由上层自动重新拉起 fingerprint-chromium 后消费并应用。
     pending_detached: HashMap<String, bool>,
+    /// v31.2：「弹出大窗」纯原生重拉标记：本次拉起走 100% 纯原生大窗（零裁剪/零挂起隐藏）。
+    pending_native: HashSet<String>,
+    /// v31.2：弹出大窗前所在位置（0=单屏；1..=4=分屏格序号+1），用于收回贴靠回原位与诊断。
+    detached_origin: HashMap<String, u8>,
     poller_started: bool,
     /// 指挥室当前的“自动审批”开关，启动新页面与运行中页面都以此为准。
     auto_approve_enabled: bool,
@@ -1239,6 +1277,8 @@ mod imp {
         main_hwnd: 0,
         accounts: HashMap::new(),
         pending_detached: HashMap::new(),
+        pending_native: HashSet::new(),
+        detached_origin: HashMap::new(),
         poller_started: false,
         auto_approve_enabled: false,
         app: None,
@@ -1591,6 +1631,92 @@ mod imp {
   /// 清除「待应用目标模式」（自动拉起失败时调用，避免状态残留）。
   pub fn clear_pending_detached(uuid: &str) {
     lock_state().pending_detached.remove(uuid);
+  }
+
+  /// v31.2：清除「纯原生大窗」待拉起标记（拉起失败/回退时调用，避免状态残留）。
+  pub fn clear_pending_native(uuid: &str) {
+    lock_state().pending_native.remove(uuid);
+  }
+
+  /// v31.2：该账号当前运行中的实例是否为 100% 纯原生大窗（弹出大窗）。
+  pub fn is_native_window(uuid: &str) -> bool {
+    lock_state()
+      .accounts
+      .get(uuid)
+      .map(|inst| inst.native_window)
+      .unwrap_or(false)
+  }
+
+  /// v31.2：「弹出大窗」新方案——记录当前位置（单屏/分屏格）、优雅 WM_CLOSE 关闭当前贴靠实例并等其退出
+  /// （Cookie 落盘），登记「本次拉起走 100% 纯原生大窗」后由调用方以同一资料目录/种子/代理/时区重拉。
+  pub fn prepare_native_detach(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    watchdog_suppress(clean);
+    let origin: u8 = {
+      let mut st = lock_state();
+      let origin = if st.split_mode > 1 {
+        st
+          .split_slots
+          .iter()
+          .position(|s| s.uuid == clean)
+          .map(|i| (i + 1) as u8)
+          .unwrap_or(1)
+      } else {
+        0
+      };
+      st.detached_origin.insert(clean.to_string(), origin);
+      st.pending_detached.insert(clean.to_string(), true);
+      st.pending_native.insert(clean.to_string());
+      origin
+    };
+    let removed = lock_state().accounts.remove(clean);
+    if let Some(mut inst) = removed {
+      if inst.hwnd == 0 {
+        inst.hwnd = find_chrome_window(inst.pid);
+      }
+      crate::observability::log_event(
+        "INFO",
+        "fp",
+        &format!(
+          "弹出大窗（v31.2 纯原生）：已记录来源（{clean}，{}），WM_CLOSE 优雅关闭旧贴靠实例并等 Cookie 落盘",
+          if origin == 0 { "单屏".to_string() } else { format!("分屏第 {origin} 格") }
+        ),
+      );
+      terminate_chrome_gracefully(inst, true);
+    }
+    wake_poller();
+  }
+
+  /// v31.2：「收回贴靠」新方案——优雅 WM_CLOSE 关闭纯原生大窗并等其退出（Cookie 落盘），
+  /// 清掉 detached/native 标记后由调用方以普通贴靠流程重拉，自动贴回原单屏 / 2/4 分屏格。
+  pub fn prepare_redock(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    watchdog_suppress(clean);
+    {
+      let mut st = lock_state();
+      st.pending_native.remove(clean);
+      st.pending_detached.insert(clean.to_string(), false);
+      st.detached_origin.remove(clean);
+    }
+    let removed = lock_state().accounts.remove(clean);
+    if let Some(mut inst) = removed {
+      if inst.hwnd == 0 {
+        inst.hwnd = find_chrome_window(inst.pid);
+      }
+      crate::observability::log_event(
+        "INFO",
+        "fp",
+        &format!("收回贴靠（v31.2）：WM_CLOSE 优雅关闭纯原生大窗（{clean}），等待 Cookie 落盘后重新贴靠"),
+      );
+      terminate_chrome_gracefully(inst, true);
+    }
+    wake_poller();
   }
 
   pub fn is_running(uuid: &str) -> bool {
@@ -2655,6 +2781,7 @@ mod imp {
           last_pos_attempt: None,
           last_region_relog: None,
           detached: want_detached,
+          native_window: false,
           force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
           entry_url: clean_url.to_string(),
@@ -2672,6 +2799,8 @@ mod imp {
           last_unshown_reheal_at: None,
           content_missing_since: None,
           using_fallback_crop: false,
+          blank_title_since: None,
+          blank_title_heal_done: false,
           timezone: None,
           launched_at: Instant::now(),
         },
@@ -4544,8 +4673,72 @@ mod imp {
     }
   }
 
+  /// v31.2：纯原生大窗的窗口大小（逻辑 DIP，供 `--window-size=`）——按主窗口所在显示器工作区取
+  /// 约 72% 宽 / 82% 高，夹在 760~1100 × 520~720 逻辑 px；只传 --window-size，不传 --window-position，
+  /// 让 Chrome 用完全原生的方式定位/绘制（零 SetWindowRgn / 零 WS_POPUP / 零挂靠偏移）。
+  fn native_detached_window_size(app: &AppHandle) -> (i32, i32) {
+    let main = app
+      .get_window("main")
+      .and_then(|w| w.hwnd().ok())
+      .map(|h| h.0 as isize)
+      .unwrap_or(0);
+    if main == 0 {
+      return (1040, 700);
+    }
+    unsafe {
+      let dpi = GetDpiForWindow(main as Hwnd);
+      let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+      let (_, _, ww, wh) = monitor_work_area_for_window(main as Hwnd);
+      let work_w_log = (ww as f64) / scale;
+      let work_h_log = (wh as f64) / scale;
+      let max_w_log = 1100.0_f64.min(work_w_log - 24.0).max(360.0);
+      let min_w_log = 760.0_f64.min(max_w_log);
+      let max_h_log = 720.0_f64.min(work_h_log - 24.0).max(300.0);
+      let min_h_log = 520.0_f64.min(max_h_log);
+      let vis_w = (work_w_log * 0.72).clamp(min_w_log, max_w_log);
+      let vis_h = (work_h_log * 0.82).clamp(min_h_log, max_h_log);
+      (vis_w.round() as i32, vis_h.round() as i32)
+    }
+  }
+
+  /// v31.2：读取 Chrome 顶层窗口标题（纯 Win32 GetWindowTextW，零 CDP、零侵入）。
+  fn chrome_window_title(hwnd: Hwnd) -> String {
+    if hwnd.is_null() {
+      return String::new();
+    }
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+      return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+  }
+
+  /// v31.2：判断窗口标题是否呈「无标题 / Untitled / about:blank / 新标签页」白页特征。
+  /// Chrome 窗口标题通常是 `<页面标题> - Chromium`，取 ` - ` 前的首段判断。
+  fn is_blank_chrome_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+      return true;
+    }
+    let head = t.split(" - ").next().unwrap_or(t).trim();
+    let lower = head.to_lowercase();
+    matches!(
+      lower.as_str(),
+      "无标题"
+        | "untitled"
+        | "about:blank"
+        | "新标签页"
+        | "new tab"
+        | "chromium"
+        | "google chrome"
+        | "chrome"
+        | "moltskin"
+    ) || head.is_empty()
+  }
+
   /// 切换「弹出独立大窗 / 收回贴靠」：
-  /// - 弹出：解除 owned 关系并恢复标准顶层边框/标题栏/任务栏图标，居中显示为 1320x880 左右的独立大窗；
+  /// - v31.2：普通账号改走「优雅 WM_CLOSE 落盘 → 同资料目录/种子/代理/时区以 100% 纯原生大窗重拉」，不再动态改窗口样式；
   /// - 收回：清除 detached 标记，下一次轮询（约 33ms 内）会重新 owner=主窗口 + SetWindowRgn 裁剪贴回右侧栏；
   /// - 若目标账号当前没有运行中的 chrome.exe（例如用户关掉弹出大窗后），不再报错：
   ///   记录目标模式 `pending_detached` 并返回 Ok，由上层 `set_fp_detached` 命令自动重新拉起，
@@ -4927,7 +5120,12 @@ mod imp {
   ) -> Result<Child, String> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::{ChildExt, CommandExt};
-    cmd.creation_flags(CREATE_SUSPENDED);
+    // v31.2：只有需要启动屏蔽（arm_hide）或隐藏内核启动（hidden_startup）时才挂 CREATE_SUSPENDED；
+    // 纯原生大窗（arm_hide=false, hidden_startup=false）完全像双击 chrome.exe 一样直接启动。
+    let need_suspend = arm_hide || hidden_startup;
+    if need_suspend {
+      cmd.creation_flags(CREATE_SUSPENDED);
+    }
     if hidden_startup {
       cmd.show_window(SW_HIDE as u16);
     }
@@ -4942,8 +5140,10 @@ mod imp {
     if assign_job {
       crate::platform::assign_child_to_kill_on_close_job(&child);
     }
-    unsafe {
-      ResumeThread(child.main_thread_handle().as_raw_handle() as Handle);
+    if need_suspend {
+      unsafe {
+        ResumeThread(child.main_thread_handle().as_raw_handle() as Handle);
+      }
     }
     Ok(child)
   }
@@ -5131,10 +5331,10 @@ mod imp {
             } else {
               None
             };
-            let visible_now = effective_rect.is_some() && main_ok;
+            let visible_now = effective_rect.is_some() && main_ok && !inst.native_window;
             // v28（问题 #1）：跟踪 should_show 变化；由隐藏→显示（如新建账号关闭弹窗后）
             // 立即强制重贴并 8ms 高频轮询，不再等 33ms 轮询/位置节流造成白板。
-            let should_show = effective_rect.is_some() && main_ok && !suppress_dock;
+            let should_show = effective_rect.is_some() && main_ok && !suppress_dock && !inst.native_window;
             if should_show != inst.should_show_prev {
               inst.should_show_prev = should_show;
               if should_show {
@@ -5307,6 +5507,11 @@ mod imp {
                 cookie_session_epoch(uuid),
               ));
             }
+            // v31.2：100% 纯原生大窗（弹出大窗）——绝不枚举/隐藏/剥框/裁剪/移动它的窗口，也不从任务栏摘除；
+            // Cookie 同步（上面）照常，进程退出由下一帧 try_wait 统一处理。
+            if inst.native_window {
+              continue;
+            }
             if inst.hwnd != 0 && unsafe { IsWindow(inst.hwnd as Hwnd) } == 0 {
               // v14：Chromium 重建顶层窗口（句柄失效）时重新枚举，避免对已销毁句柄持续操作。
               // v19：新窗口同样先经过「显示前屏蔽」，防止重建后的未裁剪窗口闪现。
@@ -5409,6 +5614,34 @@ mod imp {
               }
             } else {
               inst.content_missing_since = None;
+            }
+            // v31.2：零 CDP 原生标题检测——窗口已贴靠显示，但标题超过 6 秒仍是「无标题 / Untitled / about:blank」
+            // （典型为全新资料目录首启导航未提交，被吞在地址栏），记 WARN 并做一次静默重启自愈（不无限重启）。
+            if should_show && inst.shown && !inst.detached && !inst.hidden_rescue {
+              let title = chrome_window_title(inst.hwnd as Hwnd);
+              if is_blank_chrome_title(&title) {
+                let since = *inst.blank_title_since.get_or_insert(now);
+                if since.elapsed() >= Duration::from_millis(6000)
+                  && !inst.blank_title_heal_done
+                  && watchdog_allow_action(uuid, Duration::from_secs(12))
+                {
+                  inst.blank_title_heal_done = true;
+                  unshown_relaunch.push((uuid.clone(), inst.provider_id.clone()));
+                  crate::observability::log_event(
+                    "WARN",
+                    "fp",
+                    &format!(
+                      "标题自愈：窗口标题 6 秒仍为「{}」（疑似首次导航未提交），自动重启内核重拉一次（{uuid}）",
+                      title
+                    ),
+                  );
+                }
+              } else {
+                inst.blank_title_since = None;
+                inst.blank_title_heal_done = false;
+              }
+            } else {
+              inst.blank_title_since = None;
             }
             if should_show {
               if let Some((rx, ry, rw, rh)) = effective_rect {
@@ -5681,6 +5914,11 @@ mod imp {
               // detached=true 的账号被用户手动点大窗 × 关闭导致进程退出：自动收回贴靠并重新拉起。
               // （休眠释放 / close_all / close_account 都会先把实例从 accounts 移除，不会走到这里。）
               if inst.detached {
+                // v31.2：原生大窗被手动关闭——同步清掉 detached/native 状态（含来源记录），
+                // 只走下面的 relaunch_detached 重新贴靠，不让 watchdog_relaunch 重复拉起。
+                watchdog_suppress(&uuid);
+                st.pending_native.remove(&uuid);
+                st.detached_origin.remove(&uuid);
                 relaunch_detached.push((
                   uuid.clone(),
                   inst.provider_id.clone(),
@@ -5858,6 +6096,8 @@ mod imp {
               {
                 let mut st = lock_state();
                 st.pending_detached.insert(uuid.clone(), false);
+                st.pending_native.remove(&uuid);
+                st.detached_origin.remove(&uuid);
               }
               let auto = lock_state().auto_approve_enabled;
               // v16：重新拉起时若当前处于分屏模式则启用 CDP（需要网页缩放适配），否则不带调试端口。
@@ -7605,7 +7845,7 @@ mod imp {
     if clean.is_empty() {
       return Err("缺少账号 UUID".to_string());
     }
-    let (running, port, pid, target_id, was_detached, running_profile_dir) = {
+    let (running, port, pid, target_id, was_detached, was_native, running_profile_dir) = {
       let st = lock_state();
       match st.accounts.get(clean) {
         Some(inst) => (
@@ -7614,9 +7854,10 @@ mod imp {
           inst.pid,
           inst.target_id.clone(),
           inst.detached,
+          inst.native_window,
           Some(inst.profile_dir.clone()),
         ),
-        None => (false, 0, 0, None, false, None),
+        None => (false, 0, 0, None, false, false, None),
       }
     };
     // v29（问题 #1）：显式导入的新 Cookie 还在 fp_browser 待注入队列时，不能只做 CDP Page.reload，
@@ -7677,13 +7918,24 @@ mod imp {
       "未检测到 Moltskin 159.0.8154.59 指纹内核，请先安装指纹内核".to_string()
     })?;
     let url = url::Url::parse(&entry_url).map_err(|e| format!("服务入口地址错误: {e}"))?;
-    let want_detached =
-      was_detached || lock_state().pending_detached.get(clean).copied().unwrap_or(false);
+    // v31.2：「弹出大窗」纯原生目标（由 prepare_native_detach 登记，或刷新时沿用当前原生大窗）——
+    // 重新拉起时保持 100% 纯原生模式。
+    let want_native = was_native || lock_state().pending_native.contains(clean);
+    let want_detached = want_native
+      || was_detached
+      || lock_state()
+        .pending_detached
+        .get(clean)
+        .copied()
+        .unwrap_or(false);
     if running {
       let _ = sleep_account_sync(clean);
     }
     if want_detached {
       lock_state().pending_detached.insert(clean.to_string(), true);
+    }
+    if want_native {
+      lock_state().pending_native.insert(clean.to_string());
     }
     let narrow_now = app
       .get_window("main")
@@ -7694,7 +7946,12 @@ mod imp {
       })
       .unwrap_or(false);
     let split_now = lock_state().split_mode > 1;
-    let enable_cdp = split_now || narrow_now;
+    // 纯原生大窗不需要任何缩放适配，保持零 CDP（除非确实有待注入 Cookie）。
+    let (enable_cdp, auto_approve_eff) = if want_native {
+      (false, false)
+    } else {
+      (split_now || narrow_now, auto_approve_for_page)
+    };
     launch_account_page(
       app,
       clean,
@@ -7704,7 +7961,7 @@ mod imp {
       url.as_str(),
       &[],
       &chrome,
-      auto_approve_for_page,
+      auto_approve_eff,
       enable_cdp,
       false,
       timezone.as_deref(),
@@ -7869,7 +8126,14 @@ mod imp {
     //   - 需要写入待同步 Cookie。
     // 普通单屏网页（如 Hark 登录页）不开 `--remote-debugging-port`、不建立任何 CDP 连接，
     // 页面端看不到任何调试/自动化痕迹（真机实测：内核直接打开 Hark 登录页不跳 Cloudflare 人机验证）。
-    let use_cdp = enable_cdp || auto_approve || need_cookie_inject;
+    // v31.2：「弹出大窗」纯原生重拉标记（由 set_fp_detached → prepare_native_detach 登记）：
+    // 100% 原生大窗不开启任何 CDP（除非确实有待注入 Cookie），过人机最稳。
+    let want_native = lock_state().pending_native.contains(uuid);
+    let use_cdp = if want_native {
+      need_cookie_inject
+    } else {
+      enable_cdp || auto_approve || need_cookie_inject
+    };
     let port = if use_cdp {
       free_port().ok_or_else(|| "无法分配本地调试端口".to_string())?
     } else {
@@ -7924,7 +8188,11 @@ mod imp {
     //     用户看到的仍然只有网页内容本身。
     // 初始窗口直接放在该账号当前 hole 的大致位置（不再用 -30000 屏外坐标）：
     // 屏外坐标会被 Turnstile 读到 window.screenX=-30000，也会造成首次拉起时那一帧「跳窗」。
-    if let Some((wx, wy, ww, wh)) = launch_window_rect_hint(app, uuid) {
+    // v31.2：纯原生大窗只用普通 --window-size（不传 --window-position），由 Chromium 以默认方式居中显示。
+    if want_native {
+      let (nw, nh) = native_detached_window_size(app);
+      cmd.arg(format!("--window-size={nw},{nh}"));
+    } else if let Some((wx, wy, ww, wh)) = launch_window_rect_hint(app, uuid) {
       cmd.arg(format!("--window-position={wx},{wy}"));
       cmd.arg(format!("--window-size={ww},{wh}"));
     } else {
@@ -7943,8 +8211,14 @@ mod imp {
     }
 
     // v27（问题 #4）：挂起启动 → 登记启动屏蔽并等 WinEvent 钩子就绪 → 挂 Job（KILL_ON_JOB_CLOSE）
-    // → 恢复主线程，杜绍首帧先显示再隐藏的透明/空白窗口闪现；hidden_startup 仅用于协议兜底隐藏内核。
-    let child = spawn_moltskin_chrome(&mut cmd, hidden_startup, true, true)?;
+    // → 恢复主线程，杜绝首帧先显示再隐藏的透明/空白窗口闪现；hidden_startup 仅用于协议兜底隐藏内核。
+    // v31.2：want_native（纯原生大窗）——**不**挂 CREATE_SUSPENDED、**不**登记 WinEvent 隐藏钩子，
+    // 直接以普通进程正常启动（和双击 chrome.exe 100% 一致，零隐藏/零改样式/零裁剪）。
+    let child = if want_native {
+      spawn_moltskin_chrome(&mut cmd, false, false, true)?
+    } else {
+      spawn_moltskin_chrome(&mut cmd, hidden_startup, true, true)?
+    };
     let pid = child.id();
 
     let main_hwnd = app
@@ -7976,7 +8250,9 @@ mod imp {
       st.app = Some(app.clone());
       // 消费「弹出大窗/收回贴靠」目标模式：未运行时点击切换后会自动重新拉起，
       // 在这里把目标模式带入新实例，轮询首次找到窗口后即按该模式显示。
-      let want_detached = st.pending_detached.remove(uuid).unwrap_or(false);
+      // v31.2：want_native 为 true 时实例标记为 100% 纯原生大窗，轮询线程完全不碰它的窗口。
+      let want_native_now = st.pending_native.remove(uuid);
+      let want_detached = st.pending_detached.remove(uuid).unwrap_or(false) || want_native_now;
       st.accounts.insert(
         uuid.to_string(),
         AccountInstance {
@@ -7987,7 +8263,7 @@ mod imp {
           framed: false,
           shown: false,
           clip_applied: None,
-          detached_applied: false,
+          detached_applied: want_native_now,
           view: ViewState::default(),
           cdp_port: port,
           target_id: None,
@@ -8006,6 +8282,7 @@ mod imp {
           last_pos_attempt: None,
           last_region_relog: None,
           detached: want_detached,
+          native_window: want_native_now,
           force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
           entry_url: entry_url.to_string(),
@@ -8023,6 +8300,8 @@ mod imp {
           last_unshown_reheal_at: None,
           content_missing_since: None,
           using_fallback_crop: false,
+          blank_title_since: None,
+          blank_title_heal_done: false,
           timezone: timezone
             .map(str::trim)
             .filter(|s| !s.is_empty())

@@ -3719,23 +3719,33 @@ async fn set_fp_detached(
     let key = fp_browser::auth_instance_key(&clean);
     return fp_browser::set_detached(&key, detached);
   }
-  if fp_browser::is_running(&clean) {
-    return fp_browser::set_detached(&clean, detached);
+  // v31.2：普通账号「弹出大窗」彻底改为纯原生内核大窗：
+  //  1) 弹出：记录当前单屏/分屏格 → 优雅 WM_CLOSE 关闭旧贴靠实例（等待 Cookie 落盘）→
+  //     用同一 fp-chromium 资料目录 / FP # 种子 / 代理 / TZ 时区 / Cookie，以 100% 原生方式重拉
+  //     （不挂 CREATE_SUSPENDED、不挂 WinEvent 隐藏钩子、不 SetWindowRgn、不 WS_POPUP、不设 owner）；
+  //  2) 收回：同样优雅 WM_CLOSE 关闭纯原生大窗 → 按普通贴靠流程重拉并自动贴回原单屏 / 2/4 分屏格。
+  //  未运行时点击也支持：登记目标模式后直接重拉。
+  let _ = &provider_id;
+  let running = fp_browser::is_running(&clean);
+  let native_now = fp_browser::is_native_window(&clean);
+  if running && native_now && detached {
+    return Ok(true);
   }
-  // 该账号当前没有运行中的 chrome.exe（例如用户已关闭弹出的大窗）：
-  // 不再报错，记录目标模式并自动重新拉起该账号的 fingerprint-chromium，
-  // 拉起后按目标模式（detached / 贴靠）显示。
-  let provider = provider_id
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty())
-    .ok_or_else(|| "缺少服务标识，无法自动拉起指纹浏览器".to_string())?;
-  fp_browser::set_detached(&clean, detached)?;
-  let mgr_arc = mgr.inner().clone();
-  match mgr_arc.reload_account(&app, &provider, &clean).await {
-    Ok(_) => Ok(detached),
+  if running && !detached && !native_now && fp_browser::is_detached(&clean) {
+    // 兼容旧式就地弹出（例如其它旧路径）：保持原有收回贴靠逻辑。
+    return fp_browser::set_detached(&clean, false);
+  }
+  if detached {
+    fp_browser::prepare_native_detach(&clean);
+  } else {
+    fp_browser::prepare_redock(&clean);
+  }
+  match fp_browser::reload_fp_account(&app, &clean).await {
+    Ok(()) => Ok(detached),
     Err(err) => {
       fp_browser::clear_pending_detached(&clean);
-      Err(format!("自动拉起指纹浏览器失败：{err}"))
+      fp_browser::clear_pending_native(&clean);
+      Err(format!("切换指纹窗口模式失败：{err}"))
     }
   }
 }
