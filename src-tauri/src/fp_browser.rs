@@ -233,10 +233,13 @@ pub fn prepare_moltskin_profile_guard(profile_dir: &std::path::Path) {
         "fre_shortcut_reminder_dismissed": true
       },
       // v28（问题 #2）：关闭 Chromium「保存密码？」弹窗与密码泄露检测提示。
+      // v31（需求 2）：对齐 Moltskin 官方 launcher 的 _clear_crash_exit_type——上次被强制结束留下的
+      // `profile.exit_type=Crashed` 会把 Chrome 启动变成崩溃恢复（可能弹出旧会话白板窗口），这里清成 Normal。
       "credentials_enable_service": false,
       "profile": {
         "password_manager_enabled": false,
-        "password_manager_leak_detection": false
+        "password_manager_leak_detection": false,
+        "exit_type": "Normal"
       },
       // v30（问题 #6）：关闭 Live Caption（SODA 语音包预下载）与内置翻译模型后台下载。
       "accessibility": {
@@ -4681,6 +4684,8 @@ mod imp {
         // v30（问题 #2/#6）：本帧退出的实例退出后要清理缓存的资料目录；主屏缺失实例的自愈重拉列表。
         let mut exited_clean_profiles: Vec<PathBuf> = Vec::new();
         let mut watchdog_relaunch: Vec<(String, bool)> = Vec::new();
+        // v31（需求 2）：主屏应显示但 4 秒仍未贴出（卡死/白板）的实例 → 重启内核自愈（与「刷新」同路径）。
+        let mut unshown_relaunch: Vec<(String, String)> = Vec::new();
         {
           let mut st = lock_state();
           app_opt = st.app.clone();
@@ -4815,9 +4820,10 @@ mod imp {
                 fast_next = true;
               }
             }
-            // v30（问题 #2）：贴靠自愈——主屏应显示（hole 存在）但一直没 shown（卡在白板），
+            // v30（问题 #2）/ v31（需求 2）：贴靠自愈——主屏应显示（hole 存在）但一直没 shown（卡在白板），
             // 持续 1.5 秒就重置重贴状态并强制重走“隐藏→剥框→实测裁剪→校验→显示”，
-            // 避免新建账号关闭弹窗/首次拉起的时序问题把窗口永远留在隐藏状态。
+            // 避免新建账号关闭弹窗/首次拉起的时序问题把窗口永远留在隐藏状态；
+            // v31：如果 4 秒后仍未贴出来（例如隐藏启动的内核一直没创建出内容子窗口），直接重启内核（与「刷新」同一条已验证可用的路径）。
             if should_show && !inst.shown && !inst.detached {
               let first_unshown = *inst.unshown_since.get_or_insert(now);
               if first_unshown.elapsed() >= Duration::from_millis(1500) {
@@ -4833,6 +4839,13 @@ mod imp {
                   "fp",
                   &format!("贴靠自愈：主屏账号长时间未显示，重走贴靠流程（{uuid}）"),
                 );
+              }
+              if first_unshown.elapsed() >= Duration::from_millis(4000)
+                && !inst.hidden_rescue
+                && watchdog_allow_action(uuid, Duration::from_secs(6))
+              {
+                unshown_relaunch.push((uuid.clone(), inst.provider_id.clone()));
+                inst.unshown_since = Some(now);
               }
             } else {
               inst.unshown_since = None;
@@ -5098,10 +5111,17 @@ mod imp {
                     None => {
                       // 窗口还在加载/还没创建内容子窗口：先隐藏着，下一帧（高频 8ms）再看。
                       // 超过 1.5s 仍找不到子窗口（异常情况）才用估算偏移兜底，避免永远隐藏。
+                      // v31（需求 2）：以前只看 last_pos_attempt，而进入 should_show 时会把它清空；
+                      // 首次拉起（单屏冷启动）里 Chrome 窗口早已存在时就永远等不到 1.5s → 窗口永久隐藏（白板）。
+                      // 现在同时参考 unshown_since（“应该显示但还没显示”的起始时刻），1.5s 后必定兑底显示。
                       let waited = inst
                         .last_pos_attempt
                         .map(|t| t.elapsed() >= Duration::from_millis(1500))
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || inst
+                          .unshown_since
+                          .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                          .unwrap_or(false);
                       if waited {
                         let fb = dock_fallback_crop(dpi);
                         inst.content_insets = Some(fb);
@@ -5327,6 +5347,40 @@ mod imp {
         }
         // v30（问题 #2）：主屏账号没有运行中的内核实例 → 自动重新拉起（节流 8 秒一次）。
         if let Some(app) = app_opt.clone() {
+          // v31（需求 2）：主屏账号实例存在但 4 秒仍贴不出来（白板）→ 优雅关掉后按「已上报 hole」重新拉起，
+          // 与用户手动点「刷新」走同一条已验证可用的启动/贴靠路径（单屏仍然零 CDP）。
+          for (uuid, provider_id) in unshown_relaunch {
+            let app_c = app.clone();
+            tauri::async_runtime::spawn(async move {
+              let Some(mgr) = app_c
+                .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+                .map(|s| s.inner().clone())
+              else {
+                return;
+              };
+              crate::observability::log_event(
+                "WARN",
+                "fp",
+                &format!(
+                  "白板自愈：主屏账号长时间贴靠未显示，自动重启内核重新拉起（{provider_id} / {uuid}）"
+                ),
+              );
+              let _ = crate::fp_browser::sleep_account_sync(&uuid);
+              let single_screen = crate::fp_browser::split_mode() <= 1;
+              if let Err(err) = mgr
+                .ensure_fp_account_running(&app_c, &provider_id, &uuid, single_screen)
+                .await
+              {
+                crate::observability::log_event(
+                  "WARN",
+                  "fp",
+                  &format!("白板自愈重新拉起失败（{provider_id} / {uuid}）：{err}"),
+                );
+              } else {
+                let _ = app_c.emit("fp-layout-resync", serde_json::json!({ "uuid": uuid }));
+              }
+            });
+          }
           for (uuid, single_screen) in watchdog_relaunch {
             let app_c = app.clone();
             tauri::async_runtime::spawn(async move {

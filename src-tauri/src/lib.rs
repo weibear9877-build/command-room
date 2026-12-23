@@ -553,16 +553,21 @@ async fn batch_set_lightweight_chat(
 
 /// v27（问题 #5）：优化后台 Chromium——保留主屏活跃账号，其余已登录 Hark/Muse 优先转协议，
 /// 并结束所有非活跃账号的后台 chrome.exe 与 WebView2（返回汇总后的快照）。
+/// v31（需求 4）：新增可选 `provider_id`：`None` = 全部分类（原行为）；`Some(pid)` = 仅该分类
+/// （仅转该分类下非主屏已登录账号为协议会话，并只关闭该分类的后台 chrome.exe / warm_pool）。
 #[tauri::command]
 async fn optimize_background_chromium(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
+  provider_id: Option<String>,
 ) -> Result<session_manager::OptimizeBackgroundResult, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以优化后台 Chromium".to_string());
   }
-  mgr.optimize_background_chromium(&app).await
+  mgr
+    .optimize_background_chromium(&app, provider_id.as_deref())
+    .await
 }
 
 #[tauri::command]
