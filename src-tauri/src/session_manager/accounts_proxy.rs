@@ -362,28 +362,20 @@ impl SessionManager {
       return Ok((None, created_key, resolved_alias, needs_singbox_sync));
     }
 
-    let (resolved_alias, uses_native_stage) = {
+    let resolved_alias = {
       let locked = self.inner.lock().await;
-      let acc = locked
+      locked
         .store
         .accounts
         .iter()
-        .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid);
-      (
-        acc.map(|a| a.alias.clone())
-          .unwrap_or_else(|| "待登录账号".to_string()),
-        acc.map(Self::uses_native_direct_stage).unwrap_or(true),
-      )
+        .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
+        .map(|a| a.alias.clone())
+        .unwrap_or_else(|| "待登录账号".to_string())
     };
     if switch_and_sync {
-      // v31.3：新建账号（未粘贴导入 Cookie）→ 直接以 100% 纯原生大窗打开该新账号：
-      // 保留独立 fp-chromium 资料目录 / 代理 / TZ 时区 / 指纹种子与噪声 / First Run 哨兵，
-      // 跳过 CDP、CREATE_SUSPENDED 挂起隐藏、WinEvent 隐藏钩子、WS_POPUP、SetWindowRgn、owner 与轮询贴靠。
-      // 仅对走 fingerprint-chromium 网页内核的账号登记（Cue/Dot/Gemini/小豆协议等原生协议舞台不走内核）；
-      // 主动粘贴了 Cookie 的新增账号已在上面提前 return，仍走原有 Cookie 注入队列流程。
-      if !uses_native_stage {
-        crate::fp_browser::prepare_new_account_native_window(&created_key.uuid);
-      }
+      // v31.4：回退 v31.3 的「新建账号直开纯原生大窗」（用户原话：「同时不用单独大窗登录了 因为不是大窗问题」）。
+      // 新建账号点「创建并打开」恢复直接贴靠进单屏，配合 fp_browser 的 1 秒零 CDP 原生 F5 首启轻推秒出页面；
+      // 手动「弹出大窗 / 收回贴靠」的纯原生大窗能力仍完整保留。
       let snap = self.switch_account_internal(app, created_key.clone(), false).await?;
       Ok((Some(snap), created_key, resolved_alias, needs_singbox_sync))
     } else {
