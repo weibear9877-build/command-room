@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-install-fp-kernel-update"
+description = "Enables the install_fp_kernel_update command without any pre-configured scope."
+commands.allow = ["install_fp_kernel_update"]
+
+[[permission]]
+identifier = "deny-install-fp-kernel-update"
+description = "Denies the install_fp_kernel_update command without any pre-configured scope."
+commands.deny = ["install_fp_kernel_update"]

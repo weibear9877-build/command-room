@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-check-fp-kernel-update"
+description = "Enables the check_fp_kernel_update command without any pre-configured scope."
+commands.allow = ["check_fp_kernel_update"]
+
+[[permission]]
+identifier = "deny-check-fp-kernel-update"
+description = "Denies the check_fp_kernel_update command without any pre-configured scope."
+commands.deny = ["check_fp_kernel_update"]
