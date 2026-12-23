@@ -2834,11 +2834,15 @@ mod imp {
       let (nw, nh) = native_detached_window_size(app);
       cmd.arg(format!("--window-size={nw},{nh}"));
       append_moltskin_proxy_args(&mut cmd, proxy_url);
+      // v31.6：与普通账号启动一致，拉起前轻量探测本地代理端口是否已监听就绪（最多 2.5 秒，超时照常拉起）。
+      wait_local_proxy_port_ready(&cmd, Duration::from_millis(2500));
       cmd.arg(clean_url);
     } else {
       cmd.arg("--window-size=1280,860");
       cmd.arg("--window-position=-30000,-30000");
       append_moltskin_proxy_args(&mut cmd, proxy_url);
+      // v31.6：与普通账号启动一致，拉起前轻量探测本地代理端口是否已监听就绪（最多 2.5 秒，超时照常拉起）。
+      wait_local_proxy_port_ready(&cmd, Duration::from_millis(2500));
       cmd.arg(format!("--app={clean_url}"));
     }
     // v27（问题 #4）：挂起启动 → 登记启动屏蔽并等 WinEvent 钩子就绪 → 挂 Job → 恢复主线程。
@@ -3744,6 +3748,12 @@ mod imp {
   /// 挑选资产名符合 `moltskin-kernel-*-windows-x64-*.zip` 且版本/小 tag 最高的一项，
   /// 同时读取资产 `digest`（sha256）与 Release body 里附带的 SHA-256；
   /// 若最新 Release（例如启动器版本）未挂内核资产，则回退查询 `chromium-kernels` 标签 Release。
+  /// v31.6：若 `api.github.com` 返回 HTTP 403 / 429（共享出口 IP 匿名限流），自动回退到 GitHub 网页 HTML：
+  ///  1) 请求 `/releases/latest`（reqwest 跟随跳转），从最终地址 `/releases/tag/<tag>` 取 release_tag / release_url，
+  ///     并从页面 `<title>`、`<relative-time>`、`markdown-body` 尽力提取 Release 标题 / 发布时间 / 更新说明；
+  ///  2) 请求 `/releases/expanded_assets/<tag>` 解析资产链接、`sha256:<64hex>` 摘要与大小；
+  ///     若其中没有 `moltskin-kernel-*-windows-x64-*.zip`，再回退 `/releases/expanded_assets/chromium-kernels`；
+  ///  3) 资产链接统一构造为 `https://github.com/...`，由 `parse_kernel_asset_meta` 解析 version / asset_tag。
   pub async fn check_kernel_update() -> Result<crate::fp_browser::FpKernelUpdateInfo, String> {
     struct KernelAssetCandidate {
       name: String,
@@ -3758,15 +3768,37 @@ mod imp {
       let digits: String = clean.chars().take_while(|c| c.is_ascii_digit()).collect();
       digits.parse::<i64>().unwrap_or(0)
     }
-    fn pick_asset(json: &serde_json::Value) -> Option<KernelAssetCandidate> {
+    fn is_kernel_asset_name(name: &str) -> bool {
+      let lower = name.trim().to_ascii_lowercase();
+      lower.starts_with("moltskin-kernel-")
+        && lower.contains("-windows-x64-")
+        && lower.ends_with(".zip")
+    }
+    fn candidate_is_better(cand: &KernelAssetCandidate, cur: &KernelAssetCandidate) -> bool {
+      let cv = cur.version.as_deref().map(version_sort_key).unwrap_or_default();
+      let nv = cand.version.as_deref().map(version_sort_key).unwrap_or_default();
+      let ct = cur.asset_tag.as_deref().map(tag_num).unwrap_or(-1);
+      let nt = cand.asset_tag.as_deref().map(tag_num).unwrap_or(-1);
+      (nv, nt) > (cv, ct)
+    }
+    fn pick_best(candidates: Vec<KernelAssetCandidate>) -> Option<KernelAssetCandidate> {
       let mut best: Option<KernelAssetCandidate> = None;
+      for cand in candidates {
+        let better = match &best {
+          None => true,
+          Some(cur) => candidate_is_better(&cand, cur),
+        };
+        if better {
+          best = Some(cand);
+        }
+      }
+      best
+    }
+    fn pick_asset(json: &serde_json::Value) -> Option<KernelAssetCandidate> {
+      let mut list: Vec<KernelAssetCandidate> = Vec::new();
       for asset in json["assets"].as_array().into_iter().flatten() {
         let name = asset["name"].as_str().unwrap_or("").trim().to_string();
-        let lower = name.to_ascii_lowercase();
-        if !lower.starts_with("moltskin-kernel-")
-          || !lower.contains("-windows-x64-")
-          || !lower.ends_with(".zip")
-        {
+        if !is_kernel_asset_name(&name) {
           continue;
         }
         let url = asset["browser_download_url"]
@@ -3787,22 +3819,91 @@ mod imp {
           }
         });
         let (version, asset_tag) = parse_kernel_asset_meta(&name);
-        let cand = KernelAssetCandidate { name, url, size, digest, version, asset_tag };
-        let better = match &best {
-          None => true,
-          Some(cur) => {
-            let cv = cur.version.as_deref().map(version_sort_key).unwrap_or_default();
-            let nv = cand.version.as_deref().map(version_sort_key).unwrap_or_default();
-            let ct = cur.asset_tag.as_deref().map(tag_num).unwrap_or(-1);
-            let nt = cand.asset_tag.as_deref().map(tag_num).unwrap_or(-1);
-            (nv, nt) > (cv, ct)
-          }
-        };
-        if better {
-          best = Some(cand);
-        }
+        list.push(KernelAssetCandidate { name, url, size, digest, version, asset_tag });
       }
-      best
+      pick_best(list)
+    }
+    /// v31.6：从 `releases/expanded_assets/<tag>` HTML 里解析 Windows 独立内核资产候选（链接 / sha256 摘要 / 大小）。
+    fn parse_html_asset_candidates(html: &str) -> Vec<KernelAssetCandidate> {
+      fn find_sha256_tag_in_text(text: &str) -> Option<String> {
+        let mut rest = text;
+        while let Some(pos) = rest.find("sha256:") {
+          let after = &rest[pos + "sha256:".len()..];
+          let hex: String = after.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+          if hex.len() == 64 {
+            return Some(hex.to_ascii_lowercase());
+          }
+          rest = after;
+        }
+        None
+      }
+      fn parse_html_size_bytes(block: &str) -> u64 {
+        for unit in ["GB", "MB", "KB", "Bytes"] {
+          let needle = format!(" {unit}<");
+          let Some(pos) = block.find(&needle) else {
+            continue;
+          };
+          let before = block[..pos].trim_end();
+          let num_start = before
+            .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+          let num: String = before[num_start..]
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+          if let Ok(v) = num.parse::<f64>() {
+            let scale = match unit {
+              "GB" => 1024.0 * 1024.0 * 1024.0,
+              "MB" => 1024.0 * 1024.0,
+              "KB" => 1024.0,
+              _ => 1.0,
+            };
+            let total = (v * scale).round() as u64;
+            if total > 0 {
+              return total;
+            }
+          }
+        }
+        0
+      }
+      let mut out: Vec<KernelAssetCandidate> = Vec::new();
+      for url in parse_release_asset_links(html) {
+        let name = url
+          .rsplit('/')
+          .next()
+          .unwrap_or("")
+          .split(['?', '#'])
+          .next()
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        if !is_kernel_asset_name(&name) {
+          continue;
+        }
+        // 定位该资产在 HTML 里的区块（到下一个资产链接为止，最多 6000 字符），在其周边找摘要与大小。
+        let path_tail = url
+          .strip_prefix("https://github.com/")
+          .unwrap_or(url.as_str())
+          .to_string();
+        let (mut digest, mut size) = (None, 0u64);
+        if let Some(pos) = html.find(&path_tail) {
+          let rest = &html[pos..];
+          let mut end = rest.len().min(6000);
+          if let Some(next) = rest[path_tail.len()..].find("releases/download/") {
+            end = end.min(path_tail.len() + next);
+          }
+          let block = &rest[..end];
+          digest = find_sha256_tag_in_text(block);
+          size = parse_html_size_bytes(block);
+        }
+        let (version, asset_tag) = parse_kernel_asset_meta(&name);
+        out.push(KernelAssetCandidate { name, url, size, digest, version, asset_tag });
+      }
+      out
+    }
+    fn pick_best_html(html: &str) -> Option<KernelAssetCandidate> {
+      pick_best(parse_html_asset_candidates(html))
     }
 
     let client = crate::platform::new_reqwest_client_builder()
@@ -3811,58 +3912,136 @@ mod imp {
       .timeout(Duration::from_secs(30))
       .build()
       .map_err(|e| format!("创建请求客户端失败: {e}"))?;
-    let fetch_release = |url: &'static str| {
-      let client = client.clone();
-      async move {
-        let resp = client
-          .get(url)
-          .header("Accept", "application/vnd.github+json")
-          .header("X-GitHub-Api-Version", "2022-11-28")
-          .send()
-          .await
-          .map_err(|e| format!("请求 GitHub Release 失败: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-          let code = status.as_u16();
-          return Err(if code == 403 || code == 429 {
-            format!("GitHub API 请求过于频繁或受限（HTTP {code}），请稍后再试")
-          } else if code == 404 {
-            "GitHub 上未找到对应的 Release（HTTP 404）".to_string()
-          } else {
-            format!("GitHub API 返回错误 HTTP {code}")
-          });
-        }
-        resp
-          .json::<serde_json::Value>()
-          .await
-          .map_err(|e| format!("解析 GitHub Release 数据失败: {e}"))
+    async fn fetch_release_json(
+      client: &reqwest::Client,
+      url: &str,
+    ) -> Result<serde_json::Value, (u16, String)> {
+      let resp = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| (0u16, format!("请求 GitHub Release 失败: {e}")))?;
+      let status = resp.status();
+      if !status.is_success() {
+        let code = status.as_u16();
+        let msg = if code == 403 || code == 429 {
+          format!("GitHub API 请求过于频繁或受限（HTTP {code}），请稍后再试")
+        } else if code == 404 {
+          "GitHub 上未找到对应的 Release（HTTP 404）".to_string()
+        } else {
+          format!("GitHub API 返回错误 HTTP {code}")
+        };
+        return Err((code, msg));
       }
-    };
-
-    let json = fetch_release(concat!(
-      "https://api.github.com/repos/",
-      "yushui2022/Moltskin-Browser/releases/latest"
-    ))
-    .await?;
-    let mut cand = pick_asset(&json);
-    if cand.is_none() {
-      // 最新 Release（例如启动器版本 v1.0.16）只挂 macOS 内核、Windows 独立内核仍在内核专用标签
-      // Release `chromium-kernels` 时，保留最新 Release 的版本 tag/更新内容，仅从 `chromium-kernels` 取 Windows 内核资产。
-      if let Ok(kernel_json) = fetch_release(concat!(
-        "https://api.github.com/repos/",
-        "yushui2022/Moltskin-Browser/releases/tags/chromium-kernels"
-      ))
-      .await
-      {
-        cand = pick_asset(&kernel_json);
+      resp
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| (0u16, format!("解析 GitHub Release 数据失败: {e}")))
+    }
+    async fn fetch_html_page(
+      client: &reqwest::Client,
+      url: &str,
+    ) -> Result<(String, String), (u16, String)> {
+      let resp = client
+        .get(url)
+        .header("Accept", "text/html,application/xhtml+xml")
+        .send()
+        .await
+        .map_err(|e| (0u16, format!("请求 GitHub 网页失败: {e}")))?;
+      let status = resp.status();
+      if !status.is_success() {
+        let code = status.as_u16();
+        return Err((code, format!("GitHub 网页返回错误 HTTP {code}")));
       }
+      let final_url = resp.url().to_string();
+      let html = resp
+        .text()
+        .await
+        .map_err(|e| (0u16, format!("读取 GitHub 网页失败: {e}")))?;
+      Ok((final_url, html))
     }
 
-    let release_tag = json["tag_name"].as_str().unwrap_or("").trim().to_string();
-    let release_name = json["name"].as_str().unwrap_or("").trim().to_string();
-    let release_url = json["html_url"].as_str().unwrap_or("").trim().to_string();
-    let published_at = json["published_at"].as_str().unwrap_or("").trim().to_string();
-    let notes = json["body"].as_str().unwrap_or("").to_string();
+    let latest_api_url = concat!(
+      "https://api.github.com/repos/",
+      "yushui2022/Moltskin-Browser/releases/latest"
+    );
+    let kernels_api_url = concat!(
+      "https://api.github.com/repos/",
+      "yushui2022/Moltskin-Browser/releases/tags/chromium-kernels"
+    );
+    let kernels_assets_html_url = format!(
+      "https://github.com/{FP_RELEASE_REPO}/releases/expanded_assets/chromium-kernels"
+    );
+    let (release_tag, release_name, release_url, published_at, notes, cand) =
+      match fetch_release_json(&client, latest_api_url).await {
+        Ok(json) => {
+          let mut cand = pick_asset(&json);
+          if cand.is_none() {
+            // 最新 Release（例如启动器版本 v1.0.16）只挂 macOS 内核、Windows 独立内核仍在内核专用标签
+            // Release `chromium-kernels` 时，保留最新 Release 的版本 tag/更新内容，仅从 `chromium-kernels` 取 Windows 内核资产。
+            match fetch_release_json(&client, kernels_api_url).await {
+              Ok(kernel_json) => cand = pick_asset(&kernel_json),
+              Err((code, _)) if code == 403 || code == 429 => {
+                // v31.6：内核标签的 API 也被限流时改走网页资产页。
+                if let Ok((_, assets_html)) = fetch_html_page(&client, &kernels_assets_html_url).await {
+                  cand = pick_best_html(&assets_html);
+                }
+              }
+              Err(_) => {}
+            }
+          }
+          (
+            json["tag_name"].as_str().unwrap_or("").trim().to_string(),
+            json["name"].as_str().unwrap_or("").trim().to_string(),
+            json["html_url"].as_str().unwrap_or("").trim().to_string(),
+            json["published_at"].as_str().unwrap_or("").trim().to_string(),
+            json["body"].as_str().unwrap_or("").to_string(),
+            cand,
+          )
+        }
+        Err((code, _)) if code == 403 || code == 429 => {
+          // v31.6：api.github.com 匿名限流（HTTP 403/429）→ 回退解析 GitHub 网页 HTML。
+          crate::observability::log_event(
+            "INFO",
+            "fp",
+            &format!("检查内核更新：GitHub API 受限（HTTP {code}），改走 GitHub 网页 HTML 解析"),
+          );
+          let latest_html_url = format!("https://github.com/{FP_RELEASE_REPO}/releases/latest");
+          let (final_url, html) = fetch_html_page(&client, &latest_html_url)
+            .await
+            .map_err(|(_, m)| m)?;
+          let tag = parse_latest_release_tag(&final_url).unwrap_or_default();
+          let release_url = if tag.is_empty() {
+            final_url.clone()
+          } else {
+            format!("https://github.com/{FP_RELEASE_REPO}/releases/tag/{tag}")
+          };
+          let release_name = extract_release_name_from_html(&html);
+          let published_at = extract_release_published_at_from_html(&html);
+          let notes = extract_release_notes_from_html(&html);
+          let mut cand: Option<KernelAssetCandidate> = None;
+          if !tag.is_empty() && is_safe_release_tag(&tag) {
+            if let Ok((_, assets_html)) = fetch_html_page(
+              &client,
+              &format!("https://github.com/{FP_RELEASE_REPO}/releases/expanded_assets/{tag}"),
+            )
+            .await
+            {
+              cand = pick_best_html(&assets_html);
+            }
+          }
+          if cand.is_none() {
+            if let Ok((_, assets_html)) = fetch_html_page(&client, &kernels_assets_html_url).await {
+              cand = pick_best_html(&assets_html);
+            }
+          }
+          (tag, release_name, release_url, published_at, notes, cand)
+        }
+        Err((_, msg)) => return Err(msg),
+      };
+
     let current = check_kernel_status();
     let current_label = format_kernel_status_label(&current);
     let Some(cand) = cand else {
@@ -3914,6 +4093,103 @@ mod imp {
       update_available,
     })
   }
+
+  /// v31.6：HTML 文本反转义（只处理常见实体）。
+  fn decode_html_entities_basic(text: &str) -> String {
+    text
+      .replace("&nbsp;", " ")
+      .replace("&amp;", "&")
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
+      .replace("&quot;", "\"")
+      .replace("&#39;", "'")
+      .replace("&#x27;", "'")
+  }
+
+  fn strip_html_tags_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut in_tag = false;
+    for ch in html.chars() {
+      match ch {
+        '<' => {
+          in_tag = true;
+          out.push(' ');
+        }
+        '>' => {
+          in_tag = false;
+        }
+        _ => {
+          if !in_tag {
+            out.push(ch);
+          }
+        }
+      }
+    }
+    let decoded = decode_html_entities_basic(&out);
+    let mut lines: Vec<String> = Vec::new();
+    for line in decoded.lines() {
+      let clean: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+      if clean.is_empty() {
+        if lines.last().map(|l: &String| !l.is_empty()).unwrap_or(false) {
+          lines.push(String::new());
+        }
+      } else {
+        lines.push(clean);
+      }
+    }
+    lines.join("\n").trim().to_string()
+  }
+
+  /// v31.6：从 GitHub Release 网页 `<title>` 取 Release 标题（去掉「Release 」前缀与仓库后缀）。
+  fn extract_release_name_from_html(html: &str) -> String {
+    if let Some(start) = html.find("<title>") {
+      let after = &html[start + "<title>".len()..];
+      if let Some(end) = after.find("</title>") {
+        let raw = decode_html_entities_basic(after[..end].trim());
+        let stripped = raw.strip_prefix("Release ").unwrap_or(&raw).trim();
+        let suffix = format!(" · {FP_RELEASE_REPO} · GitHub");
+        let trimmed = stripped.strip_suffix(&suffix).unwrap_or(stripped).trim();
+        if trimmed != "GitHub" && !trimmed.is_empty() {
+          return trimmed.to_string();
+        }
+      }
+    }
+    String::new()
+  }
+
+  /// v31.6：从 Release 网页取发布时间（首个 `datetime="..."` 属性）。
+  fn extract_release_published_at_from_html(html: &str) -> String {
+    if let Some(pos) = html.find("datetime=\"") {
+      let after = &html[pos + "datetime=\"".len()..];
+      if let Some(end) = after.find('"') {
+        let candidate = after[..end].trim();
+        if candidate.len() >= 10
+          && candidate.starts_with(|c: char| c.is_ascii_digit())
+          && candidate.contains('-')
+        {
+          return candidate.to_string();
+        }
+      }
+    }
+    String::new()
+  }
+
+  /// v31.6：从 Release 网页的 markdown-body 区域提取更新说明纯文本（截断，避免过大）。
+  fn extract_release_notes_from_html(html: &str) -> String {
+    if let Some(pos) = html.find("markdown-body") {
+      let after = &html[pos..];
+      let body_start = after.find('>').map(|i| i + 1).unwrap_or(0);
+      let body = &after[body_start..];
+      let body = match body.find("<footer") {
+        Some(i) => &body[..i],
+        None => &body[..body.len().min(24000)],
+      };
+      let text = strip_html_tags_to_text(body);
+      return text.chars().take(6000).collect();
+    }
+    String::new()
+  }
+
 
   fn version_sort_key(v: &str) -> (u64, u64, u64, u64) {
     let mut nums = v
@@ -6334,12 +6610,13 @@ mod imp {
             // Win32 GetWindowTextW 标题；若仍为空 / 无标题 / Untitled / about:blank / 新标签页 /
             // New Tab / Chromium，则原生 PostMessage 一次 F5 轻推（单屏宽屏仍 100% 零 CDP、
             // 零命令行/GPU 参数变化、不抢键盘焦点、不改窗口任何样式/位置/裁剪区/owner/任务栏）。
-            // 跳过：走 CDP Page.navigate 注入 Cookie 的实例（避免打断注入）、隐藏协议兜底内核、协议授权窗口。
+            // 跳过：走 CDP Page.navigate 注入 Cookie 的实例（避免打断注入）、隐藏协议兜底内核。
+            // v31.6：贴靠的协议授权窗口（auth:<uuid>）也纳入同一套零 CDP 首启标题检查 + F5 轻推，
+            // 防止 Cue / Hark / Dot 授权窗口冷启动时停在「无标题」白页。
             // 每个实例最多检查/轻推 1 次；v31.4 已按用户要求去掉针对「无标题」的整进程强杀/重启兜底。
             if !inst.cold_nudge_sent
               && !inst.cookie_inject_cdp
               && !inst.hidden_rescue
-              && !is_auth
               && should_show
               && inst.shown
               && !inst.detached
