@@ -223,7 +223,14 @@ fn cue_capture_rpc(service_method: &str, req_body: &Value, http_status: u16, res
   };
   if matches!(
     method_name,
-    "UserInfo" | "GetAvailableCredits" | "GetFreeQuota" | "ListAgentsV2" | "InitManusAgent"
+    "UserInfo"
+      | "GetAvailableCredits"
+      | "GetFreeQuota"
+      | "ListAgentsV2"
+      | "InitManusAgent"
+      | "ListAgentGroups"
+      | "GetAgentsAvailableCredits"
+      | "GetAgentsMembership"
   ) {
     crate::observability::log_event(
       "INFO",
@@ -851,12 +858,15 @@ pub async fn check_session(
     .filter(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("data:"));
 
   let trace = std::env::var("MAAM_CUE_TRACE").as_deref() == Ok("1");
-  let credits_val = match cue_rpc_post(
+  // v31.7：Cue 每周额度实时百分比——改调 `user.v1.SubscriptionService/GetAgentsAvailableCredits`
+  // （Cue / Manus Agents 自己的每周额度接口；旧的 UserService/GetAvailableCredits 只是主站 300 每日积分）。
+  // 每次 RPC 都会被 cue_rpc_post 自动记进抓包缓冲（脱敏）。
+  let agents_credits_val = match cue_rpc_post(
     &client,
     proxy_url,
     cookie_header,
     token.as_deref(),
-    "user.v1.UserService/GetAvailableCredits",
+    "user.v1.SubscriptionService/GetAgentsAvailableCredits",
     serde_json::json!({}),
     true,
   )
@@ -865,7 +875,49 @@ pub async fn check_session(
     ProtocolOutcome::Ok(v) => Some(v),
     _ => None,
   };
-  let free_quota_val = if credits_val.is_none() {
+  let mut weekly_quota = agents_credits_val.as_ref().and_then(parse_cue_weekly_quota);
+  // 字段名还没命中时，再试一次订阅会员信息（同样自动记入抓包），仍不做任何估算。
+  let agents_membership_val = if weekly_quota.is_none() {
+    match cue_rpc_post(
+      &client,
+      proxy_url,
+      cookie_header,
+      token.as_deref(),
+      "user.v1.SubscriptionService/GetAgentsMembership",
+      serde_json::json!({}),
+      true,
+    )
+    .await
+    {
+      ProtocolOutcome::Ok(v) => {
+        weekly_quota = parse_cue_weekly_quota(&v);
+        Some(v)
+      }
+      _ => None,
+    }
+  } else {
+    None
+  };
+  // 只有新接口没拿到可识别的每周百分比字段时才回退旧接口（全部都会进抓包，便于对字段）。
+  let credits_val = if weekly_quota.is_none() {
+    match cue_rpc_post(
+      &client,
+      proxy_url,
+      cookie_header,
+      token.as_deref(),
+      "user.v1.UserService/GetAvailableCredits",
+      serde_json::json!({}),
+      true,
+    )
+    .await
+    {
+      ProtocolOutcome::Ok(v) => Some(v),
+      _ => None,
+    }
+  } else {
+    None
+  };
+  let free_quota_val = if credits_val.is_none() && weekly_quota.is_none() {
     match cue_rpc_post(
       &client,
       proxy_url,
@@ -885,6 +937,12 @@ pub async fn check_session(
   };
   if trace {
     eprintln!("[cue-trace] UserInfo={data}");
+    if let Some(ref av) = agents_credits_val {
+      eprintln!("[cue-trace] GetAgentsAvailableCredits={av}");
+    }
+    if let Some(ref mv) = agents_membership_val {
+      eprintln!("[cue-trace] GetAgentsMembership={mv}");
+    }
     if let Some(ref cv) = credits_val {
       eprintln!("[cue-trace] GetAvailableCredits={cv}");
     }
@@ -893,8 +951,11 @@ pub async fn check_session(
     }
   }
 
-  let (quota_text, quota_percent, quota_detail) =
-    build_cue_quota(&data, credits_val.as_ref(), free_quota_val.as_ref());
+  let (quota_text, quota_percent, quota_detail) = if let Some(q) = weekly_quota {
+    build_cue_weekly_quota(q)
+  } else {
+    build_cue_quota(&data, credits_val.as_ref(), free_quota_val.as_ref())
+  };
 
   ProtocolOutcome::Ok(CueIdentity {
     user_id,
@@ -923,150 +984,216 @@ fn json_num(val: &Value, keys: &[&str]) -> Option<f64> {
   None
 }
 
-fn build_cue_quota(
-  user_info: &Value,
-  credits: Option<&Value>,
-  free_quota: Option<&Value>,
-) -> (Option<String>, Option<u8>, Option<QuotaDetail>) {
-  let Some(c) = credits else {
-    if let Some(fq) = free_quota {
-      if let Some(left) = json_num(fq, &["leftQuota", "left_quota"]) {
-        let left_i = left.max(0.0).round() as i64;
-        let used_pct = if left_i <= 0 { Some(100) } else { None };
-        let plan_value = if left_i <= 0 {
-          "已用尽（剩余 0）".to_string()
-        } else {
-          format!("余 {left_i} 积分")
-        };
-        let detail = QuotaDetail {
-          plan_label: "免费额度".to_string(),
-          plan_value: plan_value.clone(),
-          plan_subtext: Some(format!("剩余 {left_i}")),
-          plan_used_percent: used_pct,
-          extra_label: None,
-          extra_value: None,
-          extra_subtext: None,
-          extra_used_percent: None,
-        };
-        return (Some(plan_value), if left_i <= 0 { Some(0) } else { None }, Some(detail));
+/// v31.7：Cue 每周额度统一解析结果（剩余百分比 / 已用百分比，均 0..100）。
+#[derive(Debug, Clone, Copy)]
+struct CueWeeklyQuota {
+  remaining_pct: u8,
+  used_pct: u8,
+}
+
+/// v31.7：在任意 JSON 树里按候选字段名递归取数字（对象逐层下钻、数组逐项；数字字符串也接受）。
+/// 只用于 `GetAgentsAvailableCredits` / `GetAgentsMembership` 这类字段名尚未公开文档化的新接口。
+fn cue_json_num_anywhere(val: &Value, keys: &[&str]) -> Option<f64> {
+  fn num_of(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64() {
+      return Some(n);
+    }
+    if let Some(s) = v.as_str() {
+      let t = s.trim().trim_end_matches('%').trim();
+      if let Ok(n) = t.parse::<f64>() {
+        return Some(n);
       }
     }
-    return (None, None, None);
-  };
-  let total = json_num(c, &["totalCredits", "total_credits"]);
-  let refresh = json_num(c, &["refreshCredits", "refresh_credits"]);
-  let max_refresh = json_num(c, &["maxRefreshCredits", "max_refresh_credits"]);
-  let periodic = json_num(
-    c,
-    &[
-      "periodicCredits",
-      "periodic_credits",
-      "proMonthlyCredits",
-      "pro_monthly_credits",
-    ],
-  );
-  let free = json_num(c, &["freeCredits", "free_credits"]);
-  let addon = json_num(
-    c,
-    &[
-      "addonCredits",
-      "addon_credits",
-      "eventCredits",
-      "event_credits",
-      "giftCardCredits",
-      "gift_card_credits",
-    ],
-  );
-  let refresh_interval = c
-    .get("refreshInterval")
-    .or_else(|| c.get("refresh_interval"))
-    .and_then(|v| v.as_str())
-    .unwrap_or("")
-    .trim();
-  let membership = user_info
-    .get("membershipVersion")
-    .or_else(|| user_info.get("membership_version"))
-    .and_then(|v| v.as_str())
-    .unwrap_or("")
-    .trim();
+    None
+  }
+  fn walk(v: &Value, keys: &[&str]) -> Option<f64> {
+    match v {
+      Value::Object(map) => {
+        for k in keys {
+          if let Some(n) = map.get(*k).and_then(num_of) {
+            return Some(n);
+          }
+        }
+        for child in map.values() {
+          if let Some(n) = walk(child, keys) {
+            return Some(n);
+          }
+        }
+        None
+      }
+      Value::Array(arr) => {
+        for child in arr {
+          if let Some(n) = walk(child, keys) {
+            return Some(n);
+          }
+        }
+        None
+      }
+      _ => None,
+    }
+  }
+  walk(val, keys)
+}
 
-  let cap_daily = max_refresh.unwrap_or(0.0).max(0.0);
-  if cap_daily > 0.0 {
-    let rem_daily = refresh.unwrap_or(0.0).max(0.0);
-    let used_pct = (((cap_daily - rem_daily).max(0.0) / cap_daily) * 100.0)
-      .round()
-      .clamp(0.0, 100.0) as u8;
-    let rem_pct = 100u8.saturating_sub(used_pct);
-    let rem_i = rem_daily.round() as i64;
-    let cap_i = cap_daily.round() as i64;
-    let plan_label = if refresh_interval == "daily" {
-      "每日积分".to_string()
-    } else if !membership.is_empty() {
-      format!("{} 积分", membership.to_ascii_uppercase())
-    } else {
-      "周期积分".to_string()
-    };
-    let extra_pool = total
-      .map(|t| (t - rem_daily).max(0.0))
-      .unwrap_or_else(|| {
-        (free.unwrap_or(0.0) + periodic.unwrap_or(0.0) + addon.unwrap_or(0.0)).max(0.0)
+/// v31.7：解析 `user.v1.SubscriptionService/GetAgentsAvailableCredits`（或 `GetAgentsMembership`）响应里的
+/// 每周额度实时百分比。只认明确字段、绝不估算：
+/// - 剩余百分比：remainingPercent / remaining_percent / remainingPct / remaining_pct
+/// - 已用百分比：usedPercent / used_percent / usedPct / used_pct
+/// - 通用百分比：percent / percentage（按剩余百分比理解）
+/// - 剩余量 ÷ 总量：remaining / availableCredits ÷ total / limit / weeklyCredits / maxCredits 等
+fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
+  let pct_of = |n: f64| -> Option<u8> {
+    if !n.is_finite() || n < 0.0 {
+      return None;
+    }
+    Some(n.round().clamp(0.0, 100.0) as u8)
+  };
+  if let Some(rem) = cue_json_num_anywhere(
+    val,
+    &[
+      "remainingPercent",
+      "remaining_percent",
+      "remainingPct",
+      "remaining_pct",
+    ],
+  ) {
+    if let Some(rem_pct) = pct_of(rem) {
+      return Some(CueWeeklyQuota {
+        remaining_pct: rem_pct,
+        used_pct: 100u8.saturating_sub(rem_pct),
       });
-    let extra_i = extra_pool.round() as i64;
-    let plan_value = if rem_i <= 0 {
-      "已用尽（剩余 0）".to_string()
-    } else {
-      format!("{used_pct}%（剩余 {rem_i}）")
-    };
-    let (extra_label, extra_value, extra_used_percent) = if extra_i > 0 {
-      (
-        Some("额外积分".to_string()),
-        Some(format!("余 {extra_i}")),
-        None,
-      )
-    } else {
-      (None, None, None)
-    };
-    let detail = QuotaDetail {
-      plan_label,
-      plan_value: plan_value.clone(),
-      plan_subtext: Some(format!("余 {rem_i}/{cap_i} 积分")),
-      plan_used_percent: Some(used_pct),
-      extra_label,
-      extra_value,
-      extra_subtext: total.map(|t| format!("总可用 {} 积分", t.round() as i64)),
-      extra_used_percent,
-    };
-    return (Some(plan_value), Some(rem_pct), Some(detail));
+    }
   }
+  if let Some(used) = cue_json_num_anywhere(
+    val,
+    &["usedPercent", "used_percent", "usedPct", "used_pct"],
+  ) {
+    if let Some(used_pct) = pct_of(used) {
+      return Some(CueWeeklyQuota {
+        remaining_pct: 100u8.saturating_sub(used_pct),
+        used_pct,
+      });
+    }
+  }
+  if let Some(p) = cue_json_num_anywhere(val, &["percent", "percentage"]) {
+    if let Some(rem_pct) = pct_of(p) {
+      return Some(CueWeeklyQuota {
+        remaining_pct: rem_pct,
+        used_pct: 100u8.saturating_sub(rem_pct),
+      });
+    }
+  }
+  let remaining = cue_json_num_anywhere(
+    val,
+    &[
+      "remaining",
+      "remainingCredits",
+      "remaining_credits",
+      "availableCredits",
+      "available_credits",
+    ],
+  );
+  let total = cue_json_num_anywhere(
+    val,
+    &[
+      "total",
+      "totalCredits",
+      "total_credits",
+      "limit",
+      "weeklyCredits",
+      "weekly_credits",
+      "weeklyLimit",
+      "weekly_limit",
+      "maxCredits",
+      "max_credits",
+    ],
+  );
+  if let (Some(rem), Some(tot)) = (remaining, total) {
+    if tot > 0.0 && rem >= 0.0 && rem <= tot {
+      let rem_pct = ((rem / tot) * 100.0).round().clamp(0.0, 100.0) as u8;
+      return Some(CueWeeklyQuota {
+        remaining_pct: rem_pct,
+        used_pct: 100u8.saturating_sub(rem_pct),
+      });
+    }
+  }
+  let used = cue_json_num_anywhere(
+    val,
+    &[
+      "used",
+      "usedCredits",
+      "used_credits",
+      "spentCredits",
+      "spent_credits",
+    ],
+  );
+  if let (Some(used_amt), Some(tot)) = (used, total) {
+    if tot > 0.0 && used_amt >= 0.0 && used_amt <= tot {
+      let used_pct = ((used_amt / tot) * 100.0).round().clamp(0.0, 100.0) as u8;
+      return Some(CueWeeklyQuota {
+        remaining_pct: 100u8.saturating_sub(used_pct),
+        used_pct,
+      });
+    }
+  }
+  None
+}
 
-  let rem_total = total
-    .unwrap_or_else(|| free.unwrap_or(0.0) + periodic.unwrap_or(0.0) + addon.unwrap_or(0.0))
-    .max(0.0);
-  if total.is_none() && free.is_none() && periodic.is_none() && addon.is_none() {
-    return (None, None, None);
-  }
-  let rem_i = rem_total.round() as i64;
-  let plan_label = if !membership.is_empty() {
-    format!("{} 积分", membership.to_ascii_uppercase())
-  } else {
-    "可用积分".to_string()
-  };
-  let (plan_value, used_pct, rem_pct) = if rem_i <= 0 {
-    ("已用尽（剩余 0）".to_string(), Some(100), Some(0))
-  } else {
-    (format!("余 {rem_i} 积分"), None, None)
-  };
+/// v31.7：把解析出的每周额度百分比组装成与其它平台一致的 QuotaDetail：
+/// 标签「每周额度」、值「剩余 XX%」、进度条按已用百分比填充；不再带 300/300 与 额外 988。
+fn build_cue_weekly_quota(q: CueWeeklyQuota) -> (Option<String>, Option<u8>, Option<QuotaDetail>) {
+  let rem = q.remaining_pct;
+  let used = q.used_pct;
+  let value = format!("剩余 {rem}%");
+  let text = format!("每周额度 · {value}");
   let detail = QuotaDetail {
-    plan_label,
-    plan_value: plan_value.clone(),
-    plan_subtext: Some(format!("剩余 {rem_i} 积分")),
-    plan_used_percent: used_pct,
+    plan_label: "每周额度".to_string(),
+    plan_value: value,
+    plan_subtext: None,
+    plan_used_percent: Some(used),
     extra_label: None,
     extra_value: None,
     extra_subtext: None,
     extra_used_percent: None,
   };
-  (Some(plan_value), rem_pct, Some(detail))
+  (Some(text), Some(rem), Some(detail))
+}
+
+/// v31.7：旧接口 `UserService/GetAvailableCredits` 回退：同样只按「每周额度 · 剩余 XX%」展示
+/// （用 refreshCredits ÷ maxRefreshCredits 算真实剩余百分比），去掉不准确的 `300/300` 与 `额外 988`；
+/// 没有任何可算的上限字段时返回 None，绝不估算。
+fn build_cue_quota(
+  _user_info: &Value,
+  credits: Option<&Value>,
+  free_quota: Option<&Value>,
+) -> (Option<String>, Option<u8>, Option<QuotaDetail>) {
+  if let Some(c) = credits {
+    let refresh = json_num(c, &["refreshCredits", "refresh_credits"]);
+    let max_refresh = json_num(c, &["maxRefreshCredits", "max_refresh_credits"]);
+    if let (Some(r), Some(m)) = (refresh, max_refresh) {
+      if m > 0.0 {
+        let rem_pct = ((r.max(0.0) / m) * 100.0).round().clamp(0.0, 100.0) as u8;
+        return build_cue_weekly_quota(CueWeeklyQuota {
+          remaining_pct: rem_pct,
+          used_pct: 100u8.saturating_sub(rem_pct),
+        });
+      }
+    }
+    return (None, None, None);
+  }
+  if let Some(fq) = free_quota {
+    if let Some(left) = json_num(fq, &["leftQuota", "left_quota"]) {
+      let left_i = left.max(0.0).round() as i64;
+      // 只有剩余积分、没有总量/上限时不编造百分比；仅在已耗尽时给出明确的 0% 提示。
+      if left_i <= 0 {
+        return build_cue_weekly_quota(CueWeeklyQuota {
+          remaining_pct: 0,
+          used_pct: 100,
+        });
+      }
+    }
+  }
+  (None, None, None)
 }
 
 fn parse_cue_agent_object(a: &Value) -> Option<crate::storage::CueAgentProfile> {
@@ -1189,6 +1316,8 @@ fn parse_cue_channel_object(a: &Value) -> Option<crate::storage::CueAgentProfile
   };
   let raw_uid = pick(&[
     "uid",
+    "groupUid",
+    "group_uid",
     "channelUid",
     "channel_uid",
     "channelId",
@@ -1318,6 +1447,61 @@ pub fn parse_cue_agents_list(list_val: &Value) -> Vec<crate::storage::CueAgentPr
   out
 }
 
+/// v31.7（Cue 群聊）：解析 `agents.v1.AgentGroupsService/ListAgentGroups` 的响应。
+/// 官方字段名未公开文档化，按常见别名容错：
+/// - 数组容器：groups / agentGroups / agent_groups / items / data / list / result / groupList / group_list
+///   （允许 data 内再嵌一层，顶层直接是数组也支持）；
+/// - 群 uid：groupUid / group_uid / uid / id / groupId ...（复用 parse_cue_channel_object 的全套别名）；
+/// - 会话 uid：sessionUid / session_uid / sessionId / session_id ...；
+/// - 名称：name / title / groupName / group_name ...；
+/// 全部输出为 `CueAgentProfile { is_channel: true, .. }`。
+pub fn parse_cue_agent_groups_list(group_val: &Value) -> Vec<crate::storage::CueAgentProfile> {
+  fn collect_group_items(val: &Value, depth: usize, out: &mut Vec<Value>) {
+    if depth > 3 {
+      return;
+    }
+    match val {
+      Value::Array(arr) => {
+        for item in arr {
+          out.push(item.clone());
+        }
+      }
+      Value::Object(map) => {
+        for key in [
+          "groups",
+          "agentGroups",
+          "agent_groups",
+          "items",
+          "data",
+          "list",
+          "result",
+          "groupList",
+          "group_list",
+        ] {
+          if let Some(child) = map.get(key) {
+            if child.is_array() || child.is_object() {
+              collect_group_items(child, depth + 1, out);
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  let mut items: Vec<Value> = Vec::new();
+  collect_group_items(group_val, 0, &mut items);
+  let mut out: Vec<crate::storage::CueAgentProfile> = Vec::new();
+  let mut seen: HashSet<String> = HashSet::new();
+  for item in &items {
+    if let Some(prof) = parse_cue_channel_object(item) {
+      if seen.insert(prof.agent_uid.clone()) {
+        out.push(prof);
+      }
+    }
+  }
+  out
+}
+
 pub async fn list_cue_agents(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -1369,6 +1553,48 @@ pub async fn list_cue_agents(
         agents.push(prof);
       }
     }
+  }
+  // v31.7：Cue 群聊（如「销售员协作群」）不在 ListAgentsV2 响应里，单独调
+  // `agents.v1.AgentGroupsService/ListAgentGroups`（先试空对象，失败再用 offset/limit 重试一次）；
+  // 每次 RPC 由 cue_rpc_post 自动记录脱敏后的完整 JSON 到抓包缓冲，便于一次对清字段。
+  let mut group_vals: Vec<Value> = Vec::new();
+  for body in [
+    serde_json::json!({}),
+    serde_json::json!({ "offset": 0, "limit": 100 }),
+  ] {
+    match cue_rpc_post(
+      &client,
+      proxy_url,
+      cookie_header,
+      token.as_deref(),
+      "agents.v1.AgentGroupsService/ListAgentGroups",
+      body,
+      true,
+    )
+    .await
+    {
+      ProtocolOutcome::Ok(v) => {
+        group_vals.push(v);
+        break;
+      }
+      ProtocolOutcome::NeedsAuth(_) => break,
+      _ => {}
+    }
+  }
+  let mut added_group = false;
+  for gv in &group_vals {
+    for prof in parse_cue_agent_groups_list(gv) {
+      let dup = agents
+        .iter()
+        .any(|p| p.agent_uid == prof.agent_uid || p.session_uid == prof.session_uid);
+      if !dup {
+        agents.push(prof);
+        added_group = true;
+      }
+    }
+  }
+  if added_group {
+    agents.sort_by_key(|p| if p.is_manus { 0 } else if !p.is_channel { 1 } else { 2 });
   }
   ProtocolOutcome::Ok(agents)
 }

@@ -1818,53 +1818,6 @@ async fn clear_account_data(
 }
 
 #[tauri::command]
-fn record_telemetry_feature(feature: String) {
-  observability::record_feature(&feature);
-}
-
-#[tauri::command]
-fn record_client_diagnostic_log(level: String, category: String, message: String) {
-  observability::log_event(&level, &category, &message);
-}
-
-#[tauri::command]
-async fn build_diagnostic_preview(
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-) -> Result<observability::DiagnosticPreview, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可预览诊断日志".to_string());
-  }
-  Ok(mgr.build_diagnostic_preview().await)
-}
-
-#[tauri::command]
-async fn export_diagnostic_bundle(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  summary: Option<String>,
-) -> Result<observability::DiagnosticSubmitResult, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可导出诊断日志".to_string());
-  }
-  mgr.export_diagnostic_bundle(&app, summary).await
-}
-
-#[tauri::command]
-async fn submit_diagnostic_report(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  summary: Option<String>,
-) -> Result<observability::DiagnosticSubmitResult, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可上报诊断日志".to_string());
-  }
-  mgr.submit_diagnostic_report(&app, summary).await
-}
-
-#[tauri::command]
 async fn update_app_settings(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1899,12 +1852,14 @@ async fn update_app_settings(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改应用设置".to_string());
   }
+  // v31.7：匿名使用统计已删除，前端不再传 telemetryEnabled，收到的值一律忽略。
+  let _ = telemetry_enabled;
   mgr
     .update_app_settings(
       &app,
       minimize_to_tray,
       prevent_sleep,
-      telemetry_enabled,
+      None,
       &global_shortcut,
       auto_approve,
       isolate_same_proxy_keep_alive,
@@ -4718,11 +4673,6 @@ pub fn run() {
       delete_im_channel,
       start_wechat_ilink_qr_login,
       poll_wechat_ilink_qr_login,
-      record_telemetry_feature,
-      record_client_diagnostic_log,
-      build_diagnostic_preview,
-      export_diagnostic_bundle,
-      submit_diagnostic_report,
       check_fp_kernel_status,
       install_fp_kernel,
       check_fp_kernel_update,

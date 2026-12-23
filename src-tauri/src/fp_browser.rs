@@ -2839,7 +2839,9 @@ mod imp {
       cmd.arg(clean_url);
     } else {
       cmd.arg("--window-size=1280,860");
-      cmd.arg("--window-position=-30000,-30000");
+      // v31.7：不再用 `--window-position=-30000,-30000` 屏外坐标——屏外坐标会让 Chromium 不触发首帧合成，
+      // 授权窗口贴靠进来就是白板。改为默认的屏内位置启动，配合 CREATE_SUSPENDED + WinEvent 隐藏钩子
+      // + WS_EX_LAYERED 透明隐身由轮询线程零闪贴靠（与普通账号 launch_account_page_sync 一致）。
       append_moltskin_proxy_args(&mut cmd, proxy_url);
       // v31.6：与普通账号启动一致，拉起前轻量探测本地代理端口是否已监听就绪（最多 2.5 秒，超时照常拉起）。
       wait_local_proxy_port_ready(&cmd, Duration::from_millis(2500));
@@ -6971,6 +6973,31 @@ mod imp {
           for (uuid, provider_id) in unshown_relaunch {
             let app_c = app.clone();
             tauri::async_runtime::spawn(async move {
+              // v31.7：协议授权窗口（auth:<uuid>）不能走下面「sleep + ensure_fp_account_running」：
+              // 授权实例的 provider_id 为空，ensure_fp_account_running 会直接失败，而且会把授权窗口误杀。
+              // 4 秒仍未贴出时先把卡住的旧实例优雅关掉（保留 auth_launch_specs 里的授权 URL / 代理 / 资料目录
+              // 与前端 auth_views 矩形），再用 reload_auth_window 重新拉起授权窗口并自愈。
+              if uuid.starts_with("auth:") {
+                let acc_uuid = uuid.trim_start_matches("auth:").to_string();
+                crate::observability::log_event(
+                  "WARN",
+                  "fp",
+                  &format!("白板自愈：协议授权窗口长时间贴靠未显示，重新拉起授权窗口（{acc_uuid}）"),
+                );
+                let _ = crate::fp_browser::sleep_account_sync(&uuid);
+                if let Err(err) =
+                  crate::fp_browser::reload_auth_window(&app_c, &acc_uuid, false).await
+                {
+                  crate::observability::log_event(
+                    "WARN",
+                    "fp",
+                    &format!("授权窗口白板自愈重新拉起失败（{acc_uuid}）：{err}"),
+                  );
+                } else {
+                  let _ = app_c.emit("fp-layout-resync", serde_json::json!({ "uuid": acc_uuid }));
+                }
+                return;
+              }
               let Some(mgr) = app_c
                 .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
                 .map(|s| s.inner().clone())
@@ -8880,7 +8907,12 @@ mod imp {
     // v29（问题 #1）：显式导入的新 Cookie 还在 fp_browser 待注入队列时，不能只做 CDP Page.reload，
     // 需要走下面的干净重启（sleep_account_sync + launch_account_page）才能经 cdp_bootstrap 注入新 Cookie。
     let pending_import = pending_imported_cookies_for(clean);
-    if running && port != 0 && pending_import.is_empty() {
+    // v31.7：「弹出大窗 / 收回贴靠」（set_fp_detached → prepare_native_detach / prepare_redock）复用了本函数；
+    // 当本次目标是纯原生大窗（pending_native 已登记）或当前实例本来就是纯原生大窗（was_native）时，
+    // 绝不能走 CDP Page.reload 短路提前 return（分屏 / 窄窗 / 自动审批时 cdp_port != 0），
+    // 必须往下走 sleep_account_sync + launch_account_page 的干净重启，模式切换才会生效。
+    let mode_switch_native = lock_state().pending_native.contains(clean) || was_native;
+    if running && port != 0 && pending_import.is_empty() && !mode_switch_native {
       let fp_profile = running_profile_dir
         .as_ref()
         .map(|d| d.join("fp-chromium"))
