@@ -180,6 +180,9 @@
     "allow-set-fp-split-layout",
     "allow-set-fp-auth-view",
     "allow-ensure-fp-account-running",
-    "allow-sleep-fp-account"
+    "allow-sleep-fp-account",
+    "allow-clear-fp-browser-cache",
+    "allow-scan-old-fp-kernels",
+    "allow-remove-old-fp-kernels"
   ]
 }
