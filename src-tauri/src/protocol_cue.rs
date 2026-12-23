@@ -2067,12 +2067,13 @@ pub async fn send_and_stream_reply_with_meta(
 
   let last_event_id = acc.last_event_id.clone();
   let assistant_remote_id = acc.assistant_msg_ids.last().cloned();
-  let media = convert_attachments_to_media(proxy_url, cookie_header, &text, acc.attachments).await;
-
+  // v31.5（需求 10）：先提取发送成员名（只借 acc），再移走 acc.attachments 做附件转媒体。
   let sender_name = assistant_remote_id
     .as_deref()
     .and_then(|id| acc.sender_name_for(id))
     .or_else(|| acc.sender_name_any());
+  let media = convert_attachments_to_media(proxy_url, cookie_header, &text, acc.attachments).await;
+
   ProtocolOutcome::Ok(CueSendResult {
     reply: ProtocolReply {
       text,
