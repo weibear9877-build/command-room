@@ -500,6 +500,13 @@ mod stub {
   ) -> Result<bool, String> {
     Ok(false)
   }
+  pub async fn reload_auth_window(
+    _app: &tauri::AppHandle,
+    _uuid: &str,
+    _native: bool,
+  ) -> Result<bool, String> {
+    Ok(false)
+  }
   pub fn close_auth_window(_uuid: &str) {}
   pub fn open_url_with_kernel(
     _url: &str,
@@ -1110,6 +1117,15 @@ mod imp {
     view: (f64, f64),
   }
 
+  /// v31.5（需求 9）：协议授权窗口（Cue/Hark/Dot/Gemini）最近一次拉起的参数，
+  /// 供「弹出大窗 / 收回贴靠」优雅关闭旧窗口后以同一授权 URL / 资料目录 / 代理重新拉起。
+  #[derive(Clone)]
+  struct AuthLaunchSpec {
+    url: String,
+    profile_dir: Option<PathBuf>,
+    proxy_url: Option<String>,
+  }
+
   struct SharedState {
     main_hwnd: isize,
     accounts: HashMap<String, AccountInstance>,
@@ -1142,6 +1158,8 @@ mod imp {
     layout_reported: bool,
     /// 协议账号外部 OAuth 授权窗口的前端舞台矩形，按账号 uuid 索引。
     auth_views: HashMap<String, AuthViewState>,
+    /// v31.5（需求 9）：协议授权窗口启动参数（授权 URL / 资料目录 / 代理），按账号 uuid 索引。
+    auth_launch_specs: HashMap<String, AuthLaunchSpec>,
     /// v17：布局代数：每次 set_split_layout 的槽位矩形/视口尺寸/模式真正变化时 +1。
     /// 尺寸拖拽结束后，轮询线程靠它判断「前端新坐标是否已到」。
     layout_gen: u64,
@@ -1299,6 +1317,7 @@ mod imp {
     invalidate_cookie_session(clean);
     close_account(clean);
     close_auth_window(clean);
+    lock_state().auth_launch_specs.remove(clean);
     clear_external_profile(clean);
   }
 
@@ -1328,6 +1347,7 @@ mod imp {
         single_slot: None,
         layout_reported: false,
         auth_views: HashMap::new(),
+        auth_launch_specs: HashMap::new(),
         layout_gen: 0,
       })
     })
@@ -2732,6 +2752,10 @@ mod imp {
   /// 用 Chromium `--app=<url>` 纯网页 App 模式拉起（无标签栏/地址栏），登记为可贴靠的授权实例
   /// （键 `auth:<uuid>`），由前端 `set_fp_auth_view` 上报的授权舞台矩形内嵌到右侧顶栏下方；
   /// 未上报矩形前窗口停在屏幕外并保持隐藏（不会弹成独立窗口盖住主界面）。
+  /// v31.5（需求 9）：若处于「弹出大窗」（pending_native 或当前实例已是纯原生大窗）时，
+  /// 改走与普通账号 v31.2 完全一致的纯原生大窗路径（普通浏览器窗口、带标签栏/地址栏、
+  /// 纯原生大窗尺寸 `native_detached_window_size`、零 `--app=`、零屏外坐标、零挂起隐藏），
+  /// 保证 Cue 等授权窗口点「弹出大窗」和 Hark / Muse 一样是原始浏览器大窗大小。
   /// 未安装指纹内核时返回 Ok(false)，由调用方回退系统浏览器。
   pub fn open_auth_window(
     app: &AppHandle,
@@ -2757,6 +2781,32 @@ mod imp {
       .map_err(|e| format!("创建外部指纹浏览器资料目录失败: {e}"))?;
     crate::fp_browser::prepare_moltskin_profile_guard(&external_dir);
     let key = crate::fp_browser::auth_instance_key(clean_uuid);
+    // v31.5（需求 9）：记录本次授权页启动参数（URL / 资料目录 / 代理），
+    // 供「弹出大窗 / 收回贴靠」优雅关闭旧窗口后以同一授权 URL 重新拉起。
+    {
+      let mut st = lock_state();
+      st.auth_launch_specs.insert(
+        clean_uuid.to_string(),
+        AuthLaunchSpec {
+          url: clean_url.to_string(),
+          profile_dir: profile_dir.map(|p| p.to_path_buf()),
+          proxy_url: proxy_url.map(|p| p.to_string()),
+        },
+      );
+    }
+    // v31.5（需求 9）：是否需要以「纯原生大窗」拉起授权窗口：
+    //  - 用户刚点「弹出大窗」已登记 pending_native；或
+    //  - 当前授权实例本身就是纯原生大窗（例如弹出状态下点「重新打开授权页」不打断弹出状态）。
+    let want_native = {
+      let mut st = lock_state();
+      let pending = st.pending_native.remove(&key);
+      let existing_native = st
+        .accounts
+        .get(&key)
+        .map(|inst| inst.native_window)
+        .unwrap_or(false);
+      pending || existing_native
+    };
     // 同一账号已有旧授权窗口时先关闭，避免同资料目录重复拉起冲突。
     close_account(&key);
     // v26：只做原生 .manifest / 核心 DLL 缺失保护，绝不改写 chrome.exe 内嵌 RT_MANIFEST。
@@ -2777,13 +2827,30 @@ mod imp {
     cmd.arg("--hide-crash-restore-bubble");
     cmd.arg("--disable-crash-reporter");
     cmd.arg("--disable-breakpad");
-    cmd.arg("--window-size=1280,860");
-    cmd.arg("--window-position=-30000,-30000");
-    append_moltskin_proxy_args(&mut cmd, proxy_url);
-    cmd.arg(format!("--app={clean_url}"));
+    if want_native {
+      // v31.5（需求 9）：与普通账号「弹出大窗」（v31.2 纯原生大窗）完全一致：
+      // 普通浏览器窗口（不传 --app=），只传 --window-size（不传 --window-position），
+      // 由 Chromium 以原生方式居中显示；尺寸约 72% 宽 / 82% 高、夹在 760~1100 × 520~720 逻辑 px。
+      let (nw, nh) = native_detached_window_size(app);
+      cmd.arg(format!("--window-size={nw},{nh}"));
+      append_moltskin_proxy_args(&mut cmd, proxy_url);
+      cmd.arg(clean_url);
+    } else {
+      cmd.arg("--window-size=1280,860");
+      cmd.arg("--window-position=-30000,-30000");
+      append_moltskin_proxy_args(&mut cmd, proxy_url);
+      cmd.arg(format!("--app={clean_url}"));
+    }
     // v27（问题 #4）：挂起启动 → 登记启动屏蔽并等 WinEvent 钩子就绪 → 挂 Job → 恢复主线程。
-    let child = spawn_moltskin_chrome(&mut cmd, false, true, true)
-      .map_err(|e| format!("启动授权指纹浏览器失败: {e}"))?;
+    // v31.5（需求 9）：纯原生大窗直接普通启动（不挂 CREATE_SUSPENDED、不登记 WinEvent 隐藏钩子，
+    // 和双击 chrome.exe / 普通账号纯原生大窗 100% 一致）。
+    let child = if want_native {
+      spawn_moltskin_chrome(&mut cmd, false, false, true)
+        .map_err(|e| format!("启动授权指纹浏览器失败: {e}"))?
+    } else {
+      spawn_moltskin_chrome(&mut cmd, false, true, true)
+        .map_err(|e| format!("启动授权指纹浏览器失败: {e}"))?
+    };
     let pid = child.id();
     let main_hwnd = app
       .get_window("main")
@@ -2796,7 +2863,12 @@ mod imp {
         st.main_hwnd = main_hwnd;
       }
       st.app = Some(app.clone());
-      let want_detached = st.pending_detached.remove(&key).unwrap_or(false);
+      let want_detached = if want_native {
+        let _ = st.pending_detached.remove(&key);
+        true
+      } else {
+        st.pending_detached.remove(&key).unwrap_or(false)
+      };
       st.accounts.insert(
         key,
         AccountInstance {
@@ -2807,7 +2879,7 @@ mod imp {
           framed: false,
           shown: false,
           clip_applied: None,
-          detached_applied: false,
+          detached_applied: want_native,
           view: ViewState::default(),
           cdp_port: 0,
           target_id: None,
@@ -2826,7 +2898,7 @@ mod imp {
           last_pos_attempt: None,
           last_region_relog: None,
           detached: want_detached,
-          native_window: false,
+          native_window: want_native,
           force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
           entry_url: clean_url.to_string(),
@@ -2843,7 +2915,8 @@ mod imp {
           unshown_since: None,
           last_unshown_reheal_at: None,
           using_fallback_crop: false,
-          cold_nudge_sent: false,
+          // 纯原生大窗授权窗口不做首启 F5 轻推（登录页重载无意义）。
+          cold_nudge_sent: want_native,
           first_title_check_at: None,
           cookie_inject_cdp: false,
           timezone: None,
@@ -2858,6 +2931,74 @@ mod imp {
       });
     }
     Ok(true)
+  }
+
+  /// v31.5（需求 9）：协议授权窗口（Cue/Hark/Dot/Gemini）「弹出大窗 / 收回贴靠」。
+  /// - 弹出（native=true）：与普通账号 v31.2 纯原生大窗完全一致：优雅 WM_CLOSE 关闭当前贴靠的
+  ///   `--app=` 授权窗口（等待 Cookie 落盘），再用同一资料目录 `account-<uuid>` / FP # 种子 / 代理 /
+  ///   授权 URL 以普通浏览器窗口（纯原生大窗大小）重新拉起，零裁剪、零 `--app=`、零挂起隐藏；
+  /// - 收回（native=false）：优雅关闭纯原生大窗，重新以 `--app=` 授权窗口拉起并贴回授权舞台 hole。
+  pub async fn reload_auth_window(app: &AppHandle, uuid: &str, native: bool) -> Result<bool, String> {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return Err("缺少账号 UUID".to_string());
+    }
+    let key = crate::fp_browser::auth_instance_key(clean);
+    let (running, is_native) = {
+      let st = lock_state();
+      match st.accounts.get(&key) {
+        Some(inst) => (true, inst.native_window),
+        None => (false, false),
+      }
+    };
+    if running && is_native == native {
+      return Ok(native);
+    }
+    {
+      let mut st = lock_state();
+      if native {
+        st.pending_detached.insert(key.clone(), true);
+        st.pending_native.insert(key.clone());
+      } else {
+        st.pending_native.remove(&key);
+        st.pending_detached.insert(key.clone(), false);
+      }
+    }
+    if running {
+      if native {
+        prepare_native_detach(&key);
+      } else {
+        prepare_redock(&key);
+      }
+    }
+    let spec = lock_state().auth_launch_specs.get(clean).cloned();
+    let Some(spec) = spec else {
+      // 尚未记录过授权页地址（授权窗口还没打开过）：保留目标模式标记，等下次打开授权页时生效。
+      return Ok(native);
+    };
+    let proxy = spec
+      .proxy_url
+      .as_deref()
+      .and_then(|raw| url::Url::parse(raw).ok());
+    match open_auth_window(
+      app,
+      clean,
+      &spec.url,
+      spec.profile_dir.as_deref(),
+      proxy.as_ref(),
+    ) {
+      Ok(true) => Ok(native),
+      Ok(false) => {
+        lock_state().pending_native.remove(&key);
+        lock_state().pending_detached.remove(&key);
+        Err("未检测到 Moltskin 159.0.8154.59 指纹内核，无法切换授权窗口模式".to_string())
+      }
+      Err(err) => {
+        lock_state().pending_native.remove(&key);
+        lock_state().pending_detached.remove(&key);
+        Err(err)
+      }
+    }
   }
 
   pub fn should_show_fp_active_notice() -> bool {

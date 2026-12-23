@@ -3741,9 +3741,10 @@ async fn set_fp_detached(
     return Err("缺少账号 UUID".to_string());
   }
   // v11：协议账号外部授权窗口（键 auth:<uuid>）的弹出/收回贴靠。
+  // v31.5（需求 9）：与普通账号一致走纯原生大窗重拉路径（优雅关闭旧窗口后以普通浏览器大窗
+  // 重新拉起，同一资料目录 / FP # 种子 / 代理 / 授权 URL），不再对 `--app=` 小窗就地改样式。
   if auth.unwrap_or(false) {
-    let key = fp_browser::auth_instance_key(&clean);
-    return fp_browser::set_detached(&key, detached);
+    return fp_browser::reload_auth_window(&app, &clean, detached).await;
   }
   // v31.2：普通账号「弹出大窗」彻底改为纯原生内核大窗：
   //  1) 弹出：记录当前单屏/分屏格 → 优雅 WM_CLOSE 关闭旧贴靠实例（等待 Cookie 落盘）→

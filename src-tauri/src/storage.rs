@@ -1006,6 +1006,9 @@ pub struct CueAgentProfile {
   pub is_manus: bool,
   #[serde(default)]
   pub is_custom: bool,
+  /// v31.5（需求 10）：是否为 Cue 群聊（channel）会话；群聊入口只读、无自定义角色提示词。
+  #[serde(default)]
+  pub is_channel: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub role_prompt: Option<String>,
 }

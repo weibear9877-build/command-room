@@ -843,6 +843,75 @@ fn parse_cue_agent_object(a: &Value) -> Option<crate::storage::CueAgentProfile> 
     avatar_url,
     is_manus,
     is_custom: false,
+    is_channel: false,
+    role_prompt: None,
+  })
+}
+
+/// v31.5（需求 10）：从 JSON 对象里取首个非空字符串字段（字段名别名容错）。
+fn cue_first_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+  for key in keys {
+    if let Some(v) = obj.get(*key).and_then(|v| v.as_str()) {
+      let clean = v.trim();
+      if !clean.is_empty() {
+        return Some(clean.to_string());
+      }
+    }
+  }
+  None
+}
+
+/// v31.5（需求 10）：解析 Cue 群聊（channel）条目。
+/// 官方 `ListAgentsV2` 响应里 `channels` 条目的字段名尚未公开文档化，这里做常见别名容错：
+/// - uid ← uid / channelUid / channel_uid / agentUid / agent_uid / id / channelId / channel_id
+/// - sessionUid ← sessionUid / session_uid / sessionId / session_id / conversationUid ...，缺省时退回 uid
+/// - name ← name / title / displayName / display_name / nickname，缺省「Cue 群聊」
+fn parse_cue_channel_object(a: &Value) -> Option<crate::storage::CueAgentProfile> {
+  let obj = a.as_object()?;
+  let raw_uid = cue_first_str(
+    obj,
+    &[
+      "uid",
+      "channelUid",
+      "channel_uid",
+      "agentUid",
+      "agent_uid",
+      "id",
+      "channelId",
+      "channel_id",
+    ],
+  );
+  let raw_session = cue_first_str(
+    obj,
+    &[
+      "sessionUid",
+      "session_uid",
+      "sessionId",
+      "session_id",
+      "conversationUid",
+      "conversation_uid",
+      "channelSessionUid",
+      "channel_session_uid",
+    ],
+  );
+  let agent_uid = raw_uid.or_else(|| raw_session.clone())?;
+  let session_uid = raw_session.unwrap_or_else(|| agent_uid.clone());
+  let name = cue_first_str(obj, &["name", "title", "displayName", "display_name", "nickname"])
+    .map(|s| s.chars().take(48).collect::<String>())
+    .unwrap_or_else(|| "Cue 群聊".to_string());
+  let description = cue_first_str(obj, &["description", "bio", "about", "role"])
+    .map(|s| s.chars().take(160).collect::<String>());
+  let avatar_url = cue_first_str(obj, &["avatarUrl", "avatar_url", "avatar", "iconUrl", "icon_url", "icon"])
+    .filter(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("data:"));
+  Some(crate::storage::CueAgentProfile {
+    agent_uid,
+    session_uid,
+    name,
+    description,
+    avatar_url,
+    is_manus: false,
+    is_custom: false,
+    is_channel: true,
     role_prompt: None,
   })
 }
@@ -859,7 +928,23 @@ pub fn parse_cue_agents_list(list_val: &Value) -> Vec<crate::storage::CueAgentPr
       }
     }
   }
-  out.sort_by_key(|p| !p.is_manus);
+  // v31.5（需求 10）：同一份 ListAgentsV2 响应里的 Cue 群聊（channels）也并入角色列表，
+  // 排在 Agent 之后，下次同步时由 apply_remote_cue_agents 合并持久化。
+  let channels_arr = list_val
+    .get("channels")
+    .or_else(|| list_val.get("channelList"))
+    .or_else(|| list_val.get("channel_list"))
+    .and_then(|v| v.as_array());
+  if let Some(arr) = channels_arr {
+    for item in arr {
+      if let Some(prof) = parse_cue_channel_object(item) {
+        if seen_sessions.insert(prof.agent_uid.clone()) {
+          out.push(prof);
+        }
+      }
+    }
+  }
+  out.sort_by_key(|p| if p.is_manus { 0 } else if !p.is_channel { 1 } else { 2 });
   out
 }
 
@@ -885,7 +970,7 @@ pub async fn list_cue_agents(
       "agentsOffset": 0,
       "agentsLimit": 100,
       "channelsOffset": 0,
-      "channelsLimit": 1
+      "channelsLimit": 100
     }),
     true,
   )
@@ -898,7 +983,7 @@ pub async fn list_cue_agents(
   };
 
   let mut agents = parse_cue_agents_list(&list_val);
-  if agents.is_empty() {
+  if !agents.iter().any(|p| !p.is_channel) {
     if let ProtocolOutcome::Ok(init_val) = cue_rpc_post(
       &client,
       proxy_url,
@@ -940,7 +1025,7 @@ async fn resolve_session_uid(
       "agentsOffset": 0,
       "agentsLimit": 100,
       "channelsOffset": 0,
-      "channelsLimit": 1
+      "channelsLimit": 100
     }),
     true,
   )
@@ -1023,6 +1108,8 @@ pub struct CueRemoteMessage {
   pub content: String,
   pub created_at_ms: u64,
   pub attachments: Vec<(String, Option<String>, Option<String>)>,
+  /// v31.5（需求 10）：Cue 群聊（channel）多成员场景下的发送者显示名（字段名容错提取，缺失为 None）。
+  pub sender_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1031,6 +1118,55 @@ pub struct CueSendResult {
   pub last_event_id: Option<String>,
   pub user_remote_id: Option<String>,
   pub assistant_remote_id: Option<String>,
+  /// v31.5（需求 10）：本次回复事件里能识别到的发送成员显示名（群聊时可能包含；1v1 通常为空）。
+  pub sender_name: Option<String>,
+}
+
+/// v31.5（需求 10）：从 Cue 聊天事件里提取发送成员显示名（群聊/多 Agent 场景）。
+/// 服务端字段名未公开文档化，这里做常见别名容错；找不到或只是 role（user/assistant）时返回 None。
+fn extract_event_sender_name(map: &serde_json::Map<String, Value>) -> Option<String> {
+  fn clean(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("user") || t.eq_ignore_ascii_case("assistant") {
+      None
+    } else {
+      Some(t.chars().take(64).collect())
+    }
+  }
+  for key in [
+    "senderName",
+    "sender_name",
+    "senderDisplayName",
+    "sender_display_name",
+    "agentName",
+    "agent_name",
+    "agentNickname",
+    "agent_nickname",
+    "authorName",
+    "author_name",
+    "speakerName",
+    "speaker_name",
+    "fromName",
+    "from_name",
+    "memberName",
+    "member_name",
+    "actorName",
+    "actor_name",
+  ] {
+    if let Some(v) = map.get(key).and_then(|v| v.as_str()).and_then(clean) {
+      return Some(v);
+    }
+  }
+  for key in ["sender", "agent", "author", "speaker", "member", "actor", "from"] {
+    if let Some(obj) = map.get(key).and_then(|v| v.as_object()) {
+      for nk in ["name", "displayName", "display_name", "nickname", "title", "label"] {
+        if let Some(v) = obj.get(nk).and_then(|v| v.as_str()).and_then(clean) {
+          return Some(v);
+        }
+      }
+    }
+  }
+  None
 }
 
 fn extract_event_content(ev: &serde_json::Map<String, Value>) -> String {
@@ -1105,6 +1241,8 @@ pub(crate) struct CueStreamAccumulator {
   user_msg_ack_ts: Option<u64>,
   last_event_id: Option<String>,
   assistant_msg_ids: Vec<String>,
+  /// v31.5（需求 10）：按事件/流 id 记录发送成员显示名（群聊多成员发言时区分气泡上方名字）。
+  sender_names: BTreeMap<String, String>,
   seen_running: bool,
   settled: bool,
   error_msg: Option<String>,
@@ -1152,6 +1290,9 @@ impl CueStreamAccumulator {
           .and_then(|v| v.as_str())
           .unwrap_or("_default")
           .to_string();
+        if let Some(name) = extract_event_sender_name(ev) {
+          self.sender_names.insert(target_id.clone(), name);
+        }
         let chunk = ev
           .get("delta")
           .and_then(|d| d.get("content"))
@@ -1207,6 +1348,9 @@ impl CueStreamAccumulator {
           .or(top_id)
           .unwrap_or("_default")
           .to_string();
+        if let Some(name) = extract_event_sender_name(ev) {
+          self.sender_names.insert(msg_id.clone(), name);
+        }
         let content = extract_event_content(ev);
         let mut changed = false;
         if !content.is_empty() {
@@ -1355,6 +1499,26 @@ impl CueStreamAccumulator {
       .filter(|s| !s.is_empty())
       .collect();
     parts.join("\n\n")
+  }
+
+  /// v31.5（需求 10）：取指定消息/流 id 的发送成员名；找不到时若全局只记录过唯一一个名字则回退它。
+  pub fn sender_name_for(&self, id: &str) -> Option<String> {
+    if let Some(name) = self.sender_names.get(id) {
+      return Some(name.clone());
+    }
+    self.sender_name_any()
+  }
+
+  pub fn sender_name_any(&self) -> Option<String> {
+    let mut uniq: Option<&String> = None;
+    for name in self.sender_names.values() {
+      match uniq {
+        None => uniq = Some(name),
+        Some(prev) if prev == name => {}
+        Some(_) => return None,
+      }
+    }
+    uniq.cloned()
   }
 }
 
@@ -1905,6 +2069,10 @@ pub async fn send_and_stream_reply_with_meta(
   let assistant_remote_id = acc.assistant_msg_ids.last().cloned();
   let media = convert_attachments_to_media(proxy_url, cookie_header, &text, acc.attachments).await;
 
+  let sender_name = assistant_remote_id
+    .as_deref()
+    .and_then(|id| acc.sender_name_for(id))
+    .or_else(|| acc.sender_name_any());
   ProtocolOutcome::Ok(CueSendResult {
     reply: ProtocolReply {
       text,
@@ -1914,6 +2082,7 @@ pub async fn send_and_stream_reply_with_meta(
     last_event_id,
     user_remote_id: acc.expected_user_msg_id,
     assistant_remote_id,
+    sender_name,
   })
 }
 
@@ -1989,6 +2158,7 @@ fn scan_session_view_node(
                     content,
                     created_at_ms: ev_ts,
                     attachments,
+                    sender_name: extract_event_sender_name(map),
                   },
                 );
               }
@@ -2043,39 +2213,51 @@ pub async fn fetch_session_messages(
     };
 
   let mut last_err = None;
-  for suffix in ["&layout=events", ""] {
-    let url = format!(
-      "{CUE_API_ORIGIN}/api/chat/getSessionView?sessionId={session_uid}&type=private{suffix}"
-    );
-    let resp = match client
-      .get(&url)
-      .headers(cue_rpc_headers(cookie_header, token.as_deref()))
-      .send()
-      .await
-    {
-      Ok(r) => r,
-      Err(e) => {
-        last_err = Some(format!("Cue 会话拉取失败: {e}"));
+  let mut empty_ok: Option<(String, String, Vec<CueRemoteMessage>, Option<String>)> = None;
+  // v31.5（需求 10）：Cue 群聊（channel）会话的历史视图 type 未公开文档化：
+  // 依次容错尝试 type=private → type=channel → 不带 type（每种再试 layout=events / 默认），
+  // 任一返回消息即采用；全部为空时返回首次成功解析的空结果，全部失败才报最后错误。
+  for type_suffix in ["&type=private", "&type=channel", ""] {
+    for layout_suffix in ["&layout=events", ""] {
+      let url = format!(
+        "{CUE_API_ORIGIN}/api/chat/getSessionView?sessionId={session_uid}{type_suffix}{layout_suffix}"
+      );
+      let resp = match client
+        .get(&url)
+        .headers(cue_rpc_headers(cookie_header, token.as_deref()))
+        .send()
+        .await
+      {
+        Ok(r) => r,
+        Err(e) => {
+          last_err = Some(format!("Cue 会话拉取失败: {e}"));
+          continue;
+        }
+      };
+      let status = resp.status();
+      if status.as_u16() == 401 || status.as_u16() == 403 {
+        return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+      }
+      let text = resp.text().await.unwrap_or_default();
+      if !status.is_success() {
+        last_err = Some(format!("Cue getSessionView HTTP {}", status.as_u16()));
         continue;
       }
-    };
-    let status = resp.status();
-    if status.as_u16() == 401 || status.as_u16() == 403 {
-      return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+      let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+        last_err = Some("Cue getSessionView JSON 无效".to_string());
+        continue;
+      };
+      let (msgs, latest_event_id) = parse_session_view_messages(&parsed);
+      if !msgs.is_empty() {
+        return ProtocolOutcome::Ok((session_uid.clone(), thread_url.clone(), msgs, latest_event_id));
+      }
+      if empty_ok.is_none() {
+        empty_ok = Some((session_uid.clone(), thread_url.clone(), msgs, latest_event_id));
+      }
     }
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-      last_err = Some(format!("Cue getSessionView HTTP {}", status.as_u16()));
-      continue;
-    }
-    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-      last_err = Some("Cue getSessionView JSON 无效".to_string());
-      continue;
-    };
-    let (msgs, latest_event_id) = parse_session_view_messages(&parsed);
-    if !msgs.is_empty() || suffix.is_empty() {
-      return ProtocolOutcome::Ok((session_uid, thread_url, msgs, latest_event_id));
-    }
+  }
+  if let Some(ok) = empty_ok {
+    return ProtocolOutcome::Ok(ok);
   }
 
   ProtocolOutcome::FallbackWebView(last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()))
@@ -2206,6 +2388,7 @@ pub async fn run_cue_session_listener(
                         content: clean.to_string(),
                         created_at_ms: delta_ts.get(id).copied().unwrap_or_else(now_ms),
                         attachments: Vec::new(),
+                        sender_name: acc.sender_name_for(id),
                       });
                     }
                   }
@@ -2423,6 +2606,46 @@ mod tests {
     assert_eq!(list[0].agent_uid, "ag-manus");
     assert_eq!(list[1].agent_uid, "ag-research");
     assert_eq!(list[1].description.as_deref(), Some("负责深挖资料"));
+  }
+
+  #[test]
+  fn parses_list_agents_v2_channels_alongside_agents() {
+    let payload = serde_json::json!({
+      "agents": [
+        {
+          "uid": "ag-manus",
+          "sessionUid": "sess-manus",
+          "name": "Manus",
+          "isManus": true
+        }
+      ],
+      "channels": [
+        {
+          "channelUid": "ch-1",
+          "sessionUid": "sess-ch-1",
+          "name": "项目群聊",
+          "description": "市场与销售协作"
+        },
+        {
+          "uid": "ch-2",
+          "title": "销售群"
+        },
+        {
+          "channelUid": "   ",
+          "name": "无效群聊"
+        }
+      ]
+    });
+    let list = parse_cue_agents_list(&payload);
+    assert_eq!(list.len(), 3);
+    assert!(list[0].is_manus && !list[0].is_channel);
+    assert!(list[1].is_channel);
+    assert_eq!(list[1].agent_uid, "ch-1");
+    assert_eq!(list[1].session_uid, "sess-ch-1");
+    assert_eq!(list[1].name, "项目群聊");
+    assert_eq!(list[2].agent_uid, "ch-2");
+    assert_eq!(list[2].session_uid, "ch-2");
+    assert_eq!(list[2].name, "销售群");
   }
 
   #[test]
