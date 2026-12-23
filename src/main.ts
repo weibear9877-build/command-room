@@ -824,6 +824,19 @@ type ModalMode =
       scanLoading?: boolean;
       removeResult?: OldKernelRemoveResultPayload | null;
       cacheResult?: FpCacheClearResultPayload | null;
+    }
+  | {
+      kind: "optimize-bg";
+      busy?: boolean;
+      busyAction?: string | null;
+      providerId?: string | null;
+      result?: {
+        label: string;
+        convertedToProtocol: number;
+        closedChrome: number;
+        closedWarmViews: number;
+      } | null;
+      error?: string | null;
     };
 
 const groupApprovalInputDrafts: Record<string, string> = {};
@@ -2905,6 +2918,8 @@ let fpSplitSelectedSlots: number[] = [];
 let lastSyncedFpSplitKey = "";
 let fpSplitSyncRaf: number | null = null;
 let fpSplitBootstrapped = false;
+/** v31（需求 3）：分屏格顶栏拖拽互换后短时间内屏蔽 click，避免松手时误触「选格」短点击。 */
+let fpSplitDragSuppressClickUntil = 0;
 
 function loadFpSplitLayout(): void {
   try {
@@ -3230,6 +3245,49 @@ async function placeFpSplitAccount(slotIdx: number, providerId: string, uuid: st
     await refreshFpAccountUi(uuid);
   }
   syncFpSplitLayoutToBackend(true);
+}
+
+/** v31（需求 3）：2 / 4 分屏相隔两格互换位置（1 号 ↔ 3 号、1 号 ↔ 4 号空位等）。
+ *  互换后立即刷新 Chrome 贴靠位置；空位/已占格均可作为目标。 */
+function swapFpSplitSlots(srcIdx: number, dstIdx: number): void {
+  if (
+    srcIdx === dstIdx ||
+    srcIdx < 0 ||
+    dstIdx < 0 ||
+    srcIdx >= fpSplitSlots.length ||
+    dstIdx >= fpSplitSlots.length
+  ) {
+    return;
+  }
+  const srcKey = fpSplitSlots[srcIdx] || "";
+  const dstKey = fpSplitSlots[dstIdx] || "";
+  if (!srcKey && !dstKey) return;
+  fpSplitSlots[srcIdx] = dstKey;
+  fpSplitSlots[dstIdx] = srcKey;
+  fpSplitPickerSlot = -1;
+  // 选中格/激活格跟随账号一起移动。
+  fpSplitSelectedSlots = fpSplitSelectedSlots.map((s) =>
+    s === srcIdx ? dstIdx : s === dstIdx ? srcIdx : s
+  );
+  if (fpSplitActiveSlot === srcIdx) fpSplitActiveSlot = dstIdx;
+  else if (fpSplitActiveSlot === dstIdx) fpSplitActiveSlot = srcIdx;
+  lastSyncedFpSplitKey = "";
+  saveFpSplitLayout();
+  render();
+  forceFpLayoutResync();
+  syncFpSplitLayoutToBackend(true);
+  // 互换后立即让两个格的网页账号指纹浏览器重新对齐新位置（空位/协议账号跳过）。
+  for (const idx of [srcIdx, dstIdx]) {
+    const k = fpSplitSlots[idx] || "";
+    if (!k) continue;
+    const p = parseFpSplitSlotKey(k);
+    if (!p) continue;
+    const acc = snapshot?.accounts.find(
+      (a) => a.providerId === p.providerId && a.uuid === p.uuid
+    );
+    if (acc && usesNativeDirectStage(acc)) continue;
+    void ensureFpSplitSlotRunning(k);
+  }
 }
 
 async function activateFpSplitAccount(providerId: string, uuid: string): Promise<void> {
@@ -5872,10 +5930,9 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         }
         <button id="fp-kernel-btn" class="wx-rail-util-btn ${fpKernelInstalled === true && !fpKernelNeedsUpgrade ? "kernel-installed" : fpKernelInstalled === false ? "kernel-missing" : fpKernelInstalled === true && fpKernelNeedsUpgrade ? "kernel-needs-upgrade" : ""}" title="${tHtml("指纹内核状态 / 下载")}" type="button" ${fpKernelBusy ? "disabled" : ""}>
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg>
-          <span id="fp-kernel-dot" class="fp-kernel-dot" aria-hidden="true"></span>
         </button>
-        <button id="optimize-bg-btn" class="wx-rail-util-btn" title="${tHtml("优化后台：非主屏账号转协议并关闭后台 Chromium")}" aria-label="${tHtml("优化后台")}" type="button">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4L9 15"/><path d="M14 3l7 7"/><path d="M9 11l4 4"/><path d="M7 13l4 4"/><path d="M3 21c1.2-2.4 2.8-4 5-5"/></svg>
+        <button id="optimize-bg-btn" class="wx-rail-util-btn" title="${tHtml("优化后台 / 转协议：按分类或一键把非主屏账号转为协议会话")}" aria-label="${tHtml("优化后台 / 转协议")}" type="button">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13"/><polyline points="14 5 17 8 14 11"/><path d="M20 16H7"/><polyline points="10 13 7 16 10 19"/></svg>
         </button>
         <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
           ${ICON_SETTINGS}
@@ -9734,6 +9791,7 @@ async function runDownloadAndInstall(): Promise<void> {
 function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "none") return false;
   if (m.kind === "fp-kernel") return Boolean(m.busy);
+  if (m.kind === "optimize-bg") return Boolean(m.busy);
   if (m.kind === "update") return updateState.installing;
   if (
     m.kind === "add" ||
@@ -10148,6 +10206,48 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+/** v31（需求 4）：支持「转协议」开关的账号分类（与后端 batch_set_lightweight_chat / optimize_background_chromium 一致）。 */
+const OPTIMIZE_BG_PROVIDER_IDS = ["hark", "muse"] as const;
+
+/** 当前钉在主屏舞台上的账号 uuid 集合（单屏当前账号 / 2、4 分屏已占格账号 / 弹出大窗）。 */
+function fpMainStageUuidSet(state: ManagerSnapshot): Set<string> {
+  const set = new Set<string>();
+  if (fpSplitMode > 1) {
+    for (const k of fpSplitSlots) {
+      const p = parseFpSplitSlotKey(k || "");
+      if (p) set.add(p.uuid);
+    }
+  } else if (state.activeAccount) {
+    set.add(state.activeAccount.uuid);
+  }
+  for (const [uuid, det] of fpDetachedByUuid) {
+    if (det) set.add(uuid);
+  }
+  return set;
+}
+
+/** v31（需求 4）：「优化后台 / 批量转协议」弹窗里动态列出的分类，以及每个分类里「可转非主屏账号数」。 */
+function optimizeBgCategories(
+  state: ManagerSnapshot
+): Array<{ providerId: string; name: string; convertible: number }> {
+  const mainSet = fpMainStageUuidSet(state);
+  const out: Array<{ providerId: string; name: string; convertible: number }> = [];
+  for (const pid of OPTIMIZE_BG_PROVIDER_IDS) {
+    const accs = state.accounts.filter((a) => a.providerId === pid);
+    if (accs.length === 0) continue;
+    const prov = state.providers.find((p) => p.id === pid);
+    const name = prov ? localizeProviderShortName(prov) : pid === "hark" ? "Hark" : "Muse";
+    const convertible = accs.filter(
+      (a) =>
+        !mainSet.has(a.uuid) &&
+        a.authState === "authenticated" &&
+        !Boolean(a.lightweightChat)
+    ).length;
+    out.push({ providerId: pid, name, convertible });
+  }
+  return out;
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") {
@@ -10271,6 +10371,62 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               : ""
           }
           ${modal.message ? `<div class="fk-msg-box">${escapeHtml(tBackend(modal.message))}</div>` : ""}
+          ${modal.error ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
+          <div class="modal-footer fp-kernel-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "optimize-bg") {
+    // v31（需求 4）：左下角「优化后台 / 转协议」菜单弹窗（纯实底无毛玻璃）——
+    // 按账号分类转协议（只把该分类下非主屏已登录账号转为协议会话并关闭对应后台内核）+ 一键所有分类全转协议。
+    const cats = optimizeBgCategories(state);
+    const totalConvertible = cats.reduce((sum, c) => sum + c.convertible, 0);
+    const busy = Boolean(modal.busy);
+    const busyAction = modal.busyAction ?? null;
+    const res = modal.result ?? null;
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card optimize-bg-modal-card">
+          <div class="modal-title">${tHtml("优化后台 / 批量转协议")}</div>
+          <div class="modal-desc">${tHtml("把非主屏账号（当前单屏账号 / 2、4 分屏格 / 弹出大窗 / 授权窗以外的账号）转为轻量协议会话，并结束对应的后台 Chrome 内核与网页视图；主屏显示的账号保持不变，不会清除任何 Cookie、资料与指纹。")}</div>
+          <div class="obg-section-title">${tHtml("按账号分类转协议")}</div>
+          <div class="obg-cat-list">
+            ${
+              cats.length === 0
+                ? `<div class="fk-old-empty">${tHtml("暂无可转协议的分类")}</div>`
+                : cats
+                    .map(
+                      (c) => `
+                        <div class="fk-action-row obg-cat-row">
+                          <div class="fk-action-info">
+                            <div class="fk-action-title">${escapeHtml(c.name)}</div>
+                            <div class="fk-action-desc">${c.convertible > 0 ? tHtml("可转非主屏账号：{0} 个", String(c.convertible)) : tHtml("暂无可转的非主屏已登录账号")}</div>
+                          </div>
+                          <button class="btn obg-cat-btn" data-optimize-bg-provider="${escapeHtml(c.providerId)}" type="button" ${busy || c.convertible <= 0 ? "disabled" : ""}>${busyAction === c.providerId ? tHtml("转换中…") : t("转协议（{0}）", c.name)}</button>
+                        </div>
+                      `
+                    )
+                    .join("")
+            }
+          </div>
+          <div class="obg-all-box">
+            <div class="fk-action-info">
+              <div class="fk-action-title">${tHtml("一键所有分类全转协议")}</div>
+              <div class="fk-action-desc">${tHtml("把全部分类（Hark / Muse 等）下所有非主屏已登录账号都转为协议会话，并关闭所有非主屏后台内核")} · ${tHtml("共 {0} 个可转账号", String(totalConvertible))}</div>
+            </div>
+            <button id="optimize-bg-all-btn" class="btn primary" data-optimize-bg-provider="" type="button" ${busy ? "disabled" : ""}>${busyAction === "__all__" ? tHtml("转换中…") : tHtml("一键全转协议")}</button>
+          </div>
+          ${
+            res
+              ? `<div class="fp-clean-result-box obg-result-box">
+                  <div><strong>${escapeHtml(res.label)}</strong></div>
+                  <div class="fp-clean-result-sub">${tHtml("已将 {0} 个账号转为协议，释放 {1} 个后台内核，关闭 {2} 个后台网页视图", String(res.convertedToProtocol), String(res.closedChrome), String(res.closedWarmViews))}</div>
+                </div>`
+              : ""
+          }
           ${modal.error ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
           <div class="modal-footer fp-kernel-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("关闭")}</button>
@@ -20970,31 +21126,78 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     .catch(() => {});
 
   document.querySelector("#optimize-bg-btn")?.addEventListener("click", async () => {
+    // v31（需求 4）：不再弹单一确认框，改为打开纯实底「优化后台 / 批量转协议」菜单弹窗
+    // （按分类转协议 + 一键所有分类全转协议，结果在弹窗内展示）。
     if (modal.kind !== "none") return;
-    const confirmText = t(
-      "优化后台 Chromium？\n\n• 主屏幕正在使用的账号（当前单窗 / 2/4 分屏 / 弹出大窗 / 授权窗口）保持不变；\n• 其余已登录的 Hark / Muse 账号将切换为原生协议模式（不再保留后台 Chrome 标签）；\n• 其余后台网页标签与隐藏内核将全部关闭，再次点开账号时会重新打开。\n\n不会清除任何账号 Cookie 与资料。继续？"
-    );
-    const ok = typeof window.confirm === "function" ? window.confirm(confirmText) : true;
-    if (!ok) return;
-    try {
-      const out = await invoke<{
-        convertedToProtocol: number;
-        closedChrome: number;
-        closedWarmViews: number;
-        snapshot: ManagerSnapshot;
-      }>("optimize_background_chromium");
-      if (out?.snapshot && acceptSnapshot(out.snapshot)) {
-        syncViewModeFromSnapshot(snapshot!);
-      }
-      render();
-      restoreScrollPosition();
-    } catch (err) {
-      if (snapshot) {
-        snapshot = { ...snapshot, notice: String(err) };
-        rerenderPreservingScroll();
-      }
-    }
+    await setModal({
+      kind: "optimize-bg",
+      busy: false,
+      busyAction: null,
+      providerId: null,
+      result: null,
+      error: null,
+    });
   });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-optimize-bg-provider]")
+    .forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (modal.kind !== "optimize-bg" || modal.busy) return;
+        const pid = btn.dataset.optimizeBgProvider || "";
+        const cur = modal;
+        cur.busy = true;
+        cur.busyAction = pid ? pid : "__all__";
+        cur.error = null;
+        cur.result = null;
+        render();
+        try {
+          const out = pid
+            ? await invoke<{
+                convertedToProtocol: number;
+                closedChrome: number;
+                closedWarmViews: number;
+                snapshot: ManagerSnapshot;
+              }>("optimize_background_chromium", { providerId: pid })
+            : await invoke<{
+                convertedToProtocol: number;
+                closedChrome: number;
+                closedWarmViews: number;
+                snapshot: ManagerSnapshot;
+              }>("optimize_background_chromium");
+          if (out?.snapshot && acceptSnapshot(out.snapshot)) {
+            syncViewModeFromSnapshot(snapshot!);
+          }
+          const provName = pid
+            ? snapshot?.providers.find((p) => p.id === pid)
+              ? localizeProviderShortName(snapshot.providers.find((p) => p.id === pid)!)
+              : pid === "hark"
+                ? "Hark"
+                : "Muse"
+            : t("所有分类");
+          if (modal.kind === "optimize-bg") {
+            modal.result = {
+              label: t("已完成「{0}」转协议", provName),
+              convertedToProtocol: Number(out?.convertedToProtocol) || 0,
+              closedChrome: Number(out?.closedChrome) || 0,
+              closedWarmViews: Number(out?.closedWarmViews) || 0,
+            };
+            modal.busy = false;
+            modal.busyAction = null;
+          }
+          render();
+          restoreScrollPosition();
+        } catch (err) {
+          if (modal.kind === "optimize-bg") {
+            modal.error = t("优化后台失败：{0}", String(err));
+            modal.busy = false;
+            modal.busyAction = null;
+          }
+          render();
+        }
+      });
+    });
 
   document.querySelector("#settings-update-btn")?.addEventListener("click", async () => {
     await setModal({ kind: "update" });
@@ -21120,6 +21323,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelectorAll<HTMLElement>("[data-fp-slot-select]").forEach((cell) => {
     cell.addEventListener("click", (ev) => {
+      // v31（需求 3）：刚刚完成顶栏拖动互换时屏蔽这一次松手 click，避免误触「选格」短点击。
+      if (Date.now() < fpSplitDragSuppressClickUntil) return;
       if (
         (ev.target as HTMLElement | null)?.closest(
           "[data-fp-slot-clear], [data-fp-slot-sleep], [data-fp-slot-pick], [data-fp-slot-rotate], [data-fp-slot-detach], [data-split-refresh], [data-fp-split-picker]"
@@ -21158,6 +21363,120 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
     });
   });
+
+  // v31（需求 3）：2 / 4 分屏——按住某一格顶栏（标题/空白区，避开按钮）拖动到另一格。
+  // 纯指针事件（禁用原生 draggable）：> 6px 才进入拖拽，浮动胶囊提示「松开与第 N 格互换 / 松开移至第 N 格」+
+  // 目标格高亮；松手互换内容并刷新 Chrome 贴靠；< 6px 的短点击仍然走原有「选格切 2 分屏/单屏」逻辑。
+  document
+    .querySelectorAll<HTMLElement>(".wx-split-cell-bar[data-fp-slot-select]")
+    .forEach((bar) => {
+      bar.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || fpSplitMode <= 1) return;
+        const downTarget = ev.target as HTMLElement | null;
+        if (
+          downTarget?.closest(
+            "button, a, input, select, textarea, [data-fp-slot-clear], [data-fp-slot-sleep], [data-fp-slot-pick], [data-fp-slot-rotate], [data-fp-slot-detach], [data-split-refresh], [data-fp-split-picker], [data-toggle-lightweight-uuid], [data-fp-split-native-auth-open]"
+          )
+        ) {
+          return;
+        }
+        const srcIdx = Number(bar.dataset.fpSlotSelect);
+        if (!Number.isFinite(srcIdx) || srcIdx < 0 || srcIdx >= fpSplitSlots.length) return;
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const pointerId = ev.pointerId;
+        let dragging = false;
+        let targetIdx = -1;
+        let capsule: HTMLElement | null = null;
+        let overCell: HTMLElement | null = null;
+
+        const clearOver = () => {
+          document
+            .querySelectorAll<HTMLElement>(".wx-split-cell.fp-split-drag-over")
+            .forEach((el) => el.classList.remove("fp-split-drag-over"));
+          overCell = null;
+        };
+        const removeCapsule = () => {
+          capsule?.remove();
+          capsule = null;
+        };
+
+        const onMove = (me: PointerEvent) => {
+          if (pointerId !== undefined && me.pointerId !== pointerId) return;
+          const dx = me.clientX - startX;
+          const dy = me.clientY - startY;
+          if (!dragging) {
+            if (Math.hypot(dx, dy) <= 6) return;
+            dragging = true;
+            document.body.classList.add("fp-split-cell-dragging");
+          }
+          me.preventDefault();
+          const hit = document
+            .elementFromPoint(me.clientX, me.clientY)
+            ?.closest<HTMLElement>(".wx-split-cell[data-fp-slot-index]");
+          const idx = hit ? Number(hit.dataset.fpSlotIndex) : -1;
+          const valid =
+            Boolean(hit) &&
+            Number.isFinite(idx) &&
+            idx >= 0 &&
+            idx < fpSplitSlots.length &&
+            idx !== srcIdx;
+          if (valid && hit) {
+            if (overCell !== hit) {
+              clearOver();
+              hit.classList.add("fp-split-drag-over");
+              overCell = hit;
+            }
+            targetIdx = idx;
+            const occupied = Boolean(parseFpSplitSlotKey(fpSplitSlots[idx] || ""));
+            if (!capsule) {
+              capsule = document.createElement("div");
+              capsule.className = "fp-split-drag-capsule";
+              document.body.appendChild(capsule);
+            }
+            capsule.textContent = occupied
+              ? t("松开与第 {0} 格互换", String(idx + 1))
+              : t("松开移至第 {0} 格", String(idx + 1));
+            capsule.style.left = `${me.clientX + 14}px`;
+            capsule.style.top = `${me.clientY + 14}px`;
+          } else {
+            clearOver();
+            removeCapsule();
+            targetIdx = -1;
+          }
+        };
+
+        const finishDrag = (commit: boolean) => {
+          window.removeEventListener("pointermove", onMove, true);
+          window.removeEventListener("pointerup", onUp, true);
+          window.removeEventListener("pointercancel", onCancel, true);
+          document.body.classList.remove("fp-split-cell-dragging");
+          try {
+            bar.releasePointerCapture?.(pointerId);
+          } catch {
+          }
+          clearOver();
+          removeCapsule();
+          if (!dragging) return;
+          fpSplitDragSuppressClickUntil = Date.now() + 350;
+          if (commit && targetIdx >= 0 && targetIdx !== srcIdx) {
+            swapFpSplitSlots(srcIdx, targetIdx);
+          }
+        };
+        const onUp = (ue: PointerEvent) => {
+          if (pointerId !== undefined && ue.pointerId !== pointerId) return;
+          finishDrag(true);
+        };
+        const onCancel = () => finishDrag(false);
+        try {
+          bar.setPointerCapture?.(pointerId);
+        } catch {
+        }
+        window.addEventListener("pointermove", onMove, true);
+        window.addEventListener("pointerup", onUp, true);
+        window.addEventListener("pointercancel", onCancel, true);
+      });
+    });
 
   // v11：格内「选择 / 更换账号」→ 打开（或关闭）格子内选号面板
   document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-pick]").forEach((btn) => {
