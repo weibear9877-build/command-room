@@ -173,6 +173,9 @@ const APP_COMMANDS: &[&str] = &[
   "set_fp_auth_view",
   "ensure_fp_account_running",
   "sleep_fp_account",
+  "clear_fp_browser_cache",
+  "scan_old_fp_kernels",
+  "remove_old_fp_kernels",
 ];
 
 fn inject_local_build_env() {
