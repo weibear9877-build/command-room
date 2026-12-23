@@ -2238,7 +2238,7 @@ impl CueStreamAccumulator {
           if !self.streams.contains_key(&msg_id) {
             self.active_order.push(msg_id.clone());
           }
-          let entry = self.streams.entry(msg_id).or_default();
+          let entry = self.streams.entry(msg_id.clone()).or_default();
           if content != entry.as_str() {
             *entry = content;
             changed = true;
