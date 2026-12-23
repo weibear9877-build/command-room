@@ -57,10 +57,33 @@ pub struct FpKernelStatus {
   pub supported: bool,
   /// 已安装内核的版本标记（`.fp_kernel_tag` 内容；旧版/手动安装可能为 None）。
   pub version: Option<String>,
+  /// v31.5：已安装内核的资产小版本 tag（`.fp_kernel_asset_tag`，如 `v115`；旧安装缺文件但版本等于固定版时回退 `v115`）。
+  pub asset_tag: Option<String>,
   /// 本版固定使用的内核版本（Moltskin 159.0.8154.59）。
   pub pinned_version: String,
   /// 已安装但版本标记不是 pinned_version（例如旧 148 / Apostate 155 内核或手动安装无标记），需要一键安装/升级。 
   pub needs_upgrade: bool,
+}
+
+/// v31.5（需求 7）：「检查内核更新」返回的 Moltskin-Browser 最新 Release 与 Windows 独立内核资产信息。
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpKernelUpdateInfo {
+  pub current_version: Option<String>,
+  pub current_asset_tag: Option<String>,
+  pub current_label: String,
+  pub release_tag: String,
+  pub release_name: String,
+  pub release_url: String,
+  pub published_at: String,
+  pub notes: String,
+  pub asset_name: Option<String>,
+  pub asset_version: Option<String>,
+  pub asset_tag: Option<String>,
+  pub download_url: Option<String>,
+  pub size_bytes: u64,
+  pub sha256: Option<String>,
+  pub update_available: bool,
 }
 
 /// v30（问题 #7）：「一键清缓存」返回的统计。
@@ -496,12 +519,24 @@ mod stub {
       dir: None,
       supported: false,
       version: None,
+      asset_tag: None,
       pinned_version: crate::fp_browser::FP_KERNEL_PINNED_TAG.to_string(),
       needs_upgrade: false,
     }
   }
   pub async fn install_kernel(_app: &tauri::AppHandle) -> Result<crate::fp_browser::FpKernelStatus, String> {
     Err("仅 Windows 支持安装 Moltskin 159.0.8154.59 指纹内核".to_string())
+  }
+  pub async fn check_kernel_update() -> Result<crate::fp_browser::FpKernelUpdateInfo, String> {
+    Err("仅 Windows 支持检查指纹内核更新".to_string())
+  }
+  pub async fn install_kernel_update(
+    _app: &tauri::AppHandle,
+    _download_url: &str,
+    _asset_name: &str,
+    _expected_sha256: Option<&str>,
+  ) -> Result<crate::fp_browser::FpKernelStatus, String> {
+    Err("仅 Windows 支持安装指纹内核更新".to_string())
   }
 }
 
@@ -1353,23 +1388,29 @@ mod imp {
     let is_moltskin_dir = dir
       .file_name()
       .and_then(|n| n.to_str())
-      .map(|n| n.eq_ignore_ascii_case(crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME))
+      .map(|n| n.to_ascii_lowercase().starts_with("moltskin-"))
       .unwrap_or(false);
     if !is_moltskin_dir {
       return Ok(());
     }
+    // v31.5：升级安装新内核后目录里的 `.fp_kernel_tag` 会记录实际版本（例如 159.0.8154.59 / 160.x）；
+    // 优先按已记录版本定位 `<version>.manifest`，无记录时回退固定版。
+    let recorded_version = read_kernel_tag(dir);
     let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
-    let manifest_path = dir.join(format!("{pinned_tag}.manifest"));
+    let expected_tag = recorded_version
+      .as_deref()
+      .filter(|v| is_safe_release_tag(v))
+      .unwrap_or(pinned_tag);
+    let manifest_path = dir.join(format!("{expected_tag}.manifest"));
     let manifest_ok = std::fs::read_to_string(&manifest_path)
-      .map(|text| moltskin_assembly_manifest_is_valid(&text, pinned_tag))
+      .map(|text| moltskin_assembly_manifest_is_valid(&text, expected_tag))
       .unwrap_or(false);
     let core_ok = dir.join("chrome.dll").is_file() && dir.join("chrome_elf.dll").is_file();
     if manifest_ok && core_ok {
       return Ok(());
     }
     let err = format!(
-      "{} 内核文件不完整（缺少或损坏 {} / chrome.dll / chrome_elf.dll）；请点击左下角指纹按钮重新安装指纹内核",
-      crate::fp_browser::FP_KERNEL_DISPLAY_NAME,
+      "Moltskin {expected_tag} 内核文件不完整（缺少或损坏 {} / chrome.dll / chrome_elf.dll）；请点击左下角指纹按钮重新安装指纹内核",
       manifest_path.display()
     );
     crate::observability::log_event("WARN", "fp", &err);
@@ -2882,6 +2923,83 @@ mod imp {
     let _ = std::fs::write(kernel_tag_path(dir), format!("{tag}\n"));
   }
 
+  /// v31.5：内核资产小版本 tag 文件：`<内核目录>\.fp_kernel_asset_tag`，内容为资产名尾部的 `v115` / `v116` 等。
+  fn kernel_asset_tag_path(dir: &Path) -> PathBuf {
+    dir.join(".fp_kernel_asset_tag")
+  }
+
+  fn read_kernel_asset_tag(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(kernel_asset_tag_path(dir)).ok()?;
+    let tag = raw.trim().to_string();
+    if is_safe_release_tag(&tag) {
+      Some(tag)
+    } else {
+      None
+    }
+  }
+
+  fn write_kernel_asset_tag(dir: &Path, asset_tag: Option<&str>) {
+    let _ = std::fs::create_dir_all(dir);
+    match asset_tag.map(str::trim).filter(|t| !t.is_empty()) {
+      Some(tag) => {
+        let _ = std::fs::write(kernel_asset_tag_path(dir), format!("{tag}\n"));
+      }
+      None => {
+        let _ = std::fs::remove_file(kernel_asset_tag_path(dir));
+      }
+    }
+  }
+
+  /// v31.5：从官方资产文件名解析内核版本与资产小 tag：
+  /// `moltskin-kernel-159.0.8154.59-windows-x64-v115.zip` → (`159.0.8154.59`, `v115`)。
+  fn parse_kernel_asset_meta(asset_name: &str) -> (Option<String>, Option<String>) {
+    let base = asset_name.trim();
+    if let Some(rest) = base.strip_prefix("moltskin-kernel-") {
+      if let Some(idx) = rest.find("-windows-x64-") {
+        let version = rest[..idx].trim();
+        let tail = &rest[idx + "-windows-x64-".len()..];
+        let asset_tag = tail.strip_suffix(".zip").unwrap_or(tail).trim();
+        let v = if !version.is_empty() && is_safe_release_tag(version) {
+          Some(version.to_string())
+        } else {
+          None
+        };
+        let t = if !asset_tag.is_empty() && is_safe_release_tag(asset_tag) {
+          Some(asset_tag.to_string())
+        } else {
+          None
+        };
+        return (v, t);
+      }
+    }
+    (None, None)
+  }
+
+  /// 比较数字版本号（如 `159.0.8154.59` vs `160.0.1.0`）是否 ≥ 另一版本。
+  fn version_at_least(current: &str, baseline: &str) -> bool {
+    fn nums(v: &str) -> Vec<u64> {
+      v
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect()
+    }
+    let a = nums(current);
+    let b = nums(baseline);
+    if a.is_empty() {
+      return false;
+    }
+    let len = a.len().max(b.len());
+    for i in 0..len {
+      let x = a.get(i).copied().unwrap_or(0);
+      let y = b.get(i).copied().unwrap_or(0);
+      if x != y {
+        return x > y;
+      }
+    }
+    true
+  }
+
   pub fn check_kernel_status() -> crate::fp_browser::FpKernelStatus {
     let pinned = crate::fp_browser::FP_KERNEL_PINNED_TAG.to_string();
     // 只认可用作启动的 Moltskin 159 内核（旧 148 / Apostate 155 目录不参与启动也不报作已安装）。
@@ -2892,15 +3010,29 @@ mod imp {
       .map(|d| d.to_string_lossy().to_string())
       .or_else(|| Some(kernel_install_dir().to_string_lossy().to_string()));
     let version = dir_path.as_deref().and_then(read_kernel_tag);
+    let asset_tag = dir_path.as_deref().and_then(read_kernel_asset_tag).or_else(|| {
+      // 兼容 v31.5 之前已有的安装：版本等于固定版（159.0.8154.59）时回退资产名里的 v115。
+      if version.as_deref() == Some(pinned.as_str()) {
+        parse_kernel_asset_meta(crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP).1
+      } else {
+        None
+      }
+    });
     let installed = found.is_some();
-    // 已安装但不是本版固定的 Moltskin 159.0.8154.59（例如无标记的手动安装）→ 建议一键安装/升级。
-    let needs_upgrade = installed && version.as_deref() != Some(pinned.as_str());
+    // 已安装但不是本版固定的 Moltskin 159.0.8154.59 或更旧（例如无标记的手动安装 / 旧 148 / 155）→ 建议一键安装/升级；
+    // 已安装更新版本（例如用户自己检查更新升到 160.x）不算旧版。
+    let needs_upgrade = installed
+      && match version.as_deref() {
+        Some(v) => !version_at_least(v, &pinned),
+        None => true,
+      };
     crate::fp_browser::FpKernelStatus {
       installed,
       path: found.map(|p| p.to_string_lossy().to_string()),
       dir,
       supported: true,
       version,
+      asset_tag,
       pinned_version: pinned,
       needs_upgrade,
     }
@@ -3185,8 +3317,11 @@ mod imp {
     downloaded: u64,
     upgrading: bool,
     target_dir: PathBuf,
+    version_tag: &str,
+    asset_tag: Option<&str>,
   ) -> Result<crate::fp_browser::FpKernelStatus, String> {
-    let pinned_tag = crate::fp_browser::FP_KERNEL_PINNED_TAG;
+    let pinned_tag = version_tag;
+    let display_name = format!("Moltskin {version_tag}");
     if let Some(parent) = target_dir.parent() {
       std::fs::create_dir_all(parent).map_err(|e| format!("创建内核安装目录失败: {e}"))?;
     }
@@ -3285,6 +3420,7 @@ mod imp {
       return Err(err);
     }
     write_kernel_tag(&target_dir, pinned_tag);
+    write_kernel_asset_tag(&target_dir, asset_tag);
     if let Err(err) = ensure_moltskin_manifest(&target_dir.join("chrome.exe")) {
       emit_kernel_progress(app, "error", downloaded, downloaded, &err);
       return Err(err);
@@ -3294,10 +3430,7 @@ mod imp {
       "done",
       downloaded,
       downloaded,
-      &format!(
-        "指纹内核 {} 安装完成",
-        crate::fp_browser::FP_KERNEL_DISPLAY_NAME
-      ),
+      &format!("指纹内核 {display_name} 安装完成"),
     );
     let status = check_kernel_status();
     if status.installed && status.version.as_deref() == Some(pinned_tag) {
@@ -3309,8 +3442,9 @@ mod imp {
         dir: Some(target_dir.to_string_lossy().to_string()),
         supported: true,
         version: Some(pinned_tag.to_string()),
-        pinned_version: pinned_tag.to_string(),
-        needs_upgrade: false,
+        asset_tag: asset_tag.map(|s| s.to_string()),
+        pinned_version: crate::fp_browser::FP_KERNEL_PINNED_TAG.to_string(),
+        needs_upgrade: !version_at_least(pinned_tag, crate::fp_browser::FP_KERNEL_PINNED_TAG),
       })
     }
   }
@@ -3347,7 +3481,22 @@ mod imp {
       .file_name()
       .and_then(|n| n.to_str())
       .unwrap_or(crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP);
-    install_kernel_archive(app, zip_path, asset_name, size, upgrading, target_dir).await
+    let (parsed_version, parsed_asset_tag) = parse_kernel_asset_meta(asset_name);
+    let version_tag = parsed_version.unwrap_or_else(|| crate::fp_browser::FP_KERNEL_PINNED_TAG.to_string());
+    let asset_tag = parsed_asset_tag.or_else(|| {
+      parse_kernel_asset_meta(crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP).1
+    });
+    install_kernel_archive(
+      app,
+      zip_path,
+      asset_name,
+      size,
+      upgrading,
+      target_dir,
+      &version_tag,
+      asset_tag.as_deref(),
+    )
+    .await
   }
 
   /// 一键下载安装固定版本 Moltskin 159.0.8154.59（Windows x64 v115，Chromium 159）：
@@ -3441,6 +3590,334 @@ mod imp {
       download_result,
       upgrading,
       target_dir,
+      crate::fp_browser::FP_KERNEL_PINNED_TAG,
+      parse_kernel_asset_meta(&asset_name).1.as_deref(),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+  }
+
+  /// v31.5（需求 7）：从 GitHub 解析最新 Release 与其 Windows 独立内核资产（不自动下载）。
+  /// 请求 `https://api.github.com/repos/yushui2022/Moltskin-Browser/releases/latest`，
+  /// 挑选资产名符合 `moltskin-kernel-*-windows-x64-*.zip` 且版本/小 tag 最高的一项，
+  /// 同时读取资产 `digest`（sha256）与 Release body 里附带的 SHA-256；
+  /// 若最新 Release（例如启动器版本）未挂内核资产，则回退查询 `chromium-kernels` 标签 Release。
+  pub async fn check_kernel_update() -> Result<crate::fp_browser::FpKernelUpdateInfo, String> {
+    struct KernelAssetCandidate {
+      name: String,
+      url: String,
+      size: u64,
+      digest: Option<String>,
+      version: Option<String>,
+      asset_tag: Option<String>,
+    }
+    fn tag_num(tag: &str) -> i64 {
+      let clean = tag.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
+      let digits: String = clean.chars().take_while(|c| c.is_ascii_digit()).collect();
+      digits.parse::<i64>().unwrap_or(0)
+    }
+    fn pick_asset(json: &serde_json::Value) -> Option<KernelAssetCandidate> {
+      let mut best: Option<KernelAssetCandidate> = None;
+      for asset in json["assets"].as_array().into_iter().flatten() {
+        let name = asset["name"].as_str().unwrap_or("").trim().to_string();
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("moltskin-kernel-")
+          || !lower.contains("-windows-x64-")
+          || !lower.ends_with(".zip")
+        {
+          continue;
+        }
+        let url = asset["browser_download_url"]
+          .as_str()
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        if !url.starts_with("https://github.com/") {
+          continue;
+        }
+        let size = asset["size"].as_u64().unwrap_or(0);
+        let digest = asset["digest"].as_str().and_then(|d| {
+          let hex = d.trim().strip_prefix("sha256:").unwrap_or(d.trim());
+          if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            Some(hex.to_ascii_lowercase())
+          } else {
+            None
+          }
+        });
+        let (version, asset_tag) = parse_kernel_asset_meta(&name);
+        let cand = KernelAssetCandidate { name, url, size, digest, version, asset_tag };
+        let better = match &best {
+          None => true,
+          Some(cur) => {
+            let cv = cur.version.as_deref().map(version_sort_key).unwrap_or_default();
+            let nv = cand.version.as_deref().map(version_sort_key).unwrap_or_default();
+            let ct = cur.asset_tag.as_deref().map(tag_num).unwrap_or(-1);
+            let nt = cand.asset_tag.as_deref().map(tag_num).unwrap_or(-1);
+            (nv, nt) > (cv, ct)
+          }
+        };
+        if better {
+          best = Some(cand);
+        }
+      }
+      best
+    }
+
+    let client = crate::platform::new_reqwest_client_builder()
+      .user_agent(FP_HTML_USER_AGENT)
+      .connect_timeout(Duration::from_secs(15))
+      .timeout(Duration::from_secs(30))
+      .build()
+      .map_err(|e| format!("创建请求客户端失败: {e}"))?;
+    let fetch_release = |url: &'static str| {
+      let client = client.clone();
+      async move {
+        let resp = client
+          .get(url)
+          .header("Accept", "application/vnd.github+json")
+          .header("X-GitHub-Api-Version", "2022-11-28")
+          .send()
+          .await
+          .map_err(|e| format!("请求 GitHub Release 失败: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+          let code = status.as_u16();
+          return Err(if code == 403 || code == 429 {
+            format!("GitHub API 请求过于频繁或受限（HTTP {code}），请稍后再试")
+          } else if code == 404 {
+            "GitHub 上未找到对应的 Release（HTTP 404）".to_string()
+          } else {
+            format!("GitHub API 返回错误 HTTP {code}")
+          });
+        }
+        resp
+          .json::<serde_json::Value>()
+          .await
+          .map_err(|e| format!("解析 GitHub Release 数据失败: {e}"))
+      }
+    };
+
+    let json = fetch_release(concat!(
+      "https://api.github.com/repos/",
+      "yushui2022/Moltskin-Browser/releases/latest"
+    ))
+    .await?;
+    let mut cand = pick_asset(&json);
+    if cand.is_none() {
+      // 最新 Release（例如启动器版本 v1.0.16）只挂 macOS 内核、Windows 独立内核仍在内核专用标签
+      // Release `chromium-kernels` 时，保留最新 Release 的版本 tag/更新内容，仅从 `chromium-kernels` 取 Windows 内核资产。
+      if let Ok(kernel_json) = fetch_release(concat!(
+        "https://api.github.com/repos/",
+        "yushui2022/Moltskin-Browser/releases/tags/chromium-kernels"
+      ))
+      .await
+      {
+        cand = pick_asset(&kernel_json);
+      }
+    }
+
+    let release_tag = json["tag_name"].as_str().unwrap_or("").trim().to_string();
+    let release_name = json["name"].as_str().unwrap_or("").trim().to_string();
+    let release_url = json["html_url"].as_str().unwrap_or("").trim().to_string();
+    let published_at = json["published_at"].as_str().unwrap_or("").trim().to_string();
+    let notes = json["body"].as_str().unwrap_or("").to_string();
+    let current = check_kernel_status();
+    let current_label = format_kernel_status_label(&current);
+    let Some(cand) = cand else {
+      return Err(format!(
+        "最新 Release（{release_tag}）未找到 Windows 独立内核资产（moltskin-kernel-*-windows-x64-*.zip）"
+      ));
+    };
+    let sha256 = cand
+      .digest
+      .clone()
+      .or_else(|| extract_sha256_for_asset(&notes, &cand.name));
+    let update_available = {
+      let cv = current.version.as_deref();
+      let nv = cand.version.as_deref();
+      match (cv, nv) {
+        (Some(c), Some(n)) => {
+          let ckey = version_sort_key(c);
+          let nkey = version_sort_key(n);
+          if nkey != ckey {
+            nkey > ckey
+          } else {
+            let cur_tag = current.asset_tag.as_deref().map(tag_num).unwrap_or(-1);
+            let new_tag = cand.asset_tag.as_deref().map(tag_num).unwrap_or(-1);
+            if new_tag >= 0 && cur_tag >= 0 {
+              new_tag > cur_tag
+            } else {
+              cand.asset_tag != current.asset_tag
+            }
+          }
+        }
+        _ => true,
+      }
+    };
+    Ok(crate::fp_browser::FpKernelUpdateInfo {
+      current_version: current.version.clone(),
+      current_asset_tag: current.asset_tag.clone(),
+      current_label,
+      release_tag,
+      release_name,
+      release_url,
+      published_at,
+      notes,
+      asset_name: Some(cand.name.clone()),
+      asset_version: cand.version.clone(),
+      asset_tag: cand.asset_tag.clone(),
+      download_url: Some(cand.url.clone()),
+      size_bytes: cand.size,
+      sha256,
+      update_available,
+    })
+  }
+
+  fn version_sort_key(v: &str) -> (u64, u64, u64, u64) {
+    let mut nums = v
+      .split(|c: char| !c.is_ascii_digit())
+      .filter(|s| !s.is_empty())
+      .filter_map(|s| s.parse::<u64>().ok());
+    (
+      nums.next().unwrap_or(0),
+      nums.next().unwrap_or(0),
+      nums.next().unwrap_or(0),
+      nums.next().unwrap_or(0),
+    )
+  }
+
+  fn format_kernel_status_label(status: &crate::fp_browser::FpKernelStatus) -> String {
+    match (status.version.as_deref(), status.asset_tag.as_deref()) {
+      (Some(v), Some(tag)) => format!("Moltskin {v} ({tag})"),
+      (Some(v), None) => format!("Moltskin {v}"),
+      _ => "未安装".to_string(),
+    }
+  }
+
+  fn find_sha256_hex_in_line(line: &str) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() < 64 {
+      return None;
+    }
+    for i in 0..=(chars.len() - 64) {
+      let before_ok = i == 0 || !chars[i - 1].is_ascii_hexdigit();
+      let after_ok = i + 64 == chars.len() || !chars[i + 64].is_ascii_hexdigit();
+      if before_ok
+        && after_ok
+        && chars[i..i + 64].iter().all(|c| c.is_ascii_hexdigit())
+      {
+        return Some(chars[i..i + 64].iter().collect::<String>().to_ascii_lowercase());
+      }
+    }
+    None
+  }
+
+  fn extract_sha256_for_asset(notes: &str, asset_name: &str) -> Option<String> {
+    for line in notes.lines() {
+      if line.contains(asset_name) {
+        if let Some(hex) = find_sha256_hex_in_line(line) {
+          return Some(hex);
+        }
+      }
+    }
+    None
+  }
+
+  /// v31.5（需求 7）：下载并安装用户确认的更新版本内核 zip（复用现有下载/校验/解压安装流程，
+  /// 装到现有独立目录并按资产名更新 `.fp_kernel_tag` / `.fp_kernel_asset_tag`）。
+  /// 只接受官方 `yushui2022/Moltskin-Browser` Release 资产 URL。
+  pub async fn install_kernel_update(
+    app: &AppHandle,
+    download_url: &str,
+    asset_name: &str,
+    expected_sha256: Option<&str>,
+  ) -> Result<crate::fp_browser::FpKernelStatus, String> {
+    let url = download_url.trim();
+    let prefix = format!("https://github.com/{FP_RELEASE_REPO}/releases/download/");
+    if !url.starts_with(&prefix) || url.chars().any(|c| c.is_whitespace()) {
+      return Err("无效的内核下载地址（仅允许官方 Moltskin-Browser Release 资产）".to_string());
+    }
+    let name = asset_name.trim();
+    let lower = name.to_ascii_lowercase();
+    if !lower.starts_with("moltskin-kernel-")
+      || !lower.contains("-windows-x64-")
+      || !lower.ends_with(".zip")
+      || !is_safe_release_tag(name)
+    {
+      return Err("无效的内核资产文件名".to_string());
+    }
+    let (version_opt, asset_tag_opt) = parse_kernel_asset_meta(name);
+    let version_tag = version_opt.ok_or_else(|| "无法从资产名解析内核版本号".to_string())?;
+    let display = format!("Moltskin {version_tag}");
+    let existing = check_kernel_status();
+    let upgrading = existing.installed;
+    let target_dir = kernel_target_dir(&existing);
+    if let Some(parent) = target_dir.parent() {
+      std::fs::create_dir_all(parent).map_err(|e| format!("创建内核安装目录失败: {e}"))?;
+    }
+    let tmp_dir = target_dir.with_file_name(format!(
+      "{}-update-{}",
+      crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME,
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时下载目录失败: {e}"))?;
+    emit_kernel_progress(app, "resolving", 0, 0, &format!("正在下载内核更新 {display}…"));
+    let client = crate::platform::new_reqwest_client_builder()
+      .user_agent(FP_HTML_USER_AGENT)
+      .connect_timeout(Duration::from_secs(30))
+      .timeout(Duration::from_secs(1200))
+      .build()
+      .map_err(|e| format!("创建下载客户端失败: {e}"))?;
+    let zip_path = tmp_dir.join(name);
+    let downloaded = match download_file(app, &client, url, &zip_path)
+      .await
+      .map_err(|e| format!("下载 {name} 失败: {e}"))
+    {
+      Ok(n) => n,
+      Err(err) => {
+        emit_kernel_progress(app, "error", 0, 0, &err);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+      }
+    };
+    let actual_sha = match file_sha256_hex(&zip_path) {
+      Ok(h) => h,
+      Err(err) => {
+        emit_kernel_progress(app, "error", downloaded, downloaded, &err);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+      }
+    };
+    if let Some(expected) = expected_sha256
+      .map(str::trim)
+      .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+      if !actual_sha.eq_ignore_ascii_case(expected) {
+        let err = format!(
+          "{display} 压缩包 SHA-256 校验失败（期望 {expected}，实际 {actual_sha}）；已取消安装"
+        );
+        emit_kernel_progress(app, "error", downloaded, downloaded, &err);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+      }
+    } else {
+      crate::observability::log_event(
+        "INFO",
+        "fp",
+        &format!("内核更新 {name} 官方未提供 SHA-256，已记录下载文件哈希 {actual_sha}"),
+      );
+    }
+    let result = install_kernel_archive(
+      app,
+      &zip_path,
+      name,
+      downloaded,
+      upgrading,
+      target_dir,
+      &version_tag,
+      asset_tag_opt.as_deref(),
     )
     .await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -7482,6 +7959,7 @@ mod imp {
       return;
     }
     let uuid_owned = uuid.to_string();
+    let pid_check = pid.as_str().to_string();
     let app = app.clone();
     let mgr = std::sync::Arc::clone(mgr);
     tauri::async_runtime::spawn(async move {
@@ -7490,11 +7968,30 @@ mod imp {
       } else {
         let key = crate::storage::AccountKey {
           provider_id: pid,
-          uuid: uuid_owned,
+          uuid: uuid_owned.clone(),
         };
         let _ = mgr
           .refresh_lightweight_account_status_after_sync(&app, key)
           .await;
+      }
+      // v31.5（根因修复 #4/#6）：若本轮登录态校验仍然没拿到 Authenticated（网络/代理临时波动等），
+      // 清掉 auth_refresh_fp 让下一轮 Cookie 检查（每 ~10 秒）自动重试，不再永远卡在 Unknown 灰色点、
+      // 隐藏「协议 | 网页」按钮、并被批量转协议跳过。
+      let still_unknown = {
+        let locked = mgr.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id.as_str() == pid_check.as_str() && a.uuid == uuid_owned)
+          .map(|a| a.auth_state == crate::storage::AuthState::Unknown)
+          .unwrap_or(false)
+      };
+      if still_unknown {
+        let mut st = lock_state();
+        if let Some(inst) = st.accounts.get_mut(&uuid_owned) {
+          inst.auth_refresh_fp.clear();
+        }
       }
     });
   }

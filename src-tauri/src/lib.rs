@@ -3591,6 +3591,32 @@ async fn install_fp_kernel(app: AppHandle) -> Result<fp_browser::FpKernelStatus,
   fp_browser::install_kernel(&app).await
 }
 
+/// v31.5（需求 7）：检查 Moltskin-Browser 最新 Release 是否有更新的 Windows 独立内核资产（只读，不自动下载）。
+#[tauri::command]
+async fn check_fp_kernel_update(
+  webview: tauri::Webview,
+) -> Result<fp_browser::FpKernelUpdateInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以检查内核更新".to_string());
+  }
+  fp_browser::check_kernel_update().await
+}
+
+/// v31.5（需求 7）：用户确认后下载并安装指定版本的官方内核 zip（仅允许官方 Moltskin-Browser Release 资产）。
+#[tauri::command]
+async fn install_fp_kernel_update(
+  app: AppHandle,
+  webview: tauri::Webview,
+  download_url: String,
+  asset_name: String,
+  sha256: Option<String>,
+) -> Result<fp_browser::FpKernelStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以安装内核更新".to_string());
+  }
+  fp_browser::install_kernel_update(&app, &download_url, &asset_name, sha256.as_deref()).await
+}
+
 /// v26：手动导入本地已下载的 Moltskin 159.0.8154.59 Windows x64 v115 zip 兜底安装。
 /// 弹出系统文件选择器（仅过滤 .zip），用户取消时返回 Ok(None)。
 #[tauri::command]
@@ -4698,6 +4724,8 @@ pub fn run() {
       submit_diagnostic_report,
       check_fp_kernel_status,
       install_fp_kernel,
+      check_fp_kernel_update,
+      install_fp_kernel_update,
       import_fp_kernel_zip,
       get_fp_account_state,
       rotate_fp_seed,
