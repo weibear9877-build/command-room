@@ -2958,7 +2958,13 @@ impl SessionManager {
         }
       });
 
-      let mut cue_meta: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> = None;
+      let mut cue_meta: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Vec<crate::protocol_cue::CueReplyBubble>,
+      )> = None;
       let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
       let outcome_opt = tokio::select! {
         _ = &mut cancel_rx => None,
@@ -3070,13 +3076,56 @@ impl SessionManager {
             .await
             {
               crate::protocol_client::ProtocolOutcome::Ok(res) => {
+                // v31.8：Cue 群聊多 Agent 拆气泡——先按 agentId 补全发送者名（未知 id 自动刷新 ListAgentsV2）。
+                let mut bubbles = res.bubbles;
+                let need_ids: std::collections::HashSet<String> = bubbles
+                  .iter()
+                  .filter(|b| b.sender_name.is_none())
+                  .filter_map(|b| b.sender_agent_id.clone())
+                  .collect();
+                if !need_ids.is_empty() {
+                  mgr
+                    .ensure_cue_agent_names_known(
+                      &app_handle,
+                      &key.uuid,
+                      Some(&cookie_header),
+                      proxy_url.as_ref(),
+                      &need_ids,
+                    )
+                    .await;
+                  for b in &mut bubbles {
+                    if b.sender_name.is_none() {
+                      b.sender_name = b
+                        .sender_agent_id
+                        .as_deref()
+                        .and_then(crate::protocol_cue::cached_cue_agent_name);
+                    }
+                  }
+                }
+                let first_bubble = bubbles.first().cloned();
+                let mut placeholder_rid = res.assistant_remote_id.clone();
+                let mut placeholder_name = res.sender_name.clone();
+                let mut reply = res.reply;
+                if let Some(ref fb) = first_bubble {
+                  if !fb.text.trim().is_empty() {
+                    reply.text = fb.text.clone();
+                  }
+                  if !fb.media.is_empty() {
+                    reply.media = fb.media.clone();
+                  }
+                  placeholder_rid = Some(fb.remote_id.clone());
+                  if fb.sender_name.is_some() {
+                    placeholder_name = fb.sender_name.clone();
+                  }
+                }
                 cue_meta = Some((
                   res.last_event_id,
                   res.user_remote_id,
-                  res.assistant_remote_id,
-                  res.sender_name,
+                  placeholder_rid,
+                  placeholder_name,
+                  bubbles,
                 ));
-                crate::protocol_client::ProtocolOutcome::Ok(res.reply)
+                crate::protocol_client::ProtocolOutcome::Ok(reply)
               }
               crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
                 crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
@@ -3136,12 +3185,89 @@ impl SessionManager {
           } else {
             Some(cached_media)
           };
-          if let Some((last_ev_id, user_rid, asst_rid, asst_sender_name)) = cue_meta {
+          if let Some((last_ev_id, user_rid, asst_rid, asst_sender_name, cue_bubbles)) = cue_meta {
             let mut locked = mgr.inner.lock().await;
+            let mut appended_extra = false;
             if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
               c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
                 && c.account_uuid == key.uuid
             }) {
+              // v31.8：同一次里后续 Agent 的回复各自建一条独立气泡（按 remote_id 去重，不丢不重）。
+              if cue_bubbles.len() > 1 {
+                let base_ts = chat
+                  .messages
+                  .iter()
+                  .find(|m| m.id == assistant_msg_id)
+                  .map(|m| m.created_at_ms)
+                  .or_else(|| {
+                    chat.archived_topics
+                      .iter()
+                      .flat_map(|t| t.messages.iter())
+                      .find(|m| m.id == assistant_msg_id)
+                      .map(|m| m.created_at_ms)
+                  })
+                  .unwrap_or_else(now_ms);
+                for (idx, bubble) in cue_bubbles.iter().enumerate().skip(1) {
+                  if bubble.remote_id.trim().is_empty() {
+                    continue;
+                  }
+                  let already = chat
+                    .messages
+                    .iter()
+                    .any(|m| m.remote_id.as_deref() == Some(bubble.remote_id.as_str()))
+                    || chat.archived_topics.iter().any(|t| {
+                      t.messages
+                        .iter()
+                        .any(|m| m.remote_id.as_deref() == Some(bubble.remote_id.as_str()))
+                    });
+                  if already {
+                    continue;
+                  }
+                  let extra_msg = GroupChatMessage {
+                    id: format!("cue-{}", bubble.remote_id),
+                    role: "assistant".to_string(),
+                    sender: Some(key.clone()),
+                    sender_name: bubble
+                      .sender_name
+                      .clone()
+                      .filter(|s| !s.trim().is_empty())
+                      .unwrap_or_else(|| chat.messages.iter()
+                        .find(|m| m.id == assistant_msg_id)
+                        .map(|m| m.sender_name.clone())
+                        .unwrap_or_else(|| key.uuid.clone())),
+                    content: bubble.text.clone(),
+                    created_at_ms: if bubble.created_at_ms > 0 {
+                      bubble.created_at_ms
+                    } else {
+                      base_ts.saturating_add(idx as u64)
+                    },
+                    status: GroupReplyStatus::Done,
+                    targets: Vec::new(),
+                    error: None,
+                    stage_label: None,
+                    hop_depth: 0,
+                    auto_routed_channel: None,
+                    media: bubble.media.clone(),
+                    pending_approval: None,
+                    remote_id: Some(bubble.remote_id.clone()),
+                    note_actions: Vec::new(),
+                    reply_to_id: None,
+                    task: None,
+                  };
+                  if chat.messages.iter().any(|m| m.id == assistant_msg_id) {
+                    chat.messages.push(extra_msg);
+                    chat.messages.sort_by_key(|m| m.created_at_ms);
+                  } else if let Some(topic) = chat
+                    .archived_topics
+                    .iter_mut()
+                    .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
+                  {
+                    topic.messages.push(extra_msg);
+                    topic.messages.sort_by_key(|m| m.created_at_ms);
+                  }
+                  appended_extra = true;
+                }
+              }
               let clean_sender_name = asst_sender_name
                 .as_deref()
                 .map(str::trim)
@@ -3197,6 +3323,9 @@ impl SessionManager {
                   }
                 }
               }
+            }
+            if appended_extra {
+              let _ = locked.persist_metadata();
             }
           }
           if let Some(ref dmeta) = dot_followup_meta {

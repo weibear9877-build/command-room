@@ -1177,6 +1177,51 @@ impl SessionManager {
     guard
   }
 
+  /// v31.8：确保一批 Agent id 的显示名都在动态缓存里；遇到未知 id 时自动调用一次 ListAgentsV2 刷新。
+  pub(super) async fn ensure_cue_agent_names_known(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    uuid: &str,
+    cookie_header: Option<&str>,
+    proxy_url: Option<&url::Url>,
+    agent_ids: &HashSet<String>,
+  ) {
+    if agent_ids.is_empty() {
+      return;
+    }
+    // 先把账号本地已存的 Cue Agent 列表写进缓存（离线也能显示人名）。
+    {
+      let locked = self.inner.lock().await;
+      if let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_cue() && a.uuid == uuid)
+      {
+        crate::protocol_cue::cache_cue_agent_names(&acc.cue_agents);
+      }
+    }
+    let unknown = agent_ids
+      .iter()
+      .any(|id| crate::protocol_cue::cached_cue_agent_name(id).is_none());
+    if !unknown {
+      return;
+    }
+    let Some(cookie) = cookie_header.filter(|c| !c.trim().is_empty()) else {
+      return;
+    };
+    if crate::protocol_cue::extract_cue_token(cookie).is_none() {
+      return;
+    }
+    match crate::protocol_cue::list_cue_agents(proxy_url, cookie).await {
+      crate::protocol_client::ProtocolOutcome::Ok(remote) => {
+        crate::protocol_cue::cache_cue_agent_names(&remote);
+        self.apply_remote_cue_agents(app, uuid, remote).await;
+      }
+      _ => {}
+    }
+  }
+
   pub(super) async fn merge_cue_remote_messages(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1188,6 +1233,25 @@ impl SessionManager {
     latest_event_id: Option<String>,
     only_assistant_push: bool,
   ) {
+    // v31.8：先补全这批消息的 Agent 发送者名（未知 id 自动刷新 ListAgentsV2）。
+    let mut remote_msgs = remote_msgs;
+    let need_ids: HashSet<String> = remote_msgs
+      .iter()
+      .filter(|m| m.role == "assistant" && m.sender_name.is_none())
+      .filter_map(|m| m.sender_agent_id.clone())
+      .collect();
+    if !need_ids.is_empty() {
+      self
+        .ensure_cue_agent_names_known(app, uuid, cookie_header, proxy_url, &need_ids)
+        .await;
+      for m in remote_msgs.iter_mut() {
+        if m.role == "assistant" && m.sender_name.is_none() {
+          if let Some(id) = m.sender_agent_id.as_deref() {
+            m.sender_name = crate::protocol_cue::cached_cue_agent_name(id);
+          }
+        }
+      }
+    }
     let mut prepared = Vec::with_capacity(remote_msgs.len());
     for m in remote_msgs {
       let media = if !m.attachments.is_empty() {
@@ -1941,6 +2005,7 @@ impl SessionManager {
       else {
         return;
       };
+      crate::protocol_cue::cache_cue_agent_names(&remote);
       let next = Self::merge_remote_cue_agents(&acc.cue_agents, remote);
       let mut next_active = acc.active_cue_agent_uid.clone();
       if next_active
