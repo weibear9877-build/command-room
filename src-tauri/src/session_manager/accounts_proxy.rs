@@ -2631,14 +2631,22 @@ impl SessionManager {
         .iter_mut()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       {
-        target.auth_state = if provider_id.is_custom() {
+        // v31.5（根因修复 #4/#6）：后台 Cookie 同步只做「合并/覆盖同 key Cookie」，不再把已登录账号
+        // 无条件降级成 Unknown——之前每次都把 Authenticated 重置成 Unknown，导致网页在线聊天时
+        // 左栏与分屏顶栏状态点反复变灰、「协议 | 网页」分段控件反复消失/重现（闪屏），
+        // 并让「按分类 / 一键全转协议」因 auth_state != Authenticated 跳过这些账号而毫无效果。
+        // 仅当账号尚未登录（Unknown/LoggedOut）时才保留 Unknown 等待异步登录态校验升级。
+        let prev_auth = target.auth_state;
+        target.auth_state = if provider_id.is_custom() || prev_auth == AuthState::Authenticated {
           AuthState::Authenticated
         } else {
           AuthState::Unknown
         };
-        target.auth_updated_at_ms = now_ms();
-        target.cookie_expires_at_ms = None;
-        target.cookie_session_only = false;
+        if prev_auth != AuthState::Authenticated {
+          target.auth_updated_at_ms = now_ms();
+          target.cookie_expires_at_ms = None;
+          target.cookie_session_only = false;
+        }
       }
       locked.persist_or_notify(MessageWrites::Unchanged);
       self.mark_store_dirty();

@@ -798,6 +798,14 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+          // v31.5（根因修复 #4/#6）：网页在线聊天时 Cookie 同步触发的临时校验失败（代理/网络波动等，
+          // 非登录失效），只要刚同步到的 Cookie 带认证段就保持/恢复 Authenticated，避免账号被卡成
+          // Unknown 灰色点而隐藏『协议 | 网页』按钮、并被批量转协议跳过。
+          if from_cookie_sync && crate::protocol_client::cookie_header_has_auth(&cookie_header) {
+            let _ = self
+              .apply_detected_metadata(app, key.clone(), 0, None, None, None, None, None, None)
+              .await;
+          }
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice = Some(err);
@@ -859,6 +867,12 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+          // v31.5（根因修复 #4/#6）：同 Hark——网页在线时临时校验失败不把账号卡成 Unknown。
+          if from_cookie_sync && crate::protocol_client::cookie_header_has_auth(&cookie_header) {
+            let _ = self
+              .apply_detected_metadata(app, key.clone(), 0, None, None, None, None, None, None)
+              .await;
+          }
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice = Some(err);
