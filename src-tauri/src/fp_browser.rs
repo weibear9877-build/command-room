@@ -63,6 +63,59 @@ pub struct FpKernelStatus {
   pub needs_upgrade: bool,
 }
 
+/// v30（问题 #7）：「一键清缓存」返回的统计。
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpCacheClearResult {
+  /// 已释放的字节数。
+  pub freed_bytes: u64,
+  /// 被占用（正在运行）而跳过的文件/目录数。
+  pub skipped: u64,
+  /// 扫描到的账号 fp-chromium 资料目录数。
+  pub accounts: u32,
+}
+
+/// v30（问题 #8）：旧内核扫描条目（供前端「指纹内核管理」弹窗展示）。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OldKernelDirInfo {
+  pub name: String,
+  pub path: String,
+  pub size_bytes: u64,
+  /// 是否为当前正在使用的内核目录（true = 保留不动）。
+  pub current: bool,
+  /// 是否有运行中的 chrome.exe 占用（true = 保留不动）。
+  pub in_use: bool,
+}
+
+/// v30（问题 #8）：旧内核扫描结果。
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OldKernelScan {
+  /// 当前正在使用的内核目录名（动态取自实际内核可执行文件所在目录，如 moltskin-159）。
+  pub current_name: String,
+  pub current_path: String,
+  pub current_size_bytes: u64,
+  /// 可清理的旧内核目录（已自动排除当前内核与运行中进程所在目录）。
+  pub old_dirs: Vec<OldKernelDirInfo>,
+  pub old_total_bytes: u64,
+  /// 旧版数据目录 %APPDATA%\com.ldjx.accountmanager（存在且非当前数据目录时才列出）。
+  pub legacy_data_dir: Option<OldKernelDirInfo>,
+  pub legacy_data_bytes: u64,
+  /// 硬编码保护路径（永不删除）。
+  pub protected: Vec<String>,
+}
+
+/// v30（问题 #8）：删除旧内核的结果。
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OldKernelRemoveResult {
+  pub removed: Vec<OldKernelDirInfo>,
+  pub skipped: Vec<OldKernelDirInfo>,
+  pub freed_bytes: u64,
+  pub scan: OldKernelScan,
+}
+
 /// 自定义指纹种子覆盖文件路径：`<profiles>/<uuid>/fp-chromium/.fp_seed_override`。
 pub fn fp_seed_override_path(profile_dir: &std::path::Path) -> std::path::PathBuf {
   profile_dir.join("fp-chromium").join(".fp_seed_override")
@@ -184,7 +237,15 @@ pub fn prepare_moltskin_profile_guard(profile_dir: &std::path::Path) {
       "profile": {
         "password_manager_enabled": false,
         "password_manager_leak_detection": false
-      }
+      },
+      // v30（问题 #6）：关闭 Live Caption（SODA 语音包预下载）与内置翻译模型后台下载。
+      "accessibility": {
+        "captions": {
+          "live_caption_enabled": false,
+          "soda_preemptive_download_initiated": true
+        }
+      },
+      "translate": { "enabled": false }
     }),
   );
   write_json_object_atomic(&prefs_path, &prefs);
@@ -200,6 +261,9 @@ pub fn prepare_all_moltskin_profiles(app_data_dir: &std::path::Path) {
       let fp_profile = entry.path().join("fp-chromium");
       if fp_profile.is_dir() {
         prepare_moltskin_profile_guard(&fp_profile);
+        // v30（问题 #6）：启动时顺手静默清理未锁定（无运行中实例）的账号大体积白名单缓存。
+        #[cfg(windows)]
+        imp::auto_clean_fp_profile_on_startup(&entry.path());
       }
     }
   }
@@ -278,6 +342,16 @@ mod stub {
   pub fn close_account(_uuid: &str) {}
   pub fn close_account_async(_uuid: &str) {}
   pub fn close_all() {}
+  /// v30（问题 #7/#8）：非 Windows 无指纹内核资料目录/旧内核，返回空统计。
+  pub fn clear_fp_browser_cache(_app_data_dir: &Path) -> crate::fp_browser::FpCacheClearResult {
+    crate::fp_browser::FpCacheClearResult::default()
+  }
+  pub fn scan_old_fp_kernels(_app_data_dir: &Path) -> crate::fp_browser::OldKernelScan {
+    crate::fp_browser::OldKernelScan::default()
+  }
+  pub fn remove_old_fp_kernels(_app_data_dir: &Path) -> crate::fp_browser::OldKernelRemoveResult {
+    crate::fp_browser::OldKernelRemoveResult::default()
+  }
   /// v29（问题 #7）：非 Windows 无贴靠轮询线程，空实现。
   pub fn wake_poller() {}
   /// v29（问题 #1）：非 Windows 无指纹内核待注入 Cookie 队列，空实现。
@@ -903,6 +977,8 @@ mod imp {
     hidden_rescue: bool,
     /// v28：上一帧 should_show 状态（发生切换时立即 8ms 高频重贴显示）。
     should_show_prev: bool,
+    /// v30（问题 #2）：主屏应显示但一直未 shown（白板）的起始时间；用于贴靠自愈。
+    unshown_since: Option<Instant>,
     /// v28：拉起时使用的账号时区（IANA，经 TZ 环境变量生效），重启/重新拉起时复用。
     timezone: Option<String>,
     /// v28：实例拉起时间（新拉起账号给前端上报布局的宽限期，避免误回收）。
@@ -979,6 +1055,42 @@ mod imp {
     OnceLock::new();
   /// v29（问题 #7）：贴靠轮询线程的即时唤醒信号（Mutex<代数> + Condvar）。
   static POLLER_WAKE: OnceLock<(Mutex<u64>, std::sync::Condvar)> = OnceLock::new();
+  /// v30（问题 #2）：主屏账号内核实例缺失时的自动重拉 / 手动休眠抑制记录（uuid -> 最近一次动作时间）。
+  static WATCHDOG_LAST_ACTION: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+  fn watchdog_last_action_map() -> &'static Mutex<HashMap<String, Instant>> {
+    WATCHDOG_LAST_ACTION.get_or_init(|| Mutex::new(HashMap::new()))
+  }
+
+  /// 手动休眠/释放后给该账号设一个抑制窗口，避免轮询自愈立即又把它拉起来。
+  fn watchdog_suppress(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    if let Ok(mut m) = watchdog_last_action_map().lock() {
+      m.insert(clean.to_string(), Instant::now());
+    }
+  }
+
+  /// 自愈重拉节流：同一 uuid 至少间隔 min_gap 才允许再触发一次；允许时记下本次时间。
+  fn watchdog_allow_action(uuid: &str, min_gap: Duration) -> bool {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return false;
+    }
+    let mut m = watchdog_last_action_map()
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(last) = m.get(clean) {
+      if now.saturating_duration_since(*last) < min_gap {
+        return false;
+      }
+    }
+    m.insert(clean.to_string(), now);
+    true
+  }
 
   fn pending_imported_cookies_map() -> &'static Mutex<HashMap<String, Vec<ImportedCookieSpec>>> {
     PENDING_IMPORTED_COOKIES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1243,12 +1355,16 @@ mod imp {
   }
 
   /// v26：Moltskin 159 基础启动参数（与 Moltskin 官方 launcher 对齐）。
+  /// v30（问题 #6）：额外关闭 Chromium 组件更新（`--disable-component-update`）——阻止后台静默下载
+  /// SODA 语音包、Widevine/WasmTts 等组件 CRX 与组件缓存（实测单机 30 个账号被吃掉 ~12.8 GB）；
+  /// 该开关不改变 UA/Canvas/WebGL 等任何指纹面、不建立调试端口、不影响 Turnstile，已放行网页正常功能。
   fn append_moltskin_base_args(cmd: &mut Command, user_data_dir: &Path) {
     cmd.arg(format!("--user-data-dir={}", user_data_dir.display()));
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-backgrounding-occluded-windows");
     cmd.arg("--disable-renderer-backgrounding");
+    cmd.arg("--disable-component-update");
   }
 
   /// v26：Moltskin 159 指纹与反检测启动参数（基于账号 FP # 种子确定性派生、每账号独立且稳定）。
@@ -1291,7 +1407,20 @@ mod imp {
   /// 若启动参数里已有 `--disable-features=...`，会先读取已有列表再合并为单个参数（同名开关后者覆盖前者），
   /// 不会丢弃其他已有特性项。
   fn append_moltskin_disable_features(cmd: &mut Command) {
-    const EXTRA_FEATURES: [&str; 2] = ["OmniboxEverywhere", "IPH_OmniboxEverywhereLensPromo"];
+    // v30（问题 #6）：合并关闭会后台下载大体积模型/语音包的官方特性开关：
+    //   - LiveCaption / OnDeviceSpeechRecognition：Live Caption 与端侧语音识别（下载 SODA + 语言包，实测 4.7 GB+0.6 GB）；
+    //   - OptimizationGuideModelDownloading / OptimizationHints：优化指南后台模型下载；
+    //   - Translate：内置翻译模型后台下载（应用内翻译走后端引擎，不受影响）。
+    // 只关后台下载/无障碍语音类特性，不动渲染、GPU、网络、Cookie 与任何指纹面。
+    const EXTRA_FEATURES: [&str; 7] = [
+      "OmniboxEverywhere",
+      "IPH_OmniboxEverywhereLensPromo",
+      "LiveCaption",
+      "OnDeviceSpeechRecognition",
+      "OptimizationGuideModelDownloading",
+      "OptimizationHints",
+      "Translate",
+    ];
     let mut features: Vec<String> = Vec::new();
     let mut had_existing = false;
     for arg in cmd.get_args() {
@@ -1735,6 +1864,8 @@ mod imp {
         let _ = inst.child.kill();
       }
       let _ = inst.child.wait();
+      // v30（问题 #6）：进程已完全退出（无文件锁），顺手清掉该账号 fp-chromium 的可重新下载大体积垃圾。
+      auto_clean_fp_profile_after_exit(&inst.profile_dir);
       return;
     }
     // v29（问题 #4）：后台异步回收。WM_CLOSE 在当前线程立即投递（非阻塞），随后由后台小线程等刷盘。
@@ -1743,6 +1874,8 @@ mod imp {
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
       }
     }
+    let profile_dir_for_clean = inst.profile_dir.clone();
+    let profile_dir_thread = profile_dir_for_clean.clone();
     let child_slot = std::sync::Arc::new(Mutex::new(Some(inst.child)));
     let child_slot_thread = std::sync::Arc::clone(&child_slot);
     let spawned = std::thread::Builder::new()
@@ -1755,7 +1888,7 @@ mod imp {
           let deadline = Instant::now() + Duration::from_millis(1500);
           loop {
             match child.try_wait() {
-              Ok(Some(_)) => return,
+              Ok(Some(_)) => break,
               _ => {
                 if Instant::now() >= deadline {
                   break;
@@ -1765,15 +1898,413 @@ mod imp {
             }
           }
         }
-        let _ = child.kill();
+        if child.try_wait().ok().flatten().is_none() {
+          let _ = child.kill();
+        }
         let _ = child.wait();
+        // v30（问题 #6）：进程退出后立即清理该账号的大体积组件/语音包缓存（白名单）。
+        auto_clean_fp_profile_after_exit(&profile_dir_thread);
       });
     if spawned.is_err() {
       if let Some(mut child) = child_slot.lock().ok().and_then(|mut g| g.take()) {
         let _ = child.kill();
         let _ = child.wait();
       }
+      auto_clean_fp_profile_after_exit(&profile_dir_for_clean);
     }
+  }
+
+  /// v30（问题 #6）：fp-chromium 账号资料里纯缓存/组件目录白名单（进程退出/回收后与启动时自动静默清理）。
+  /// 只删浏览器可重新生成的缓存与组件下载（SODA 语音包、组件 CRX 缓存、着色器缓存等）；
+  /// 绝不触碰 Cookies / Local Storage / IndexedDB / Preferences / Secure Preferences / Login Data / FP # 等登录态与指纹配置。
+  const FP_AUTO_CLEAN_DIRS: &[&str] = &[
+    "component_crx_cache",
+    "SODALanguagePacks",
+    "SODA",
+    "WasmTtsEngine",
+    "BrowserMetrics",
+    "GrShaderCache",
+    "GPUPersistentCache",
+    "ShaderCache",
+    "extensions_crx_cache",
+  ];
+
+  /// v30（问题 #7）：「一键清缓存」白名单（在自动清理白名单基础上再包括着色器/扩展缓存与网页缓存）。
+  /// 仍然绝对不动 WidevineCdm、Cookies、Local Storage、IndexedDB、Preferences、Login Data 与 FP # 种子。
+  const FP_MANUAL_CLEAN_DIRS: &[&str] = &[
+    "component_crx_cache",
+    "SODALanguagePacks",
+    "SODA",
+    "WasmTtsEngine",
+    "BrowserMetrics",
+    "GrShaderCache",
+    "GPUPersistentCache",
+    "ShaderCache",
+    "extensions_crx_cache",
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/GPUCache",
+  ];
+
+  fn fp_path_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+      return 0;
+    };
+    if meta.is_file() {
+      return meta.len();
+    }
+    if !meta.is_dir() {
+      return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+      for entry in entries.flatten() {
+        total = total.saturating_add(fp_path_size_bytes(&entry.path()));
+      }
+    }
+    total
+  }
+
+  /// 逐文件删除：被运行中的 Chromium 占用的文件删不掉就跳过并计入 skipped，能删的删掉并返释放字节数。
+  fn fp_remove_tree_partial(path: &Path, skipped: &mut u64) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+      return 0;
+    };
+    if meta.is_file() {
+      let len = meta.len();
+      return if std::fs::remove_file(path).is_ok() {
+        len
+      } else {
+        *skipped = skipped.saturating_add(1);
+        0
+      };
+    }
+    if !meta.is_dir() {
+      return 0;
+    }
+    let mut freed = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+      for entry in entries.flatten() {
+        freed = freed.saturating_add(fp_remove_tree_partial(&entry.path(), skipped));
+      }
+    }
+    // 目录已空（或可删）则一并删掉；仍有被占用文件则保留目录，下次再试。
+    let _ = std::fs::remove_dir(path);
+    freed
+  }
+
+  /// 对单个账号的 fp-chromium 资料目录按白名单清理缓存，返回 (释放字节数, 跳过占用项数)。
+  fn fp_clean_profile_dirs(profile_dir: &Path, dirs: &[&str]) -> (u64, u64) {
+    let fp_profile = profile_dir.join("fp-chromium");
+    if !fp_profile.is_dir() {
+      return (0, 0);
+    }
+    let mut freed = 0u64;
+    let mut skipped = 0u64;
+    for rel in dirs {
+      let target = fp_profile.join(rel);
+      if !target.exists() {
+        continue;
+      }
+      let size = fp_path_size_bytes(&target);
+      if std::fs::remove_dir_all(&target).is_ok() {
+        freed = freed.saturating_add(size);
+      } else {
+        freed = freed.saturating_add(fp_remove_tree_partial(&target, &mut skipped));
+      }
+    }
+    (freed, skipped)
+  }
+
+  /// v30（问题 #6）：软件启动时对未锁定的账号目录做一次静默清理（若已有同目录实例在运行则自动跳过）。
+  pub(super) fn auto_clean_fp_profile_on_startup(profile_dir: &Path) {
+    auto_clean_fp_profile_after_exit(profile_dir);
+  }
+
+  /// v30（问题 #6）：浏览器进程退出后（无文件锁），顺手清掉该账号 fp-chromium 下的大体积
+  /// 可重新下载垃圾（组件缓存 / SODA 语音包 / WasmTts / BrowserMetrics）。只走白名单，不碰任何
+  /// 登录态与指纹配置。若同一资料目录已有新实例在运行则跳过，避免误删运行中文件。
+  fn auto_clean_fp_profile_after_exit(profile_dir: &Path) {
+    let in_use = {
+      let st = lock_state();
+      st.accounts
+        .values()
+        .any(|i| i.profile_dir.as_path() == profile_dir)
+    };
+    if in_use {
+      return;
+    }
+    let (freed, skipped) = fp_clean_profile_dirs(profile_dir, FP_AUTO_CLEAN_DIRS);
+    if freed > 0 || skipped > 0 {
+      crate::observability::log_event(
+        "INFO",
+        "fp",
+        &format!(
+          "已自动清理账号内核大体积缓存（{}，释放 {} 字节，跳过占用 {} 项）",
+          profile_dir.display(),
+          freed,
+          skipped
+        ),
+      );
+    }
+  }
+
+  /// v30（问题 #7）：一键清缓存（严格白名单；正在运行被占用的文件跳过并统计，可稍后再点或退出后自动清）。
+  pub fn clear_fp_browser_cache(app_data_dir: &Path) -> super::FpCacheClearResult {
+    let profiles_root = app_data_dir.join("profiles");
+    let mut result = super::FpCacheClearResult::default();
+    let Ok(entries) = std::fs::read_dir(&profiles_root) else {
+      return result;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+      .flatten()
+      .map(|e| e.path())
+      .filter(|p| p.join("fp-chromium").is_dir())
+      .collect();
+    dirs.sort();
+    for profile_dir in dirs {
+      result.accounts = result.accounts.saturating_add(1);
+      let (freed, skipped) = fp_clean_profile_dirs(&profile_dir, FP_MANUAL_CLEAN_DIRS);
+      result.freed_bytes = result.freed_bytes.saturating_add(freed);
+      result.skipped = result.skipped.saturating_add(skipped);
+    }
+    crate::observability::log_event(
+      "INFO",
+      "fp",
+      &format!(
+        "一键清缓存完成：{} 个账号，释放 {} 字节，跳过占用 {} 项",
+        result.accounts, result.freed_bytes, result.skipped
+      ),
+    );
+    result
+  }
+
+  /// v30（问题 #8）：只匹配已定义的浏览器内核命名规则的一级目录名。
+  fn kernel_dir_name_matches(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    !lower.is_empty()
+      && (lower == "fingerprint-chromium"
+        || lower.starts_with("fingerprint-chromium-")
+        || lower.starts_with("apostate-")
+        || lower.starts_with("moltskin-"))
+  }
+
+  fn lower_path_str(p: &Path) -> String {
+    p.to_string_lossy()
+      .replace('/', "\\")
+      .trim_end_matches('\\')
+      .to_ascii_lowercase()
+  }
+
+  fn env_dir(var: &str) -> Option<PathBuf> {
+    let raw = std::env::var(var).ok()?;
+    let t = raw.trim();
+    if t.is_empty() {
+      None
+    } else {
+      Some(PathBuf::from(t))
+    }
+  }
+
+  /// 正在运行的 chrome.exe 进程所在目录（小写）——用于排除正在使用的内核目录。
+  fn running_chrome_dirs_lowercase() -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    unsafe {
+      let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if snap.is_null() || snap as isize == INVALID_HANDLE_VALUE_ISIZE {
+        return dirs;
+      }
+      let self_pid = GetCurrentProcessId();
+      let mut entry: ProcessEntry32W = std::mem::zeroed();
+      entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+      let mut has_entry = Process32FirstW(snap, &mut entry) != 0;
+      while has_entry {
+        let pid = entry.th32_process_id;
+        if pid != 0 && pid != self_pid {
+          let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+          if !h.is_null() {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+              let path = String::from_utf16_lossy(&buf[..len as usize])
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+              if path.ends_with("\\chrome.exe") {
+                if let Some(parent) = Path::new(&path).parent() {
+                  dirs.push(lower_path_str(parent));
+                }
+              }
+            }
+            CloseHandle(h);
+          }
+        }
+        has_entry = Process32NextW(snap, &mut entry) != 0;
+      }
+      CloseHandle(snap);
+    }
+    dirs
+  }
+
+  /// v30（问题 #8）：动态扫描旧内核目录（不写死当前内核目录名，从实际内核路径/常量读取）。
+  /// 只扫描 %LOCALAPPDATA% 一级子目录中符合内核命名规则的目录，并自动排除：
+  ///   - 当前正在使用的内核目录（实际 chrome.exe 所在目录 + 常量目录）；
+  ///   - 正在运行的 chrome.exe 进程所在目录；
+  ///   - 当前应用数据目录（app_data_dir，即 %APPDATA%\com.commandroom.app）。
+  pub fn scan_old_fp_kernels(app_data_dir: &Path) -> super::OldKernelScan {
+    let mut scan = super::OldKernelScan::default();
+    let local = env_dir("LOCALAPPDATA");
+    let roaming = env_dir("APPDATA");
+    let resolved_chrome = resolve_chrome(app_data_dir);
+    let current_from_exe = resolved_chrome
+      .as_ref()
+      .and_then(|c| c.parent().map(|p| p.to_path_buf()));
+    let default_current = local
+      .as_ref()
+      .map(|l| l.join(super::FP_KERNEL_INSTALL_DIR_NAME));
+    let current_path = current_from_exe.clone().or_else(|| default_current.clone());
+    // 硬红线保护集：当前内核目录（两种候选）+ 当前应用数据目录 + %APPDATA%\com.commandroom.app
+    let mut protected_lower: Vec<String> = Vec::new();
+    if let Some(d) = &default_current {
+      protected_lower.push(lower_path_str(d));
+    }
+    if let Some(d) = &current_path {
+      protected_lower.push(lower_path_str(d));
+    }
+    protected_lower.push(lower_path_str(app_data_dir));
+    if let Some(r) = &roaming {
+      protected_lower.push(lower_path_str(&r.join("com.commandroom.app")));
+    }
+    protected_lower.sort();
+    protected_lower.dedup();
+
+    scan.current_name = current_path
+      .as_ref()
+      .and_then(|p| p.file_name())
+      .map(|n| n.to_string_lossy().to_string())
+      .filter(|n| !n.trim().is_empty())
+      .unwrap_or_else(|| super::FP_KERNEL_INSTALL_DIR_NAME.to_string());
+    if let Some(d) = &current_path {
+      scan.current_path = d.to_string_lossy().to_string();
+      if d.is_dir() {
+        scan.current_size_bytes = fp_path_size_bytes(d);
+      }
+    }
+    let running_dirs = running_chrome_dirs_lowercase();
+
+    if let Some(local_root) = &local {
+      if let Ok(entries) = std::fs::read_dir(local_root) {
+        let mut candidates: Vec<PathBuf> = entries
+          .flatten()
+          .map(|e| e.path())
+          .filter(|p| p.is_dir())
+          .collect();
+        candidates.sort();
+        for p in candidates {
+          let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+          };
+          if !kernel_dir_name_matches(&name) {
+            continue;
+          }
+          let lower = lower_path_str(&p);
+          let is_current = protected_lower.iter().any(|pr| pr == &lower);
+          if is_current {
+            continue;
+          }
+          let in_use = running_dirs.iter().any(|rd| rd == &lower);
+          if in_use {
+            // 正在运行的旧内核进程所在目录：保留不动，不列入可清理列表。
+            continue;
+          }
+          let size = fp_path_size_bytes(&p);
+          scan.old_total_bytes = scan.old_total_bytes.saturating_add(size);
+          scan.old_dirs.push(super::OldKernelDirInfo {
+            name,
+            path: p.to_string_lossy().to_string(),
+            size_bytes: size,
+            current: false,
+            in_use: false,
+          });
+        }
+      }
+    }
+
+    if let Some(roaming_root) = &roaming {
+      let legacy = roaming_root.join("com.ldjx.accountmanager");
+      let lower = lower_path_str(&legacy);
+      let is_protected = protected_lower.iter().any(|pr| pr == &lower);
+      if !is_protected && legacy.is_dir() {
+        let size = fp_path_size_bytes(&legacy);
+        scan.legacy_data_bytes = size;
+        scan.legacy_data_dir = Some(super::OldKernelDirInfo {
+          name: "com.ldjx.accountmanager".to_string(),
+          path: legacy.to_string_lossy().to_string(),
+          size_bytes: size,
+          current: false,
+          in_use: false,
+        });
+      }
+    }
+    scan.protected = protected_lower;
+    scan
+  }
+
+  /// v30（问题 #8）：删除旧内核（动态白名单：只删扫描出来、非当前内核、非保护路径的旧内核目录）。
+  pub fn remove_old_fp_kernels(app_data_dir: &Path) -> super::OldKernelRemoveResult {
+    let scan = scan_old_fp_kernels(app_data_dir);
+    let mut result = super::OldKernelRemoveResult::default();
+    let protected_lower: Vec<String> = scan.protected.clone();
+    for info in &scan.old_dirs {
+      let p = PathBuf::from(&info.path);
+      let lower = lower_path_str(&p);
+      let name_ok = p
+        .file_name()
+        .map(|n| kernel_dir_name_matches(&n.to_string_lossy()))
+        .unwrap_or(false);
+      if !name_ok || protected_lower.iter().any(|pr| pr == &lower) {
+        result.skipped.push(info.clone());
+        continue;
+      }
+      let size = fp_path_size_bytes(&p);
+      if std::fs::remove_dir_all(&p).is_ok() {
+        let mut pushed = info.clone();
+        pushed.size_bytes = size;
+        result.freed_bytes = result.freed_bytes.saturating_add(size);
+        result.removed.push(pushed);
+      } else {
+        result.skipped.push(info.clone());
+      }
+    }
+    if let Some(legacy) = &scan.legacy_data_dir {
+      let p = PathBuf::from(&legacy.path);
+      let lower = lower_path_str(&p);
+      let name_ok = p
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("com.ldjx.accountmanager"))
+        .unwrap_or(false);
+      let is_protected = protected_lower.iter().any(|pr| pr == &lower);
+      if name_ok && !is_protected {
+        if std::fs::remove_dir_all(&p).is_ok() {
+          result.freed_bytes = result.freed_bytes.saturating_add(legacy.size_bytes);
+          result.removed.push(legacy.clone());
+        } else {
+          result.skipped.push(legacy.clone());
+        }
+      }
+    }
+    crate::observability::log_event(
+      "INFO",
+      "fp",
+      &format!(
+        "删除旧内核完成：删除 {} 项，释放 {} 字节，跳过 {} 项（保留当前内核 {}）",
+        result.removed.len(),
+        result.freed_bytes,
+        result.skipped.len(),
+        scan.current_name
+      ),
+    );
+    result.scan = scan_old_fp_kernels(app_data_dir);
+    result
   }
 
   fn take_account_for_close(uuid: &str) -> Option<AccountInstance> {
@@ -2009,6 +2540,7 @@ mod imp {
           taskbar_removed: false,
           hidden_rescue: false,
           should_show_prev: false,
+          unshown_since: None,
           timezone: None,
           launched_at: Instant::now(),
         },
@@ -3748,6 +4280,8 @@ mod imp {
   /// 切回该账号时 webview_lifecycle::ensure_external_fp_running 会自动重新拉起。
   /// v28（问题 #3）：先投递 WM_CLOSE 等 Chromium 把内存 Cookie 刷入磁盘，再回退强杀。
   pub fn sleep_account(uuid: &str) -> Result<bool, String> {
+    // v30（问题 #2/#5）：手动休眠/释放后短暂抑制主屏自愈重拉，避免刚释放就被轮询又拉起来。
+    watchdog_suppress(uuid);
     let removed = lock_state().accounts.remove(uuid);
     let Some(inst) = removed else {
       return Ok(false);
@@ -3763,6 +4297,7 @@ mod imp {
 
   /// v29（问题 #4）：同步休眠——需要立刻以同一资料目录重新拉起该账号时使用（等旧进程退出释放锁）。
   pub fn sleep_account_sync(uuid: &str) -> Result<bool, String> {
+    watchdog_suppress(uuid);
     let removed = lock_state().accounts.remove(uuid);
     let Some(inst) = removed else {
       return Ok(false);
@@ -4143,6 +4678,9 @@ mod imp {
           Option<(i32, i32)>,
         )> = Vec::new();
         let app_opt: Option<AppHandle>;
+        // v30（问题 #2/#6）：本帧退出的实例退出后要清理缓存的资料目录；主屏缺失实例的自愈重拉列表。
+        let mut exited_clean_profiles: Vec<PathBuf> = Vec::new();
+        let mut watchdog_relaunch: Vec<(String, bool)> = Vec::new();
         {
           let mut st = lock_state();
           app_opt = st.app.clone();
@@ -4277,6 +4815,28 @@ mod imp {
                 fast_next = true;
               }
             }
+            // v30（问题 #2）：贴靠自愈——主屏应显示（hole 存在）但一直没 shown（卡在白板），
+            // 持续 1.5 秒就重置重贴状态并强制重走“隐藏→剥框→实测裁剪→校验→显示”，
+            // 避免新建账号关闭弹窗/首次拉起的时序问题把窗口永远留在隐藏状态。
+            if should_show && !inst.shown && !inst.detached {
+              let first_unshown = *inst.unshown_since.get_or_insert(now);
+              if first_unshown.elapsed() >= Duration::from_millis(1500) {
+                inst.force_resync = true;
+                inst.last_pos_attempt = None;
+                inst.should_show_prev = false;
+                inst.crop_settle_until = None;
+                inst.show_fail_count = 0;
+                inst.unshown_since = Some(now);
+                fast_next = true;
+                crate::observability::log_event(
+                  "WARN",
+                  "fp",
+                  &format!("贴靠自愈：主屏账号长时间未显示，重走贴靠流程（{uuid}）"),
+                );
+              }
+            } else {
+              inst.unshown_since = None;
+            }
             // v14：仅当页面自身内容横向装不下格子时才等比缩小（不再固定按 760 基准硬缩）。
             // v13 的 z = hole_css_w / 760 在 4 分屏把 Hark 这种本来就支持窄屏的响应式页面也缩成 0.42（一小块）。
             // 现在只向页面传当前 hole 尺寸（CSS px），由页面脚本按真实 scrollWidth 判断：
@@ -4353,25 +4913,31 @@ mod imp {
                 continue;
               }
             }
-            // v24：每 ~1.5 秒比对一次 fp-chromium Cookies 数据库（含 -wal）大小与修改时间；
-            // 登录成功写入 Cookie 后立刻触发一次即时同步，不必等满 10 秒轮询。
-            if !is_auth && inst.last_cookie_quick_check_at.elapsed() >= Duration::from_millis(FP_COOKIE_QUICK_CHECK_MS) {
+            // v24/v30（问题 #3）：每 ~1.5 秒比对一次 fp-chromium Cookies 数据库（含 -wal）大小与修改时间；
+            // 注意 Chromium 的 SQLitePersistentCookieStore 对 Cookie 写入是批量提交的：默认最多约 30 秒
+            // （或 512 条 / 退出时 Flush）才真正刷盘。所以登录后磁盘出现新 Cookies 的时刻不确定；
+            // 一旦签名变化（且当前没有正在进行的同步）→ 立即把 last_cookie_check_at 回拨触发一次同步，
+            // 不再受旧版「距上次即时同步 ≥4 秒」或「距上次检查 <10 秒」的限制，避免错过刚刷盘的 Cookies。
+            if !is_auth
+              && inst.last_cookie_quick_check_at.elapsed() >= Duration::from_millis(FP_COOKIE_QUICK_CHECK_MS)
+            {
               inst.last_cookie_quick_check_at = now;
               let sig = cookie_db_signature(&inst.profile_dir);
-              if !sig.is_empty() && sig != inst.last_cookie_sig {
+              if !sig.is_empty() && sig != inst.last_cookie_sig && !inst.cookie_sync_inflight {
                 inst.last_cookie_sig = sig;
-                let can_quick_sync = inst
+                let prev_gap_ms = inst
                   .last_cookie_quick_sync_at
-                  .map(|t| t.elapsed() >= Duration::from_millis(FP_COOKIE_QUICK_SYNC_MIN_GAP_MS))
-                  .unwrap_or(true);
-                if can_quick_sync
-                  && !inst.cookie_sync_inflight
-                  && inst.last_cookie_check_at.elapsed()
-                    < Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS)
-                {
-                  inst.last_cookie_check_at = now - Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS);
-                  inst.last_cookie_quick_sync_at = Some(now);
-                }
+                  .map(|t| t.elapsed().as_millis() as u64)
+                  .unwrap_or(0);
+                inst.last_cookie_check_at = now - Duration::from_secs(FP_COOKIE_SYNC_INTERVAL_SECS);
+                inst.last_cookie_quick_sync_at = Some(now);
+                crate::observability::log_event(
+                  "INFO",
+                  "cookie",
+                  &format!(
+                    "Cookies 数据库发生变化，立即触发 Cookie 同步（{uuid}，距上次即时同步 {prev_gap_ms}ms）"
+                  ),
+                );
               }
             }
             // v22：零 CDP 单屏（cdp_port == 0）也每 10 秒检查一次：不走 CDP，而是只读拷贝
@@ -4720,12 +5286,84 @@ mod imp {
                   inst.timezone.clone(),
                 ));
               }
+              // v30（问题 #6）：进程已退出，锁已释放，把该账号的大体积组件/语音包缓存记入待清理。
+              exited_clean_profiles.push(inst.profile_dir.clone());
             }
           }
           for uuid in sleeping {
             if let Some(inst) = st.accounts.remove(&uuid) {
               sleeping_removed.push((uuid, inst));
             }
+          }
+          // v30（问题 #2）：主屏应显示网页的账号（单窗 / 分屏可见格，前端已上报 hole 矩形）如果根本没有
+          // 在运行的内核实例（首启崩溃或从未拉起），由轮询线程节流自动重新拉起，不再卡在白板等手动刷新。
+          {
+            let mut expected: Vec<(String, bool)> = Vec::new();
+            if let Some((u, _)) = &single_phys {
+              if !u.starts_with("auth:") {
+                expected.push((u.clone(), true));
+              }
+            }
+            if let Some(rects) = split_rects.as_ref() {
+              for slot in st.split_slots.iter() {
+                if rects.contains_key(&slot.uuid) && !slot.uuid.starts_with("auth:") {
+                  expected.push((slot.uuid.clone(), false));
+                }
+              }
+            }
+            for (u, single) in expected {
+              if st.accounts.contains_key(&u) {
+                continue;
+              }
+              if watchdog_allow_action(&u, Duration::from_secs(8)) {
+                watchdog_relaunch.push((u, single));
+              }
+            }
+          }
+        }
+        // v30（问题 #6）：进程已退出的账号，锁已释放，立刻清理其可重新下载的大体积缓存。
+        for profile_dir in exited_clean_profiles {
+          auto_clean_fp_profile_after_exit(&profile_dir);
+        }
+        // v30（问题 #2）：主屏账号没有运行中的内核实例 → 自动重新拉起（节流 8 秒一次）。
+        if let Some(app) = app_opt.clone() {
+          for (uuid, single_screen) in watchdog_relaunch {
+            let app_c = app.clone();
+            tauri::async_runtime::spawn(async move {
+              let Some(mgr) = app_c
+                .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+                .map(|s| s.inner().clone())
+              else {
+                return;
+              };
+              let provider_opt = {
+                let locked = mgr.inner.lock().await;
+                locked
+                  .store
+                  .accounts
+                  .iter()
+                  .find(|a| a.uuid == uuid)
+                  .map(|a| a.provider_id.as_str().to_string())
+              };
+              let Some(provider_id) = provider_opt else {
+                return;
+              };
+              crate::observability::log_event(
+                "INFO",
+                "fp",
+                &format!("主屏账号内核实例缺失，自动重新拉起（{provider_id} / {uuid}，single={single_screen}）"),
+              );
+              if let Err(err) = mgr
+                .ensure_fp_account_running(&app_c, &provider_id, &uuid, single_screen)
+                .await
+              {
+                crate::observability::log_event(
+                  "WARN",
+                  "fp",
+                  &format!("主屏账号自动重拉失败（{provider_id} / {uuid}）：{err}"),
+                );
+              }
+            });
           }
         }
         // v28（问题 #7）：不在主屏显示的账号页立即优雅关闭（WM_CLOSE 刷 Cookie，超时再强杀）。
@@ -6931,6 +7569,7 @@ mod imp {
           taskbar_removed: false,
           hidden_rescue: hidden_startup,
           should_show_prev: false,
+          unshown_since: None,
           timezone: timezone
             .map(str::trim)
             .filter(|s| !s.is_empty())

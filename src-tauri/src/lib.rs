@@ -3729,8 +3729,63 @@ async fn ensure_fp_account_running(
 }
 
 #[tauri::command]
-async fn sleep_fp_account(uuid: String) -> Result<bool, String> {
-  fp_browser::sleep_account(uuid.trim())
+async fn sleep_fp_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  uuid: String,
+  release_single: Option<bool>,
+) -> Result<bool, String> {
+  let clean = uuid.trim().to_string();
+  let was_running = fp_browser::sleep_account(&clean)?;
+  // v30（问题 #5）：单屏点「休眠释放」→ 释放进程后把当前单屏舞台清空为未选账号白板
+  // （只清 active_slot/底板，不删账号数据、不清 Cookie/登录态；重点左侧账号即可重新拉起）。
+  #[cfg(desktop)]
+  if release_single.unwrap_or(false) {
+    mgr.release_single_screen_after_sleep(&app, &clean).await?;
+  }
+  #[cfg(not(desktop))]
+  let _ = (release_single, &app);
+  Ok(was_running)
+}
+
+/// v30（问题 #7）：一键清缓存——只按严格白名单删除各账号 fp-chromium 下的可重建缓存/组件目录，
+/// 绝不碰 Cookies / Local Storage / IndexedDB / Preferences / Login Data / FP # 种子。
+#[tauri::command]
+async fn clear_fp_browser_cache(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<fp_browser::FpCacheClearResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以清理缓存".to_string());
+  }
+  let app_data_dir = mgr.app_data_dir().await;
+  Ok(fp_browser::clear_fp_browser_cache(&app_data_dir))
+}
+
+/// v30（问题 #8）：动态扫描旧内核目录（保留当前在用内核与全部指纹/Cookie/配置）。
+#[tauri::command]
+async fn scan_old_fp_kernels(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<fp_browser::OldKernelScan, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以扫描旧内核".to_string());
+  }
+  let app_data_dir = mgr.app_data_dir().await;
+  Ok(fp_browser::scan_old_fp_kernels(&app_data_dir))
+}
+
+/// v30（问题 #8）：一键清理旧内核（动态白名单；硬红线保护当前内核与当前数据目录）。
+#[tauri::command]
+async fn remove_old_fp_kernels(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<fp_browser::OldKernelRemoveResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以清理旧内核".to_string());
+  }
+  let app_data_dir = mgr.app_data_dir().await;
+  Ok(fp_browser::remove_old_fp_kernels(&app_data_dir))
 }
 
 #[tauri::command]
@@ -4443,6 +4498,9 @@ pub fn run() {
       set_fp_auth_view,
       ensure_fp_account_running,
       sleep_fp_account,
+      clear_fp_browser_cache,
+      scan_old_fp_kernels,
+      remove_old_fp_kernels,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
