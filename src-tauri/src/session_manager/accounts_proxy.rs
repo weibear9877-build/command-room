@@ -2973,17 +2973,38 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
     provider_filter: Option<&str>,
+    provider_filters: Option<&[String]>,
   ) -> Result<OptimizeBackgroundResult, String> {
-    let filter: Option<ProviderId> = match provider_filter.map(str::trim).filter(|s| !s.is_empty()) {
-      Some(raw) => {
-        let pid = ProviderId::parse(raw).ok_or_else(|| "无效的服务标识".to_string())?;
-        if !pid.is_hark() && !pid.is_muse() {
-          return Err("该分类暂不支持转协议".to_string());
+    // v31.1：支持全部分类 + 自定义分类列表：
+    //   - `provider_filters`（非空）优先，按列表里的多个分类 ID 一并处理（如「自定义分类列表」）；
+    //   - 否则回退单个 `provider_filter`；都为空 = 全部分类原行为；
+    //   - 仅 Hark/Muse 有内置协议会话（转为 lightweight_chat）；其他分类（Cue / 自定义站点如 momo 等）
+    //     没有内置协议引擎，只安全关闭其非主屏后台 chrome.exe / 网页视图释放内存，绝不把网页号标成失效或损坏。
+    let mut filter_set: Option<HashSet<String>> = None;
+    if let Some(list) = provider_filters {
+      let mut cleaned: HashSet<String> = HashSet::new();
+      for raw in list {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+          continue;
         }
-        Some(pid)
+        let pid = ProviderId::parse(trimmed)
+          .ok_or_else(|| format!("无效的分类标识：{trimmed}"))?;
+        cleaned.insert(pid.as_str().to_string());
       }
-      None => None,
-    };
+      if !cleaned.is_empty() {
+        filter_set = Some(cleaned);
+      }
+    }
+    if filter_set.is_none() {
+      if let Some(raw) = provider_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let pid = ProviderId::parse(raw).ok_or_else(|| "无效的服务标识".to_string())?;
+        let mut set: HashSet<String> = HashSet::new();
+        set.insert(pid.as_str().to_string());
+        filter_set = Some(set);
+      }
+    }
+    let filter: Option<HashSet<String>> = filter_set;
     let mut active_uuids: HashSet<String> = crate::fp_browser::active_stage_uuids()
       .into_iter()
       .map(|u| u.trim().to_string())
@@ -3013,8 +3034,8 @@ impl SessionManager {
         if clean.is_empty() || active_uuids.contains(&clean) {
           continue;
         }
-        if let Some(pid) = &filter {
-          if acc.provider_id != *pid {
+        if let Some(set) = &filter {
+          if !set.contains(acc.provider_id.as_str()) {
             continue;
           }
         }
@@ -3035,14 +3056,19 @@ impl SessionManager {
       // 清掉对应范围非活跃账号的待打开 URL（转协议或关闭后台后不再需要自动重开）。
       locked.pending_open_urls.retain(|k, _| {
         active_uuids.contains(&base_account_key(k).uuid)
-          || filter.as_ref().is_some_and(|pid| k.provider_id != *pid)
+          || filter
+            .as_ref()
+            .is_some_and(|set| !set.contains(k.provider_id.as_str()))
       });
       // 关闭非活跃账号的后台 WebView2（warm_pool）。
       #[cfg(desktop)]
       {
         let mut remove_keys: Vec<AccountKey> = Vec::new();
         for key in locked.warm_pool.keys() {
-          if filter.as_ref().is_some_and(|pid| key.provider_id != *pid) {
+          if filter
+            .as_ref()
+            .is_some_and(|set| !set.contains(key.provider_id.as_str()))
+          {
             continue;
           }
           let base_uuid = base_account_key(key).uuid;
