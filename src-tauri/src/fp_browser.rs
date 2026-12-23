@@ -352,7 +352,6 @@ mod stub {
     false
   }
   pub fn prepare_native_detach(_uuid: &str) {}
-  pub fn prepare_new_account_native_window(_uuid: &str) {}
   pub fn prepare_redock(_uuid: &str) {}
   pub fn sleep_account(_uuid: &str) -> Result<bool, String> {
     Ok(false)
@@ -1043,14 +1042,18 @@ mod imp {
     unshown_since: Option<Instant>,
     /// v31.1：上一次「贴靠自愈重走流程」的时间（1.5 秒节流，单独记，不再动 unshown_since）。
     last_unshown_reheal_at: Option<Instant>,
-    /// v31.1：窗口已显示（兜底 crop）但一直测不到 Chrome_RenderWidgetHostHWND 内容子窗口
-    /// （页面还没提交/渲染，停在「无标题」白页）的起始时间；超过 4 秒自动优雅重启内核自愈。
-    content_missing_since: Option<Instant>,
-    /// v31.1：当前帧是否用估算兜底 crop 显示（只用于日志/自愈判断，绝不写入 content_insets）。
+    /// v31.1：当前帧是否用估算兜底 crop 显示（只用于日志，绝不写入 content_insets）。
     using_fallback_crop: bool,
-    /// v31.2：零 CDP 原生标题检测——窗口标题停在「无标题/Untitled」的起始时间与一次性自愈标记。
-    blank_title_since: Option<Instant>,
-    blank_title_heal_done: bool,
+    /// v31.4：零 CDP 原生 F5 首启轻推——每个实例最多检查/轻推 1 次（检查过即置 true，不再重复）。
+    cold_nudge_sent: bool,
+    /// v31.4：窗口首次可见（贴靠 shown = true / 纯原生大窗首次可见）后约 1.0 秒的首次标题检查时刻。
+    /// 到点读取一次 Win32 GetWindowTextW 标题；若仍为空 / 无标题 / Untitled / about:blank /
+    /// 新标签页 / New Tab / Chromium，则原生 PostMessage 一次 F5 轻推（零 CDP、不抢焦点、
+    /// 不改窗口任何样式/位置/裁剪区/owner/任务栏）。
+    first_title_check_at: Option<Instant>,
+    /// v31.4：本实例拉起时是否走「CDP about:blank → 写 Cookie → Page.navigate」注入流程；
+    /// 为 true 时跳过 F5 首启轻推，避免打断 Cookie 注入。
+    cookie_inject_cdp: bool,
     /// v28：拉起时使用的账号时区（IANA，经 TZ 环境变量生效），重启/重新拉起时复用。
     timezone: Option<String>,
     /// v28：实例拉起时间（新拉起账号给前端上报布局的宽限期，避免误回收）。
@@ -1688,33 +1691,6 @@ mod imp {
       );
       terminate_chrome_gracefully(inst, true);
     }
-    wake_poller();
-  }
-
-  /// v31.3：新建账号（前端「创建并打开」且未粘贴导入 Cookie）直接以 100% 纯原生大窗打开——
-  /// 与 v31.2「弹出大窗」同一套模式：登记来源=单屏（0）、detached=true 与 pending_native 标记，
-  /// 由随后的 launch_account_page 消费：
-  ///   - 保留：独立 fp-chromium 资料目录、--proxy-server（+WebRTC 防直连）、TZ 时区、
-  ///     --moltskin-* 指纹种子与噪声、防 SODA 守卫、3 个静音环境变量、First Run 哨兵；
-  ///   - 跳过：CDP（--remote-debugging-port）、CREATE_SUSPENDED 挂起隐藏、WinEvent 隐藏钩子、
-  ///     WS_POPUP / WS_EX_LAYERED / SetWindowRgn / owner、轮询贴靠与任务栏摘除。
-  /// 若用户创建时主动粘贴了 Cookie，不会调用本函数（仍走原有 Cookie 注入队列流程）。
-  pub fn prepare_new_account_native_window(uuid: &str) {
-    let clean = uuid.trim();
-    if clean.is_empty() {
-      return;
-    }
-    {
-      let mut st = lock_state();
-      st.detached_origin.insert(clean.to_string(), 0);
-      st.pending_detached.insert(clean.to_string(), true);
-      st.pending_native.insert(clean.to_string());
-    }
-    crate::observability::log_event(
-      "INFO",
-      "fp",
-      &format!("新建账号（v31.3）：登记直接以 100% 纯原生大窗打开（{clean}，来源=单屏）"),
-    );
     wake_poller();
   }
 
@@ -2825,10 +2801,10 @@ mod imp {
           should_show_prev: false,
           unshown_since: None,
           last_unshown_reheal_at: None,
-          content_missing_since: None,
           using_fallback_crop: false,
-          blank_title_since: None,
-          blank_title_heal_done: false,
+          cold_nudge_sent: false,
+          first_title_check_at: None,
+          cookie_inject_cdp: false,
           timezone: None,
           launched_at: Instant::now(),
         },
@@ -4765,6 +4741,92 @@ mod imp {
     ) || head.is_empty()
   }
 
+  struct RenderChildFindData {
+    hwnd: isize,
+    best_area: i64,
+  }
+
+  unsafe extern "system" fn enum_chrome_render_child_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+    let data = &mut *(lparam as *mut RenderChildFindData);
+    let mut buf = [0u16; 96];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if n <= 0 {
+      return 1;
+    }
+    let class = String::from_utf16_lossy(&buf[..n as usize]);
+    if class != "Chrome_RenderWidgetHostHWND" {
+      return 1;
+    }
+    let mut rc = Rect {
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+    };
+    let area = if GetWindowRect(hwnd, &mut rc) != 0 {
+      ((rc.right - rc.left) as i64).max(0) * ((rc.bottom - rc.top) as i64).max(0)
+    } else {
+      0
+    };
+    if area >= data.best_area {
+      data.best_area = area;
+      data.hwnd = hwnd as isize;
+    }
+    1
+  }
+
+  /// v31.4：查找 Chrome 顶层窗口下的 `Chrome_RenderWidgetHostHWND` 渲染子窗口（取面积最大者，
+  /// 不要求其自身 WS_VISIBLE——只要存在即可接收 PostMessage 并转交父窗口事件目标）。
+  fn find_chrome_render_child(hwnd: Hwnd) -> isize {
+    let mut data = RenderChildFindData {
+      hwnd: 0,
+      best_area: -1,
+    };
+    unsafe {
+      EnumChildWindows(
+        hwnd,
+        Some(enum_chrome_render_child_proc),
+        (&mut data as *mut RenderChildFindData) as isize,
+      );
+    }
+    data.hwnd
+  }
+
+  /// v31.4：零 CDP 原生 F5 首启轻推——向目标 Chrome 窗口投递一次 F5（WM_KEYDOWN + WM_KEYUP）。
+  /// - 绝不调用 SetForegroundWindow / 不抢键盘焦点；不发 CDP；绝不改窗口样式/位置/裁剪区/owner/任务栏；
+  /// - 优先投递给 `Chrome_RenderWidgetHostHWND` 渲染子窗口（Chromium 收到 WM_KEY* 后经
+  ///   `HandleKeyboardMessage` 转交父窗口事件目标，与真实按键走同一条「未处理键盘事件 → 浏览器重载」路径；
+  ///   顶层 Chrome_WidgetWin_1 在非聚焦状态下直接投递常被忽略）；尚未创建渲染子窗口时退回顶层 hwnd；
+  /// - lParam 带正确 F5 扫描码：WM_KEYDOWN = 0x003F0001，WM_KEYUP = 0xC03F0001（bit30/31 置位）。
+  fn post_cold_start_f5_nudge(hwnd: Hwnd, uuid: &str, title: &str, surface: &str) {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const VK_F5: usize = 0x74;
+    const LPARAM_F5_DOWN: isize = 0x003F_0001;
+    const LPARAM_F5_UP: isize = 0xC03F_0001u32 as isize;
+    let render_child = find_chrome_render_child(hwnd);
+    let (target, target_label) = if render_child != 0 {
+      (render_child as Hwnd, "Chrome_RenderWidgetHostHWND")
+    } else {
+      (hwnd, "Chrome_WidgetWin_1")
+    };
+    let (down_ok, up_ok) = unsafe {
+      (
+        PostMessageW(target, WM_KEYDOWN, VK_F5, LPARAM_F5_DOWN) != 0,
+        PostMessageW(target, WM_KEYUP, VK_F5, LPARAM_F5_UP) != 0,
+      )
+    };
+    crate::observability::log_event(
+      "INFO",
+      "fp",
+      &format!(
+        "首启轻推（v31.4，零 CDP 原生 F5）：{surface}窗口标题仍为「{title}」，已向 {target_label} PostMessage 一次 F5 刷新（{uuid}；keydown={} keyup={}）",
+        if down_ok { "ok" } else { "fail" },
+        if up_ok { "ok" } else { "fail" }
+      ),
+    );
+  }
+
   /// 切换「弹出独立大窗 / 收回贴靠」：
   /// - v31.2：普通账号改走「优雅 WM_CLOSE 落盘 → 同资料目录/种子/代理/时区以 100% 纯原生大窗重拉」，不再动态改窗口样式；
   /// - 收回：清除 detached 标记，下一次轮询（约 33ms 内）会重新 owner=主窗口 + SetWindowRgn 裁剪贴回右侧栏；
@@ -5537,7 +5599,38 @@ mod imp {
             }
             // v31.2：100% 纯原生大窗（弹出大窗）——绝不枚举/隐藏/剥框/裁剪/移动它的窗口，也不从任务栏摘除；
             // Cookie 同步（上面）照常，进程退出由下一帧 try_wait 统一处理。
+            // v31.4：仅做零 CDP、零侵入的 F5 首启轻推——窗口首次可见后约 1.0 秒读一次 GetWindowTextW 标题，
+            // 仍为「无标题 / Untitled / about:blank / 新标签页 / New Tab / Chromium」时 PostMessage 一次 F5；
+            // 绝不动它的样式/位置/裁剪区/owner/任务栏，全程零 CDP；每个实例最多 1 次。
             if inst.native_window {
+              if !inst.cold_nudge_sent && !inst.cookie_inject_cdp && !inst.hidden_rescue {
+                if inst.hwnd == 0 || unsafe { IsWindow(inst.hwnd as Hwnd) } == 0 {
+                  let found = find_chrome_window(inst.pid);
+                  if found != 0 && unsafe { IsWindowVisible(found as Hwnd) } != 0 {
+                    inst.hwnd = found;
+                  }
+                }
+                if inst.hwnd != 0 {
+                  let check_at = *inst
+                    .first_title_check_at
+                    .get_or_insert(now + Duration::from_millis(1000));
+                  if now >= check_at {
+                    let title = chrome_window_title(inst.hwnd as Hwnd);
+                    if is_blank_chrome_title(&title) {
+                      post_cold_start_f5_nudge(inst.hwnd as Hwnd, uuid, &title, "纯原生大窗");
+                    } else {
+                      crate::observability::log_event(
+                        "INFO",
+                        "fp",
+                        &format!(
+                          "首启标题检查（v31.4，纯原生大窗）：标题已正常「{title}」，无需轻推（{uuid}）"
+                        ),
+                      );
+                    }
+                    inst.cold_nudge_sent = true;
+                  }
+                }
+              }
               continue;
             }
             if inst.hwnd != 0 && unsafe { IsWindow(inst.hwnd as Hwnd) } == 0 {
@@ -5619,57 +5712,38 @@ mod imp {
               }
               continue;
             }
-            // v31.1：「无标题」白页自愈——窗口已显示但因兜底 crop 提前露出，仍测不到
-            // Chrome_RenderWidgetHostHWND 内容子窗口（首次导航未提交/渲染进程未起来）超过 4 秒，
-            // 优雅重启内核重新拉起（与「刷新」同一条已验证可用的零 CDP 路径）。
-            if should_show
+            // v31.4：零 CDP 原生 F5 首启轻推——窗口首次贴靠显示（shown = true）后约 1.0 秒读一次
+            // Win32 GetWindowTextW 标题；若仍为空 / 无标题 / Untitled / about:blank / 新标签页 /
+            // New Tab / Chromium，则原生 PostMessage 一次 F5 轻推（单屏宽屏仍 100% 零 CDP、
+            // 零命令行/GPU 参数变化、不抢键盘焦点、不改窗口任何样式/位置/裁剪区/owner/任务栏）。
+            // 跳过：走 CDP Page.navigate 注入 Cookie 的实例（避免打断注入）、隐藏协议兜底内核、协议授权窗口。
+            // 每个实例最多检查/轻推 1 次；v31.4 已按用户要求去掉针对「无标题」的整进程强杀/重启兜底。
+            if !inst.cold_nudge_sent
+              && !inst.cookie_inject_cdp
+              && !inst.hidden_rescue
+              && !is_auth
+              && should_show
               && inst.shown
               && !inst.detached
-              && !inst.hidden_rescue
-              && inst.content_insets.is_none()
             {
-              let since = *inst.content_missing_since.get_or_insert(now);
-              if since.elapsed() >= Duration::from_millis(4000)
-                && watchdog_allow_action(uuid, Duration::from_secs(6))
-              {
-                unshown_relaunch.push((uuid.clone(), inst.provider_id.clone()));
-                inst.content_missing_since = None;
-                crate::observability::log_event(
-                  "WARN",
-                  "fp",
-                  &format!("白板自愈：窗口已显示但 4 秒仍未创建网页内容子窗口（页面停在无标题/白页），自动重启内核（{uuid}）"),
-                );
-              }
-            } else {
-              inst.content_missing_since = None;
-            }
-            // v31.2：零 CDP 原生标题检测——窗口已贴靠显示，但标题超过 6 秒仍是「无标题 / Untitled / about:blank」
-            // （典型为全新资料目录首启导航未提交，被吞在地址栏），记 WARN 并做一次静默重启自愈（不无限重启）。
-            if should_show && inst.shown && !inst.detached && !inst.hidden_rescue {
-              let title = chrome_window_title(inst.hwnd as Hwnd);
-              if is_blank_chrome_title(&title) {
-                let since = *inst.blank_title_since.get_or_insert(now);
-                if since.elapsed() >= Duration::from_millis(6000)
-                  && !inst.blank_title_heal_done
-                  && watchdog_allow_action(uuid, Duration::from_secs(12))
-                {
-                  inst.blank_title_heal_done = true;
-                  unshown_relaunch.push((uuid.clone(), inst.provider_id.clone()));
+              let check_at = *inst
+                .first_title_check_at
+                .get_or_insert(now + Duration::from_millis(1000));
+              if now >= check_at {
+                let title = chrome_window_title(inst.hwnd as Hwnd);
+                if is_blank_chrome_title(&title) {
+                  post_cold_start_f5_nudge(inst.hwnd as Hwnd, uuid, &title, "贴靠");
+                } else {
                   crate::observability::log_event(
-                    "WARN",
+                    "INFO",
                     "fp",
                     &format!(
-                      "标题自愈：窗口标题 6 秒仍为「{}」（疑似首次导航未提交），自动重启内核重拉一次（{uuid}）",
-                      title
+                      "首启标题检查（v31.4，贴靠）：标题已正常「{title}」，无需轻推（{uuid}）"
                     ),
                   );
                 }
-              } else {
-                inst.blank_title_since = None;
-                inst.blank_title_heal_done = false;
+                inst.cold_nudge_sent = true;
               }
-            } else {
-              inst.blank_title_since = None;
             }
             if should_show {
               if let Some((rx, ry, rw, rh)) = effective_rect {
@@ -8326,10 +8400,10 @@ mod imp {
           should_show_prev: false,
           unshown_since: None,
           last_unshown_reheal_at: None,
-          content_missing_since: None,
           using_fallback_crop: false,
-          blank_title_since: None,
-          blank_title_heal_done: false,
+          cold_nudge_sent: false,
+          first_title_check_at: None,
+          cookie_inject_cdp: need_cookie_inject,
           timezone: timezone
             .map(str::trim)
             .filter(|s| !s.is_empty())
