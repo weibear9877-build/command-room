@@ -816,7 +816,7 @@ type ModalMode =
   | {
       kind: "fp-kernel";
       busy?: boolean;
-      busyAction?: "install" | "import" | "remove" | "cache" | null;
+      busyAction?: "install" | "import" | "remove" | "cache" | "update" | null;
       status?: FpKernelStatusPayload | null;
       message?: string | null;
       error?: string | null;
@@ -824,6 +824,9 @@ type ModalMode =
       scanLoading?: boolean;
       removeResult?: OldKernelRemoveResultPayload | null;
       cacheResult?: FpCacheClearResultPayload | null;
+      kernelUpdate?: FpKernelUpdateInfoPayload | null;
+      kernelUpdateChecking?: boolean;
+      kernelUpdateError?: string | null;
     }
   | {
       kind: "optimize-bg";
@@ -2130,6 +2133,7 @@ const ICON_EDIT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" s
 const ICON_TRASH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
 const ICON_USER_PLUS = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>`;
 const ICON_UPDATE = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
+void ICON_UPDATE;
 const ICON_SETTINGS = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
 const ICON_THEME_DARK = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
 const ICON_THEME_LIGHT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="6.34"/></svg>`;
@@ -2993,6 +2997,8 @@ loadFpSplitLayout();
 // ---------- v11：指纹浏览器舞台几何同步（单窗 / 分屏 / 协议授权窗口） ----------
 // 分屏选号浮层当前打开的格子索引（-1 = 未打开）
 let fpSplitPickerSlot = -1;
+// v31.5（需求 2）：分屏格「···」详情抽屉当前对应的格子索引（-1 = 未打开）；复用单屏详情面板。
+let fpSplitDetailSlot = -1;
 // 协议账号「弹出大窗」状态缓存（授权页顶栏按钮文案）
 const fpAuthDetachedByUuid = new Map<string, boolean>();
 // 普通账号/分屏格「弹出大窗」状态缓存（格子顶栏按钮文案）
@@ -3112,6 +3118,12 @@ function syncFpSplitLayoutToBackend(immediate = false): void {
 function forceFpLayoutResync(): void {
   lastSyncedFpSplitKey = "";
   lastSyncedDesktopLayoutKey = "";
+  // v31.5（分屏更顺畅）：取消 render() 末尾已排队的非 immediate rAF 同步，合并为一次实测 + 一次 IPC，
+  // 不再在同一帧重复发送两次完全相同矩形的 set_fp_split_layout。
+  if (fpSplitSyncRaf !== null) {
+    cancelAnimationFrame(fpSplitSyncRaf);
+    fpSplitSyncRaf = null;
+  }
   requestAnimationFrame(() => {
     lastSyncedFpSplitKey = "";
     syncDesktopLeftPaneWidthToBackend(true);
@@ -3163,6 +3175,7 @@ function syncFpAuthView(force = false): void {
   }
 }
 
+const fpEnsureInFlight = new Set<string>();
 async function ensureFpSplitSlotRunning(slotKey: string): Promise<void> {
   const parsed = parseFpSplitSlotKey(slotKey);
   if (!parsed || !snapshot || snapshot.platform !== "windows") return;
@@ -3172,6 +3185,9 @@ async function ensureFpSplitSlotRunning(slotKey: string): Promise<void> {
     (a) => a.providerId === parsed.providerId && a.uuid === parsed.uuid
   );
   if (acc && usesNativeDirectStage(acc)) return;
+  // v31.5（分屏更顺畅）：同一账号同时只发一次 ensure_fp_account_running，避免点击格/切分屏重复 invoke。
+  if (fpEnsureInFlight.has(slotKey)) return;
+  fpEnsureInFlight.add(slotKey);
   try {
     await invoke<boolean>("ensure_fp_account_running", {
       providerId: parsed.providerId,
@@ -3179,6 +3195,8 @@ async function ensureFpSplitSlotRunning(slotKey: string): Promise<void> {
     });
   } catch (err) {
     showInlineNotice(String(err));
+  } finally {
+    fpEnsureInFlight.delete(slotKey);
   }
 }
 
@@ -3225,6 +3243,7 @@ async function placeFpSplitAccount(slotIdx: number, providerId: string, uuid: st
   if (existingIdx === slotIdx) {
     fpSplitActiveSlot = slotIdx;
     fpSplitPickerSlot = -1;
+    fpSplitDetailSlot = -1;
     saveFpSplitLayout();
     render();
     return;
@@ -3235,6 +3254,7 @@ async function placeFpSplitAccount(slotIdx: number, providerId: string, uuid: st
   }
   fpSplitSlots[slotIdx] = key;
   fpSplitPickerSlot = -1;
+  if (fpSplitDetailSlot === slotIdx || fpSplitDetailSlot === existingIdx) fpSplitDetailSlot = -1;
   const nextEmpty = fpSplitSlots.findIndex((s, i) => !s && i !== slotIdx);
   fpSplitActiveSlot = nextEmpty >= 0 ? nextEmpty : slotIdx;
   lastSyncedFpSplitKey = "";
@@ -3269,6 +3289,8 @@ function swapFpSplitSlots(srcIdx: number, dstIdx: number): void {
   fpSplitSlots[srcIdx] = dstKey;
   fpSplitSlots[dstIdx] = srcKey;
   fpSplitPickerSlot = -1;
+  if (fpSplitDetailSlot === srcIdx) fpSplitDetailSlot = dstIdx;
+  else if (fpSplitDetailSlot === dstIdx) fpSplitDetailSlot = srcIdx;
   // 选中格/激活格跟随账号一起移动。
   fpSplitSelectedSlots = fpSplitSelectedSlots.map((s) =>
     s === srcIdx ? dstIdx : s === dstIdx ? srcIdx : s
@@ -3279,7 +3301,6 @@ function swapFpSplitSlots(srcIdx: number, dstIdx: number): void {
   saveFpSplitLayout();
   render();
   forceFpLayoutResync();
-  syncFpSplitLayoutToBackend(true);
   // 互换后立即让两个格的网页账号指纹浏览器重新对齐新位置（空位/协议账号跳过）。
   for (const idx of [srcIdx, dstIdx]) {
     const k = fpSplitSlots[idx] || "";
@@ -3300,10 +3321,14 @@ async function activateFpSplitAccount(providerId: string, uuid: string): Promise
   const key = `${providerId}:${uuid}`;
   const existingIdx = fpSplitSlots.indexOf(key);
   if (existingIdx >= 0) {
+    const changed = fpSplitActiveSlot !== existingIdx || fpSplitPickerSlot !== -1;
     fpSplitActiveSlot = existingIdx;
     fpSplitPickerSlot = -1;
-    saveFpSplitLayout();
-    render();
+    // v31.5（分屏更顺畅）：已是当前激活格且未开选号浮层时不重绘整页 DOM，只按需拉起并同步几何。
+    if (changed) {
+      saveFpSplitLayout();
+      render();
+    }
     // v17：启动时不自动拉起窗口；用户真正点了该账号时再按需拉起它的指纹浏览器。
     void ensureFpSplitSlotRunning(key);
     syncFpSplitLayoutToBackend(true);
@@ -4790,6 +4815,13 @@ let lastRenderedModalKind: ModalMode["kind"] = "none";
 // v21：最近一次整页 render 时的快照 JSON 与视图模式，用于跳过无变化的空转重绘。
 let lastRenderedSnapshotJson = "";
 let lastRenderedViewMode = "";
+/** v31.5（防闪屏）：比较快照内容时排除递增的 stateVersion，否则每次后台快照（即便内容完全一致）
+ *  都会被当成“已变化”而整页重建 DOM（每 ~10 秒一次闪屏）。 */
+function snapshotContentSignature(snap: ManagerSnapshot): string {
+  const rest = { ...(snap as unknown as Record<string, unknown>) };
+  delete rest.stateVersion;
+  return JSON.stringify(rest);
+}
 let modalInnerScrollTops: Record<string, number> = {};
 const MODAL_INNER_SCROLL_SELECTORS = [
   ".group-member-picker",
@@ -5429,6 +5461,7 @@ async function openSpecialThanksModal(force = false): Promise<void> {
 let fpKernelInstalled: boolean | null = null;
 let fpKernelBusy = false;
 let fpKernelVersion: string | null = null;
+let fpKernelAssetTag: string | null = null;
 let fpKernelNeedsUpgrade = false;
 // 本版固定安装的指纹内核：Moltskin 159.0.8154.59（Chromium 159，Windows x64 v115 独立内核；v26 换核自 Apostate 155）。
 const FP_KERNEL_PINNED_VERSION = "159.0.8154.59";
@@ -5444,9 +5477,38 @@ type FpKernelStatusPayload = {
   dir?: string | null;
   supported?: boolean;
   version?: string | null;
+  asset_tag?: string | null;
   pinned_version?: string | null;
   needs_upgrade?: boolean;
 };
+
+// v31.5（需求 7）：「检查内核更新」返回的最新 Release 信息。
+type FpKernelUpdateInfoPayload = {
+  currentVersion?: string | null;
+  currentAssetTag?: string | null;
+  currentLabel: string;
+  releaseTag: string;
+  releaseName: string;
+  releaseUrl: string;
+  publishedAt: string;
+  notes: string;
+  assetName?: string | null;
+  assetVersion?: string | null;
+  assetTag?: string | null;
+  downloadUrl?: string | null;
+  sizeBytes: number;
+  sha256?: string | null;
+  updateAvailable: boolean;
+};
+
+/** v31.5：当前内核显示文案（带资产小版本 tag，如 `Moltskin 159.0.8154.59 (v115)`）。 */
+function formatFpKernelInstalledLabel(status: FpKernelStatusPayload | null | undefined): string {
+  const version = status?.version?.trim() || "";
+  const tag = status?.asset_tag?.trim() || "";
+  if (!version) return FP_KERNEL_PINNED_LABEL;
+  const base = version === FP_KERNEL_PINNED_VERSION ? FP_KERNEL_PINNED_LABEL : `Moltskin ${version}`;
+  return tag ? `${base} (${tag})` : base;
+}
 
 // v30（问题 #7/#8）：清缓存与旧内核扫描/清理的返回结构。
 type FpCacheClearResultPayload = {
@@ -5484,6 +5546,7 @@ type OldKernelRemoveResultPayload = {
 function applyFpKernelStatus(status: FpKernelStatusPayload | null | undefined): void {
   fpKernelInstalled = Boolean(status?.installed);
   fpKernelVersion = status?.version ?? null;
+  fpKernelAssetTag = status?.asset_tag ?? null;
   fpKernelNeedsUpgrade = Boolean(status?.installed && status?.needs_upgrade);
 }
 
@@ -5587,7 +5650,7 @@ function updateFpKernelButton(): void {
       "指纹内核已安装（{0}）",
       fpKernelVersion === FP_KERNEL_PINNED_VERSION || !fpKernelVersion
         ? FP_KERNEL_PINNED_LABEL
-        : fpKernelVersion
+        : formatFpKernelInstalledLabel({ installed: true, version: fpKernelVersion, asset_tag: fpKernelAssetTag })
     );
   } else if (fpKernelInstalled === false) {
     btn.title = t("未安装指纹内核 · 点击下载 {0}", FP_KERNEL_PINNED_LABEL);
@@ -7066,7 +7129,8 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
 function renderDesktopDetailDrawer(
   state: ManagerSnapshot,
   _provider: ProviderInfo,
-  isGroupsView: boolean
+  isGroupsView: boolean,
+  overrideTargetKey?: AccountKey | null
 ): string {
   const closeHeader = `
     <div class="wx-drawer-header">
@@ -7231,7 +7295,7 @@ function renderDesktopDetailDrawer(
     `;
   }
 
-  const targetKey = effectiveSwitchingKey(state) ?? state.activeAccount;
+  const targetKey = overrideTargetKey ?? effectiveSwitchingKey(state) ?? state.activeAccount;
   if (!targetKey) return "";
   if (isExternalProviderId(targetKey.providerId)) {
     const ext = findExternalAgent(state, targetKey);
@@ -7281,15 +7345,18 @@ function renderDesktopDetailDrawer(
         : t("池 · {0} (自动)", poolSummary.poolName)
     : acc.proxyUrl || t("直连网络");
   const pinId = `acc:${acc.providerId}:${acc.uuid}`;
+  // v31.5（需求 2）：分屏格「···」详情抽屉打开的指定账号——隐藏只认全局 activeAccount 的旧协议专用按钮，
+  // 避免误操作到其他账号；通用操作（置顶/编辑/切协议/复制 Cookie/刷新/重登/移除）全部按账号 data 属性精确绑定。
+  const isOverrideTarget = Boolean(overrideTargetKey);
   const lightweight = usesNativeDirectStage(acc);
   const presence = resolveAccountPresence(state, acc);
   const canToggleLightweight =
     !isMobilePlatform(state.platform)
       ? acc.providerId === "xiaodou" ||
         ((acc.providerId === "hark" || acc.providerId === "muse") &&
-          (acc.authState === "authenticated" || Boolean(acc.lightweightChat)))
+          (acc.authState !== "logged_out" || Boolean(acc.lightweightChat)))
       : (acc.providerId === "hark" || acc.providerId === "muse") &&
-        (acc.authState === "authenticated" || Boolean(acc.lightweightChat));
+        (acc.authState !== "logged_out" || Boolean(acc.lightweightChat));
 
   return `
     <aside class="wx-detail-drawer">
@@ -7347,26 +7414,26 @@ function renderDesktopDetailDrawer(
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("刷新账号页面")}</button>
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("清理会话并重登")}</button>
           ${
-            acc.providerId === "cue"
+            !isOverrideTarget && acc.providerId === "cue"
               ? `<button id="cue-browser-login-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新授权登录")}</button>
                  <button id="cue-toggle-paste-btn" class="wx-drawer-btn" type="button">${tHtml("粘贴 Token / Cookie")}</button>
                  <button id="cue-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
               : ""
           }
           ${
-            acc.providerId === "xiaodou"
+            !isOverrideTarget && acc.providerId === "xiaodou"
               ? `<button id="xiaodou-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
               : ""
           }
           ${
-            acc.providerId === "dot"
+            !isOverrideTarget && acc.providerId === "dot"
               ? `<button id="dot-browser-login-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新授权登录")}</button>
                  <button id="dot-toggle-paste-btn" class="wx-drawer-btn" type="button">${tHtml("粘贴回调 / Token")}</button>
                  <button id="dot-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
               : ""
           }
           ${
-            acc.providerId === "gemini"
+            !isOverrideTarget && acc.providerId === "gemini"
               ? `<button id="gemini-open-browser-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("在外部浏览器打开")}</button>
                  <button id="gemini-toggle-paste-btn" class="wx-drawer-btn" type="button">${tHtml("导入 / 更新 Cookie")}</button>
                  <button id="gemini-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
@@ -7501,15 +7568,16 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
         ? `<span class="wx-split-cell-actions">
           <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 更换该格绑定的账号")}">${tHtml("选号")}</button>
           ${authWaitKind ? `<button class="wx-hdr-btn wx-split-cell-btn" data-fp-split-native-auth-open="${i}" type="button" title="${tHtml("打开授权选项 / 粘贴 Token")}">${tHtml("授权选项")}</button>` : ""}
-          <button class="wx-hdr-btn icon-only wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("× 清空该格")}">×</button>
+          <button class="wx-hdr-btn icon-only wx-split-cell-btn ${fpSplitDetailSlot === i ? "active" : ""}" data-fp-slot-detail="${i}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-detail-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("查看该账号详情信息")}" aria-label="${tHtml("查看该账号详情信息")}">${ICON_MORE_DOTS}</button>
+          <button class="wx-hdr-btn icon-only wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("关闭并释放后台内存（保留资料与 Cookie）")}" aria-label="${tHtml("关闭并释放后台内存")}">×</button>
         </span>`
         : `<span class="wx-split-cell-actions">
           <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 更换该格绑定的账号")}">${tHtml("选号")}</button>
           <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-rotate="${i}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
           <button class="wx-hdr-btn wx-split-cell-btn ${detached ? "active" : ""}" data-fp-detach-uuid="${escapeHtml(acc.uuid)}" data-fp-slot-detach="${i}" data-provider-id="${escapeHtml(acc.providerId)}" type="button" title="${tHtml("弹出为独立大窗口 / 收回贴靠该格")}">${detached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
-          <button class="wx-hdr-btn wx-split-cell-btn" data-fp-slot-sleep="${i}" type="button" title="${tHtml("休眠释放：结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠释放")}</button>
           <button class="wx-hdr-btn icon-only wx-split-cell-btn" data-split-refresh="1" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>
-          <button class="wx-hdr-btn icon-only wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("× 清空该格（不结束进程）")}">×</button>
+          <button class="wx-hdr-btn icon-only wx-split-cell-btn ${fpSplitDetailSlot === i ? "active" : ""}" data-fp-slot-detail="${i}" data-provider-id="${escapeHtml(acc.providerId)}" data-fp-detail-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("查看该账号详情信息")}" aria-label="${tHtml("查看该账号详情信息")}">${ICON_MORE_DOTS}</button>
+          <button class="wx-hdr-btn icon-only wx-split-cell-btn danger" data-fp-slot-clear="${i}" type="button" title="${tHtml("关闭并释放后台内存（保留资料与 Cookie）")}" aria-label="${tHtml("关闭并释放后台内存")}">×</button>
         </span>`
       : `<span class="wx-split-cell-actions">
           <button class="wx-hdr-btn wx-split-cell-btn primary" data-fp-slot-pick="${i}" type="button" title="${tHtml("选号 / 选择要放入该格的账号")}">${tHtml("＋ 选号")}</button>
@@ -8091,10 +8159,30 @@ function renderDesktopStageArea(
   // v12：2分屏 / 4分屏是独立于左侧选中账号的右侧布局。无论当前左侧选中什么账号（网页账号、
   // 原生协议账号或尚未选中），都直接渲染分屏网格；每个分屏格都带独立固定顶栏 + 下方贴合的 hole。
   if (state.platform === "windows" && fpSplitMode > 1 && !isGroupsView) {
+    // v31.5（需求 2）：分屏格「···」详情抽屉——复用单屏详情面板（纯实底 wx-detail-drawer，无毛玻璃），
+    // 作为 .wx-stage-split 的右侧子项参与 flex 布局，使各分屏格 hole 同步缩窄、后端把 Chrome 窗口重新裁剪到新 hole，
+    // 抽屉区域永远不会被原生 Chrome 窗口盖住，关闭按钮始终可点。
+    let splitDetailKey: AccountKey | null = null;
+    if (fpSplitDetailSlot >= 0 && fpSplitDetailSlot < fpSplitMode) {
+      const parsedDetail = parseFpSplitSlotKey(fpSplitSlots[fpSplitDetailSlot] || "");
+      if (
+        parsedDetail &&
+        state.accounts.some(
+          (a) => a.providerId === parsedDetail.providerId && a.uuid === parsedDetail.uuid
+        )
+      ) {
+        splitDetailKey = {
+          providerId: parsedDetail.providerId as ProviderId,
+          uuid: parsedDetail.uuid,
+        };
+      }
+    }
+    const showSplitDetail = Boolean(splitDetailKey) && window.innerWidth >= 820;
     return `
-      <main class="wx-stage wx-stage-split-multi">
+      <main class="wx-stage wx-stage-split-multi ${showSplitDetail ? "has-split-detail" : ""}">
         <div class="wx-stage-split wx-stage-body">
           ${renderFpSplitStageGrid(state)}
+          ${showSplitDetail && splitDetailKey ? renderDesktopDetailDrawer(state, provider, false, splitDetailKey) : ""}
         </div>
       </main>
     `;
@@ -8188,7 +8276,7 @@ function renderDesktopStageArea(
               isWindowsFp
                 ? `<button id="fp-rotate-btn" class="wx-hdr-btn" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}">${tHtml("换新指纹")}</button>
             <button id="fp-window-toggle-btn" class="wx-hdr-btn ${activeDetached ? "active" : ""}" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${activeDetached ? tHtml("把指纹浏览器收回贴靠到右侧栏") : tHtml("弹出为独立大窗口（恢复标准标题栏与边框）")}">${activeDetached ? tHtml("收回贴靠") : tHtml("弹出大窗")}</button>
-            <button id="fp-sleep-btn" class="wx-hdr-btn" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("休眠释放：立即结束该账号指纹浏览器进程释放内存（保留资料与 Cookie）")}">${tHtml("休眠释放")}</button>`
+            <button id="fp-sleep-btn" class="wx-hdr-btn icon-only danger" data-fp-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("关闭并释放后台内存（保留资料与 Cookie）")}" aria-label="${tHtml("关闭并释放后台内存")}">×</button>`
                 : ""
             }
             <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>
@@ -10415,9 +10503,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const installed = Boolean(st?.installed);
     const pinned = st?.pinned_version || FP_KERNEL_PINNED_VERSION;
     const versionLabel = installed
-      ? st?.version === pinned || !st?.version
-        ? FP_KERNEL_PINNED_LABEL
-        : st?.version || FP_KERNEL_PINNED_LABEL
+      ? formatFpKernelInstalledLabel({
+          installed: true,
+          version: st?.version || pinned,
+          asset_tag: st?.asset_tag,
+        })
       : t("未安装");
     const statusText = installed
       ? st?.needs_upgrade
@@ -10432,11 +10522,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const hasOld = oldDirs.length > 0 || Boolean(legacy);
     const busyAction = modal.busyAction ?? null;
     const busy = Boolean(modal.busy);
+    const kUpdate = modal.kernelUpdate ?? null;
+    const kUpdateChecking = Boolean(modal.kernelUpdateChecking);
+    const kUpdateError = modal.kernelUpdateError ?? null;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card fp-kernel-modal-card">
           <div class="modal-title">${tHtml("指纹内核管理")}</div>
-          <div class="modal-desc">${tHtml("管理指纹内核（{0}）：下载 / 导入 / 清缓存 / 清理旧内核；所有操作都保留当前在用内核与全部指纹、Cookie、登录态与配置。", FP_KERNEL_PINNED_LABEL)}</div>
+          <div class="modal-desc">${tHtml("管理指纹内核（{0}）：下载 / 导入 / 清缓存 / 清理旧内核 / 检查更新；所有操作都保留当前在用内核与全部指纹、Cookie、登录态与配置。", FP_KERNEL_PINNED_LABEL)}</div>
           <div class="fk-status-box">
             <div><strong>${tHtml("当前内核：")}</strong>${escapeHtml(statusText)}</div>
             ${st?.path || st?.dir ? `<div class="fk-path-line" title="${escapeHtml(st?.path || st?.dir || "")}">${escapeHtml(st?.path || st?.dir || "")}</div>` : ""}
@@ -10471,7 +10564,52 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
               <button id="fk-clean-old-btn" class="btn danger" type="button" ${busy || !supported || modal.scanLoading ? "disabled" : ""}>${busyAction === "remove" ? tHtml("清理中…") : tHtml("一键清理旧内核")}</button>
             </div>
+            <div class="fk-action-row">
+              <div class="fk-action-info">
+                <div class="fk-action-title">${tHtml("检查内核更新")}</div>
+                <div class="fk-action-desc">${tHtml("查询 Moltskin-Browser 最新 Release 的 Windows 独立内核资产，只做查询并展示更新内容与版本对比；是否升级完全由你决定，不点「下载并安装此版本」绝不自动下载或覆盖")}</div>
+              </div>
+              <button id="fk-check-update-btn" class="btn" type="button" ${busy || kUpdateChecking || !supported ? "disabled" : ""}>${kUpdateChecking ? tHtml("检查中…") : tHtml("检查更新")}</button>
+            </div>
           </div>
+          ${
+            kUpdateError
+              ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(kUpdateError))}</div>`
+              : ""
+          }
+          ${
+            kUpdate
+              ? `<div class="fk-update-box ${kUpdate.updateAvailable ? "has-update" : "is-latest"}">
+                  <div class="fk-update-head">
+                    <span class="fk-update-title">${kUpdate.updateAvailable ? tHtml("发现新内核版本") : tHtml("已是最新内核")}</span>
+                    ${kUpdate.releaseTag ? `<span class="fk-update-release-tag">Release ${escapeHtml(kUpdate.releaseTag)}</span>` : ""}
+                  </div>
+                  <div class="fk-update-versions">
+                    <div class="fk-update-ver-row"><span>${tHtml("当前版本")}</span><strong>${escapeHtml(kUpdate.currentLabel || versionLabel)}</strong></div>
+                    <div class="fk-update-ver-row"><span>${tHtml("最新版本")}</span><strong>${escapeHtml(
+                      [
+                        kUpdate.assetVersion ? `Moltskin ${kUpdate.assetVersion}` : "",
+                        kUpdate.assetTag ? `(${kUpdate.assetTag})` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ") || kUpdate.assetName || "-"
+                    )}</strong></div>
+                    ${kUpdate.assetName ? `<div class="fk-update-meta-line" title="${escapeHtml(kUpdate.assetName)}">${tHtml("资产")}：${escapeHtml(kUpdate.assetName)}${kUpdate.sizeBytes > 0 ? ` · ${escapeHtml(formatBytes(kUpdate.sizeBytes))}` : ""}</div>` : ""}
+                    ${kUpdate.sha256 ? `<div class="fk-update-meta-line" title="${escapeHtml(kUpdate.sha256)}">SHA-256：${escapeHtml(kUpdate.sha256)}</div>` : `<div class="fk-update-meta-line">${tHtml("官方 Release 未提供 SHA-256，安装时会记录下载文件哈希")}</div>`}
+                    ${kUpdate.publishedAt ? `<div class="fk-update-meta-line">${tHtml("发布时间")}：${escapeHtml(kUpdate.publishedAt)}</div>` : ""}
+                  </div>
+                  <div class="fk-update-notes-head">${tHtml("更新内容")}</div>
+                  <pre class="fk-update-notes">${escapeHtml((kUpdate.notes || "").trim() || t("（该 Release 未附带更新说明）"))}</pre>
+                  ${
+                    kUpdate.updateAvailable && kUpdate.downloadUrl && kUpdate.assetName
+                      ? `<div class="fk-update-actions">
+                          <button id="fk-install-update-btn" class="btn primary" type="button" ${busy || !supported ? "disabled" : ""}>${busyAction === "update" ? tHtml("下载安装中…") : t("下载并安装此版本（{0}）", kUpdate.assetTag || kUpdate.assetVersion || kUpdate.assetName)}</button>
+                        </div>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
           <div class="fk-old-box">
             <div class="fk-old-head">${tHtml("旧内核残留")}</div>
             ${
@@ -11991,13 +12129,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     `
                   )
                   .join("")}
-                <div class="settings-nav-footer">
-                  <button id="settings-update-btn" class="settings-nav-link" type="button">
-                    <span class="settings-nav-link-icon">${ICON_UPDATE}</span>
-                    <span>${tHtml("检查更新")}</span>
-                    ${updateState.result?.hasUpdate ? `<span class="settings-nav-badge">v${escapeHtml(updateState.result.latestVersion)}</span>` : ""}
-                  </button>
-                </div>
               </aside>
               <div class="settings-content-col">
                 <div class="settings-content-head">
@@ -12278,7 +12409,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     (m) => m.providerId === acc.providerId && m.uuid === acc.uuid
                   );
                   const cookieHint = formatCookieExpiry(acc);
-                  const cueRoles = acc.providerId === "cue" ? (acc.cueAgents ?? []) : [];
+                  const cueRoles = acc.providerId === "cue" ? (acc.cueAgents ?? []).filter((a) => !a.isChannel) : [];
                   const subRolesHtml =
                     cueRoles.length > 0
                       ? `<div class="cue-subroles-box">
@@ -12490,7 +12621,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           const curWorkNote = roleRec?.workNote ?? "";
           const curCueAgentUid = roleRec?.cueAgentUid ?? "";
           const cueAgentsList =
-            !meta.isExternal && meta.acc?.providerId === "cue" ? (meta.acc.cueAgents ?? []) : [];
+            !meta.isExternal && meta.acc?.providerId === "cue"
+              ? (meta.acc.cueAgents ?? []).filter((a) => !a.isChannel)
+              : [];
           const cueRoleSelectHtml =
             cueAgentsList.length > 0
               ? `
@@ -15438,7 +15571,6 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
 }
 
 function renderMobileMeTab(state: ManagerSnapshot): string {
-  const hasUpdate = Boolean(updateState.result?.hasUpdate);
   const supportsPool = supportsAccountProxy(state.platform);
   const poolCount = (state.proxyPools ?? []).length;
   const extCount = (state.externalAgents ?? []).length;
@@ -15615,14 +15747,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-val">${themeLabel(themeMode)}</span>
             <span class="me-cell-arrow">›</span>
           </button>
-          <button id="check-update-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_UPDATE}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("检查更新")}</span>
-            </span>
-            ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
-            <span class="me-cell-arrow">›</span>
-          </button>
           <button id="sponsor-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_SPONSOR}</span>
             <span class="me-cell-main">
@@ -15695,7 +15819,9 @@ function supportsLightweightMode(acc: AccountRecord | undefined): boolean {
   if (!acc) return false;
   if (acc.providerId === "xiaodou") return !isMobilePlatform(snapshot?.platform);
   if (acc.providerId === "hark" || acc.providerId === "muse") {
-    return acc.authState === "authenticated" || Boolean(acc.lightweightChat);
+    // v31.5：网页在线时即使登录态暂时处于待检测（unknown）也稳定显示「协议 | 网页」切换，
+    // 不再因为一次 Cookie 同步/校验波动而整段消失又重现（顶栏闪屏）；仅明确登出才隐藏。
+    return acc.authState !== "logged_out" || Boolean(acc.lightweightChat);
   }
   return false;
 }
@@ -15708,13 +15834,15 @@ function supportsLightweightMode(acc: AccountRecord | undefined): boolean {
  *  - mode = "light"：当前是轻量会话，点「网页」应为 enabled=false（当前态 1）。
  *  同时用 proto / web 类区分选中态颜色（协议=绿、网页=蓝白字高亮）。 */
 function renderFpModeSeg(acc: AccountRecord, mode: "web" | "light"): string {
+  // v31.5（防闪屏）：两个选项始终渲染同一种 <button>、不随选中态改 padding/字重跳宽，
+  // 当前态加 active + aria-current 且不绑点击；避免切换瞬间 DOM 标签/宽度变化导致顶栏抖动闪烁。
   const protoHtml =
     mode === "light"
-      ? `<span class="wx-mode-opt proto active" aria-current="true">${tHtml("协议")}</span>`
+      ? `<button class="wx-mode-opt proto active" aria-current="true" type="button">${tHtml("协议")}</button>`
       : `<button class="wx-mode-opt proto" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="0" title="${tHtml("切换到协议会话（原生协议对话）")}" type="button">${tHtml("协议")}</button>`;
   const webHtml =
     mode === "web"
-      ? `<span class="wx-mode-opt web active" aria-current="true">${tHtml("网页")}</span>`
+      ? `<button class="wx-mode-opt web active" aria-current="true" type="button">${tHtml("网页")}</button>`
       : `<button class="wx-mode-opt web" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="1" title="${tHtml("切换到网页会话")}" type="button">${tHtml("网页")}</button>`;
   return `<div class="wx-mode-seg wx-split-mode-seg" role="group" aria-label="${tHtml("网页 / 协议会话切换")}">${protoHtml}${webHtml}</div>`;
 }
@@ -16210,8 +16338,14 @@ function renderDirectChatShell(
               const copyBtnHtml = msg.content.trim()
                 ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button><button class="mini-link-btn" data-save-note-direct-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button>`
                 : "";
+              // v31.5（需求 10）：Cue 群聊（channel）里多成员发言时优先显示远端带回来的成员名，
+              // 没有成员名或 1v1 私聊时回退原有账号名称显示，不影响其他平台。
+              const assistantSenderLabel =
+                cfg.providerId === "cue" && msg.senderName && msg.senderName.trim()
+                  ? msg.senderName.trim()
+                  : cfg.displayName;
               const metaParts = [
-                !isMobile ? `<span class="group-msg-name">${escapeHtml(cfg.displayName)}</span>` : "",
+                !isMobile ? `<span class="group-msg-name">${escapeHtml(assistantSenderLabel)}</span>` : "",
                 statusPill,
                 cancelBtnHtml,
               ]
@@ -16626,7 +16760,13 @@ function renderNativeDirectStageCard(
                 : cueAgents
                     .map((ag) => {
                       const active = ag.agentUid === activeCueUid;
-                      const kindTag = ag.isCustom ? t("自定义") : ag.isManus ? "Manus" : "Agent";
+                      const kindTag = ag.isChannel
+                        ? t("群聊")
+                        : ag.isCustom
+                          ? t("自定义")
+                          : ag.isManus
+                            ? "Manus"
+                            : "Agent";
                       return `
                         <div class="cue-agent-pill-wrap ${active ? "active" : ""}">
                           <button class="cue-agent-pill-btn ${active ? "active" : ""}" data-select-cue-agent="${escapeHtml(ag.agentUid)}" type="button" title="${escapeHtml(ag.rolePrompt || ag.description || ag.name)}" ${cueStageBusy ? "disabled" : ""}>
@@ -16656,12 +16796,12 @@ function renderNativeDirectStageCard(
                 <div class="cue-role-composer-row">
                   <input id="cue-role-name-input" class="modal-input" maxlength="48" placeholder="${tHtml("角色名称（如：产品经理 / 审计员）")}" value="${escapeHtml(cueRoleNameDraft)}" ${cueStageBusy ? "disabled" : ""} />
                   ${
-                    cueAgents.filter((a) => !a.isCustom).length > 0
+                    cueAgents.filter((a) => !a.isCustom && !a.isChannel).length > 0
                       ? `
                         <select id="cue-role-session-select" class="modal-input modal-select" ${cueStageBusy ? "disabled" : ""}>
                           <option value="">${tHtml("复用当前 Agent 会话")}</option>
                           ${cueAgents
-                            .filter((a) => !a.isCustom)
+                            .filter((a) => !a.isCustom && !a.isChannel)
                             .map(
                               (a) =>
                                 `<option value="${escapeHtml(a.sessionUid)}" ${cueRoleSessionDraft === a.sessionUid ? "selected" : ""}>${tHtml("绑定 Agent：{0}", escapeHtml(a.name))}</option>`
@@ -19234,7 +19374,7 @@ function render(): void {
   lastRenderedModalKind = modal.kind;
   shouldAnimateModal = false;
   lastRenderedViewMode = viewMode;
-  lastRenderedSnapshotJson = JSON.stringify(snapshot);
+  lastRenderedSnapshotJson = snapshotContentSignature(snapshot);
   if (
     activeQuotaHoverKey &&
     snapshot &&
@@ -20813,6 +20953,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#desktop-drawer-close-btn")?.addEventListener("click", () => {
+    // v31.5（需求 2）：分屏格「···」详情抽屉单独维护开关，收起后恢复分屏网格完整宽度。
+    if (fpSplitDetailSlot >= 0) {
+      fpSplitDetailSlot = -1;
+      lastSyncedFpSplitKey = "";
+      render();
+      forceFpLayoutResync();
+      return;
+    }
     void setDesktopDrawerOpen(false);
   });
 
@@ -21135,6 +21283,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       scanLoading: true,
       removeResult: null,
       cacheResult: null,
+      kernelUpdate: null,
+      kernelUpdateChecking: false,
+      kernelUpdateError: null,
     });
     try {
       const status = await invoke<FpKernelStatusPayload>("check_fp_kernel_status");
@@ -21242,6 +21393,68 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } catch (err) {
       if (modal.kind === "fp-kernel") {
         modal.error = t("手动导入指纹内核失败：{0}", String(err));
+        modal.message = null;
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
+    }
+  });
+
+  // v31.5（需求 7）：「检查内核更新」——只读请求 GitHub 最新 Release 并展示版本对比/更新内容，不自动下载。
+  document.querySelector("#fk-check-update-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "fp-kernel" || modal.busy || modal.kernelUpdateChecking) return;
+    modal.kernelUpdateChecking = true;
+    modal.kernelUpdateError = null;
+    render();
+    try {
+      const info = await invoke<FpKernelUpdateInfoPayload>("check_fp_kernel_update");
+      if (modal.kind === "fp-kernel") {
+        modal.kernelUpdate = info;
+        modal.kernelUpdateChecking = false;
+        modal.kernelUpdateError = null;
+        render();
+      }
+    } catch (err) {
+      if (modal.kind === "fp-kernel") {
+        modal.kernelUpdate = null;
+        modal.kernelUpdateChecking = false;
+        modal.kernelUpdateError = t("检查内核更新失败：{0}", String(err));
+        render();
+      }
+    }
+  });
+
+  // v31.5（需求 7）：用户主动点「下载并安装此版本」后才下载/校验/解压安装（复用现有内核安装流程）。
+  document.querySelector("#fk-install-update-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "fp-kernel" || modal.busy) return;
+    const info = modal.kernelUpdate;
+    if (!info?.updateAvailable || !info.downloadUrl || !info.assetName) return;
+    modal.busy = true;
+    modal.busyAction = "update";
+    modal.error = null;
+    modal.message = t("正在下载并安装内核更新 {0}，请稍候…", info.assetTag || info.assetVersion || info.assetName);
+    render();
+    try {
+      const out = await invoke<FpKernelStatusPayload>("install_fp_kernel_update", {
+        downloadUrl: info.downloadUrl,
+        assetName: info.assetName,
+        sha256: info.sha256 ?? null,
+      });
+      applyFpKernelStatus(out);
+      updateFpKernelButton();
+      if (modal.kind === "fp-kernel") {
+        modal.status = out;
+        modal.message = t("内核更新安装完成：{0}", formatFpKernelInstalledLabel(out));
+        modal.kernelUpdate = null;
+        modal.kernelUpdateError = null;
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
+    } catch (err) {
+      if (modal.kind === "fp-kernel") {
+        modal.error = t("安装内核更新失败：{0}", String(err));
         modal.message = null;
         modal.busy = false;
         modal.busyAction = null;
@@ -21465,16 +21678,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-  document.querySelector("#settings-update-btn")?.addEventListener("click", async () => {
-    await setModal({ kind: "update" });
-    const stale =
-      !updateState.result ||
-      (!updateState.result.hasUpdate && Date.now() - updateState.lastCheckedAt > 5 * 60 * 1000);
-    if (stale && !updateState.checking && !updateState.installing) {
-      await runCheckForUpdates(false);
-    }
-  });
-
   document.querySelectorAll<HTMLButtonElement>("[data-fp-split-mode]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const raw = Number(btn.dataset.fpSplitMode);
@@ -21515,6 +21718,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       fpSplitMode = nextMode;
       fpSplitPickerSlot = -1;
+      fpSplitDetailSlot = -1;
       fpSplitSelectedSlots = [];
       if (nextMode > 1) {
         if (selectedKeysForTwo.length > 0) {
@@ -21553,10 +21757,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       // 模式切换后立即重测整张舞台（含单窗 .wx-webview-mount-hole）并同步后端，消除切换瞬间的贴靠滞后。
       forceFpLayoutResync();
+      // v31.5（分屏更顺畅）：各格并行 ensure，不再串行等待每个账号拉起后才轮到下一个。
       if (nextMode > 1) {
-        for (const key of fpSplitSlots) {
-          if (key) await ensureFpSplitSlotRunning(key);
-        }
+        await Promise.all(
+          fpSplitSlots.filter(Boolean).map((key) => ensureFpSplitSlotRunning(key))
+        );
       }
       if (carryOverKey) {
         const targetPid = carryOverKey.providerId;
@@ -21582,8 +21787,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             ? null
             : { providerId: targetPid, uuid: targetUuid }
         );
+        forceFpLayoutResync();
       }
-      forceFpLayoutResync();
     });
   });
 
@@ -21593,7 +21798,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (Date.now() < fpSplitDragSuppressClickUntil) return;
       if (
         (ev.target as HTMLElement | null)?.closest(
-          "[data-fp-slot-clear], [data-fp-slot-sleep], [data-fp-slot-pick], [data-fp-slot-rotate], [data-fp-slot-detach], [data-split-refresh], [data-fp-split-picker]"
+          "[data-fp-slot-clear], [data-fp-slot-detail], [data-fp-slot-pick], [data-fp-slot-rotate], [data-fp-slot-detach], [data-split-refresh], [data-fp-split-picker]"
         )
       ) {
         return;
@@ -21608,6 +21813,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // v28（问题 #5）：点窗格标题/空白格即选中窗格：
       // - 4 分屏：最多选 2 个（按点击顺序，选第 3 个时替换最早选中的那个），用于点顶栏「2分屏」直接切到这两个账号；
       // - 2 分屏：只选这 1 格，用于点顶栏「单屏」直接展示该格账号。
+      const prevActive = fpSplitActiveSlot;
+      const prevSelected = fpSplitSelectedSlots.join(",");
       if (fpSplitMode === 4) {
         const pos = fpSplitSelectedSlots.indexOf(idx);
         if (pos >= 0) {
@@ -21619,12 +21826,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } else if (fpSplitMode === 2) {
         fpSplitSelectedSlots = [idx];
       }
-      if (fpSplitActiveSlot === idx && fpSplitMode !== 4) {
-        saveFpSplitLayout();
-        render();
+      if (fpSplitActiveSlot !== idx) fpSplitActiveSlot = idx;
+      // v31.5（分屏更顺畅）：选中态没变化时不重绘整页 DOM。
+      if (prevActive === fpSplitActiveSlot && prevSelected === fpSplitSelectedSlots.join(",")) {
         return;
       }
-      fpSplitActiveSlot = idx;
       saveFpSplitLayout();
       render();
     });
@@ -21641,7 +21847,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const downTarget = ev.target as HTMLElement | null;
         if (
           downTarget?.closest(
-            "button, a, input, select, textarea, [data-fp-slot-clear], [data-fp-slot-sleep], [data-fp-slot-pick], [data-fp-slot-rotate], [data-fp-slot-detach], [data-split-refresh], [data-fp-split-picker], [data-toggle-lightweight-uuid], [data-fp-split-native-auth-open]"
+            "button, a, input, select, textarea, [data-fp-slot-clear], [data-fp-slot-detail], [data-fp-slot-pick], [data-fp-slot-rotate], [data-fp-slot-detach], [data-split-refresh], [data-fp-split-picker], [data-toggle-lightweight-uuid], [data-fp-split-native-auth-open]"
           )
         ) {
           return;
@@ -21776,42 +21982,49 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  // v31.5（需求 1）：取消「休眠释放」按钮——分屏格「×」统一为「关闭该格 + 优雅结束后台内核释放内存」：
+  // 先清空该格并刷新布局，再对原账号调用 sleep_fp_account（WM_CLOSE 落盘 Cookie → 关闭 chrome.exe，
+  // 不删数据 / 不丢 Cookie / 不丢 FP #）；全程静默不弹顶条。
   document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-clear]").forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      const idx = Number(btn.dataset.fpSlotClear);
-      if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
-      fpSplitSlots[idx] = "";
-      fpSplitPickerSlot = -1;
-      fpSplitSelectedSlots = fpSplitSelectedSlots.filter((s) => s !== idx);
-      lastSyncedFpSplitKey = "";
-      saveFpSplitLayout();
-      render();
-      syncFpSplitLayoutToBackend(true);
-    });
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-sleep]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      const idx = Number(btn.dataset.fpSlotSleep);
+      const idx = Number(btn.dataset.fpSlotClear);
       if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
       const parsed = parseFpSplitSlotKey(fpSplitSlots[idx] || "");
       fpSplitSlots[idx] = "";
       fpSplitPickerSlot = -1;
+      if (fpSplitDetailSlot === idx) fpSplitDetailSlot = -1;
       fpSplitSelectedSlots = fpSplitSelectedSlots.filter((s) => s !== idx);
       lastSyncedFpSplitKey = "";
       saveFpSplitLayout();
       render();
+      syncFpSplitLayoutToBackend(true);
       if (parsed) {
         try {
           await invoke<boolean>("sleep_fp_account", { uuid: parsed.uuid });
-          showInlineNotice(t("已休眠释放该格账号的指纹浏览器内存，资料与 Cookie 已保留"));
-        } catch (err) {
-          showInlineNotice(String(err));
+          await refreshFpAccountUi(parsed.uuid);
+        } catch {
+          // 静默：优雅释放失败不影响已清空的格子。
         }
       }
-      syncFpSplitLayoutToBackend(true);
+    });
+  });
+
+  // v31.5（需求 2）：分屏格「···」—打开/收起该格账号的详情抽屉（复用单屏详情面板，纯实底不挡 Chrome）。
+  document.querySelectorAll<HTMLButtonElement>("[data-fp-slot-detail]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const idx = Number(btn.dataset.fpSlotDetail);
+      if (!Number.isFinite(idx) || idx < 0 || idx >= fpSplitSlots.length) return;
+      const key = fpSplitSlots[idx] || "";
+      if (!key) return;
+      fpSplitDetailSlot = fpSplitDetailSlot === idx ? -1 : idx;
+      fpSplitPickerSlot = -1;
+      fpSplitActiveSlot = idx;
+      saveFpSplitLayout();
+      lastSyncedFpSplitKey = "";
+      render();
+      forceFpLayoutResync();
     });
   });
 
@@ -22019,8 +22232,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const uuid = btn?.dataset.fpUuid;
     if (!uuid) return;
     try {
-      // v30（问题 #5 + 静音要求）：单屏「休眠释放」= 优雅结束内核进程（WM_CLOSE 刷盘，未运行也不报错）→
-      // 后端立即清掉 active_slot 并推送快照，单屏舞台变成「未选账号 / 新增登录」的白板占位（不删账号资料、
+      // v31.5（需求 1）：单屏顶栏「×」= 关闭并释放后台内存：优雅结束内核进程（WM_CLOSE 刷盘，未运行也不报错）→
+      // 后端立即清掉 active_slot 并推送快照，单屏右侧变为未选账号的干净空白占位（不删账号资料、
       // 不清 Cookie 与登录态；重点左侧账号或刷新即可重新拉起）。全程不弹顶条提示。
       await invoke<boolean>("sleep_fp_account", { uuid, releaseSingle: true });
       await refreshFpAccountUi(uuid);
@@ -31506,7 +31719,7 @@ async function bootstrap(): Promise<void> {
       !hasActiveExtensionModal() &&
       viewMode === lastRenderedViewMode &&
       lastRenderedSnapshotJson !== "" &&
-      JSON.stringify(nextSnapshot) === lastRenderedSnapshotJson
+      snapshotContentSignature(nextSnapshot) === lastRenderedSnapshotJson
     ) {
       acceptSnapshot(nextSnapshot);
       return;

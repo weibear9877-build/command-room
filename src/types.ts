@@ -435,6 +435,7 @@ export interface CueAgentProfile {
   avatarUrl?: string | null;
   isManus: boolean;
   isCustom?: boolean;
+  isChannel?: boolean;
   rolePrompt?: string | null;
 }
 
