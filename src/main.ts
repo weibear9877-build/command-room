@@ -812,6 +812,18 @@ type ModalMode =
       maxDevices: number;
       error?: string;
       hint?: string;
+    }
+  | {
+      kind: "fp-kernel";
+      busy?: boolean;
+      busyAction?: "install" | "import" | "remove" | "cache" | null;
+      status?: FpKernelStatusPayload | null;
+      message?: string | null;
+      error?: string | null;
+      scan?: OldKernelScanPayload | null;
+      scanLoading?: boolean;
+      removeResult?: OldKernelRemoveResultPayload | null;
+      cacheResult?: FpCacheClearResultPayload | null;
     };
 
 const groupApprovalInputDrafts: Record<string, string> = {};
@@ -3242,10 +3254,13 @@ async function activateFpSplitAccount(providerId: string, uuid: string): Promise
   await placeFpSplitAccount(target, providerId, uuid);
 }
 
-// ---------- v28（问题 #6）：指针捕获拖拽左侧会话 → 替换右侧任意窗格（单屏 / 2 分屏 / 4 分屏） ----------
+// ---------- v28（问题 #6）+ v30（问题 #1）：指针拖拽左侧会话 → 右侧窗格替换 / 左栏内自定义排序 ----------
 // 原生贴靠的 Chrome HWND 盖在 WebView2 上方，会吞掉网页区域的 HTML5 drop 事件；
-// 因此用 pointerdown + setPointerCapture + pointermove/pointerup，并用 getBoundingClientRect()
-// 命中右侧窗格矩形（移动 > 6px 才开始拖拽，普通点击不受影响）。
+// 因此统一用 pointerdown + setPointerCapture + pointermove/pointerup，并用 getBoundingClientRect()
+// 命中右侧窗格矩形（移动 > 6px 才激活，普通点击不受影响）。
+// v30（问题 #1）：左栏会话行/账号行已全部去掉 `draggable="true"`，并将「左栏竖直排序」也改为自定义指针
+// 排序（复用原 .drag-over-top/.drag-over-bottom 指示 + applyChatOrderReorder / reorder_accounts），
+// 彻底杜绝 Windows WebView2 里拖拽时冒出浏览器原生 HTML5 虚影 + ⊘ 禁止光标的问题。
 type FpPaneDropTarget = { kind: "single" } | { kind: "slot"; index: number };
 
 type FpConvDragPayload =
@@ -3259,9 +3274,15 @@ let fpConvDrag: {
   payload: FpConvDragPayload;
   sourceEl: HTMLElement;
   active: boolean;
+  /** v30（问题 #1）：激活后的模式——"pane" 向右拖到右侧窗格替换；"reorder" 左栏内竖直排序。 */
+  mode: "pane" | "reorder";
   hoverTarget: FpPaneDropTarget | null;
   hoverEl: HTMLElement | null;
   pill: HTMLElement | null;
+  /** v30（问题 #1）：自定义竖直排序状态（替代原生 HTML5 拖拽）。 */
+  reorderKind: "chat" | "account" | null;
+  reorderTargetEl: HTMLElement | null;
+  reorderInsertBefore: boolean;
 } | null = null;
 
 /** v29（问题 #8）：拖拽期间收到 manager-state-changed 时先挂起整页 render()，松手/取消后再补一次。 */
@@ -3318,6 +3339,124 @@ function fpPaneHitTest(x: number, y: number): FpPaneDropTarget | null {
   return null;
 }
 
+/** v30（问题 #1）：判断该行是否允许左栏内竖直排序（与渲染时的 canDragChatRow / canReorderAccs 一致）。 */
+function fpConvDragRowReorderAllowed(row: HTMLElement): "chat" | "account" | null {
+  if (row.matches(".wx-chat-row[data-chat-entry-id]")) {
+    return row.dataset.chatReorder === "1" ? "chat" : null;
+  }
+  if (row.matches(".account-row[data-switch-uuid], .wx-contact-row[data-switch-uuid]")) {
+    return row.dataset.accountReorder === "1" ? "account" : null;
+  }
+  return null;
+}
+
+function fpConvDragClearReorderMarks(): void {
+  document
+    .querySelectorAll<HTMLElement>(".drag-over-top, .drag-over-bottom")
+    .forEach((el) => el.classList.remove("drag-over-top", "drag-over-bottom"));
+  if (fpConvDrag) {
+    fpConvDrag.reorderTargetEl = null;
+    fpConvDrag.reorderInsertBefore = false;
+  }
+}
+
+/** v30（问题 #1）：按当前指针位置更新左栏内竖直排序的插入指示（同组、同服务、非自身）。 */
+function fpConvDragUpdateReorder(
+  drag: NonNullable<typeof fpConvDrag>,
+  x: number,
+  y: number
+): void {
+  if (!snapshot) return;
+  const el = document.elementFromPoint(x, y) as HTMLElement | null;
+  let target: HTMLElement | null = null;
+  if (drag.reorderKind === "chat") {
+    const cand = el?.closest<HTMLElement>(".wx-chat-row[data-chat-entry-id]") ?? null;
+    if (
+      cand &&
+      cand !== drag.sourceEl &&
+      Boolean(cand.dataset.chatEntryId) &&
+      cand.dataset.chatEntryId !== drag.sourceEl.dataset.chatEntryId &&
+      cand.dataset.chatPinned === drag.sourceEl.dataset.chatPinned &&
+      cand.closest(".wx-chat-list") === drag.sourceEl.closest(".wx-chat-list")
+    ) {
+      target = cand;
+    }
+  } else if (drag.reorderKind === "account") {
+    const cand =
+      el?.closest<HTMLElement>(
+        ".account-row[data-switch-uuid], .wx-contact-row[data-switch-uuid]"
+      ) ?? null;
+    if (
+      cand &&
+      cand !== drag.sourceEl &&
+      !cand.classList.contains("wx-chat-row") &&
+      cand.dataset.accountReorder === "1" &&
+      Boolean(cand.dataset.switchUuid) &&
+      cand.dataset.switchUuid !== drag.sourceEl.dataset.switchUuid &&
+      cand.parentElement === drag.sourceEl.parentElement &&
+      resolveElementProviderId(cand, snapshot.selectedProviderId) ===
+        resolveElementProviderId(drag.sourceEl, snapshot.selectedProviderId)
+    ) {
+      target = cand;
+    }
+  }
+  if (target === drag.reorderTargetEl) return;
+  fpConvDragClearReorderMarks();
+  if (target) {
+    const rect = target.getBoundingClientRect();
+    const insertBefore = y < rect.top + rect.height / 2;
+    drag.reorderTargetEl = target;
+    drag.reorderInsertBefore = insertBefore;
+    target.classList.toggle("drag-over-top", insertBefore);
+    target.classList.toggle("drag-over-bottom", !insertBefore);
+  }
+}
+
+/** v30（问题 #1）：落点排序（与原生 drop 时的算法一致）。 */
+async function fpConvDragApplyReorder(
+  kind: "chat" | "account",
+  sourceEl: HTMLElement,
+  target: HTMLElement,
+  insertBefore: boolean
+): Promise<void> {
+  if (!snapshot) return;
+  if (kind === "chat") {
+    const srcId = sourceEl.dataset.chatEntryId;
+    const targetId = target.dataset.chatEntryId;
+    if (!srcId || !targetId || srcId === targetId) return;
+    if (sourceEl.dataset.chatPinned !== target.dataset.chatPinned) return;
+    const visibleIds = Array.from(
+      document.querySelectorAll<HTMLElement>(".wx-chat-row[data-chat-entry-id]")
+    )
+      .map((el) => el.dataset.chatEntryId)
+      .filter((x): x is string => Boolean(x));
+    const reorderedVisible = [...visibleIds];
+    const fromVis = reorderedVisible.indexOf(srcId);
+    if (fromVis === -1) return;
+    reorderedVisible.splice(fromVis, 1);
+    const toVis = reorderedVisible.indexOf(targetId);
+    if (toVis === -1) return;
+    reorderedVisible.splice(insertBefore ? toVis : toVis + 1, 0, srcId);
+    applyChatOrderReorder(visibleIds, reorderedVisible);
+    rerenderPreservingScroll();
+    return;
+  }
+  const srcUuid = sourceEl.dataset.switchUuid;
+  const targetUuid = target.dataset.switchUuid;
+  if (!srcUuid || !targetUuid || srcUuid === targetUuid) return;
+  const pid = resolveElementProviderId(sourceEl, snapshot.selectedProviderId);
+  if (resolveElementProviderId(target, snapshot.selectedProviderId) !== pid) return;
+  const ordered = snapshot.accounts.filter((a) => a.providerId === pid).map((a) => a.uuid);
+  const fromIdx = ordered.indexOf(srcUuid);
+  if (fromIdx === -1) return;
+  ordered.splice(fromIdx, 1);
+  const toIdx = ordered.indexOf(targetUuid);
+  if (toIdx === -1) return;
+  ordered.splice(insertBefore ? toIdx : toIdx + 1, 0, srcUuid);
+  await callCommand("reorder_accounts", { providerId: pid, orderedUuids: ordered });
+  rerenderPreservingScroll();
+}
+
 function fpConvDragClearHover(): void {
   document
     .querySelectorAll<HTMLElement>(".fp-pane-drop-hover")
@@ -3330,6 +3469,7 @@ function fpConvDragClearHover(): void {
 
 function fpConvDragCleanup(): void {
   fpConvDragClearHover();
+  fpConvDragClearReorderMarks();
   if (fpConvDrag?.pill) fpConvDrag.pill.remove();
   if (fpConvDrag) fpConvDrag.sourceEl.classList.remove("fp-conv-dragging");
   document.body.classList.remove("fp-conv-drag-active");
@@ -3457,9 +3597,13 @@ function installFpConvPaneDrag(): void {
       payload,
       sourceEl: row,
       active: false,
+      mode: "pane",
       hoverTarget: null,
       hoverEl: null,
       pill: null,
+      reorderKind: null,
+      reorderTargetEl: null,
+      reorderInsertBefore: false,
     };
   });
 
@@ -3470,26 +3614,44 @@ function installFpConvPaneDrag(): void {
       const dx = ev.clientX - drag.startX;
       const dy = ev.clientY - drag.startY;
       if (Math.sqrt(dx * dx + dy * dy) <= 6) return;
-      // v29（问题 #5）：去掉 |dx| >= |dy| 限制——只要向右过 3px（含斜向下右，比如从左上拖到
-      // 右下第 4 格）就启动「拖到右侧窗格替换」的指针捕获拖拽；纯竖直/向左拖动仍交给左栏原生排序。
-      if (dx <= 3) {
-        fpConvDrag = null;
-        return;
+      // v30（问题 #1）：向右偏移 > 3px（含斜向右下拖到第 4 格）→「拖到右侧窗格替换」模式；
+      // 其余（纯竖直/向左）→ 左栏内自定义指针排序（不再交给原生 HTML5 拖拽，杜绝 ⊘ 虚影）。
+      if (dx > 3) {
+        drag.active = true;
+        drag.mode = "pane";
+        try {
+          drag.sourceEl.setPointerCapture(ev.pointerId);
+        } catch {
+        }
+        drag.sourceEl.classList.add("fp-conv-dragging");
+        document.body.classList.add("fp-conv-drag-active");
+        const pill = document.createElement("div");
+        pill.className = "fp-conv-drag-pill";
+        pill.textContent = drag.payload.label;
+        document.body.appendChild(pill);
+        drag.pill = pill;
+      } else {
+        const kind = fpConvDragRowReorderAllowed(drag.sourceEl);
+        if (!kind) {
+          fpConvDrag = null;
+          return;
+        }
+        drag.active = true;
+        drag.mode = "reorder";
+        drag.reorderKind = kind;
+        try {
+          drag.sourceEl.setPointerCapture(ev.pointerId);
+        } catch {
+        }
+        drag.sourceEl.classList.add("fp-conv-dragging");
+        document.body.classList.add("fp-conv-drag-active");
       }
-      drag.active = true;
-      try {
-        drag.sourceEl.setPointerCapture(ev.pointerId);
-      } catch {
-      }
-      drag.sourceEl.classList.add("fp-conv-dragging");
-      document.body.classList.add("fp-conv-drag-active");
-      const pill = document.createElement("div");
-      pill.className = "fp-conv-drag-pill";
-      pill.textContent = drag.payload.label;
-      document.body.appendChild(pill);
-      drag.pill = pill;
     }
     ev.preventDefault();
+    if (drag.mode !== "pane") {
+      fpConvDragUpdateReorder(drag, ev.clientX, ev.clientY);
+      return;
+    }
     if (drag.pill) {
       drag.pill.style.left = `${ev.clientX + 14}px`;
       drag.pill.style.top = `${ev.clientY + 14}px`;
@@ -3520,16 +3682,38 @@ function installFpConvPaneDrag(): void {
     const drag = fpConvDrag;
     if (!drag || ev.pointerId !== drag.pointerId) return;
     const wasActive = drag.active;
+    const mode = drag.mode;
     const payload = drag.payload;
     const target = drag.hoverTarget;
+    const reorderInfo =
+      drag.reorderKind && drag.reorderTargetEl
+        ? {
+            kind: drag.reorderKind,
+            sourceEl: drag.sourceEl,
+            targetEl: drag.reorderTargetEl,
+            insertBefore: drag.reorderInsertBefore,
+          }
+        : null;
     try {
       drag.sourceEl.releasePointerCapture(ev.pointerId);
     } catch {
     }
     fpConvDragCleanup();
-    if (!wasActive || cancelled || !target) return;
+    if (!wasActive || cancelled) return;
     // 拖拽结束后短时间内屏蔽普通点击，避免行点击事件又触发一次切换。
     suppressMobileRowClickUntilMs = Date.now() + 320;
+    if (mode === "reorder") {
+      if (reorderInfo) {
+        await fpConvDragApplyReorder(
+          reorderInfo.kind,
+          reorderInfo.sourceEl,
+          reorderInfo.targetEl,
+          reorderInfo.insertBefore
+        );
+      }
+      return;
+    }
+    if (!target) return;
     await fpDropConversationOnPane(target, payload);
   };
   document.addEventListener(
@@ -3546,26 +3730,13 @@ function installFpConvPaneDrag(): void {
     },
     true
   );
-  // 向右拖向右侧窗格时取消原生 HTML5 拖放（避免抢夺指针捕获）；竖直拖拽仍保留左栏原有排序/置顶能力。
+  // 指针拖拽进行中彻底屏蔽任何原生 HTML5 dragstart（安全网；左栏行本身已不再 draggable）。
   document.addEventListener(
     "dragstart",
     (ev) => {
-      const drag = fpConvDrag;
-      if (!drag) return;
-      // v29（问题 #5）：只要指针相对起点有任何向右位移（>1px，不论 dy 或是否 >4px），
-      // 立即阻止原生 HTML5 拖拽接管手势；只有纯竖直拖动（clientX <= startX + 1）才放行给左栏原生排序。
-      if (ev.clientX > drag.startX + 1) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        return;
-      }
-      if (drag.active) {
-        ev.preventDefault();
-        ev.stopPropagation();
-      } else {
-        // 纯竖直拖动：交给原生排序拖拽处理。
-        fpConvDrag = null;
-      }
+      if (!fpConvDrag) return;
+      ev.preventDefault();
+      ev.stopPropagation();
     },
     true
   );
@@ -4668,20 +4839,31 @@ function syncDesktopNoticeAutoDismiss(state: ManagerSnapshot): void {
   }
 }
 
+/** v30（问题 #8）：在「指纹内核管理」弹窗内刷新旧内核残留扫描结果。 */
+async function refreshOldKernelScanInModal(): Promise<void> {
+  if (modal.kind !== "fp-kernel") return;
+  modal.scanLoading = true;
+  render();
+  try {
+    const scan = await invoke<OldKernelScanPayload>("scan_old_fp_kernels");
+    if (modal.kind !== "fp-kernel") return;
+    modal.scan = scan;
+    modal.scanLoading = false;
+    render();
+  } catch (err) {
+    if (modal.kind !== "fp-kernel") return;
+    modal.scanLoading = false;
+    modal.error = String(err);
+    render();
+  }
+}
+
 function renderDesktopNoticeToast(state: ManagerSnapshot): string {
-  const rawText = state.notice?.trim();
-  if (!rawText) return "";
-  // v27（问题 #3）：后台指纹浏览器 Cookie 自动同步提示完全静默；防御式过滤历史/其他路径残留的同类文案。
-  if (rawText.includes("已自动同步") && rawText.includes("到协议聊天登录态")) return "";
-  const text = tBackend(rawText);
-  const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(rawText);
-  return `
-    <div id="wx-top-toast" class="wx-top-toast ${isErr ? "is-error" : "is-info"}" role="status" aria-live="polite">
-      <span class="wx-top-toast-dot" aria-hidden="true"></span>
-      <span class="wx-top-toast-text" title="${escapeHtml(text)}">${escapeHtml(text)}</span>
-      <button id="dismiss-notice-btn" class="wx-top-toast-close" type="button" title="${tHtml("关闭提示")}" aria-label="${tHtml("关闭提示")}">×</button>
-    </div>
-  `;
+  // v30（问题 #4）：Will「顶条偶尔还会跳一些提示，我不需要任何提示」——
+  // 彻底静音所有顶部悬浮提示条（state.notice 仍保留在快照/日志里，不再渲染 `#wx-top-toast`）；
+  // 弹窗表单里的内联错误提示（如代理测速结果、登录/保存校验）保持原样不动。
+  void state;
+  return "";
 }
 
 function clearDownloadToastTimer(): void {
@@ -5202,6 +5384,39 @@ type FpKernelStatusPayload = {
   version?: string | null;
   pinned_version?: string | null;
   needs_upgrade?: boolean;
+};
+
+// v30（问题 #7/#8）：清缓存与旧内核扫描/清理的返回结构。
+type FpCacheClearResultPayload = {
+  freedBytes: number;
+  skipped: number;
+  accounts: number;
+};
+
+type OldKernelDirInfoPayload = {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  current: boolean;
+  inUse: boolean;
+};
+
+type OldKernelScanPayload = {
+  currentName: string;
+  currentPath: string;
+  currentSizeBytes: number;
+  oldDirs: OldKernelDirInfoPayload[];
+  oldTotalBytes: number;
+  legacyDataDir?: OldKernelDirInfoPayload | null;
+  legacyDataBytes: number;
+  protected: string[];
+};
+
+type OldKernelRemoveResultPayload = {
+  removed: OldKernelDirInfoPayload[];
+  skipped: OldKernelDirInfoPayload[];
+  freedBytes: number;
+  scan: OldKernelScanPayload;
 };
 
 function applyFpKernelStatus(status: FpKernelStatusPayload | null | undefined): void {
@@ -6073,7 +6288,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       timeMs: lastTs,
       activityMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `data-chat-reorder="1"` : ""}>
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
@@ -6147,7 +6362,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       timeMs,
       activityMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
+        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `data-chat-reorder="1"` : ""}>
           ${(() => {
             const av = resolveAccountAvatarUrl(acc);
             return `<div class="wx-chat-avatar ${av ? "has-photo" : ""} ${isAlertSub ? "warn" : ""}">
@@ -6214,7 +6429,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       timeMs,
       activityMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `data-chat-reorder="1"` : ""}>
           <div class="wx-chat-avatar wx-ext-avatar">
             <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
             ${active ? `<span class="wx-online-pip"></span>` : ""}
@@ -6383,7 +6598,7 @@ function renderDesktopContactsTab(
                               usesNativeDirectStage(acc) ? t("协议") : t("网页"),
                             ].filter(Boolean);
                             return `
-                              <div class="wx-contact-row account-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${canReorderAccs ? `draggable="true"` : ""}>
+                              <div class="wx-contact-row account-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${canReorderAccs ? `data-account-reorder="1"` : ""}>
                                 ${(() => {
                                   const av = resolveAccountAvatarUrl(acc);
                                   return `<div class="wx-contact-avatar ${av ? "has-photo" : ""} ${isAlertSub ? "warn" : ""}">
@@ -9518,6 +9733,7 @@ async function runDownloadAndInstall(): Promise<void> {
 
 function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "none") return false;
+  if (m.kind === "fp-kernel") return Boolean(m.busy);
   if (m.kind === "update") return updateState.installing;
   if (
     m.kind === "add" ||
@@ -9943,6 +10159,125 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       }
     }
     return "";
+  }
+  if (modal.kind === "fp-kernel") {
+    // v30（问题 #7/#8）：统一的「指纹内核管理」弹窗——自动下载内核 / 手动导入 zip / 一键清缓存 / 一键清理旧内核，
+    // 每个操作配一句说明；全部结果在弹窗内直接展示，不弹顶条 toast。
+    const st = modal.status ?? null;
+    const supported = st?.supported !== false;
+    const installed = Boolean(st?.installed);
+    const pinned = st?.pinned_version || FP_KERNEL_PINNED_VERSION;
+    const versionLabel = installed
+      ? st?.version === pinned || !st?.version
+        ? FP_KERNEL_PINNED_LABEL
+        : st?.version || FP_KERNEL_PINNED_LABEL
+      : t("未安装");
+    const statusText = installed
+      ? st?.needs_upgrade
+        ? t("已安装（旧版）：{0}", versionLabel)
+        : t("已安装：{0}", versionLabel)
+      : t("未安装");
+    const scan = modal.scan ?? null;
+    const removeRes = modal.removeResult ?? null;
+    const cacheRes = modal.cacheResult ?? null;
+    const oldDirs = scan?.oldDirs ?? [];
+    const legacy = scan?.legacyDataDir ?? null;
+    const hasOld = oldDirs.length > 0 || Boolean(legacy);
+    const busyAction = modal.busyAction ?? null;
+    const busy = Boolean(modal.busy);
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card fp-kernel-modal-card">
+          <div class="modal-title">${tHtml("指纹内核管理")}</div>
+          <div class="modal-desc">${tHtml("管理指纹内核（{0}）：下载 / 导入 / 清缓存 / 清理旧内核；所有操作都保留当前在用内核与全部指纹、Cookie、登录态与配置。", FP_KERNEL_PINNED_LABEL)}</div>
+          <div class="fk-status-box">
+            <div><strong>${tHtml("当前内核：")}</strong>${escapeHtml(statusText)}</div>
+            ${st?.path || st?.dir ? `<div class="fk-path-line" title="${escapeHtml(st?.path || st?.dir || "")}">${escapeHtml(st?.path || st?.dir || "")}</div>` : ""}
+            ${!supported ? `<div class="update-error-box" role="alert">${tHtml("当前系统不支持内核级指纹浏览器")}</div>` : ""}
+          </div>
+          <div class="fk-action-list">
+            <div class="fk-action-row">
+              <div class="fk-action-info">
+                <div class="fk-action-title">${tHtml("自动下载内核")}</div>
+                <div class="fk-action-desc" title="${escapeHtml(FP_KERNEL_PINNED_DOWNLOAD_URL)}">${tHtml("从官方 Release 直链自动下载并安装当前内核（{0}）", FP_KERNEL_PINNED_LABEL)}</div>
+              </div>
+              <button id="fk-install-btn" class="btn primary" type="button" ${busy || !supported ? "disabled" : ""}>${busyAction === "install" ? tHtml("下载安装中…") : installed && !st?.needs_upgrade ? tHtml("重新下载安装") : tHtml("自动下载内核")}</button>
+            </div>
+            <div class="fk-action-row">
+              <div class="fk-action-info">
+                <div class="fk-action-title">${tHtml("手动导入 zip")}</div>
+                <div class="fk-action-desc">${tHtml("直接选择本地已下载好的内核 zip（{0}）导入安装", FP_KERNEL_PINNED_WIN64_ZIP)}</div>
+              </div>
+              <button id="fk-import-btn" class="btn" type="button" ${busy || !supported ? "disabled" : ""}>${busyAction === "import" ? tHtml("导入中…") : tHtml("手动导入 zip")}</button>
+            </div>
+            <div class="fk-action-row">
+              <div class="fk-action-info">
+                <div class="fk-action-title">${tHtml("一键清缓存")}</div>
+                <div class="fk-action-desc">${tHtml("仅清理各账号内核里可重新生成的组件/缓存垃圾（如 SODA、component_crx_cache、ShaderCache 等），绝不碰 Cookie、登录态、指纹种子与配置；平时也会在退出/启动时自动静默清理")}</div>
+              </div>
+              <button id="fk-clear-cache-btn" class="btn" type="button" ${busy || !supported ? "disabled" : ""}>${busyAction === "cache" ? tHtml("清理中…") : tHtml("一键清缓存")}</button>
+            </div>
+            <div class="fk-action-row">
+              <div class="fk-action-info">
+                <div class="fk-action-title">${tHtml("一键清理旧内核")}</div>
+                <div class="fk-action-desc">${tHtml("自动保护当前在用内核，仅清理 %LOCALAPPDATA% 下其他旧内核前缀目录（apostate-* / fingerprint-chromium* / moltskin-*）及旧叠号目录，绝不误删其他软件和 com.commandroom.app 数据")}</div>
+              </div>
+              <button id="fk-clean-old-btn" class="btn danger" type="button" ${busy || !supported || modal.scanLoading ? "disabled" : ""}>${busyAction === "remove" ? tHtml("清理中…") : tHtml("一键清理旧内核")}</button>
+            </div>
+          </div>
+          <div class="fk-old-box">
+            <div class="fk-old-head">${tHtml("旧内核残留")}</div>
+            ${
+              modal.scanLoading
+                ? `<div class="fk-old-empty">${tHtml("正在扫描旧内核目录…")}</div>`
+                : hasOld
+                  ? `<div class="fk-old-list">
+                      ${oldDirs
+                        .map(
+                          (d) =>
+                            `<div class="fk-old-item"><span class="fk-old-name" title="${escapeHtml(d.path)}">${escapeHtml(d.name)}</span><span class="fk-old-size">${escapeHtml(formatBytes(d.sizeBytes))}</span></div>`
+                        )
+                        .join("")}
+                      ${
+                        legacy
+                          ? `<div class="fk-old-item"><span class="fk-old-name" title="${escapeHtml(legacy.path)}">${escapeHtml(t("旧版数据目录 {0}", legacy.name))}</span><span class="fk-old-size">${escapeHtml(formatBytes(legacy.sizeBytes))}</span></div>`
+                          : ""
+                      }
+                      <div class="fk-old-total">${tHtml("合计可释放：{0}", formatBytes((scan?.oldTotalBytes ?? 0) + (scan?.legacyDataBytes ?? 0)))}</div>
+                    </div>`
+                  : `<div class="fk-old-empty">${tHtml("无旧内核残留")}</div>`
+            }
+            ${scan?.currentName ? `<div class="fk-old-protect">${tHtml("当前保留（不删）：{0} 与 com.commandroom.app 全部指纹 / Cookie / 配置", scan.currentName)}</div>` : ""}
+          </div>
+          ${
+            removeRes
+              ? `<div class="fp-clean-result-box">
+                  <div><strong>${removeRes.removed.length > 0 ? t("已删除 {0} 项旧内核残留，释放 {1}", String(removeRes.removed.length), formatBytes(removeRes.freedBytes)) : t("未发现可删的旧内核残留")}</strong></div>
+                  ${removeRes.removed.length > 0 ? `<div class="fp-clean-result-sub">${removeRes.removed.map((d) => escapeHtml(d.name)).join("、")}</div>` : ""}
+                  ${removeRes.skipped.length > 0 ? `<div class="fp-clean-result-sub">${tHtml("有 {0} 项正在使用或无法删除已跳过", String(removeRes.skipped.length))}</div>` : ""}
+                </div>`
+              : ""
+          }
+          ${
+            cacheRes
+              ? `<div class="fp-clean-result-box">
+                  <div><strong>${tHtml("已扫描 {0} 个账号，释放 {1}", String(cacheRes.accounts), formatBytes(cacheRes.freedBytes))}</strong></div>
+                  ${
+                    cacheRes.skipped > 0
+                      ? `<div class="fp-clean-result-sub">${tHtml("另有 {0} 个文件正被运行中的内核占用已跳过；关闭该账号窗口或重启软件后会自动再次清理。", String(cacheRes.skipped))}</div>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
+          ${modal.message ? `<div class="fk-msg-box">${escapeHtml(tBackend(modal.message))}</div>` : ""}
+          ${modal.error ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
+          <div class="modal-footer fp-kernel-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
   }
   if (modal.kind === "update") {
     return renderUpdateModal();
@@ -14135,7 +14470,7 @@ function renderAccountRowHtml(
     acc.alias === "已登录账号";
 
   return `
-    <div class="${rowClass}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${!isMobile && canReorder ? `draggable="true"` : ""}>
+    <div class="${rowClass}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${!isMobile && canReorder ? `data-account-reorder="1"` : ""}>
       <div class="account-header">
         <div class="avatar-wrap">
           ${avatarNodeHtml}
@@ -20117,6 +20452,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-desktop-ext-id]").forEach((row) => {
     row.addEventListener("click", async () => {
       if (modal.kind !== "none") return;
+      // v30（问题 #1）：拖拽排序/拖到右侧刚松手时屏蔽尾随的行点击。
+      if (Date.now() < suppressMobileRowClickUntilMs) return;
       const eid = row.dataset.desktopExtId;
       const ext = findDirectExternalAgentById(state, eid);
       if (!ext) return;
@@ -20442,110 +20779,189 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#fp-kernel-btn")?.addEventListener("click", async () => {
+    // v30（问题 #8）：点指纹内核按钮 → 统一的「指纹内核管理」弹窗（自动下载 / 手动导入 zip / 一键清理旧内核），
+    // 不再连弹原生 confirm 绕「取消后才给手动导入入口」；全程不弹顶条 toast。
     if (fpKernelBusy) return;
+    if (modal.kind !== "none") return;
+    await setModal({
+      kind: "fp-kernel",
+      busy: false,
+      busyAction: null,
+      status: null,
+      message: null,
+      error: null,
+      scan: null,
+      scanLoading: true,
+      removeResult: null,
+      cacheResult: null,
+    });
     try {
       const status = await invoke<FpKernelStatusPayload>("check_fp_kernel_status");
       applyFpKernelStatus(status);
       updateFpKernelButton();
-      const pinned = status?.pinned_version || FP_KERNEL_PINNED_VERSION;
-      if (status?.installed && !status.needs_upgrade) {
-        showInlineNotice(
-          t(
-            "已安装指纹内核（{0}）：{1}",
-            status.version === pinned || !status.version ? FP_KERNEL_PINNED_LABEL : status.version,
-            status.path || status.dir || ""
-          )
-        );
-        return;
-      }
-      if (status && status.supported === false) {
-        showInlineNotice(t("当前平台不支持内核级指纹浏览器"));
-        return;
-      }
-      let confirmText: string;
-      if (status?.installed && status.needs_upgrade) {
-        // 旧版（旧 148 / Apostate 155 内核或无版本标记的安装）：一键安装/升级为 Moltskin 159.0.8154.59。
-        confirmText = t(
-          "检测到本机指纹内核为旧版（{0}）。是否立即一键安装/升级为 {1}？（会先关闭正在运行的指纹浏览器，保留账号资料与 Cookie）",
-          status.version || t("无版本标记"),
-          FP_KERNEL_PINNED_LABEL
-        );
-      } else {
-        confirmText = t(
-          "未检测到指纹内核（{0}）。是否现在从官方 Release 直链自动下载并校验安装？\n{1}\n（如国内下载慢，可点「取消」改选本地已下载的 zip 手动导入）",
-          FP_KERNEL_PINNED_LABEL,
-          FP_KERNEL_PINNED_DOWNLOAD_URL
-        );
-      }
-      const ok = typeof window.confirm === "function" ? window.confirm(confirmText) : true;
-      let autoError: string | null = null;
-      if (ok) {
-        fpKernelBusy = true;
-        updateFpKernelButton();
-        showInlineNotice(t("正在下载指纹内核 {0}，请稍候…", FP_KERNEL_PINNED_LABEL));
-        try {
-          const out = await invoke<FpKernelStatusPayload>("install_fp_kernel");
-          applyFpKernelStatus(out);
-          showInlineNotice(
-            t(
-              "指纹内核 {0} 安装完成：{1}",
-              out?.version === pinned || !out?.version ? FP_KERNEL_PINNED_LABEL : out.version,
-              out?.path || out?.dir || ""
-            )
-          );
-        } catch (err) {
-          hideFpKernelProgress();
-          autoError = String(err);
-          showInlineNotice(t("安装指纹内核失败：{0}", autoError));
-        } finally {
-          fpKernelBusy = false;
-          updateFpKernelButton();
-        }
-      }
-      // 自动下载取消或失败时，提供手动导入本地 zip 的兜底入口
-      // （可先从 Google Drive「指纹内核_Moltskin159」备份或官方 Release 下好 zip 再导）。
-      if (!ok || autoError) {
-        const manualTip = autoError
-          ? t(
-              "自动下载安装失败：{0}\n\n是否改为选择本地已下载的 {1} zip 手动导入安装？（可从 Google Drive「指纹内核_Moltskin159」备份拿包）",
-              autoError,
-              FP_KERNEL_PINNED_LABEL
-            )
-          : t(
-              "是否改为选择本地已下载的 {0} zip（{1}）手动导入安装？",
-              FP_KERNEL_PINNED_LABEL,
-              FP_KERNEL_PINNED_WIN64_ZIP
-            );
-        const wantManual = typeof window.confirm === "function" ? window.confirm(manualTip) : false;
-        if (wantManual) {
-          fpKernelBusy = true;
-          updateFpKernelButton();
-          showInlineNotice(t("请选择本地的 {0} 压缩包…", FP_KERNEL_PINNED_WIN64_ZIP));
-          try {
-            const out = await invoke<FpKernelStatusPayload | null>("import_fp_kernel_zip");
-            if (out) {
-              applyFpKernelStatus(out);
-              showInlineNotice(
-                t(
-                  "指纹内核 {0} 安装完成：{1}",
-                  out?.version === pinned || !out?.version ? FP_KERNEL_PINNED_LABEL : out.version,
-                  out?.path || out?.dir || ""
-                )
-              );
-            }
-          } catch (err) {
-            hideFpKernelProgress();
-            showInlineNotice(t("手动导入指纹内核失败：{0}", String(err)));
-          } finally {
-            fpKernelBusy = false;
-            updateFpKernelButton();
-          }
-        }
+      const opened = modal as ModalMode;
+      if (opened.kind === "fp-kernel") {
+        opened.status = status;
+        render();
       }
     } catch (err) {
-      showInlineNotice(t("指纹内核状态检查失败：{0}", String(err)));
+      const opened = modal as ModalMode;
+      if (opened.kind === "fp-kernel") {
+        opened.error = String(err);
+        render();
+      }
+    }
+    await refreshOldKernelScanInModal();
+  });
+
+  document.querySelector("#fk-clear-cache-btn")?.addEventListener("click", async () => {
+    // v30（问题 #7）：弹窗内「一键清缓存」——只清白名单垃圾目录，完成后在弹窗内展示释放容量。
+    if (modal.kind !== "fp-kernel" || modal.busy) return;
+    modal.busy = true;
+    modal.busyAction = "cache";
+    modal.error = null;
+    modal.cacheResult = null;
+    modal.removeResult = null;
+    modal.message = null;
+    render();
+    try {
+      const out = await invoke<FpCacheClearResultPayload>("clear_fp_browser_cache");
+      if (modal.kind === "fp-kernel") {
+        modal.cacheResult = out;
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
+    } catch (err) {
+      if (modal.kind === "fp-kernel") {
+        modal.error = t("清理缓存失败：{0}", String(err));
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
     }
   });
+
+  document.querySelector("#fk-install-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "fp-kernel" || modal.busy) return;
+    modal.busy = true;
+    modal.busyAction = "install";
+    modal.error = null;
+    modal.removeResult = null;
+    modal.cacheResult = null;
+    modal.message = t("正在下载并安装指纹内核 {0}，请稍候…", FP_KERNEL_PINNED_LABEL);
+    render();
+    try {
+      const out = await invoke<FpKernelStatusPayload>("install_fp_kernel");
+      applyFpKernelStatus(out);
+      updateFpKernelButton();
+      if (modal.kind === "fp-kernel") {
+        modal.status = out;
+        modal.message = t("指纹内核 {0} 安装完成。", FP_KERNEL_PINNED_LABEL);
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
+    } catch (err) {
+      if (modal.kind === "fp-kernel") {
+        modal.error = t("安装指纹内核失败：{0}", String(err));
+        modal.message = null;
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#fk-import-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "fp-kernel" || modal.busy) return;
+    // v30（问题 #8）：直接调用 import_fp_kernel_zip 拉起本地 zip 选择框，不再需要点「取消」绕弯。
+    modal.busy = true;
+    modal.busyAction = "import";
+    modal.error = null;
+    modal.removeResult = null;
+    modal.cacheResult = null;
+    modal.message = t("请选择本地的 {0} 压缩包…", FP_KERNEL_PINNED_WIN64_ZIP);
+    render();
+    try {
+      const out = await invoke<FpKernelStatusPayload | null>("import_fp_kernel_zip");
+      if (modal.kind === "fp-kernel") {
+        if (out) {
+          applyFpKernelStatus(out);
+          updateFpKernelButton();
+          modal.status = out;
+          modal.message = t("指纹内核 {0} 导入安装完成。", FP_KERNEL_PINNED_LABEL);
+        } else {
+          modal.message = null;
+        }
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
+    } catch (err) {
+      if (modal.kind === "fp-kernel") {
+        modal.error = t("手动导入指纹内核失败：{0}", String(err));
+        modal.message = null;
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#fk-clean-old-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "fp-kernel" || modal.busy) return;
+    const scan = modal.scan;
+    const oldDirs = scan?.oldDirs ?? [];
+    const legacy = scan?.legacyDataDir ?? null;
+    if (oldDirs.length === 0 && !legacy) {
+      modal.removeResult = null;
+      modal.error = null;
+      modal.message = t("未发现旧内核残留，无需清理。");
+      render();
+      return;
+    }
+    const lines = [
+      ...oldDirs.map((d) => `• ${d.name}（${formatBytes(d.sizeBytes)}）\n  ${d.path}`),
+      ...(legacy
+        ? [`• ${t("旧版数据目录")} ${legacy.name}（${formatBytes(legacy.sizeBytes)}）\n  ${legacy.path}`]
+        : []),
+    ];
+    const confirmText = t(
+      "确认一键清理以下旧内核残留？\n\n{0}\n\n当前保留：{1}\n并保留 com.commandroom.app 中全部指纹 / Cookie / 配置。",
+      lines.join("\n"),
+      scan?.currentName || FP_KERNEL_PINNED_LABEL
+    );
+    const ok = typeof window.confirm === "function" ? window.confirm(confirmText) : true;
+    if (!ok) return;
+    modal.busy = true;
+    modal.busyAction = "remove";
+    modal.error = null;
+    modal.removeResult = null;
+    modal.cacheResult = null;
+    modal.message = t("正在清理旧内核残留…");
+    render();
+    try {
+      const out = await invoke<OldKernelRemoveResultPayload>("remove_old_fp_kernels");
+      if (modal.kind === "fp-kernel") {
+        modal.removeResult = out;
+        modal.scan = out.scan;
+        modal.message = null;
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
+    } catch (err) {
+      if (modal.kind === "fp-kernel") {
+        modal.error = t("清理旧内核失败：{0}", String(err));
+        modal.message = null;
+        modal.busy = false;
+        modal.busyAction = null;
+        render();
+      }
+    }
+  });
+
   void invoke<FpKernelStatusPayload>("check_fp_kernel_status")
     .then((status) => {
       applyFpKernelStatus(status);
@@ -20990,15 +21406,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const uuid = btn?.dataset.fpUuid;
     if (!uuid) return;
     try {
-      const wasRunning = await invoke<boolean>("sleep_fp_account", { uuid });
-      showInlineNotice(
-        wasRunning
-          ? t("已休眠释放该账号指纹浏览器内存，资料与 Cookie 已保留；切回该账号时会自动重新拉起")
-          : t("该账号指纹浏览器当前未运行")
-      );
+      // v30（问题 #5 + 静音要求）：单屏「休眠释放」= 优雅结束内核进程（WM_CLOSE 刷盘，未运行也不报错）→
+      // 后端立即清掉 active_slot 并推送快照，单屏舞台变成「未选账号 / 新增登录」的白板占位（不删账号资料、
+      // 不清 Cookie 与登录态；重点左侧账号或刷新即可重新拉起）。全程不弹顶条提示。
+      await invoke<boolean>("sleep_fp_account", { uuid, releaseSingle: true });
       await refreshFpAccountUi(uuid);
-    } catch (err) {
-      showInlineNotice(t("休眠释放失败：{0}", String(err)));
+    } catch {
+      // 静默：不弹顶条提示（v30 问题 #4）。
     }
   });
 
