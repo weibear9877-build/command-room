@@ -17038,3 +17038,127 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
 .obg-result-box {
   margin-top: 4px;
 }
+
+/* ===== v31.1：「优化后台」全部分类 + 自定义分类列表 ===== */
+.obg-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.obg-section-sub {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-sub, #6b7280);
+}
+.obg-cat-row {
+  align-items: center;
+  gap: 10px;
+}
+.obg-cat-row .fk-action-info {
+  min-width: 0;
+  flex: 1;
+}
+.obg-cat-row .fk-action-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.obg-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.obg-badge.is-protocol {
+  color: #1d4ed8;
+  background: #dbeafe;
+  border: 1px solid #bfdbfe;
+}
+.obg-badge.is-memory {
+  color: #0f766e;
+  background: #ccfbf1;
+  border: 1px solid #99f6e4;
+}
+.obg-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.obg-remove-btn {
+  padding: 6px 10px;
+  color: #b91c1c;
+  border-color: #fecaca;
+  background: #fff5f5;
+}
+.obg-remove-btn:hover {
+  background: #fee2e2;
+}
+.obg-custom-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.obg-add-select,
+.obg-add-input {
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--border, #e5e7eb);
+  background: #ffffff;
+  color: var(--text-main, #111827);
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+.obg-add-select {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+.obg-add-input {
+  flex: 1 1 180px;
+  min-width: 140px;
+}
+.obg-custom-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px dashed var(--border, #e5e7eb);
+  border-radius: 10px;
+  padding: 9px;
+  background: #fcfcfd;
+}
+.obg-list-action {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ===== v31.1：左栏「会话 / 群聊」彩绘风格 SVG 图标（与下方彩色站点图标协调） ===== */
+.wx-rail-btn .wx-rail-color-tile {
+  display: block;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  box-shadow: 0 3px 8px rgba(15, 23, 42, 0.16);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease;
+}
+.wx-rail-btn:hover .wx-rail-color-tile {
+  transform: translateY(-1px);
+  box-shadow: 0 5px 12px rgba(15, 23, 42, 0.2);
+  filter: saturate(1.08);
+}
+.wx-rail-btn.active .wx-rail-color-tile {
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.95),
+    0 0 0 4px color-mix(in srgb, var(--primary, #2563eb) 55%, transparent),
+    0 5px 12px rgba(37, 99, 235, 0.28);
+}
+:root[data-theme="dark"] .wx-rail-btn.active .wx-rail-color-tile {
+  box-shadow: 0 0 0 2px #161b2a,
+    0 0 0 4px color-mix(in srgb, var(--primary, #60a5fa) 65%, transparent),
+    0 5px 12px rgba(0, 0, 0, 0.4);
+}

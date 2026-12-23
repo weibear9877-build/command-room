@@ -2149,6 +2149,10 @@ const ICON_ME = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" str
 const ICON_PLUS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
 const ICON_GRIP_SIX = `<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="3.5" r="1.3"/><circle cx="10.5" cy="3.5" r="1.3"/><circle cx="5.5" cy="8" r="1.3"/><circle cx="10.5" cy="8" r="1.3"/><circle cx="5.5" cy="12.5" r="1.3"/><circle cx="10.5" cy="12.5" r="1.3"/></svg>`;
 const ICON_CHAT_BUBBLE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`;
+/** v31.1：左栏「会话」彩绘风格 SVG 图标（蓝色渐变气泡+白色对话点，与下方 Muse 蓝 M、Cue 蓝小人的彩色站点图协调）。 */
+const ICON_RAIL_CHAT_COLOR = `<svg class="wx-rail-color-tile" width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true"><defs><linearGradient id="crRailChatGrad" x1="4" y1="2" x2="28" y2="30" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#60a5fa"/><stop offset="0.55" stop-color="#3b82f6"/><stop offset="1" stop-color="#2563eb"/></linearGradient><linearGradient id="crRailChatShine" x1="6" y1="3" x2="20" y2="18" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffffff" stop-opacity="0.38"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient></defs><rect x="1" y="1" width="30" height="30" rx="9" fill="url(#crRailChatGrad)"/><rect x="1" y="1" width="30" height="30" rx="9" fill="url(#crRailChatShine)"/><path d="M16 7.2c-5.1 0-9.2 3.4-9.2 7.6 0 2.5 1.4 4.7 3.6 6.1l-.9 3.7c-.1.4.3.7.7.5l3.9-2.1c.6.1 1.2.2 1.9.2 5.1 0 9.2-3.4 9.2-7.6S21.1 7.2 16 7.2z" fill="#ffffff"/><circle cx="12.2" cy="14.8" r="1.45" fill="#2563eb"/><circle cx="16" cy="14.8" r="1.45" fill="#3b82f6"/><circle cx="19.8" cy="14.8" r="1.45" fill="#60a5fa"/></svg>`;
+/** v31.1：左栏「群聊」彩绘风格 SVG 图标（青绿渐变底+三人白影）。 */
+const ICON_RAIL_GROUP_COLOR = `<svg class="wx-rail-color-tile" width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true"><defs><linearGradient id="crRailGroupGrad" x1="4" y1="2" x2="28" y2="30" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#5eead4"/><stop offset="0.55" stop-color="#2dd4bf"/><stop offset="1" stop-color="#0d9488"/></linearGradient><linearGradient id="crRailGroupShine" x1="6" y1="3" x2="20" y2="18" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffffff" stop-opacity="0.4"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient></defs><rect x="1" y="1" width="30" height="30" rx="9" fill="url(#crRailGroupGrad)"/><rect x="1" y="1" width="30" height="30" rx="9" fill="url(#crRailGroupShine)"/><circle cx="9.6" cy="12.6" r="2.5" fill="#ffffff" fill-opacity="0.82"/><path d="M5 22.4c0-2.8 2.1-4.6 4.6-4.6s4.6 1.8 4.6 4.6c0 .5-.4.9-.9.9H5.9c-.5 0-.9-.4-.9-.9z" fill="#ffffff" fill-opacity="0.82"/><circle cx="22.4" cy="12.6" r="2.5" fill="#ffffff" fill-opacity="0.82"/><path d="M17.8 22.4c0-2.8 2.1-4.6 4.6-4.6s4.6 1.8 4.6 4.6c0 .5-.4.9-.9.9h-7.4c-.5 0-.9-.4-.9-.9z" fill="#ffffff" fill-opacity="0.82"/><circle cx="16" cy="10.8" r="3.1" fill="#ffffff"/><path d="M10.2 23.2c0-3.4 2.6-5.6 5.8-5.6s5.8 2.2 5.8 5.6c0 .5-.4.9-.9.9h-9.8c-.5 0-.9-.4-.9-.9z" fill="#ffffff"/></svg>`;
 const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`;
 const ICON_PANEL_LEFT_CLOSE = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="14 9 11 12 14 15"/></svg>`;
 const ICON_PANEL_RIGHT_OPEN = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="15" y1="3" x2="15" y2="21"/><polyline points="11 9 8 12 11 15"/></svg>`;
@@ -5822,12 +5826,12 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
     let iconInner = "";
     if (p.id === "all") {
       iconInner = `
-        ${ICON_CHAT_BUBBLE}
+        ${ICON_RAIL_CHAT_COLOR}
         ${unreadTotal > 0 ? `<span class="wx-badge-dot">${unreadTotal > 99 ? "99+" : unreadTotal}</span>` : ""}
       `;
     } else if (p.id === "group") {
       iconInner = `
-        ${ICON_GROUP}
+        ${ICON_RAIL_GROUP_COLOR}
         ${p.hasUnread ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : p.hasAlert ? `<span class="lg-dock-dot alert" aria-hidden="true"></span>` : ""}
       `;
     } else if (p.id === "external") {
@@ -10206,8 +10210,45 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
-/** v31（需求 4）：支持「转协议」开关的账号分类（与后端 batch_set_lightweight_chat / optimize_background_chromium 一致）。 */
+/** v31（需求 4）：支持「内置协议会话」的账号分类（与后端 batch_set_lightweight_chat / optimize_background_chromium 一致）。 */
 const OPTIMIZE_BG_PROVIDER_IDS = ["hark", "muse"] as const;
+const OPTIMIZE_BG_PROTOCOL_CAPABLE = new Set<string>(OPTIMIZE_BG_PROVIDER_IDS);
+/** v31.1：自定义分类列表（用户自主添加进批量管理清单的站点 ID 列表，本地持久化）。 */
+const OPTIMIZE_BG_CUSTOM_LIST_KEY = "command-room.optimizeBgCustomCategories.v1";
+
+type OptimizeBgCategory = {
+  providerId: string;
+  name: string;
+  /** true = 有内置协议会话（可转协议）；false = 仅关后台内核省内存。 */
+  supportsProtocol: boolean;
+  total: number;
+  /** 非主屏账号数（可关闭的后台内核数量）。 */
+  background: number;
+  /** 可转协议的非主屏已登录账号数（仅 supportsProtocol 分类有意义）。 */
+  convertible: number;
+};
+
+let optimizeBgCustomList: Array<{ id: string; name: string }> = (() => {
+  try {
+    const raw = localStorage.getItem(OPTIMIZE_BG_CUSTOM_LIST_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x) => x && typeof x.id === "string" && typeof x.name === "string")
+      .slice(0, 30);
+  } catch {
+    return [];
+  }
+})();
+
+function saveOptimizeBgCustomList(): void {
+  try {
+    localStorage.setItem(OPTIMIZE_BG_CUSTOM_LIST_KEY, JSON.stringify(optimizeBgCustomList));
+  } catch {
+    // 忽略本地存储不可用
+  }
+}
 
 /** 当前钉在主屏舞台上的账号 uuid 集合（单屏当前账号 / 2、4 分屏已占格账号 / 弹出大窗）。 */
 function fpMainStageUuidSet(state: ManagerSnapshot): Set<string> {
@@ -10226,26 +10267,111 @@ function fpMainStageUuidSet(state: ManagerSnapshot): Set<string> {
   return set;
 }
 
-/** v31（需求 4）：「优化后台 / 批量转协议」弹窗里动态列出的分类，以及每个分类里「可转非主屏账号数」。 */
-function optimizeBgCategories(
-  state: ManagerSnapshot
-): Array<{ providerId: string; name: string; convertible: number }> {
+/** v31.1：「优化后台 / 批量转协议」弹窗——动态列出全部分类/站点（含 Cue 与 momo 等自定义站点），
+ *  每个分类标注「支持内置协议会话」或「仅关后台内核省内存」，并如实统计非主屏后台/可转账号数。 */
+function optimizeBgAllCategories(state: ManagerSnapshot): OptimizeBgCategory[] {
   const mainSet = fpMainStageUuidSet(state);
-  const out: Array<{ providerId: string; name: string; convertible: number }> = [];
-  for (const pid of OPTIMIZE_BG_PROVIDER_IDS) {
-    const accs = state.accounts.filter((a) => a.providerId === pid);
-    if (accs.length === 0) continue;
-    const prov = state.providers.find((p) => p.id === pid);
-    const name = prov ? localizeProviderShortName(prov) : pid === "hark" ? "Hark" : "Muse";
-    const convertible = accs.filter(
-      (a) =>
-        !mainSet.has(a.uuid) &&
-        a.authState === "authenticated" &&
-        !Boolean(a.lightweightChat)
-    ).length;
-    out.push({ providerId: pid, name, convertible });
+  const byProvider = new Map<string, AccountRecord[]>();
+  for (const acc of state.accounts) {
+    const arr = byProvider.get(acc.providerId);
+    if (arr) arr.push(acc);
+    else byProvider.set(acc.providerId, [acc]);
+  }
+  const out: OptimizeBgCategory[] = [];
+  for (const prov of state.providers) {
+    if (!prov.enabled) continue;
+    const pid = String(prov.id);
+    if (pid === "api" || pid === "cli") continue;
+    const accs = byProvider.get(pid) ?? [];
+    const supportsProtocol = OPTIMIZE_BG_PROTOCOL_CAPABLE.has(pid);
+    // 列出：有账号的分类 + Hark/Muse（即使暂无账号） + 自定义站点。
+    if (accs.length === 0 && !supportsProtocol && !prov.isCustom) continue;
+    const bgAccs = accs.filter((a) => !mainSet.has(a.uuid));
+    const convertible = supportsProtocol
+      ? bgAccs.filter(
+          (a) =>
+            (isCustomProviderId(pid) || a.authState === "authenticated") &&
+            !Boolean(a.lightweightChat)
+        ).length
+      : 0;
+    out.push({
+      providerId: pid,
+      name: localizeProviderShortName(prov),
+      supportsProtocol,
+      total: accs.length,
+      background: bgAccs.length,
+      convertible,
+    });
   }
   return out;
+}
+
+/** 把自定义分类列表里的每项解析成可展示/可操作的分类行（站点不存在时也保留条目供用户移除）。 */
+function optimizeBgCustomRows(
+  state: ManagerSnapshot,
+  allCats: OptimizeBgCategory[]
+): OptimizeBgCategory[] {
+  const map = new Map(allCats.map((c) => [c.providerId, c]));
+  return optimizeBgCustomList.map((item) => {
+    const hit = map.get(item.id);
+    if (hit) return hit;
+    const prov = state.providers.find((p) => p.id === item.id);
+    const mainSet = fpMainStageUuidSet(state);
+    const accs = state.accounts.filter((a) => a.providerId === item.id);
+    const supportsProtocol = OPTIMIZE_BG_PROTOCOL_CAPABLE.has(item.id);
+    const bgAccs = accs.filter((a) => !mainSet.has(a.uuid));
+    return {
+      providerId: item.id,
+      name: prov ? localizeProviderShortName(prov) : item.name,
+      supportsProtocol,
+      total: accs.length,
+      background: bgAccs.length,
+      convertible: supportsProtocol
+        ? bgAccs.filter((a) => a.authState === "authenticated" && !Boolean(a.lightweightChat)).length
+        : 0,
+    };
+  });
+}
+
+/** 按用户输入（分类 ID / shortName / 完整名称，忽略大小写）或下拉选择解析出已有站点。 */
+function resolveOptimizeBgCategoryInput(
+  state: ManagerSnapshot,
+  rawInput: string
+): { id: string; name: string } | null {
+  const q = rawInput.trim().toLowerCase();
+  if (!q) return null;
+  const candidates = state.providers.filter((p) => p.enabled && p.id !== "api" && p.id !== "cli");
+  const norm = (s: string) => s.trim().toLowerCase();
+  const hit =
+    candidates.find((p) => norm(String(p.id)) === q) ||
+    candidates.find((p) => norm(localizeProviderShortName(p)) === q) ||
+    candidates.find((p) => norm(p.shortName) === q) ||
+    candidates.find((p) => norm(p.name) === q) ||
+    candidates.find((p) => String(p.id).startsWith("custom-") && String(p.id).slice(7).toLowerCase() === q);
+  if (!hit) return null;
+  return { id: String(hit.id), name: localizeProviderShortName(hit) };
+}
+
+function optimizeBgCatDesc(c: OptimizeBgCategory): string {
+  if (c.supportsProtocol) {
+    return t(
+      "支持内置协议会话 · 可转协议的非主屏已登录账号：{0} 个 · 后台内核：{1} 个",
+      String(c.convertible),
+      String(c.background)
+    );
+  }
+  return t(
+    "无内置协议引擎，仅关闭后台内核省内存 · 非主屏后台账号：{0} 个（不转协议，不改登录态/不删 Cookie/资料/指纹）",
+    String(c.background)
+  );
+}
+
+function optimizeBgCatActionLabel(c: OptimizeBgCategory): string {
+  return c.supportsProtocol ? t("转协议（{0}）", c.name) : t("关后台（{0}）", c.name);
+}
+
+function optimizeBgCatCanRun(c: OptimizeBgCategory): boolean {
+  return c.background > 0 || (c.supportsProtocol && c.convertible > 0);
 }
 
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
@@ -10380,44 +10506,82 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
   }
   if (modal.kind === "optimize-bg") {
-    // v31（需求 4）：左下角「优化后台 / 转协议」菜单弹窗（纯实底无毛玻璃）——
-    // 按账号分类转协议（只把该分类下非主屏已登录账号转为协议会话并关闭对应后台内核）+ 一键所有分类全转协议。
-    const cats = optimizeBgCategories(state);
+    // v31.1：「优化后台 / 批量转协议」弹窗（纯实底无毛玻璃）——
+    // 动态列出全部分类/站点（Hark / Muse / Cue / momo 等自定义站点），并标注「支持内置协议会话」
+    // 还是「仅关后台内核省内存」；新增可自主添加/移除的「自定义分类列表」；一键全优化一并处理。
+    const cats = optimizeBgAllCategories(state);
+    const customRows = optimizeBgCustomRows(state, cats);
+    const customIds = new Set(optimizeBgCustomList.map((x) => x.id));
+    const addableProviders = state.providers.filter(
+      (p) => p.enabled && p.id !== "api" && p.id !== "cli" && !customIds.has(String(p.id))
+    );
     const totalConvertible = cats.reduce((sum, c) => sum + c.convertible, 0);
+    const totalBackground = cats.reduce((sum, c) => sum + c.background, 0);
     const busy = Boolean(modal.busy);
     const busyAction = modal.busyAction ?? null;
     const res = modal.result ?? null;
+    const catRowHtml = (c: OptimizeBgCategory, opts?: { removable?: boolean }) => `
+      <div class="fk-action-row obg-cat-row">
+        <div class="fk-action-info">
+          <div class="fk-action-title">
+            ${escapeHtml(c.name)}
+            <span class="obg-badge ${c.supportsProtocol ? "is-protocol" : "is-memory"}">${c.supportsProtocol ? tHtml("支持内置协议会话") : tHtml("仅关后台内核省内存")}</span>
+          </div>
+          <div class="fk-action-desc">${escapeHtml(optimizeBgCatDesc(c))}</div>
+        </div>
+        <div class="obg-row-actions">
+          <button class="btn obg-cat-btn" data-optimize-bg-provider="${escapeHtml(c.providerId)}" type="button" ${busy || !optimizeBgCatCanRun(c) ? "disabled" : ""}>${busyAction === c.providerId ? tHtml("处理中…") : escapeHtml(optimizeBgCatActionLabel(c))}</button>
+          ${opts?.removable ? `<button class="btn obg-remove-btn" data-optimize-bg-remove="${escapeHtml(c.providerId)}" type="button" ${busy ? "disabled" : ""} title="${tHtml("从自定义分类列表移除")}">${tHtml("移除")}</button>` : ""}
+        </div>
+      </div>
+    `;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card optimize-bg-modal-card">
           <div class="modal-title">${tHtml("优化后台 / 批量转协议")}</div>
-          <div class="modal-desc">${tHtml("把非主屏账号（当前单屏账号 / 2、4 分屏格 / 弹出大窗 / 授权窗以外的账号）转为轻量协议会话，并结束对应的后台 Chrome 内核与网页视图；主屏显示的账号保持不变，不会清除任何 Cookie、资料与指纹。")}</div>
-          <div class="obg-section-title">${tHtml("按账号分类转协议")}</div>
+          <div class="modal-desc">${tHtml("把非主屏账号（当前单屏账号 / 2、4 分屏格 / 弹出大窗 / 授权窗以外的账号）做后台优化：Hark / Muse 支持转为内置协议会话（更省内存）；其他分类没有内置协议引擎，仅安全关闭后台 Chrome 内核释放内存，不会改登录态，也不会把网页号标成失效。主屏显示的账号保持不变，不会清除任何 Cookie、资料与指纹。")}</div>
+          <div class="obg-section-title">${tHtml("全部分类（{0} 个）", String(cats.length))}</div>
           <div class="obg-cat-list">
             ${
               cats.length === 0
-                ? `<div class="fk-old-empty">${tHtml("暂无可转协议的分类")}</div>`
-                : cats
-                    .map(
-                      (c) => `
-                        <div class="fk-action-row obg-cat-row">
-                          <div class="fk-action-info">
-                            <div class="fk-action-title">${escapeHtml(c.name)}</div>
-                            <div class="fk-action-desc">${c.convertible > 0 ? tHtml("可转非主屏账号：{0} 个", String(c.convertible)) : tHtml("暂无可转的非主屏已登录账号")}</div>
-                          </div>
-                          <button class="btn obg-cat-btn" data-optimize-bg-provider="${escapeHtml(c.providerId)}" type="button" ${busy || c.convertible <= 0 ? "disabled" : ""}>${busyAction === c.providerId ? tHtml("转换中…") : t("转协议（{0}）", c.name)}</button>
-                        </div>
-                      `
-                    )
-                    .join("")
+                ? `<div class="fk-old-empty">${tHtml("暂无可用分类")}</div>`
+                : cats.map((c) => catRowHtml(c)).join("")
+            }
+          </div>
+          <div class="obg-section-title">${tHtml("自定义分类列表")} <span class="obg-section-sub">${tHtml("可自主添加 / 移除，一键全优化时会一并处理")}</span></div>
+          <div class="obg-custom-add">
+            <select id="obg-add-select" class="obg-add-select" aria-label="${tHtml("选择已有分类/站点")}">
+              <option value="">${tHtml("选择已有分类 / 站点…")}</option>
+              ${addableProviders
+                .map(
+                  (p) =>
+                    `<option value="${escapeHtml(String(p.id))}">${escapeHtml(localizeProviderShortName(p))}（${escapeHtml(String(p.id))}）</option>`
+                )
+                .join("")}
+            </select>
+            <input id="obg-add-input" class="obg-add-input" type="text" placeholder="${tHtml("或输入站点 ID / 名称，如 momo")}" ${busy ? "disabled" : ""} />
+            <button id="obg-add-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("添加")}</button>
+          </div>
+          <div class="obg-custom-list">
+            ${
+              customRows.length === 0
+                ? `<div class="fk-old-empty">${tHtml("还没有自定义分类：从上方选择或输入已有站点 ID / 名称即可加入清单，加入后可一键批量处理")}</div>`
+                : customRows.map((c) => catRowHtml(c, { removable: true })).join("")
+            }
+            ${
+              customRows.length > 0
+                ? `<div class="obg-list-action">
+                    <button id="optimize-bg-list-btn" class="btn" data-optimize-bg-provider-list="1" type="button" ${busy ? "disabled" : ""}>${busyAction === "__list__" ? tHtml("处理中…") : t("处理清单内全部分类（{0} 个）", String(customRows.length))}</button>
+                  </div>`
+                : ""
             }
           </div>
           <div class="obg-all-box">
             <div class="fk-action-info">
-              <div class="fk-action-title">${tHtml("一键所有分类全转协议")}</div>
-              <div class="fk-action-desc">${tHtml("把全部分类（Hark / Muse 等）下所有非主屏已登录账号都转为协议会话，并关闭所有非主屏后台内核")} · ${tHtml("共 {0} 个可转账号", String(totalConvertible))}</div>
+              <div class="fk-action-title">${tHtml("一键全转协议 / 全优化")}</div>
+              <div class="fk-action-desc">${tHtml("把全部分类（含自定义分类列表）下的非主屏账号统一处理：Hark / Muse 转为协议会话，其余分类仅关闭后台内核省内存")} · ${t("可转协议 {0} 个 · 后台内核 {1} 个", String(totalConvertible), String(totalBackground))}</div>
             </div>
-            <button id="optimize-bg-all-btn" class="btn primary" data-optimize-bg-provider="" type="button" ${busy ? "disabled" : ""}>${busyAction === "__all__" ? tHtml("转换中…") : tHtml("一键全转协议")}</button>
+            <button id="optimize-bg-all-btn" class="btn primary" data-optimize-bg-provider="" type="button" ${busy ? "disabled" : ""}>${busyAction === "__all__" ? tHtml("处理中…") : tHtml("一键全转协议 / 全优化")}</button>
           </div>
           ${
             res
@@ -21139,63 +21303,144 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  // v31.1：读取弹窗里「优化后台 / 批量转协议」当前操作（全部分类 / 单个分类 / 自定义列表）并调用后端。
+  const runOptimizeBg = async (
+    mode: "all" | "single" | "list",
+    pid: string,
+    providerIds: string[]
+  ) => {
+    if (modal.kind !== "optimize-bg" || modal.busy) return;
+    const cur = modal;
+    cur.busy = true;
+    cur.busyAction = mode === "single" ? pid : mode === "list" ? "__list__" : "__all__";
+    cur.error = null;
+    cur.result = null;
+    render();
+    try {
+      const payload =
+        mode === "single"
+          ? { providerId: pid }
+          : mode === "list"
+            ? { providerIds }
+            : {};
+      const out = await invoke<{
+        convertedToProtocol: number;
+        closedChrome: number;
+        closedWarmViews: number;
+        snapshot: ManagerSnapshot;
+      }>("optimize_background_chromium", payload);
+      if (out?.snapshot && acceptSnapshot(out.snapshot)) {
+        syncViewModeFromSnapshot(snapshot!);
+      }
+      const provName =
+        mode === "single"
+          ? snapshot?.providers.find((p) => p.id === pid)
+            ? localizeProviderShortName(snapshot.providers.find((p) => p.id === pid)!)
+            : pid
+          : mode === "list"
+            ? t("自定义分类列表（{0} 个分类）", String(providerIds.length))
+            : t("所有分类");
+      const isProtocol = mode === "single" && OPTIMIZE_BG_PROTOCOL_CAPABLE.has(pid);
+      if (modal.kind === "optimize-bg") {
+        modal.result = {
+          label:
+            mode === "single" && !isProtocol
+              ? t("已完成「{0}」关后台省内存", provName)
+              : t("已完成「{0}」批量处理", provName),
+          convertedToProtocol: Number(out?.convertedToProtocol) || 0,
+          closedChrome: Number(out?.closedChrome) || 0,
+          closedWarmViews: Number(out?.closedWarmViews) || 0,
+        };
+        modal.busy = false;
+        modal.busyAction = null;
+      }
+      render();
+      restoreScrollPosition();
+    } catch (err) {
+      if (modal.kind === "optimize-bg") {
+        modal.error = t("优化后台失败：{0}", String(err));
+        modal.busy = false;
+        modal.busyAction = null;
+      }
+      render();
+    }
+  };
+
   document
     .querySelectorAll<HTMLButtonElement>("[data-optimize-bg-provider]")
     .forEach((btn) => {
       btn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        if (modal.kind !== "optimize-bg" || modal.busy) return;
         const pid = btn.dataset.optimizeBgProvider || "";
-        const cur = modal;
-        cur.busy = true;
-        cur.busyAction = pid ? pid : "__all__";
-        cur.error = null;
-        cur.result = null;
+        if (!pid) await runOptimizeBg("all", "", []);
+        else await runOptimizeBg("single", pid, []);
+      });
+    });
+
+  document.querySelector("#optimize-bg-list-btn")?.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    const ids = optimizeBgCustomList.map((x) => x.id);
+    if (ids.length === 0) return;
+    await runOptimizeBg("list", "", ids);
+  });
+
+  document.querySelector("#obg-add-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (modal.kind !== "optimize-bg" || modal.busy) return;
+    const selectEl = document.querySelector<HTMLSelectElement>("#obg-add-select");
+    const inputEl = document.querySelector<HTMLInputElement>("#obg-add-input");
+    const typed = inputEl?.value?.trim() || "";
+    const picked = selectEl?.value || "";
+    let resolved: { id: string; name: string } | null = null;
+    if (typed) {
+      resolved = resolveOptimizeBgCategoryInput(state, typed);
+      if (!resolved) {
+        modal.error = t(
+          "未找到分类/站点「{0}」：请输入已有分类的 ID 或名称，或直接从下拉列表选择",
+          typed
+        );
         render();
-        try {
-          const out = pid
-            ? await invoke<{
-                convertedToProtocol: number;
-                closedChrome: number;
-                closedWarmViews: number;
-                snapshot: ManagerSnapshot;
-              }>("optimize_background_chromium", { providerId: pid })
-            : await invoke<{
-                convertedToProtocol: number;
-                closedChrome: number;
-                closedWarmViews: number;
-                snapshot: ManagerSnapshot;
-              }>("optimize_background_chromium");
-          if (out?.snapshot && acceptSnapshot(out.snapshot)) {
-            syncViewModeFromSnapshot(snapshot!);
-          }
-          const provName = pid
-            ? snapshot?.providers.find((p) => p.id === pid)
-              ? localizeProviderShortName(snapshot.providers.find((p) => p.id === pid)!)
-              : pid === "hark"
-                ? "Hark"
-                : "Muse"
-            : t("所有分类");
-          if (modal.kind === "optimize-bg") {
-            modal.result = {
-              label: t("已完成「{0}」转协议", provName),
-              convertedToProtocol: Number(out?.convertedToProtocol) || 0,
-              closedChrome: Number(out?.closedChrome) || 0,
-              closedWarmViews: Number(out?.closedWarmViews) || 0,
-            };
-            modal.busy = false;
-            modal.busyAction = null;
-          }
-          render();
-          restoreScrollPosition();
-        } catch (err) {
-          if (modal.kind === "optimize-bg") {
-            modal.error = t("优化后台失败：{0}", String(err));
-            modal.busy = false;
-            modal.busyAction = null;
-          }
-          render();
-        }
+        return;
+      }
+    } else if (picked) {
+      const prov = state.providers.find((p) => String(p.id) === picked);
+      if (prov) resolved = { id: String(prov.id), name: localizeProviderShortName(prov) };
+    }
+    if (!resolved) {
+      modal.error = t("请先选择一个已有分类/站点，或输入站点 ID / 名称");
+      render();
+      return;
+    }
+    const pickedCat = resolved;
+    if (optimizeBgCustomList.some((x) => x.id === pickedCat.id)) {
+      modal.error = t("「{0}」已在自定义分类列表中", pickedCat.name);
+      render();
+      return;
+    }
+    if (optimizeBgCustomList.length >= 30) {
+      modal.error = t("自定义分类列表最多 30 个");
+      render();
+      return;
+    }
+    optimizeBgCustomList.push(pickedCat);
+    saveOptimizeBgCustomList();
+    modal.error = null;
+    render();
+    restoreScrollPosition();
+  });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-optimize-bg-remove]")
+    .forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (modal.kind !== "optimize-bg" || modal.busy) return;
+        const id = btn.dataset.optimizeBgRemove || "";
+        optimizeBgCustomList = optimizeBgCustomList.filter((x) => x.id !== id);
+        saveOptimizeBgCustomList();
+        modal.error = null;
+        render();
+        restoreScrollPosition();
       });
     });
 
