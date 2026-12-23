@@ -17162,3 +17162,111 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
     0 0 0 4px color-mix(in srgb, var(--primary, #60a5fa) 65%, transparent),
     0 5px 12px rgba(0, 0, 0, 0.4);
 }
+
+/* ===== v31.2（UI）：新增/编辑账号弹窗匀称收紧 + 时区快捷 3×3 等宽网格 + 底部按钮常驻不裁切 ===== */
+.wx-desktop > .inline-modal .modal-card.account-form-modal-card {
+  padding: 14px 16px 0;
+  gap: 8px;
+  max-height: calc(100vh - 32px);
+}
+.account-form-modal-card > .modal-title {
+  margin-bottom: 1px;
+}
+.account-form-modal-card .modal-input,
+.account-form-modal-card .modal-select {
+  height: 34px;
+}
+.account-form-modal-card .modal-desc {
+  line-height: 1.42;
+}
+.account-form-modal-card .modal-hint {
+  margin-top: -2px;
+  line-height: 1.4;
+}
+.account-form-modal-card .proxy-test-box {
+  margin-top: 0;
+  padding: 6px 9px;
+}
+.account-form-modal-card .proxy-input-row .mini-test-btn {
+  height: 34px;
+}
+.account-form-modal-card .preset-chips {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.account-form-modal-card .preset-chip {
+  justify-content: center;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: 9px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
+}
+.account-form-modal-card .cookie-import-section {
+  gap: 5px;
+  padding-top: 4px;
+}
+.account-form-modal-card .compact-cookie-textarea {
+  min-height: 54px;
+}
+.account-form-modal-card > .modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin: 2px -16px 0;
+  padding: 10px 16px 12px;
+  background: inherit;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 20px 20px;
+}
+
+/* ===== v31.2（UI）：「优化后台 / 批量转协议」每行按钮等宽、卡片高度/右边缘整齐对齐 ===== */
+.obg-cat-row {
+  align-items: center;
+  padding: 10px 12px;
+}
+.obg-cat-row .fk-action-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.obg-cat-row .obg-row-actions {
+  align-items: center;
+  flex-shrink: 0;
+}
+.obg-cat-row .obg-cat-btn {
+  width: 126px;
+  min-width: 126px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  padding: 0 8px;
+}
+.obg-cat-row .obg-remove-btn {
+  width: 48px;
+  min-width: 48px;
+  justify-content: center;
+  padding: 0 6px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+.obg-custom-add {
+  flex-wrap: nowrap;
+}
+.obg-custom-add .obg-add-select {
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
+}
+.obg-custom-add .obg-add-input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.obg-custom-add .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}

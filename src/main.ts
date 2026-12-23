@@ -10284,8 +10284,9 @@ function optimizeBgAllCategories(state: ManagerSnapshot): OptimizeBgCategory[] {
     if (pid === "api" || pid === "cli") continue;
     const accs = byProvider.get(pid) ?? [];
     const supportsProtocol = OPTIMIZE_BG_PROTOCOL_CAPABLE.has(pid);
-    // 列出：有账号的分类 + Hark/Muse（即使暂无账号） + 自定义站点。
-    if (accs.length === 0 && !supportsProtocol && !prov.isCustom) continue;
+    // v31.2：只列出有账号的分类 + Hark/Muse（即使暂无账号）；空的壳自定义站点不再占行，
+    // 仍可从下方「选择已有分类 / 站点…」下拉里手动加入自定义分类列表。
+    if (accs.length === 0 && !supportsProtocol) continue;
     const bgAccs = accs.filter((a) => !mainSet.has(a.uuid));
     const convertible = supportsProtocol
       ? bgAccs.filter(
@@ -12080,7 +12081,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : [];
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card">
+        <div class="modal-card account-form-modal-card">
           <div class="modal-title">${title}</div>
           ${creating && hasProExtensions() ? `
             <div class="settings-tabs" role="tablist" style="margin-bottom:10px;">
@@ -31788,7 +31789,7 @@ async function bootstrap(): Promise<void> {
         const uuid = event.payload?.uuid;
         if (!uuid) return;
         void refreshFpAccountUi(uuid);
-        showInlineNotice(t("已关闭弹出大窗，自动收回贴靠到右侧栏"));
+        // v31.2：顶条全静音——原生大窗被手动关闭后自动收回贴靠，不再弹任何提示。
         forceFpLayoutResync();
       }),
       3000,
