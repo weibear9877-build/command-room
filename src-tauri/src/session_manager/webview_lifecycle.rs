@@ -2190,6 +2190,43 @@ impl SessionManager {
     true
   }
 
+  /// v30（问题 #5）：单屏「休眠释放」后立即把当前舞台清空为「未选账号」白板：
+  /// 清掉 active_slot 并回收该账号隐藏底板，推送快照让前端回到未选账号占位；
+  /// 不删账号数据、不清 Cookie/登录态，重点左侧账号即可重新拉起。
+  #[cfg(desktop)]
+  pub async fn release_single_screen_after_sleep(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean = uuid.trim();
+    let mut closed_entry = None;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let matched_key = locked
+        .active_slot
+        .as_ref()
+        .filter(|slot| slot.account_key.uuid == clean)
+        .map(|slot| slot.account_key.clone());
+      if let Some(key) = matched_key {
+        locked.active_slot = None;
+        self.active_view_id.store(0, Ordering::SeqCst);
+        if let Some(entry) = locked.warm_pool.remove(&key) {
+          let _ = entry.readiness.send_replace(Err("账号已休眠释放".to_string()));
+          closed_entry = Some(entry);
+        }
+        self.sync_visible_extra_view_ids(&locked);
+        Self::apply_desktop_layout_locked(app, &locked);
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    if let Some(entry) = closed_entry {
+      Self::close_warm_entry(app, entry);
+    }
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
   #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn attach_desktop_account_webview(
