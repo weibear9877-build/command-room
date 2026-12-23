@@ -18,38 +18,6 @@ function localizeAccountAlias(alias: string | null | undefined): string {
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
 
-function trackFeature(feature: string): void {
-  const clean = feature.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "_").slice(0, 64);
-  if (!clean) return;
-  void invoke("record_telemetry_feature", { feature: clean }).catch(() => {});
-}
-
-function logClientDiagnostic(level: "INFO" | "WARN" | "ERROR", category: string, message: string): void {
-  const trimmed = String(message ?? "").trim().slice(0, 500);
-  if (!trimmed) return;
-  void invoke("record_client_diagnostic_log", {
-    level,
-    category,
-    message: trimmed,
-  }).catch(() => {});
-}
-
-if (typeof window !== "undefined") {
-  window.addEventListener("error", (ev) => {
-    const msg = ev?.error instanceof Error
-      ? `${ev.error.name}: ${ev.error.message}`
-      : String(ev?.message || "window error");
-    const loc = ev?.filename ? ` (${ev.filename}:${ev.lineno ?? 0})` : "";
-    logClientDiagnostic("ERROR", "frontend", `${msg}${loc}`);
-  });
-  window.addEventListener("unhandledrejection", (ev) => {
-    const reason = ev?.reason;
-    const msg = reason instanceof Error
-      ? `${reason.name}: ${reason.message}`
-      : String(reason ?? "unhandled rejection");
-    logClientDiagnostic("ERROR", "frontend", `unhandledrejection: ${msg}`);
-  });
-}
 import "./styles.css";
 import {
   attachLiquidLens,
@@ -85,8 +53,6 @@ import type {
   DesktopControlProgressPayload,
   DesktopPermissionStatus,
   DesktopQueueStatus,
-  DiagnosticPreview,
-  DiagnosticSubmitResult,
   DirectChatTopic,
   DirectUploadAttachment,
   DownloadNoticeEvent,
@@ -615,12 +581,6 @@ type ModalMode =
       tab: SettingsTab;
       minimizeToTray: boolean;
       preventSleep: boolean;
-      telemetryEnabled: boolean;
-      diagSummary: string;
-      diagPreview?: DiagnosticPreview | null;
-      diagBusy?: boolean;
-      diagResult?: DiagnosticSubmitResult | null;
-      diagError?: string | null;
       globalShortcut: string;
       autoApprove: boolean;
       isolateSameProxyKeepAlive: boolean;
@@ -3209,10 +3169,24 @@ async function ensureFpWebModeRunning(providerId: string, uuid: string): Promise
   );
   // 仍处于原生协议舞台（例如命令未生效）时不拉起网页窗口。
   if (!acc || usesNativeDirectStage(acc)) return;
+  // v31.7（单屏「协议→网页」白屏）：拉起/恢复内核前，必须先把舞台 DOM 切到网页视图
+  // （单屏的 `.wx-webview-mount-hole` / 分屏格的 `.wx-split-hole` 真正存在），并立即把实测矩形
+  // 上报给后端（single_slot / slots），再调 ensure_fp_account_running 让 chrome.exe 启动，
+  // 否则内核启动那一刻 single_slot 还是 none/旧值，贴靠窗口会一直白板。
   const slotKey = fpSplitSlots.find((k) => {
     const p = parseFpSplitSlotKey(k || "");
     return Boolean(p && p.providerId === providerId && p.uuid === uuid);
   });
+  const slotIdx = slotKey ? fpSplitSlots.indexOf(slotKey) : -1;
+  const webStageReady =
+    fpSplitMode > 1
+      ? slotIdx < 0 || Boolean(document.querySelector(`[data-fp-slot-hole="${slotIdx}"]`))
+      : Boolean(document.querySelector(".wx-webview-mount-hole"));
+  if (!webStageReady) {
+    render();
+  }
+  forceFpLayoutResync();
+  syncFpSplitLayoutToBackend(true);
   try {
     if (fpSplitMode > 1 && slotKey) {
       await invoke<boolean>("ensure_fp_account_running", {
@@ -7478,6 +7452,19 @@ function renderFpSplitModeSegHtml(): string {
   `;
 }
 
+/** v31.7（顶栏右上角重叠）：详情面板 `...` 按钮统一放进舞台顶栏的 flex 按钮行里（绝不再用
+ *  position:absolute 悬浮盖在右上角按钮上）。点击事件仍由 `#desktop-drawer-toggle-btn` 委托绑定。 */
+function renderDesktopDrawerToggleBtn(extraClass = "wx-hdr-btn icon-only"): string {
+  const drawerOpen = canShowDesktopDrawer();
+  const label = drawerOpen ? t("收起详情面板") : t("展开详情面板");
+  return `<button id="desktop-drawer-toggle-btn" class="${extraClass} ${drawerOpen ? "active" : ""}" type="button" title="${tHtml(label)}" aria-label="${tHtml(label)}">${ICON_MORE_DOTS}</button>`;
+}
+
+/** v31.7：舞台顶栏里需要放进同一按钮行的辅助按钮（`...` 详情面板 + 分屏展开/收起）。 */
+function renderDesktopStageHeaderAuxBtns(extraClass = "wx-hdr-btn icon-only"): string {
+  return `${renderDesktopDrawerToggleBtn(extraClass)}${renderDesktopLeftStageSplitBtn()}`;
+}
+
 function fpAccountRouteLabel(state: ManagerSnapshot, acc: AccountRecord): string {
   const poolSummary = resolveAccountPoolSummary(state, acc);
   if (poolSummary) {
@@ -7978,6 +7965,11 @@ function bindFpSplitNativeCellEvents(state: ManagerSnapshot): void {
                 uuid,
                 enabled: false,
               });
+              // v31.7：同上——先把分屏舞台重绘到网页格（.wx-split-hole 就位）并立即上报矩形，
+              // 再拉起该格的指纹浏览器，消除「协议→网页」切换瞬间的白板。
+              render();
+              forceFpLayoutResync();
+              syncFpSplitLayoutToBackend(true);
               // v22：分屏格从「协议」切回网页后立即确保该格指纹浏览器已拉起/恢复显示并重新对齐裁剪。
               await ensureFpWebModeRunning(providerId, uuid);
             });
@@ -8295,9 +8287,13 @@ function renderDesktopStageArea(
 
   const hasTarget = isGroupsView ? Boolean(activeGroup) : Boolean(stageTargetAcc || stageTargetExt);
   const stageBodyHtml = isGroupsView ? renderGroupRightStage(state) : renderRightStage(state, provider);
-  const splitCornerBtn = renderDesktopLeftStageSplitBtn();
+  // v31.7（右上角按钮重叠）：原生协议舞台（授权壳 / 协议聊天壳）已把 `...` 详情按钮与分屏按钮
+  // 直接渲染进自己的顶栏 flex 按钮行；此处不再渲染 position:absolute 的悬浮角标，
+  // 避免悬浮的 `...` 幕盖在右上角刷新 / 垃圾桶按钮上造成重叠无法点击。
+  const bodyHasHeaderAuxBtns = stageBodyHtml.includes('id="desktop-drawer-toggle-btn"');
+  const splitCornerBtn = bodyHasHeaderAuxBtns ? "" : renderDesktopLeftStageSplitBtn();
   const drawerCornerBtn =
-    hasTarget && state.conflicts.length === 0
+    !bodyHasHeaderAuxBtns && hasTarget && state.conflicts.length === 0
       ? `<button id="desktop-drawer-toggle-btn" class="wx-drawer-corner-btn ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? t("收起详情面板") : t("展开详情面板")}">${ICON_MORE_DOTS}</button>`
       : "";
   const cornerActionsHtml =
@@ -11944,47 +11940,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
       </div>
       ` : ""}
-      <div class="setting-field">
-        <label class="setting-row" for="modal-telemetry-enabled-checkbox">
-          <span class="setting-label">${tHtml("匿名使用统计（帮助改进常用功能与稳定性）")}</span>
-          <input id="modal-telemetry-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.telemetryEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
-        </label>
-        <div class="modal-hint">${tHtml("仅上报功能计数、版本号与平台等匿名指标，不包含账号、Cookie、聊天记录、提示词或代理地址；取消勾选后立即停止统计。")}</div>
-      </div>
-      <div class="setting-field">
-        <div class="setting-field-head">
-          <span class="modal-desc">${tHtml("一键收集并上报脱敏日志")}</span>
-        </div>
-        <div class="modal-hint" style="margin-bottom:6px;">${tHtml("遇到闪退、掉线或报错时可手动收集运行日志；已自动剥离 Cookie、Token、密钥、邮箱、手机号与本机用户名，决不会自动上传。")}</div>
-        <input id="modal-diag-summary-input" class="modal-input" maxlength="300" placeholder="${tHtml("补充遇到的问题简述（选填，例如：macOS 切号闪退 / 群聊报 TLS 错误）")}" value="${escapeHtml(modal.diagSummary)}" ${saving || modal.diagBusy ? "disabled" : ""} />
-        <div class="preset-chips" style="margin-top:8px;">
-          <button id="modal-diag-preview-btn" class="btn mini-test-btn" type="button" ${saving || modal.diagBusy ? "disabled" : ""}>${modal.diagBusy ? tHtml("生成中...") : tHtml("预览脱敏日志")}</button>
-          <button id="modal-diag-submit-btn" class="btn primary mini-test-btn" type="button" ${saving || modal.diagBusy ? "disabled" : ""}>${tHtml("一键上报日志")}</button>
-          <button id="modal-diag-export-btn" class="btn mini-test-btn" type="button" ${saving || modal.diagBusy ? "disabled" : ""}>${tHtml("导出本地日志")}</button>
-        </div>
-        ${modal.diagError ? `<div class="update-error-box" style="margin-top:8px;" role="alert">${escapeHtml(tBackend(modal.diagError))}</div>` : ""}
-        ${
-          modal.diagResult
-            ? `<div class="diag-result-box">
-                <div>
-                  ${modal.diagResult.reportId ? `<span>${tHtml("工单号：")}</span><code class="mono">${escapeHtml(modal.diagResult.reportId)}</code>` : ""}
-                  <div class="modal-hint" style="margin-top:2px;">${escapeHtml(tBackend(modal.diagResult.message))}</div>
-                </div>
-                ${modal.diagResult.reportId ? `<button id="modal-diag-copy-id-btn" class="btn mini-test-btn" type="button">${tHtml("复制工单号")}</button>` : ""}
-              </div>`
-            : ""
-        }
-        ${
-          modal.diagPreview
-            ? `<div class="diag-preview-box">
-                <div class="modal-hint">${tHtml("环境摘要（已脱敏）")}</div>
-                <pre class="diag-preview-pre">${escapeHtml(JSON.stringify(modal.diagPreview.meta, null, 2))}</pre>
-                <div class="modal-hint" style="margin-top:6px;">${tHtml("脱敏日志预览（{0} 行 · {1} KB）", modal.diagPreview.logLines, Math.max(0.1, Number((modal.diagPreview.byteSize / 1024).toFixed(1))))}</div>
-                <pre class="diag-preview-pre">${escapeHtml(modal.diagPreview.logsPreview || "(empty)")}</pre>
-              </div>`
-            : ""
-        }
-      </div>
     `;
 
     const appearanceTabHtml = `
@@ -16446,6 +16401,7 @@ function renderDirectChatShell(
           <button id="cue-direct-new-topic-btn" class="btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>${tHtml("新对话")}</button>
           ${cfg.extraHeaderActionsHtml}
           ${cfg.logoutBtnHtml ?? ""}
+          ${renderDesktopStageHeaderAuxBtns("btn")}
         </div>
       </div>
       ${cfg.limitBannerHtml ?? ""}
@@ -16647,6 +16603,7 @@ function renderNativeAuthStageShell(
               ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("移除该账号")}" aria-label="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
               : ""
           }
+          ${renderDesktopStageHeaderAuxBtns()}
         </div>
       </header>
       <div class="wx-stage-native-auth-body">${cardHtml}</div>
@@ -18733,6 +18690,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       <div class="group-header-actions wx-group-hdr-ops">
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
         <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
+        ${renderDesktopStageHeaderAuxBtns()}
       </div>
     </div>
   `;
@@ -19068,7 +19026,6 @@ function render(): void {
     "modal-proxy-input",
     "modal-timezone-input",
     "modal-shortcut-input",
-    "modal-diag-summary-input",
     "modal-max-warm-input",
     "modal-idle-reclaim-input",
     "modal-sync-interval-input",
@@ -20035,7 +19992,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     includeFullConfig?: boolean;
   }) => {
     if (modal.kind !== "none") return;
-    trackFeature("modal.sync");
     let savedRelay = "";
     try {
       savedRelay = localStorage.getItem("maam_sync_relay_url") || "";
@@ -20313,7 +20269,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const next = btn.dataset.desktopTab as DesktopTab | undefined;
       if (!next) return;
-      trackFeature(`tab.${next}`);
       changeDesktopTab(next);
       desktopRailAiPage = 0;
       desktopQuickMenuOpen = false;
@@ -23918,12 +23873,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       tab: initialTab,
       minimizeToTray: state.settings.minimizeToTray,
       preventSleep: Boolean(state.settings.preventSleep),
-      telemetryEnabled: state.settings.telemetryEnabled ?? true,
-      diagSummary: "",
-      diagPreview: null,
-      diagBusy: false,
-      diagResult: null,
-      diagError: null,
       globalShortcut: state.settings.globalShortcut,
       autoApprove: Boolean(state.settings.autoApprove),
       isolateSameProxyKeepAlive: Boolean(state.settings.isolateSameProxyKeepAlive),
@@ -25641,7 +25590,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const openProxyPoolModal = async (opts?: { createNew?: boolean; poolId?: string }) => {
-    trackFeature("modal.proxy_pool");
     const pools = state.proxyPools ?? [];
     const createOnly = Boolean(opts?.createNew);
     const targetPool: ProxyPool | undefined = createOnly
@@ -26597,6 +26545,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           uuid: activeCueUuid,
           enabled: false,
         });
+        // v31.7（单屏「协议 → 网页」白屏）：set_account_lightweight_chat 返回最新 snapshot 后，
+        // 立即按新快照重绘舞台（.wx-webview-mount-hole 进入 DOM）并把 single_slot 矩形同步给后端，
+        // 然后才调 ensure_fp_account_running 拉起内核——避免 chrome 启动时单屏贴靠矩形还是 none。
+        render();
+        forceFpLayoutResync();
+        syncFpSplitLayoutToBackend(true);
         // v22：单屏从「协议」切回网页后立即确保该账号指纹浏览器已拉起/恢复显示，避免舞台一片灰白。
         await ensureFpWebModeRunning(activeDirectPid, activeCueUuid);
       });
@@ -28039,102 +27993,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
-  document.querySelector<HTMLInputElement>("#modal-telemetry-enabled-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings") {
-      modal.telemetryEnabled = (ev.currentTarget as HTMLInputElement).checked;
-    }
-  });
-
-  document.querySelector<HTMLInputElement>("#modal-diag-summary-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings") {
-      modal.diagSummary = (ev.currentTarget as HTMLInputElement).value;
-    }
-  });
-
-  document.querySelector("#modal-diag-preview-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings" || modal.saving || modal.diagBusy) return;
-    modal.diagBusy = true;
-    modal.diagError = null;
-    render();
-    try {
-      const preview = await invoke<DiagnosticPreview>("build_diagnostic_preview");
-      if (modal.kind === "settings") {
-        modal.diagPreview = preview;
-      }
-    } catch (err) {
-      if (modal.kind === "settings") {
-        modal.diagError = String(err);
-      }
-    } finally {
-      if (modal.kind === "settings") {
-        modal.diagBusy = false;
-        render();
-      }
-    }
-  });
-
-  document.querySelector("#modal-diag-submit-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings" || modal.saving || modal.diagBusy) return;
-    const summaryText = modal.diagSummary.trim();
-    modal.diagBusy = true;
-    modal.diagError = null;
-    render();
-    try {
-      const res = await invoke<DiagnosticSubmitResult>("submit_diagnostic_report", {
-        summary: summaryText ? summaryText : null,
-      });
-      if (modal.kind === "settings") {
-        modal.diagResult = res;
-      }
-    } catch (err) {
-      if (modal.kind === "settings") {
-        modal.diagError = String(err);
-      }
-    } finally {
-      if (modal.kind === "settings") {
-        modal.diagBusy = false;
-        render();
-      }
-    }
-  });
-
-  document.querySelector("#modal-diag-export-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings" || modal.saving || modal.diagBusy) return;
-    const summaryText = modal.diagSummary.trim();
-    modal.diagBusy = true;
-    modal.diagError = null;
-    render();
-    try {
-      const res = await invoke<DiagnosticSubmitResult>("export_diagnostic_bundle", {
-        summary: summaryText ? summaryText : null,
-      });
-      if (modal.kind === "settings") {
-        modal.diagResult = res;
-      }
-    } catch (err) {
-      if (modal.kind === "settings") {
-        modal.diagError = String(err);
-      }
-    } finally {
-      if (modal.kind === "settings") {
-        modal.diagBusy = false;
-        render();
-      }
-    }
-  });
-
-  document.querySelector("#modal-diag-copy-id-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings" || !modal.diagResult?.reportId) return;
-    try {
-      await navigator.clipboard.writeText(modal.diagResult.reportId);
-      if (snapshot) {
-        snapshot.notice = `${t("已复制工单号")}: ${modal.diagResult.reportId}`;
-        render();
-      }
-    } catch {
-    }
-  });
-
   document.querySelector<HTMLInputElement>("#modal-auto-approve-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.autoApprove = (ev.currentTarget as HTMLInputElement).checked;
@@ -28441,7 +28299,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
   document.querySelector("#modal-export-proto-capture-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "settings" || modal.saving) return;
-    trackFeature("diag.protocol_capture");
     modal.saving = true;
     modal.error = undefined;
     render();
@@ -30427,7 +30284,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         saved = await callCommand("update_app_settings", {
           minimizeToTray: currentModal.minimizeToTray,
           preventSleep: currentModal.preventSleep,
-          telemetryEnabled: currentModal.telemetryEnabled,
           globalShortcut: currentModal.globalShortcut.trim(),
           autoApprove: currentModal.autoApprove,
           isolateSameProxyKeepAlive: currentModal.isolateSameProxyKeepAlive,
@@ -31675,7 +31531,7 @@ function renderFatalBootstrapError(error: unknown): void {
   (window as unknown as { __maamAppMounted?: boolean }).__maamAppMounted = true;
   const root = document.getElementById("app");
   const errText = String(error);
-  logClientDiagnostic("ERROR", "bootstrap", errText);
+  void errText;
   if (!root) return;
   root.innerHTML = `
     <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;">
