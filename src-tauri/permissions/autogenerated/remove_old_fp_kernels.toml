@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remove-old-fp-kernels"
+description = "Enables the remove_old_fp_kernels command without any pre-configured scope."
+commands.allow = ["remove_old_fp_kernels"]
+
+[[permission]]
+identifier = "deny-remove-old-fp-kernels"
+description = "Denies the remove_old_fp_kernels command without any pre-configured scope."
+commands.deny = ["remove_old_fp_kernels"]
