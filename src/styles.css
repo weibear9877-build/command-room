@@ -1613,6 +1613,22 @@ body,
   text-align: center;
 }
 
+/* v31.6：未登录 / 待授权原生协议账号的桌面舞台主体（标准 wx-stage-header 顶栏下方的居中登录卡）。 */
+.wx-stage-native-auth-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--wx-stage-bg, var(--stage-bg));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 36px;
+  text-align: center;
+  overflow-y: auto;
+}
+
 @media (max-width: 420px) {
   .desktop-shell .right-placeholder {
     display: none;

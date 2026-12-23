@@ -15865,6 +15865,8 @@ type DirectShellConfig = {
   presenceDotHtml?: string;
   modeSegHtml?: string;
   quotaPillHtml?: string;
+  routePillHtml?: string;
+  fpSeedPillHtml?: string;
   limitBannerHtml?: string;
   cueAgentBarHtml?: string;
   extraHeaderActionsHtml: string;
@@ -16434,6 +16436,8 @@ function renderDirectChatShell(
           <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
           ${cfg.modeSegHtml ?? cfg.badgeHtml}
           ${cfg.quotaPillHtml ?? ""}
+          ${cfg.routePillHtml ?? ""}
+          ${cfg.fpSeedPillHtml ?? ""}
         </div>
         <div class="group-header-actions cue-direct-actions">
           <button id="direct-search-toggle-btn" class="btn ${directSearchOpen ? "primary" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
@@ -16586,6 +16590,68 @@ function renderExternalDirectStageCard(
     isModal,
     canSwitchWebView: false,
   });
+}
+
+/** v31.6：未登录 / 待授权原生协议账号（Cue / 小豆 / Dot / Gemini）桌面端舞台外壳：
+ *  点「取消等待 / 返回登录页」后仍保留完整 wx-stage 顶栏（切格、在线点、账号名、品牌标签、
+ *  状态胶囊与标准右侧操作），下方居中显示原来的登录卡；不再退化成没有顶栏的 right-placeholder。
+ *  弹窗（isModal）与分屏格（splitCell）保持原样只返回卡片；移动端维持 right-placeholder。 */
+function renderNativeAuthStageShell(
+  state: ManagerSnapshot,
+  provider: ProviderInfo,
+  acc: AccountRecord,
+  cardHtml: string,
+  isModal: boolean,
+  splitCell?: DirectShellSplitCell
+): string {
+  if (isModal || splitCell) return cardHtml;
+  if (isMobilePlatform(state.platform)) {
+    return `<main class="right-placeholder">${cardHtml}</main>`;
+  }
+  const presence = resolveAccountPresence(state, acc);
+  const isAuthed = acc.authState === "authenticated";
+  const statusPill = isAuthed
+    ? `<span class="wx-stage-mode-pill proto" title="${tHtml("{0} 原生协议通道", localizeProviderShortName(provider))}">${tHtml("原生协议")}</span>`
+    : `<span class="wx-stage-mode-pill auth-pending" title="${tHtml("等待完成授权登录")}">${tHtml("待授权登录")}</span>`;
+  const poolSummary = resolveAccountPoolSummary(state, acc);
+  const routeLabel = poolSummary
+    ? poolSummary.pinnedNodeName
+      ? t("代理池: {0} · {1}", poolSummary.poolName, poolSummary.pinnedNodeName)
+      : t("代理池: {0}", poolSummary.poolName)
+    : acc.proxyUrl
+      ? t("独立代理")
+      : "";
+  const routePillHtml = routeLabel
+    ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(routeLabel)}</span>`
+    : "";
+  const fpSeedPillHtml =
+    state.platform === "windows"
+      ? `<span class="wx-stage-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>`
+      : "";
+  return `
+    <main class="wx-stage wx-stage-webview wx-stage-native-auth" data-direct-provider="${escapeHtml(acc.providerId)}" data-cue-uuid="${escapeHtml(acc.uuid)}">
+      <header class="wx-stage-header" data-wx-drag="1">
+        <div class="wx-stage-title-wrap" data-wx-drag="1">
+          ${renderDesktopPaneToggleGroup()}
+          <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
+          <span class="wx-stage-title">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+          <span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(provider))}</span>
+          ${statusPill}
+          ${routePillHtml}
+          ${fpSeedPillHtml}
+        </div>
+        <div class="wx-stage-actions">
+          <button id="cue-refresh-status-btn" class="wx-hdr-btn icon-only" type="button" title="${cueStageBusy ? t("校验中...") : t("刷新额度与连接状态")}" ${cueStageBusy ? "disabled" : ""}>${ICON_REFRESH}</button>
+          ${
+            presence.state === "offline"
+              ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button" title="${tHtml("移除该账号")}" aria-label="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
+              : ""
+          }
+        </div>
+      </header>
+      <div class="wx-stage-native-auth-body">${cardHtml}</div>
+    </main>
+  `;
 }
 
 function renderNativeDirectStageCard(
@@ -16824,6 +16890,23 @@ function renderNativeDirectStageCard(
       `
       : "";
 
+    // v31.6：协议模式顶栏补齐「代理线路」与「指纹种子 FP #」胶囊（与网页舞台 / 授权舞台顶栏一致）。
+    const poolSummary = resolveAccountPoolSummary(state, acc);
+    const routeLabel = poolSummary
+      ? poolSummary.pinnedNodeName
+        ? t("代理池: {0} · {1}", poolSummary.poolName, poolSummary.pinnedNodeName)
+        : t("代理池: {0}", poolSummary.poolName)
+      : acc.proxyUrl
+        ? t("独立代理")
+        : "";
+    const routePillHtml = routeLabel
+      ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(routeLabel)}</span>`
+      : "";
+    const fpSeedPillHtml =
+      state.platform === "windows"
+        ? `<span class="wx-stage-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>`
+        : "";
+
     return renderDirectChatShell(
       state,
       {
@@ -16836,6 +16919,8 @@ function renderNativeDirectStageCard(
       presenceDotHtml,
       modeSegHtml,
       quotaPillHtml,
+      routePillHtml,
+      fpSeedPillHtml,
       limitBannerHtml,
       // v15：分屏格内空间紧凑且自带 40px 顶栏，不渲染角色栏/Tab 抽屉；其余聊天区与输入框照常工作。
       cueAgentBarHtml: splitCell ? "" : cueAgentBarHtml,
@@ -16898,7 +16983,7 @@ function renderNativeDirectStageCard(
           </div>
         `
         : "";
-    return `
+    return renderNativeAuthStageShell(state, provider, acc, `
       <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-gemini-uuid="${escapeHtml(acc.uuid)}">
         ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("Gemini · 原生协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
         ${
@@ -16943,12 +17028,12 @@ function renderNativeDirectStageCard(
         ${geminiManualBoxHtml}
         <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button></div>
       </div>
-    `;
+    `, isModal, splitCell);
   }
 
   if (isDot) {
     const isWaiting = state.dotBrowserWaitingUuid === acc.uuid;
-    return `
+    return renderNativeAuthStageShell(state, provider, acc, `
       <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-dot-uuid="${escapeHtml(acc.uuid)}">
         ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("ChatGPT · Dot 协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
         ${
@@ -16987,7 +17072,7 @@ function renderNativeDirectStageCard(
         ${dotPasteSection}
         <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button></div>
       </div>
-    `;
+    `, isModal, splitCell);
   }
 
   if (isXiaodou) {
@@ -17053,7 +17138,7 @@ function renderNativeDirectStageCard(
         : xiaodouLoginTab === "cookie"
           ? cookieTabHtml
           : smsTabHtml;
-    return `
+    return renderNativeAuthStageShell(state, provider, acc, `
       <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-xiaodou-uuid="${escapeHtml(acc.uuid)}">
         ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("小豆协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
         ${avatarHtml}
@@ -17081,7 +17166,7 @@ function renderNativeDirectStageCard(
         }
         <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button></div>
       </div>
-    `;
+    `, isModal, splitCell);
   }
 
   const primaryActions = supportsNativeSheet
@@ -17097,7 +17182,7 @@ function renderNativeDirectStageCard(
         </div>
       `;
 
-  return `
+  return renderNativeAuthStageShell(state, provider, acc, `
     <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-cue-uuid="${escapeHtml(acc.uuid)}">
       ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("Cue 协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
       ${avatarHtml}
@@ -17123,7 +17208,7 @@ function renderNativeDirectStageCard(
       ${pasteSection}
       <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button></div>
     </div>
-  `;
+  `, isModal, splitCell);
 }
 
 function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): string {
@@ -17207,7 +17292,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
           </main>
         `;
       }
-      return `<main class="right-placeholder">${renderNativeDirectStageCard(state, provider, activeCue, false)}</main>`;
+      return renderNativeDirectStageCard(state, provider, activeCue, false);
     }
   }
 
@@ -17245,11 +17330,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
       if (activeXd.authState === "authenticated") {
         return renderNativeDirectStageCard(state, provider, activeXd, false);
       }
-      return `
-        <main class="right-placeholder">
-          ${renderNativeDirectStageCard(state, provider, activeXd, false)}
-        </main>
-      `;
+      return renderNativeDirectStageCard(state, provider, activeXd, false);
     }
   }
 
@@ -17261,11 +17342,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
       if (activeDot.authState === "authenticated") {
         return renderNativeDirectStageCard(state, provider, activeDot, false);
       }
-      return `
-        <main class="right-placeholder">
-          ${renderNativeDirectStageCard(state, provider, activeDot, false)}
-        </main>
-      `;
+      return renderNativeDirectStageCard(state, provider, activeDot, false);
     }
   }
 
@@ -17277,11 +17354,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
       if (activeGemini.authState === "authenticated") {
         return renderNativeDirectStageCard(state, provider, activeGemini, false);
       }
-      return `
-        <main class="right-placeholder">
-          ${renderNativeDirectStageCard(state, provider, activeGemini, false)}
-        </main>
-      `;
+      return renderNativeDirectStageCard(state, provider, activeGemini, false);
     }
   }
 
