@@ -2967,10 +2967,23 @@ impl SessionManager {
   /// v27（问题 #5）：「优化后台」——保留主屏活跃账号（当前单窗 / 2/4 分屏 / 置顶舞台 / 弹出大窗 / 协议授权窗口），
   /// 其余非活跃账号：已登录的 Hark/Muse 优先切换为原生协议模式（lightweight_chat=true，持久化），
   /// 然后结束所有非活跃账号的指纹浏览器 chrome.exe（含隐藏协议兜底内核）并关闭非活跃后台 WebView2。
+  /// v31（需求 4）：可选 `provider_filter`——`Some("hark" | "muse")` 时只处理该分类的非主屏账号；
+  /// `None` 时处理全部分类（原行为）。
   pub async fn optimize_background_chromium(
     self: &Arc<Self>,
     app: &AppHandle,
+    provider_filter: Option<&str>,
   ) -> Result<OptimizeBackgroundResult, String> {
+    let filter: Option<ProviderId> = match provider_filter.map(str::trim).filter(|s| !s.is_empty()) {
+      Some(raw) => {
+        let pid = ProviderId::parse(raw).ok_or_else(|| "无效的服务标识".to_string())?;
+        if !pid.is_hark() && !pid.is_muse() {
+          return Err("该分类暂不支持转协议".to_string());
+        }
+        Some(pid)
+      }
+      None => None,
+    };
     let mut active_uuids: HashSet<String> = crate::fp_browser::active_stage_uuids()
       .into_iter()
       .map(|u| u.trim().to_string())
@@ -3000,6 +3013,11 @@ impl SessionManager {
         if clean.is_empty() || active_uuids.contains(&clean) {
           continue;
         }
+        if let Some(pid) = &filter {
+          if acc.provider_id != *pid {
+            continue;
+          }
+        }
         if (acc.provider_id.is_hark() || acc.provider_id.is_muse())
           && (acc.auth_state == AuthState::Authenticated || acc.lightweight_chat)
           && !acc.lightweight_chat
@@ -3014,15 +3032,19 @@ impl SessionManager {
         locked.persist_metadata()?;
         self.mark_store_dirty();
       }
-      // 清掉所有非活跃账号的待打开 URL（转协议或关闭后台后不再需要自动重开）。
-      locked
-        .pending_open_urls
-        .retain(|k, _| active_uuids.contains(&base_account_key(k).uuid));
+      // 清掉对应范围非活跃账号的待打开 URL（转协议或关闭后台后不再需要自动重开）。
+      locked.pending_open_urls.retain(|k, _| {
+        active_uuids.contains(&base_account_key(k).uuid)
+          || filter.as_ref().is_some_and(|pid| k.provider_id != *pid)
+      });
       // 关闭非活跃账号的后台 WebView2（warm_pool）。
       #[cfg(desktop)]
       {
         let mut remove_keys: Vec<AccountKey> = Vec::new();
         for key in locked.warm_pool.keys() {
+          if filter.as_ref().is_some_and(|pid| key.provider_id != *pid) {
+            continue;
+          }
           let base_uuid = base_account_key(key).uuid;
           if active_uuids.contains(&base_uuid) {
             continue;

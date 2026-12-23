@@ -2439,6 +2439,18 @@ impl SessionManager {
           timezone.as_deref(),
         )
         .await?;
+        // v31（需求 2）：与「刷新」/分屏 ensure 保持同一时序——拉起后立即重算桌面布局并通知前端重测 hole，
+        // 让单屏首次打开（尚未上报 hole 时内核已拉起）也能立即得到正确的 single_slot 并贴靠显示。
+        if let Some(mgr_state) = app
+          .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+        {
+          let mgr_layout = mgr_state.inner().clone();
+          let app_layout = app.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr_layout.recompute_desktop_bounds(&app_layout).await;
+          });
+        }
+        let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": &key.uuid }));
         if crate::fp_browser::should_show_fp_active_notice() {
           let mut locked = self.inner.lock().await;
           locked.notice = Some(format!(
