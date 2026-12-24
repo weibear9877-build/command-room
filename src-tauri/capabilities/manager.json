@@ -185,6 +185,14 @@
     "allow-sleep-fp-account",
     "allow-clear-fp-browser-cache",
     "allow-scan-old-fp-kernels",
-    "allow-remove-old-fp-kernels"
+    "allow-remove-old-fp-kernels",
+    "allow-create-cue-remote-agent",
+    "allow-get-cue-group-members",
+    "allow-add-cue-group-members",
+    "allow-remove-cue-group-member",
+    "allow-rename-cue-agent-group",
+    "allow-read-clipboard-image",
+    "allow-convert-heic-to-jpeg",
+    "allow-get-desktop-queue-status"
   ]
 }
