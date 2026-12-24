@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-cue-group-members"
+description = "Enables the add_cue_group_members command without any pre-configured scope."
+commands.allow = ["add_cue_group_members"]
+
+[[permission]]
+identifier = "deny-add-cue-group-members"
+description = "Denies the add_cue_group_members command without any pre-configured scope."
+commands.deny = ["add_cue_group_members"]

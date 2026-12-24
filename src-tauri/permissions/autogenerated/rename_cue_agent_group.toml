@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rename-cue-agent-group"
+description = "Enables the rename_cue_agent_group command without any pre-configured scope."
+commands.allow = ["rename_cue_agent_group"]
+
+[[permission]]
+identifier = "deny-rename-cue-agent-group"
+description = "Denies the rename_cue_agent_group command without any pre-configured scope."
+commands.deny = ["rename_cue_agent_group"]
