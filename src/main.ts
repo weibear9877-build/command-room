@@ -16657,7 +16657,7 @@ function renderDirectChatShell(
               }
               const statusPill =
                 msg.status === "sending"
-                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>``
+                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
                   : msg.status === "streaming"
                     ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
                     : msg.status === "waiting_approval"
