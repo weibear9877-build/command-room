@@ -100,6 +100,7 @@ const APP_COMMANDS: &[&str] = &[
   "load_cached_media",
   "load_chat_history",
   "save_cached_media_to_downloads",
+  "download_media_url_to_downloads",
   "sync_group_message_reply",
   "clear_group_messages",
   "start_group_new_topic",
