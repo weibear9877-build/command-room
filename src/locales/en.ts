@@ -1926,4 +1926,13 @@ export const english = {
   "已移出群成员：{0}": "Removed group member: {0}",
   "群名不能为空": "Group name is required",
   "处理中…": "Working…",
+  "增加Agent": "Add Agent",
+  "删除自定义 Agent": "Delete custom Agent",
+  "Agent 名称（如：产品经理 / 审计员）": "Agent name (e.g. PM / Auditor)",
+  "Agent 名称不能为空": "Agent name is required",
+  "Agent群聊": "Agent Groups",
+  "管理该群聊成员": "Manage group members",
+  "关闭标签": "Close tab",
+  "已打开的 Agent / 群聊": "Open Agents / group chats",
+  "切换到 {0}": "Switch to {0}",
 } as const;
