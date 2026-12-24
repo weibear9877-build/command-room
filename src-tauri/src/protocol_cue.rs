@@ -991,6 +991,10 @@ struct CueWeeklyQuota {
   remaining_pct: u8,
   used_pct: u8,
   window_end_ms: Option<u64>,
+  /// v31.9：`GetAgentsAvailableCredits` 返回的精确剩余量与上限（如 4954 / 5000），
+  /// 用于顶栏显示「余 99% (4954/5000)」，避免只显示四舍五入后的百分比。
+  remaining_amount: Option<f64>,
+  limit_amount: Option<f64>,
 }
 
 /// v31.7：在任意 JSON 树里按候选字段名递归取数字（对象逐层下钻、数组逐项；数字字符串也接受）。
@@ -1069,6 +1073,8 @@ fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
     remaining_pct: rem_pct,
     used_pct,
     window_end_ms,
+    remaining_amount: None,
+    limit_amount: None,
   };
   if let Some(rem) = cue_json_num_anywhere(
     val,
@@ -1096,12 +1102,16 @@ fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
       return Some(mk(rem_pct, 100u8.saturating_sub(rem_pct)));
     }
   }
+  // v31.9：真实响应字段为 `remainingCredits` / `weeklyRemainingCredits` / `limitCredits` / `usedCredits`
+  // （全部是数字字符串）。补上 `limitCredits` 才能算出百分比，之前缺这个字段导致一直回退到每日积分 100%。
   let remaining = cue_json_num_anywhere(
     val,
     &[
-      "remaining",
       "remainingCredits",
       "remaining_credits",
+      "weeklyRemainingCredits",
+      "weekly_remaining_credits",
+      "remaining",
       "availableCredits",
       "available_credits",
     ],
@@ -1109,6 +1119,10 @@ fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
   let total = cue_json_num_anywhere(
     val,
     &[
+      "limitCredits",
+      "limit_credits",
+      "weeklyLimitCredits",
+      "weekly_limit_credits",
       "total",
       "totalCredits",
       "total_credits",
@@ -1121,29 +1135,54 @@ fn parse_cue_weekly_quota(val: &Value) -> Option<CueWeeklyQuota> {
       "max_credits",
     ],
   );
+  let floor_pct = |ratio: f64| -> u8 { (ratio * 100.0).floor().clamp(0.0, 100.0) as u8 };
   if let (Some(rem), Some(tot)) = (remaining, total) {
     if tot > 0.0 && rem >= 0.0 && rem <= tot {
-      let rem_pct = ((rem / tot) * 100.0).round().clamp(0.0, 100.0) as u8;
-      return Some(mk(rem_pct, 100u8.saturating_sub(rem_pct)));
+      // 向下取整：4954/5000 = 99.08% → 99%，4999/5000 也绝不误显 100%。
+      let rem_pct = floor_pct(rem / tot);
+      return Some(CueWeeklyQuota {
+        remaining_pct: rem_pct,
+        used_pct: 100u8.saturating_sub(rem_pct),
+        window_end_ms,
+        remaining_amount: Some(rem),
+        limit_amount: Some(tot),
+      });
     }
   }
   let used = cue_json_num_anywhere(
     val,
     &[
-      "used",
       "usedCredits",
       "used_credits",
+      "used",
       "spentCredits",
       "spent_credits",
     ],
   );
   if let (Some(used_amt), Some(tot)) = (used, total) {
     if tot > 0.0 && used_amt >= 0.0 && used_amt <= tot {
-      let used_pct = ((used_amt / tot) * 100.0).round().clamp(0.0, 100.0) as u8;
-      return Some(mk(100u8.saturating_sub(used_pct), used_pct));
+      let rem_pct = floor_pct(1.0 - used_amt / tot);
+      return Some(CueWeeklyQuota {
+        remaining_pct: rem_pct,
+        used_pct: 100u8.saturating_sub(rem_pct),
+        window_end_ms,
+        remaining_amount: Some(tot - used_amt),
+        limit_amount: Some(tot),
+      });
     }
   }
   None
+}
+
+fn fmt_cue_credit_amount(n: f64) -> String {
+  if !n.is_finite() {
+    return "0".to_string();
+  }
+  if (n.fract()).abs() < 1e-6 {
+    format!("{}", n.round() as i64)
+  } else {
+    format!("{n:.1}")
+  }
 }
 
 /// v31.8：把每周额度窗口结束时间（ms）转成「约 X天Y小时 后重置」字样（写入 plan_subtext，
@@ -1180,7 +1219,15 @@ fn format_cue_weekly_reset(window_end_ms: u64) -> Option<String> {
 fn build_cue_weekly_quota(q: CueWeeklyQuota) -> (Option<String>, Option<u8>, Option<QuotaDetail>) {
   let rem = q.remaining_pct;
   let used = q.used_pct;
-  let value = format!("剩余 {rem}%");
+  // v31.9：同时显示百分比与精确数字，例如「余 99% (4954/5000)」。
+  let value = match (q.remaining_amount, q.limit_amount) {
+    (Some(rem_amt), Some(limit_amt)) if limit_amt > 0.0 => format!(
+      "余 {rem}% ({}/{})",
+      fmt_cue_credit_amount(rem_amt),
+      fmt_cue_credit_amount(limit_amt)
+    ),
+    _ => format!("剩余 {rem}%"),
+  };
   let text = format!("每周额度 · {value}");
   let detail = QuotaDetail {
     plan_label: "每周额度".to_string(),
@@ -1193,6 +1240,37 @@ fn build_cue_weekly_quota(q: CueWeeklyQuota) -> (Option<String>, Option<u8>, Opt
     extra_used_percent: None,
   };
   (Some(text), Some(rem), Some(detail))
+}
+
+/// v31.9：旧接口 `UserService/GetAvailableCredits` 是主站每日积分（300/天），不是 Cue Agents 每周额度；
+/// 回退展示时改标「每日积分」，避免再把 300/300 误标成「每周额度 · 剩余 100%」。
+fn build_cue_daily_quota(
+  rem_pct: u8,
+  used_pct: u8,
+  remaining_amount: Option<f64>,
+  limit_amount: Option<f64>,
+) -> (Option<String>, Option<u8>, Option<QuotaDetail>) {
+  let value = match (remaining_amount, limit_amount) {
+    (Some(r), Some(l)) if l > 0.0 => format!(
+      "余 {rem_pct}% ({}/{})",
+      fmt_cue_credit_amount(r),
+      fmt_cue_credit_amount(l)
+    ),
+    _ if rem_pct == 0 => "已用完".to_string(),
+    _ => format!("剩余 {rem_pct}%"),
+  };
+  let text = format!("每日积分 · {value}");
+  let detail = QuotaDetail {
+    plan_label: "每日积分".to_string(),
+    plan_value: value,
+    plan_subtext: None,
+    plan_used_percent: Some(used_pct),
+    extra_label: None,
+    extra_value: None,
+    extra_subtext: None,
+    extra_used_percent: None,
+  };
+  (Some(text), Some(rem_pct), Some(detail))
 }
 
 /// v31.7：旧接口 `UserService/GetAvailableCredits` 回退：同样只按「每周额度 · 剩余 XX%」展示
@@ -1208,12 +1286,13 @@ fn build_cue_quota(
     let max_refresh = json_num(c, &["maxRefreshCredits", "max_refresh_credits"]);
     if let (Some(r), Some(m)) = (refresh, max_refresh) {
       if m > 0.0 {
-        let rem_pct = ((r.max(0.0) / m) * 100.0).round().clamp(0.0, 100.0) as u8;
-        return build_cue_weekly_quota(CueWeeklyQuota {
-          remaining_pct: rem_pct,
-          used_pct: 100u8.saturating_sub(rem_pct),
-          window_end_ms: None,
-        });
+        let rem_pct = ((r.max(0.0) / m) * 100.0).floor().clamp(0.0, 100.0) as u8;
+        return build_cue_daily_quota(
+          rem_pct,
+          100u8.saturating_sub(rem_pct),
+          Some(r.max(0.0)),
+          Some(m),
+        );
       }
     }
     return (None, None, None);
@@ -1221,13 +1300,9 @@ fn build_cue_quota(
   if let Some(fq) = free_quota {
     if let Some(left) = json_num(fq, &["leftQuota", "left_quota"]) {
       let left_i = left.max(0.0).round() as i64;
-      // 只有剩余积分、没有总量/上限时不编造百分比；仅在已耗尽时给出明确的 0% 提示。
+      // 只有剩余积分、没有总量/上限时不编造百分比；仅在已耗尽时给出明确的提示。
       if left_i <= 0 {
-        return build_cue_weekly_quota(CueWeeklyQuota {
-          remaining_pct: 0,
-          used_pct: 100,
-          window_end_ms: None,
-        });
+        return build_cue_daily_quota(0, 100, None, None);
       }
     }
   }
@@ -1300,9 +1375,33 @@ fn parse_cue_agent_object(a: &Value) -> Option<crate::storage::CueAgentProfile> 
     .or_else(|| obj.get("avatar_url"))
     .or_else(|| obj.get("avatar"))
     .or_else(|| obj.get("iconUrl"))
+    .or_else(|| {
+      // v31.9：ICON_TYPE_URL 的官方头像直接在 `icon` 字段里（真实响应：Cue = ICON_TYPE_URL）。
+      obj.get("icon").filter(|v| {
+        v.as_str()
+          .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("data:"))
+      })
+    })
     .and_then(|v| v.as_str())
     .map(str::trim)
     .filter(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("data:"))
+    .map(ToString::to_string);
+  // v31.9：真实 ListAgentsV2 响应里的官方头像字段：
+  //   Cue → iconType=ICON_TYPE_URL（icon 缺省，回退 /logos/cue.png）
+  //   市场分析师 → iconType=ICON_TYPE_CHARACTER, icon="background=%238c8c8c&shape=shape7&face=face10"
+  let icon_type = obj
+    .get("iconType")
+    .or_else(|| obj.get("icon_type"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  let icon = obj
+    .get("icon")
+    .or_else(|| obj.get("iconKey"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
     .map(ToString::to_string);
   Some(crate::storage::CueAgentProfile {
     agent_uid,
@@ -1310,6 +1409,8 @@ fn parse_cue_agent_object(a: &Value) -> Option<crate::storage::CueAgentProfile> 
     name,
     description,
     avatar_url,
+    icon_type,
+    icon,
     is_manus,
     is_custom: false,
     is_channel: false,
@@ -1426,6 +1527,8 @@ fn parse_cue_channel_object(a: &Value) -> Option<crate::storage::CueAgentProfile
     name,
     description,
     avatar_url,
+    icon_type: None,
+    icon: None,
     is_manus: false,
     is_custom: false,
     is_channel: true,
@@ -1773,6 +1876,26 @@ pub struct CueSendResult {
   pub bubbles: Vec<CueReplyBubble>,
 }
 
+/// v31.9：Cue 流式输出中单个消息/Agent 气泡的实时状态（供前端立刻按 Agent 拆泡，而不是等整轮结束）。
+#[derive(Debug, Clone, Default)]
+pub struct CueStreamBubble {
+  pub remote_id: String,
+  pub text: String,
+  pub sender_agent_id: Option<String>,
+  pub sender_name: Option<String>,
+  pub created_at_ms: u64,
+  /// 该条消息是否已收到完整的 `chat` 事件（群聊里每个 Agent 都发完整 chat 事件）。
+  pub done: bool,
+}
+
+/// v31.9：一次 Cue 流式快照：各 Agent 独立气泡 + 当前正在思考/输入中的 Agent id 列表。
+#[derive(Debug, Clone, Default)]
+pub struct CueStreamUpdate {
+  pub bubbles: Vec<CueStreamBubble>,
+  pub typing_agent_ids: Vec<String>,
+  pub group_active: bool,
+}
+
 // ---------- v31.8：Cue Agent 动态名字缓存（agentId -> name，每账号动态抓取，绝不硬编码） ----------
 
 fn cue_agent_name_cache() -> &'static Mutex<HashMap<String, String>> {
@@ -2105,6 +2228,19 @@ pub(crate) struct CueStreamAccumulator {
   seen_running: bool,
   settled: bool,
   error_msg: Option<String>,
+  /// v31.9：是否 Cue 群聊（groupMessage / groupState / groupTyping 任一出现即判定）。
+  group_chat: bool,
+  /// v31.9：已收到完整 `chat` 事件的 messageEventId 集合（群聊里每个 Agent 一条）。
+  complete_ids: HashSet<String>,
+  /// v31.9：groupTyping(active=true) 的 Agent id → 时间戳；收到 chat / active=false 后不再算输入中。
+  typing_since: BTreeMap<String, u64>,
+  /// v31.9：各 Agent 最近一次发出 chat 事件的时间戳。
+  agent_replied_at: BTreeMap<String, u64>,
+  /// v31.9：groupState 里的等待/排队 Agent（服务器自己会切下一个发言者，清空时表示整轮结束）。
+  group_waiting_agent: Option<String>,
+  group_queued_agents: Vec<String>,
+  group_seen_state: bool,
+  group_idle: bool,
 }
 
 impl CueStreamAccumulator {
@@ -2127,6 +2263,72 @@ impl CueStreamAccumulator {
     let stale_before_send = self.send_started_ms > 0
       && ev_ts.is_some_and(|ts| ts < self.send_started_ms.saturating_sub(2_000));
     match ev_type {
+      // v31.9：Cue 群聊「某 Agent 正在思考/输入」信号；只用于输入中指示，不当作回复内容，也不提前结算。
+      "groupTyping" => {
+        self.group_chat = true;
+        let active = ev.get("active").and_then(|v| v.as_bool()).unwrap_or(true);
+        let aid = ev
+          .get("agentId")
+          .or_else(|| ev.get("agent_id"))
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        let ts = ev_ts.unwrap_or_else(now_ms);
+        if !aid.is_empty() {
+          if active {
+            self.typing_since.insert(aid, ts);
+          } else {
+            self.typing_since.remove(&aid);
+          }
+        }
+        if active {
+          self.settled = false;
+        }
+        true
+      }
+      // v31.9：Cue 群聊状态（谁在等待、谁排队、哪一轮已经结束）。
+      // 真实群聊没有 1v1 的 statusUpdate(stopped) 终态，只能靠 groupState 清空 waiting/queued 判定整轮结束。
+      "groupState" => {
+        self.group_chat = true;
+        self.group_seen_state = true;
+        let waiting = ev
+          .get("waitingAgentId")
+          .or_else(|| ev.get("waiting_agent_id"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string);
+        let queued: Vec<String> = ev
+          .get("queuedAgentIds")
+          .or_else(|| ev.get("queued_agent_ids"))
+          .and_then(|v| v.as_array())
+          .map(|arr| {
+            arr
+              .iter()
+              .filter_map(|x| x.as_str())
+              .map(|s| s.trim().to_string())
+              .filter(|s| !s.is_empty())
+              .collect()
+          })
+          .unwrap_or_default();
+        self.group_waiting_agent = waiting;
+        self.group_queued_agents = queued;
+        self.group_idle = self.group_waiting_agent.is_none() && self.group_queued_agents.is_empty();
+        let has_reply_activity = self.seen_running
+          || !self.complete_ids.is_empty()
+          || !self.streams.is_empty();
+        if self.group_idle {
+          // 只有已经收到至少一条 Agent 回复后的「空闲 groupState」才算整轮结束，
+          // 避免刚发完消息、服务器还没派单时的空闲态把本轮提前结算。
+          if has_reply_activity {
+            self.settled = true;
+          }
+        } else if has_reply_activity || self.user_msg_acked {
+          self.settled = false;
+        }
+        true
+      }
       "chatDelta" => {
         if awaiting_ack || stale_before_send {
           return false;
@@ -2227,9 +2429,14 @@ impl CueStreamAccumulator {
         if let Some(ts) = ev_ts {
           self.stream_ts.insert(msg_id.clone(), ts);
         }
+        if group_message_obj(ev).is_some() {
+          self.group_chat = true;
+        }
         let content = extract_event_content(ev);
         let mut changed = false;
-        if !content.is_empty() {
+        let atts_before = self.attachments.len();
+        if !content.is_empty() { 
+          self.group_chat = self.group_chat || group_message_obj(ev).is_some();
           self.seen_running = true;
           self.settled = false;
           if msg_id != "_default" && !self.assistant_msg_ids.contains(&msg_id) {
@@ -2259,6 +2466,23 @@ impl CueStreamAccumulator {
         if let Some(err_type) = ev.get("errorType").and_then(|v| v.as_str()) {
           if !err_type.trim().is_empty() && self.error_msg.is_none() {
             self.error_msg = Some(format!("Cue 响应异常: {err_type}"));
+          }
+        }
+        // v31.9：收到完整 chat 事件（有正文或附件）→ 这条 Agent 消息已成型，可立刻以独立气泡呈现。
+        let has_full_msg = !content.trim().is_empty() || self.attachments.len() > atts_before;
+        if has_full_msg {
+          self.complete_ids.insert(msg_id.clone());
+          if let Some(aid) = extract_event_sender_agent_id(ev) {
+            let ts = ev_ts.unwrap_or_else(now_ms);
+            self
+              .agent_replied_at
+              .entry(aid)
+              .and_modify(|v| {
+                if ts > *v {
+                  *v = ts;
+                }
+              })
+              .or_insert(ts);
           }
         }
         changed
@@ -2400,6 +2624,65 @@ impl CueStreamAccumulator {
 
   pub fn sender_agent_id_for(&self, id: &str) -> Option<String> {
     self.sender_agent_ids.get(id).cloned()
+  }
+
+  /// v31.9：实时流式快照——每个 Agent 的独立气泡（已完成/仍在流式）+ 正在输入中的 Agent 列表。
+  pub fn stream_update(&self) -> CueStreamUpdate {
+    let mut bubbles: Vec<CueStreamBubble> = Vec::new();
+    for id in &self.active_order {
+      let text = self.streams.get(id).cloned().unwrap_or_default();
+      let has_atts = self
+        .stream_attachments
+        .get(id)
+        .is_some_and(|items| !items.is_empty());
+      if text.trim().is_empty() && !has_atts {
+        continue;
+      }
+      let sender_agent_id = self.sender_agent_ids.get(id).cloned();
+      let sender_name = self
+        .sender_names
+        .get(id)
+        .cloned()
+        .or_else(|| sender_agent_id.as_deref().and_then(cached_cue_agent_name));
+      let done = if self.group_chat {
+        self.complete_ids.contains(id)
+      } else {
+        self.settled
+      };
+      bubbles.push(CueStreamBubble {
+        remote_id: id.clone(),
+        text,
+        sender_agent_id,
+        sender_name,
+        created_at_ms: self.stream_ts.get(id).copied().unwrap_or(0),
+        done,
+      });
+    }
+    let mut typing: Vec<String> = Vec::new();
+    if !self.settled {
+      for (aid, ts) in &self.typing_since {
+        let replied = self.agent_replied_at.get(aid).copied().unwrap_or(0);
+        if *ts >= replied {
+          typing.push(aid.clone());
+        }
+      }
+      if let Some(w) = &self.group_waiting_agent {
+        if !typing.contains(w) {
+          typing.push(w.clone());
+        }
+      }
+      for q in &self.group_queued_agents {
+        if !typing.contains(q) {
+          typing.push(q.clone());
+        }
+      }
+    }
+    let group_active = !self.settled && (self.group_chat || self.seen_running);
+    CueStreamUpdate {
+      bubbles,
+      typing_agent_ids: typing,
+      group_active,
+    }
   }
 
   /// v31.8：把累计的每个流（每个 messageEventId）拆成独立气泡，供上层每条建一个独立消息记录。
@@ -2814,6 +3097,7 @@ pub async fn send_and_stream_reply(
     None,
     progress_tx,
     None,
+    None,
   )
   .await
   {
@@ -2840,6 +3124,7 @@ pub async fn send_and_stream_reply_with_meta(
   bound_thread_url: Option<&str>,
   last_remote_event_id: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  stream_tx: Option<tokio::sync::mpsc::UnboundedSender<CueStreamUpdate>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<CueSendResult> {
   if cookie_header.trim().is_empty() {
@@ -2946,7 +3231,16 @@ pub async fn send_and_stream_reply_with_meta(
       }
       grace.saturating_duration_since(now)
     } else {
-      total_deadline.saturating_duration_since(now).min(Duration::from_secs(30))
+      let base = total_deadline.saturating_duration_since(now).min(Duration::from_secs(30));
+      // v31.9：群聊若服务器没发 groupState，则在收到回复后 8 秒无新帧就收尾，不傻等 90 秒。
+      if acc.group_chat && !acc.group_seen_state && acc.seen_running {
+        if last_activity.elapsed() >= Duration::from_secs(8) {
+          break;
+        }
+        base.min(Duration::from_secs(8).saturating_sub(last_activity.elapsed()))
+      } else {
+        base
+      }
     };
 
     match tokio::time::timeout(step_timeout, ws.next()).await {
@@ -2970,6 +3264,9 @@ pub async fn send_and_stream_reply_with_meta(
           }
           let changed = acc.push_frame(&payload, &session_uid);
           if changed {
+            if let Some(ref stx) = stream_tx {
+              let _ = stx.send(acc.stream_update());
+            }
             let cur = acc.combined_text();
             if !cur.is_empty() && cur != last_emitted {
               last_emitted = cur.clone();
@@ -3015,6 +3312,17 @@ pub async fn send_and_stream_reply_with_meta(
   }
 
   let _ = ws.close(None).await;
+
+  // v31.9：收尾时向流式 UI 发送最终快照（清掉「输入中」状态，所有气泡标记完成）。
+  if let Some(ref stx) = stream_tx {
+    let mut fin = acc.stream_update();
+    fin.typing_agent_ids.clear();
+    fin.group_active = false;
+    for b in &mut fin.bubbles {
+      b.done = true;
+    }
+    let _ = stx.send(fin);
+  }
 
   let text = acc.combined_text();
   if text.is_empty() && acc.attachments.is_empty() {

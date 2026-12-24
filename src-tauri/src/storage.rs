@@ -1002,6 +1002,11 @@ pub struct CueAgentProfile {
   pub description: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub avatar_url: Option<String>,
+  /// v31.9：Cue 官方头像类型（ICON_TYPE_URL / ICON_TYPE_CHARACTER）与角色参数（background/shape/face）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub icon_type: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub icon: Option<String>,
   #[serde(default)]
   pub is_manus: bool,
   #[serde(default)]
