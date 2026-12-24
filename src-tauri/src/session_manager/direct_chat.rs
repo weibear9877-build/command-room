@@ -3911,6 +3911,7 @@ impl SessionManager {
     let snap = {
       let mut locked = self.inner.lock().await;
       let mut sync_cancel_msg: Option<(crate::storage::GroupChatMessage, Option<String>)> = None;
+      let mut removed_empty_anchor = false;
       // v31.15：Cue 群聊（is_channel）话题 id / thread_url 集合——用于判断本条占位是否属于群聊。
       let (cue_group_topic_ids, cue_group_thread_urls): (Vec<String>, Vec<String>) =
         if key.provider_id.is_cue() {
@@ -3957,7 +3958,6 @@ impl SessionManager {
               || owner_thread
                 .as_deref()
                 .is_some_and(|url| cue_group_thread_urls.iter().any(|g| g == url)));
-          let mut removed_empty_anchor = false;
           if let Some(msgs) = Self::cue_slot_messages_mut(chat, slot) {
             // v31.9：取消时把同一轮所有仍处于流式/思考中的 Cue 气泡（多 Agent 各自气泡）一并落定，避免卡在「输入中…」。
             let mut remove_empty: Vec<usize> = Vec::new();
@@ -4005,12 +4005,12 @@ impl SessionManager {
             }
             Self::reconcile_cue_messages(msgs);
           }
-          if removed_empty_anchor && sync_cancel_msg.is_none() {
-            locked.last_direct_stream_push_ms.remove(msg_id);
-            locked.persist_or_notify(MessageWrites::Only(msg_id));
-          }
         }
         locked.cue_stream_typing.remove(&key.uuid);
+      }
+      if removed_empty_anchor && sync_cancel_msg.is_none() {
+        locked.last_direct_stream_push_ms.remove(msg_id);
+        locked.persist_or_notify(MessageWrites::Only(msg_id));
       }
       if let Some((sync_msg, tid)) = sync_cancel_msg {
         locked.last_direct_stream_push_ms.remove(&sync_msg.id);
