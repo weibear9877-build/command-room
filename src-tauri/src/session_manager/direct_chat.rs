@@ -3911,6 +3911,35 @@ impl SessionManager {
     let snap = {
       let mut locked = self.inner.lock().await;
       let mut sync_cancel_msg: Option<(crate::storage::GroupChatMessage, Option<String>)> = None;
+      // v31.15：Cue 群聊（is_channel）话题 id / thread_url 集合——用于判断本条占位是否属于群聊。
+      let (cue_group_topic_ids, cue_group_thread_urls): (Vec<String>, Vec<String>) =
+        if key.provider_id.is_cue() {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id.is_cue() && a.uuid == key.uuid)
+            .map(|acc| {
+              acc
+                .cue_agents
+                .iter()
+                .filter(|p| p.is_channel)
+                .map(|p| {
+                  let tid = format!("cue-agent-{}", p.agent_uid);
+                  let sid = p.session_uid.trim();
+                  let url = if sid.is_empty() {
+                    String::new()
+                  } else {
+                    format!("https://cue.im/chat/{sid}")
+                  };
+                  (tid, url)
+                })
+                .unzip()
+            })
+            .unwrap_or_default()
+        } else {
+          (Vec::new(), Vec::new())
+        };
       if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
           && c.account_uuid == key.uuid
@@ -3918,6 +3947,17 @@ impl SessionManager {
         // v31.14：只落定锚点消息所在话题（当前或归档）里的同轮气泡，切标签后取消旧话题也不会误伤/留在错误话题。
         if let Some(slot) = Self::cue_message_slot(chat, msg_id) {
           let owner_thread = Self::cue_slot_thread_url(chat, slot);
+          // v31.15：Cue 群聊里用户点停止时，完全空的占位气泡直接移除——
+          // 不再落成带群名（sender_name）的「已停止生成」错误气泡。
+          let owner_topic_id = Self::cue_slot_topic_id(chat, slot);
+          let in_cue_group_chat = key.provider_id.is_cue()
+            && (owner_topic_id
+              .as_deref()
+              .is_some_and(|tid| cue_group_topic_ids.iter().any(|g| g == tid))
+              || owner_thread
+                .as_deref()
+                .is_some_and(|url| cue_group_thread_urls.iter().any(|g| g == url)));
+          let mut removed_empty_anchor = false;
           if let Some(msgs) = Self::cue_slot_messages_mut(chat, slot) {
             // v31.9：取消时把同一轮所有仍处于流式/思考中的 Cue 气泡（多 Agent 各自气泡）一并落定，避免卡在「输入中…」。
             let mut remove_empty: Vec<usize> = Vec::new();
@@ -3937,6 +3977,14 @@ impl SessionManager {
               let is_anchor = msg.id == msg_id;
               msg.stage_label = None;
               msg.pending_approval = None;
+              let completely_empty = msg.content.trim().is_empty()
+                && msg.media.is_empty()
+                && msg.note_actions.is_empty();
+              if is_anchor && in_cue_group_chat && completely_empty {
+                remove_empty.push(i);
+                removed_empty_anchor = true;
+                continue;
+              }
               if msg.content.trim().is_empty() && msg.media.is_empty() && msg.remote_id.is_none() && !is_anchor {
                 remove_empty.push(i);
                 continue;
@@ -3956,6 +4004,10 @@ impl SessionManager {
               msgs.remove(i);
             }
             Self::reconcile_cue_messages(msgs);
+          }
+          if removed_empty_anchor && sync_cancel_msg.is_none() {
+            locked.last_direct_stream_push_ms.remove(msg_id);
+            locked.persist_or_notify(MessageWrites::Only(msg_id));
           }
         }
         locked.cue_stream_typing.remove(&key.uuid);
