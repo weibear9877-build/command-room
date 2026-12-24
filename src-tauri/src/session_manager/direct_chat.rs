@@ -1674,14 +1674,17 @@ impl SessionManager {
               anchor.map(|m| m.sender_name.clone()).unwrap_or_default(),
             )
           };
-          let anchor_name_clean = anchor_name
-            .trim()
-            .to_string()
-            .filter(|s| {
-              !s.is_empty()
-                && !s.contains('@')
-                && !crate::protocol_cue::looks_like_raw_cue_id(s)
-            });
+          let anchor_name_clean = {
+            let s = anchor_name.trim();
+            if !s.is_empty()
+              && !s.contains('@')
+              && !crate::protocol_cue::looks_like_raw_cue_id(s)
+            {
+              Some(s.to_string())
+            } else {
+              None
+            }
+          };
           let topic_title_clean = owner_topic_title.clone().filter(|s| {
             !s.trim().is_empty() && !s.contains('@') && !crate::protocol_cue::looks_like_raw_cue_id(s)
           });
@@ -3553,7 +3556,7 @@ impl SessionManager {
             if let Some(chat_idx) = chat_idx_opt {
               // v31.14：先定位锚点消息所在话题（当前话题或归档话题）——切标签后后台完成的群聊/1v1 回复仍各归各的话题。
               let slot_opt =
-                Self::cue_message_slot(&locked.store.cue_direct_chats[chat_idx], assistant_msg_id);
+                Self::cue_message_slot(&locked.store.cue_direct_chats[chat_idx], assistant_msg_id.as_str());
               let owner_profile_name: Option<String> = slot_opt
                 .and_then(|slot| Self::cue_slot_topic_id(&locked.store.cue_direct_chats[chat_idx], slot))
                 .as_deref()

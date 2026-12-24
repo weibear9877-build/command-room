@@ -2209,7 +2209,7 @@ impl SessionManager {
             .and_then(|id| id.strip_prefix("cue-agent-"))
             .map(str::to_string)
         })
-        .filter(|uid| next.iter().any(|p| p.agent_uid == uid));
+        .filter(|uid| next.iter().any(|p| p.agent_uid.as_str() == uid.as_str()));
       if let Some(topic_uid) = active_topic_uid {
         if next_active.as_deref() != Some(topic_uid.as_str()) {
           next_active = Some(topic_uid);
