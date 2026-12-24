@@ -1328,6 +1328,40 @@ impl SessionManager {
   ) {
     let (snap, notify_info) = {
       let mut locked = self.inner.lock().await;
+      // v31.9：收到终态时清掉「输入中」行，并把同轮其余流式 Cue 气泡一并落定。
+      if matches!(
+        status,
+        GroupReplyStatus::Done
+          | GroupReplyStatus::Error
+          | GroupReplyStatus::NeedsAuth
+          | GroupReplyStatus::WaitingApproval
+      ) {
+        locked.cue_stream_typing.remove(account_uuid);
+        if provider_id.is_cue() {
+          if let Some(c) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == provider_id
+              && c.account_uuid.as_str() == account_uuid
+          }) {
+            for m in c.messages.iter_mut() {
+              if m.id == msg_id || m.role != "assistant" {
+                continue;
+              }
+              if matches!(
+                m.status,
+                GroupReplyStatus::Streaming | GroupReplyStatus::Sending | GroupReplyStatus::Queued
+              ) {
+                m.stage_label = None;
+                if m.content.trim().is_empty() && m.remote_id.is_none() {
+                  m.status = GroupReplyStatus::Error;
+                  m.error = Some("已手动停止生成".to_string());
+                } else {
+                  m.status = GroupReplyStatus::Done;
+                }
+              }
+            }
+          }
+        }
+      }
       let display_alias = locked
         .store
         .accounts
@@ -1541,6 +1575,168 @@ impl SessionManager {
           None,
         )
         .await;
+    }
+  }
+
+  /// v31.9：把 Cue 流式快照实时写入聊天记录——每个 Agent 一条独立气泡（名字/内容/状态各自独立），
+  /// 并更新「输入中」状态行；不再把多个 Agent 的内容合并进同一占位气泡。
+  pub(super) async fn apply_cue_stream_update(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+    assistant_msg_id: &str,
+    update: crate::protocol_cue::CueStreamUpdate,
+  ) {
+    let (snap, changed) = {
+      let mut locked = self.inner.lock().await;
+      let mut changed = false;
+      let account_uuid = key.uuid.clone();
+      // 1) 「输入中」状态行（与气泡完全解耦，只存内存）
+      let names: Vec<String> = update
+        .typing_agent_ids
+        .iter()
+        .map(|id| {
+          crate::protocol_cue::cached_cue_agent_name(id)
+            .unwrap_or_else(|| id.chars().take(8).collect::<String>())
+        })
+        .collect();
+      if names.is_empty() {
+        if locked.cue_stream_typing.remove(&account_uuid).is_some() {
+          changed = true;
+        }
+      } else {
+        let next = CueStreamTyping {
+          names,
+          anchor_msg_id: assistant_msg_id.to_string(),
+        };
+        let same = locked
+          .cue_stream_typing
+          .get(&account_uuid)
+          .is_some_and(|prev| prev.names == next.names && prev.anchor_msg_id == next.anchor_msg_id);
+        if !same {
+          locked.cue_stream_typing.insert(account_uuid.clone(), next);
+          changed = true;
+        }
+      }
+      // 2) 每个 Agent 一条独立气泡
+      if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+          && c.account_uuid == key.uuid
+      }) {
+        let base_ts = chat
+          .messages
+          .iter()
+          .find(|m| m.id == assistant_msg_id)
+          .map(|m| m.created_at_ms)
+          .unwrap_or_else(now_ms);
+        for (idx, bubble) in update.bubbles.iter().enumerate() {
+          if bubble.remote_id.trim().is_empty() {
+            continue;
+          }
+          let target = chat
+            .messages
+            .iter()
+            .position(|m| m.remote_id.as_deref() == Some(bubble.remote_id.as_str()))
+            .or_else(|| {
+              if idx == 0 {
+                chat.messages.iter().position(|m| m.id == assistant_msg_id)
+              } else {
+                None
+              }
+            });
+          let sender_name = bubble
+            .sender_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+              bubble
+                .sender_agent_id
+                .as_deref()
+                .and_then(crate::protocol_cue::cached_cue_agent_name)
+            });
+          let status = if bubble.done {
+            GroupReplyStatus::Done
+          } else {
+            GroupReplyStatus::Streaming
+          };
+          match target {
+            Some(pos) => {
+              let m = &mut chat.messages[pos];
+              let mut msg_changed = false;
+              if m.remote_id.as_deref() != Some(bubble.remote_id.as_str()) {
+                m.remote_id = Some(bubble.remote_id.clone());
+                msg_changed = true;
+              }
+              if !bubble.text.trim().is_empty() && m.content != bubble.text {
+                m.content = bubble.text.clone();
+                msg_changed = true;
+              }
+              if let Some(n) = sender_name {
+                if m.sender_name != n {
+                  m.sender_name = n;
+                  msg_changed = true;
+                }
+              }
+              if m.status != status {
+                m.status = status;
+                m.stage_label = if status == GroupReplyStatus::Streaming {
+                  Some("输入中…".to_string())
+                } else {
+                  None
+                };
+                msg_changed = true;
+              }
+              if msg_changed {
+                changed = true;
+              }
+            }
+            None => {
+              let fallback_name = chat
+                .messages
+                .iter()
+                .find(|m| m.id == assistant_msg_id)
+                .map(|m| m.sender_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| key.uuid.chars().take(6).collect());
+              chat.messages.push(GroupChatMessage {
+                id: format!("cue-{}", bubble.remote_id),
+                role: "assistant".to_string(),
+                sender: Some(key.clone()),
+                sender_name: sender_name.unwrap_or(fallback_name),
+                content: bubble.text.clone(),
+                created_at_ms: if bubble.created_at_ms > 0 {
+                  bubble.created_at_ms
+                } else {
+                  base_ts.saturating_add(idx as u64)
+                },
+                status,
+                targets: Vec::new(),
+                error: None,
+                stage_label: if status == GroupReplyStatus::Streaming {
+                  Some("输入中…".to_string())
+                } else {
+                  None
+                },
+                hop_depth: 0,
+                auto_routed_channel: None,
+                media: Vec::new(),
+                pending_approval: None,
+                remote_id: Some(bubble.remote_id.clone()),
+                note_actions: Vec::new(),
+                reply_to_id: None,
+                task: None,
+              });
+              chat.messages.sort_by_key(|m| m.created_at_ms);
+              changed = true;
+            }
+          }
+        }
+      }
+      let snap = Self::snapshot_from_locked(&locked);
+      (snap, changed)
+    };
+    if changed {
+      self.emit_snapshot(app, &snap);
     }
   }
 
@@ -2288,6 +2484,7 @@ impl SessionManager {
         last_remote_event_id,
         Some(prog_tx.clone()),
         None,
+        None,
       )
       .await
       {
@@ -2958,6 +3155,60 @@ impl SessionManager {
         }
       });
 
+      // v31.9：Cue 流式阶段按 Agent 实时拆泡（每个 Agent 独立气泡 + 独立「输入中」状态，不合并到群名气泡）。
+      let is_cue_turn = key.provider_id.is_cue();
+      let (cue_tx, cue_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::protocol_cue::CueStreamUpdate>();
+      let cue_fwd_handle = if is_cue_turn {
+        let mgr_cue = Arc::clone(&mgr);
+        let app_cue = app_handle.clone();
+        let key_cue = key.clone();
+        let mid_cue = assistant_msg_id.clone();
+        let ck_cue = cookie_header.clone();
+        let px_cue = proxy_url.clone();
+        let mut cue_rx = cue_rx;
+        Some(tauri::async_runtime::spawn(async move {
+          while let Some(mut upd) = cue_rx.recv().await {
+            let need_ids: std::collections::HashSet<String> = upd
+              .bubbles
+              .iter()
+              .filter(|b| b.sender_name.is_none())
+              .filter_map(|b| b.sender_agent_id.clone())
+              .chain(
+                upd.typing_agent_ids
+                  .iter()
+                  .filter(|id| crate::protocol_cue::cached_cue_agent_name(id).is_none())
+                  .cloned(),
+              )
+              .collect();
+            if !need_ids.is_empty() {
+              mgr_cue
+                .ensure_cue_agent_names_known(
+                  &app_cue,
+                  &key_cue.uuid,
+                  Some(&ck_cue),
+                  px_cue.as_ref(),
+                  &need_ids,
+                )
+                .await;
+              for b in &mut upd.bubbles {
+                if b.sender_name.is_none() {
+                  b.sender_name = b
+                    .sender_agent_id
+                    .as_deref()
+                    .and_then(crate::protocol_cue::cached_cue_agent_name);
+                }
+              }
+            }
+            mgr_cue
+              .apply_cue_stream_update(&app_cue, &key_cue, &mid_cue, upd)
+              .await;
+          }
+        }))
+      } else {
+        None
+      };
+
       let mut cue_meta: Option<(
         Option<String>,
         Option<String>,
@@ -3070,7 +3321,8 @@ impl SessionManager {
               cue_prompt,
               bound_thread_url.as_deref(),
               last_remote_event_id.as_deref(),
-              Some(prog_tx.clone()),
+              None,
+              Some(cue_tx.clone()),
               None,
             )
             .await
@@ -3161,12 +3413,20 @@ impl SessionManager {
       if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
         map.remove(&cancel_key);
       }
+      // v31.9：关闭流式通道并等流式拆泡任务收尾（cancel 分支同样会结束）。
+      drop(cue_tx);
       if outcome_opt.is_none() {
         fwd_handle.abort();
+        if let Some(h) = cue_fwd_handle {
+          let _ = h.await;
+        }
         let _ = mgr.finalize_cancelled_direct_reply(&app_handle, &key, &assistant_msg_id).await;
         return;
       }
       let _ = fwd_handle.await;
+      if let Some(h) = cue_fwd_handle {
+        let _ = h.await;
+      }
 
       match outcome_opt.unwrap() {
         crate::protocol_client::ProtocolOutcome::Ok(mut reply) => {
@@ -3192,8 +3452,9 @@ impl SessionManager {
               c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
                 && c.account_uuid == key.uuid
             }) {
-              // v31.8：同一次里后续 Agent 的回复各自建一条独立气泡（按 remote_id 去重，不丢不重）。
-              if cue_bubbles.len() > 1 {
+              // v31.9：把本轮流式阶段已经建好的独立气泡按 remote_id 对齐收尾（内容/发送者/状态 Done）；
+              // 若流式阶段没来得及创建（极快返回），则按原 v31.8 逻辑补建，绝不重复。
+              if !cue_bubbles.is_empty() {
                 let base_ts = chat
                   .messages
                   .iter()
@@ -3207,34 +3468,64 @@ impl SessionManager {
                       .map(|m| m.created_at_ms)
                   })
                   .unwrap_or_else(now_ms);
-                for (idx, bubble) in cue_bubbles.iter().enumerate().skip(1) {
+                for (idx, bubble) in cue_bubbles.iter().enumerate() {
                   if bubble.remote_id.trim().is_empty() {
                     continue;
                   }
-                  let already = chat
+                  let clean_name = bubble
+                    .sender_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty());
+                  let found_remote = chat
                     .messages
                     .iter()
-                    .any(|m| m.remote_id.as_deref() == Some(bubble.remote_id.as_str()))
-                    || chat.archived_topics.iter().any(|t| {
-                      t.messages
-                        .iter()
-                        .any(|m| m.remote_id.as_deref() == Some(bubble.remote_id.as_str()))
-                    });
-                  if already {
+                    .position(|m| m.remote_id.as_deref() == Some(bubble.remote_id.as_str()));
+                  if let Some(pos) = found_remote {
+                    let m = &mut chat.messages[pos];
+                    if !bubble.text.trim().is_empty() {
+                      m.content = bubble.text.clone();
+                    }
+                    if let Some(n) = clean_name {
+                      m.sender_name = n;
+                    }
+                    if !bubble.media.is_empty() {
+                      m.media = bubble.media.clone();
+                    }
+                    m.status = GroupReplyStatus::Done;
+                    m.stage_label = None;
+                    m.error = None;
+                    appended_extra = true;
                     continue;
+                  }
+                  if idx == 0 {
+                    if let Some(m) = chat.messages.iter_mut().find(|m| m.id == assistant_msg_id) {
+                      m.remote_id = Some(bubble.remote_id.clone());
+                      if !bubble.text.trim().is_empty() {
+                        m.content = bubble.text.clone();
+                      }
+                      if let Some(n) = clean_name {
+                        m.sender_name = n;
+                      }
+                      if !bubble.media.is_empty() {
+                        m.media = bubble.media.clone();
+                      }
+                      m.status = GroupReplyStatus::Done;
+                      m.stage_label = None;
+                      appended_extra = true;
+                      continue;
+                    }
                   }
                   let extra_msg = GroupChatMessage {
                     id: format!("cue-{}", bubble.remote_id),
                     role: "assistant".to_string(),
                     sender: Some(key.clone()),
-                    sender_name: bubble
-                      .sender_name
-                      .clone()
-                      .filter(|s| !s.trim().is_empty())
-                      .unwrap_or_else(|| chat.messages.iter()
+                    sender_name: clean_name.unwrap_or_else(|| {
+                      chat.messages
+                        .iter()
                         .find(|m| m.id == assistant_msg_id)
                         .map(|m| m.sender_name.clone())
-                        .unwrap_or_else(|| key.uuid.clone())),
+                        .unwrap_or_else(|| key.uuid.clone())
+                    }),
                     content: bubble.text.clone(),
                     created_at_ms: if bubble.created_at_ms > 0 {
                       bubble.created_at_ms
@@ -3512,29 +3803,46 @@ impl SessionManager {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
           && c.account_uuid == key.uuid
       }) {
-        if let Some(msg) = chat.messages.iter_mut().find(|m| m.id == msg_id) {
-          if matches!(
-            msg.status,
-            GroupReplyStatus::Queued
-              | GroupReplyStatus::Sending
-              | GroupReplyStatus::Streaming
-              | GroupReplyStatus::WaitingApproval
-          ) {
+          // v31.9：取消时把同一轮所有仍处于流式/思考中的 Cue 气泡（多 Agent 各自气泡）一并落定，避免卡在「输入中…」。
+          let mut remove_empty: Vec<usize> = Vec::new();
+          for (i, msg) in chat.messages.iter_mut().enumerate() {
+            if msg.role != "assistant" {
+              continue;
+            }
+            if !matches!(
+              msg.status,
+              GroupReplyStatus::Queued
+                | GroupReplyStatus::Sending
+                | GroupReplyStatus::Streaming
+                | GroupReplyStatus::WaitingApproval
+            ) {
+              continue;
+            }
+            let is_anchor = msg.id == msg_id;
             msg.stage_label = None;
             msg.pending_approval = None;
-            if msg.content.trim().is_empty() {
+            if msg.content.trim().is_empty() && msg.media.is_empty() && msg.remote_id.is_none() && !is_anchor {
+              remove_empty.push(i);
+              continue;
+            }
+            if msg.content.trim().is_empty() && is_anchor {
               msg.status = GroupReplyStatus::Error;
               msg.error = Some("已手动停止生成".to_string());
             } else {
               msg.status = GroupReplyStatus::Done;
               msg.error = None;
             }
-            sync_cancel_msg = Some((
-              Self::sanitize_sync_message_for_event(msg),
-              chat.thread_url.clone(),
-            ));
+            if is_anchor {
+              sync_cancel_msg = Some((
+                Self::sanitize_sync_message_for_event(msg),
+                chat.thread_url.clone(),
+              ));
+            }
           }
-        }
+          for i in remove_empty.into_iter().rev() {
+            chat.messages.remove(i);
+          }
+          locked.cue_stream_typing.remove(&key.uuid);
       }
       if let Some((sync_msg, tid)) = sync_cancel_msg {
         locked.last_direct_stream_push_ms.remove(&sync_msg.id);

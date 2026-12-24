@@ -170,6 +170,18 @@ pub struct ManagerSnapshot {
   pub remote_control_sync_allowed: bool,
   #[serde(default)]
   pub cloud_account: crate::storage::CloudAccountSnapshot,
+  /// v31.9：Cue 流式回复中正在思考/输入中的 Agent 名字（按账号 uuid 分组），
+  /// 用于在消息区底部单独显示「输入中… 停止」状态行，与每条独立气泡解耦。
+  #[serde(default)]
+  pub cue_stream_typing: HashMap<String, CueStreamTyping>,
+}
+
+/// v31.9：Cue 流式回复的「输入中」状态（不落盘，仅快照内存）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueStreamTyping {
+  pub names: Vec<String>,
+  pub anchor_msg_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -550,6 +562,8 @@ pub(crate) struct InnerState {
   self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
   pub(crate) remote_hosts: HashMap<String, crate::storage::RemoteHostPresence>,
   last_direct_stream_push_ms: HashMap<String, u64>,
+  /// v31.9：Cue 流式中正在输入中的 Agent 名字（按账号 uuid），不落盘。
+  pub(crate) cue_stream_typing: HashMap<String, CueStreamTyping>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1397,6 +1411,7 @@ impl SessionManager {
         self_hosted_sync_status: Default::default(),
         remote_hosts: HashMap::new(),
         last_direct_stream_push_ms: HashMap::new(),
+        cue_stream_typing: HashMap::new(),
       }),
     }
   }
@@ -2417,6 +2432,7 @@ impl SessionManager {
       active_group_id: locked.active_group_id.clone(),
       external_agents: locked.store.external_agents.clone(),
       cue_direct_chats: locked.store.cue_direct_chats.clone(),
+      cue_stream_typing: locked.cue_stream_typing.clone(),
       proxy_pools: locked.store.proxy_pools.clone(),
       account_errors,
       cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),

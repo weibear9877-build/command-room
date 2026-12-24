@@ -2153,8 +2153,11 @@ impl SessionManager {
       self.ensure_cue_realtime_listener(app, uuid.clone());
       let mgr_sync = Arc::clone(self);
       let app_sync = app.clone();
+      let uuid_sync = uuid.clone();
       tauri::async_runtime::spawn(async move {
-        mgr_sync.sync_cue_direct_messages(&app_sync, &uuid).await;
+        mgr_sync.sync_cue_direct_messages(&app_sync, &uuid_sync).await;
+        // v31.9：切到 Cue 角色/群聊时立即刷新一次每周额度（余量 + 百分比实时同步）。
+        let _ = mgr_sync.refresh_cue_account_status(&app_sync, &uuid_sync).await;
       });
     }
     self.emit_snapshot(app, &snap);
@@ -2238,6 +2241,8 @@ impl SessionManager {
           name,
           description: Some("自定义角色".to_string()),
           avatar_url: None,
+          icon_type: None,
+          icon: None,
           is_manus: false,
           is_custom: true,
           is_channel: false,

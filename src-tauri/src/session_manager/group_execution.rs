@@ -379,6 +379,7 @@ impl SessionManager {
           bound_thread_url.as_deref(),
           None,
           Some(prog_tx.clone()),
+          None,
           Some(&checkpoint),
         ))
         .await
