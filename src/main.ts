@@ -16572,11 +16572,6 @@ function renderDirectChatShell(
   const page = chatPage(state, owner, allMessages, q);
   const draftVal = cueDirectDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
-  const hasBusyMsg = allMessages.some(
-    (m) => m.status === "sending" || m.status === "streaming" || m.status === "queued"
-  );
-  // v31.8：流式输入中也能直接打字回车发送（自动先停止当前流再发送）。
-  const composerHasContent = Boolean(draftVal.trim()) || attached.length > 0;
   const cueAgentDirectory = cfg.providerId === "cue" ? (cfg.cueAgents ?? []) : [];
   const cueActiveAgent =
     cueAgentDirectory.find((a) => a.agentUid === cfg.cueActiveAgentUid) ??
