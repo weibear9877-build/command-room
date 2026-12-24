@@ -12189,7 +12189,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.11</div>
+                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.12</div>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -16890,6 +16890,17 @@ function renderDirectChatShell(
               const timeDividerHtml = showTimeDivider
                 ? `<div class="chat-time-divider"><span>${escapeHtml(formatChatDividerTime(msg.createdAtMs))}</span></div>`
                 : "";
+              // v31.12：Cue 已定型但既无正文也无附件的空气泡不渲染（避免留下一块空白头像气泡）。
+              if (
+                cfg.providerId === "cue" &&
+                msg.role !== "user" &&
+                msg.status === "done" &&
+                !msg.content.trim() &&
+                (msg.media?.length ?? 0) === 0 &&
+                (msg.noteActions?.length ?? 0) === 0
+              ) {
+                return "";
+              }
               if (msg.role === "user") {
                 const userMedia = msg.media ?? [];
                 const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia) : "";
@@ -16994,31 +17005,40 @@ function renderDirectChatShell(
               // v31.5（需求 10）：Cue 群聊（channel）里多成员发言时优先显示远端带回来的成员名；
               // v31.8：1v1 Agent 角色页即使没有 senderName 也用当前选中 Agent 的名称（不再回退邮箱）。
               const cueMsgSenderName = (msg.senderName ?? "").trim();
+              // v31.12：原始短 hex / 账号 uuid 片段（如 47dad2）绝不是显示名。
+              const looksLikeRawCueId = (s: string): boolean =>
+                /^[0-9a-f-]{4,40}$/i.test(s) && /\d/.test(s);
+              const cueSenderNameClean =
+                cueMsgSenderName && !looksLikeRawCueId(cueMsgSenderName) ? cueMsgSenderName : "";
               let assistantSenderLabel = cfg.displayName;
               if (cfg.providerId === "cue") {
                 const looksLikeAlias =
-                  Boolean(cueMsgSenderName) &&
+                  Boolean(cueSenderNameClean) &&
                   !Boolean(cueActiveAgent?.isChannel) &&
-                  (cueMsgSenderName === cfg.displayName || cueMsgSenderName.includes("@"));
-                if (cueMsgSenderName && !looksLikeAlias) {
-                  assistantSenderLabel = cueMsgSenderName;
+                  (cueSenderNameClean === cfg.displayName || cueSenderNameClean.includes("@"));
+                if (cueActiveAgent && !cueActiveAgent.isChannel && cueActiveAgent.name) {
+                  // 1v1 独立 Agent：始终显示当前选中的真实 Agent 名（带对应吉祥物/自定义头像）。
+                  assistantSenderLabel = cueActiveAgent.name;
+                } else if (cueSenderNameClean && !looksLikeAlias) {
+                  assistantSenderLabel = cueSenderNameClean;
                 } else if (cueActiveAgent?.name) {
                   assistantSenderLabel = cueActiveAgent.name;
-                } else if (cueMsgSenderName) {
-                  assistantSenderLabel = cueMsgSenderName;
+                } else if (cueSenderNameClean) {
+                  assistantSenderLabel = cueSenderNameClean;
                 }
               }
+              const cueSpeakerProfile = cfg.providerId === "cue"
+                ? cueAgentDirectory.find((a) => a.name === assistantSenderLabel) ??
+                  (cueActiveAgent && cueActiveAgent.name === assistantSenderLabel
+                    ? cueActiveAgent
+                    : undefined)
+                : undefined;
               const cueSpeakerUid =
                 cfg.providerId === "cue"
-                  ? cueAgentDirectory.find((a) => a.name === assistantSenderLabel)?.agentUid ??
+                  ? cueSpeakerProfile?.agentUid ??
                     (cueActiveAgent && cueActiveAgent.name === assistantSenderLabel
                       ? cueActiveAgent.agentUid
                       : undefined)
-                  : undefined;
-              const cueSpeakerProfile =
-                cfg.providerId === "cue"
-                  ? cueAgentDirectory.find((a) => a.agentUid === cueSpeakerUid) ??
-                    cueAgentDirectory.find((a) => a.name === assistantSenderLabel)
                   : undefined;
               const bubbleAvatarHtml =
                 cfg.providerId === "cue"
