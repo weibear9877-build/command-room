@@ -1018,6 +1018,33 @@ pub struct CueAgentProfile {
   pub role_prompt: Option<String>,
 }
 
+/// v31.10：Cue 群成员（来自 `agents.v1.AgentGroupsService/GetAgentGroup` 的 agents 详情）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueGroupMemberInfo {
+  pub agent_id: String,
+  pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub email: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub icon_type: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub icon: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub session_uid: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub joined_order: Option<u64>,
+}
+
+/// v31.10：Cue 群成员管理视图（群名 + 当前成员列表）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueGroupMembersView {
+  pub group_id: String,
+  pub name: String,
+  pub members: Vec<CueGroupMemberInfo>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecord {

@@ -398,6 +398,64 @@ async fn delete_cue_custom_role(
 }
 
 #[tauri::command]
+async fn create_cue_remote_agent(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  uuid: String,
+  name: String,
+  instruction: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  mgr
+    .create_cue_remote_agent(&app, &uuid, &name, instruction.as_deref())
+    .await
+}
+
+#[tauri::command]
+async fn get_cue_group_members(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  uuid: String,
+  group_id: String,
+) -> Result<crate::storage::CueGroupMembersView, String> {
+  mgr.get_cue_group_members(&app, &uuid, &group_id).await
+}
+
+#[tauri::command]
+async fn add_cue_group_members(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  uuid: String,
+  group_id: String,
+  agent_ids: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  mgr.add_cue_group_members(&app, &uuid, &group_id, agent_ids).await
+}
+
+#[tauri::command]
+async fn remove_cue_group_member(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  uuid: String,
+  group_id: String,
+  agent_id: String,
+) -> Result<ManagerSnapshot, String> {
+  mgr
+    .remove_cue_group_member_cmd(&app, &uuid, &group_id, &agent_id)
+    .await
+}
+
+#[tauri::command]
+async fn rename_cue_agent_group(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  uuid: String,
+  group_id: String,
+  name: String,
+) -> Result<ManagerSnapshot, String> {
+  mgr.rename_cue_agent_group(&app, &uuid, &group_id, &name).await
+}
+
+#[tauri::command]
 async fn logout_cue_account(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -4528,6 +4586,11 @@ pub fn run() {
       select_cue_agent,
       save_cue_custom_role,
       delete_cue_custom_role,
+      create_cue_remote_agent,
+      get_cue_group_members,
+      add_cue_group_members,
+      remove_cue_group_member,
+      rename_cue_agent_group,
       logout_cue_account,
       start_xiaodou_qr_login,
       poll_xiaodou_qr_login,

@@ -1741,6 +1741,421 @@ pub async fn list_cue_agents(
   ProtocolOutcome::Ok(agents)
 }
 
+/// v31.10：按 Cue 官方 ICON_TYPE_CHARACTER 头像格式生成随机吉祥物描述符。
+/// 取值直接取自 Cue 官方前端 JS（1whq8rwd_iu5k.js）：
+///   背景色 #8c8c8c / #5f9fe8 / #db665a / #efb63c / #aa7a64；
+///   身形 shape1..shape10；表情 face1..face10；
+///   官方 URLSearchParams 编码形如 `background=%238c8c8c&shape=shape7&face=face10`。
+#[cfg_attr(not(any(desktop, mobile)), allow(dead_code))]
+pub fn gen_cue_character_icon(seed: &str) -> String {
+  const BGS: [&str; 5] = ["8c8c8c", "5f9fe8", "db665a", "efb63c", "aa7a64"];
+  const SHAPES: [&str; 10] = [
+    "shape1", "shape2", "shape3", "shape4", "shape5", "shape6", "shape7", "shape8", "shape9",
+    "shape10",
+  ];
+  const FACES: [&str; 10] = [
+    "face1", "face2", "face3", "face4", "face5", "face6", "face7", "face8", "face9", "face10",
+  ];
+  let mut hash: u64 = 0xcbf29ce484222325;
+  if seed.is_empty() {
+    hash ^= now_ms();
+  } else {
+    for b in seed.as_bytes() {
+      hash ^= u64::from(*b);
+      hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= now_ms();
+    hash = hash.wrapping_mul(0x100000001b3);
+  }
+  let bg = BGS[(hash % 5) as usize];
+  let shape = SHAPES[((hash / 5) % 10) as usize];
+  let face = FACES[((hash / 50) % 10) as usize];
+  format!("background=%23{bg}&shape={shape}&face={face}")
+}
+
+/// v31.10（需求 1）：`+ 角色` 真正在 Cue 远端创建独立 Agent。
+/// 官方前端同款流程（Cue 公开前端 JS `createAgentV2` 调用）：
+///  1) `agents.v1.AgentsService/CreateAgentV2`
+///     body: { name, instruction?, icon, iconType: "ICON_TYPE_CHARACTER",
+///             assets: { phoneNumber: "", pcId: "", enablePayment: false } }
+///     → 响应 { agent: Agent }，agent.id 即新 Agent 的 agent_uid，agent.sessionUid 为独立会话；
+///  2) 官方紧接着调 `agents.v1.AgentsService/UpdateAgent` 落定 name / icon / iconType。
+/// 只有服务端真的返回 agent.id + sessionUid 才返回 Ok，绝不伪造成功。
+#[cfg_attr(not(any(desktop, mobile)), allow(dead_code))]
+pub async fn create_cue_remote_agent(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  name: &str,
+  instruction: Option<&str>,
+) -> ProtocolOutcome<crate::storage::CueAgentProfile> {
+  let token = extract_cue_token(cookie_header);
+  if token.is_none() && cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("未找到有效的 Cue 登录凭据".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 30) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let icon = gen_cue_character_icon(name);
+  let mut body = serde_json::json!({
+    "name": name,
+    "icon": icon,
+    "iconType": "ICON_TYPE_CHARACTER",
+    "assets": { "phoneNumber": "", "pcId": "", "enablePayment": false }
+  });
+  if let Some(ins) = instruction.map(str::trim).filter(|s| !s.is_empty()) {
+    body["instruction"] = Value::String(ins.to_string());
+  }
+  let created = match cue_rpc_post(
+    &client,
+    proxy_url,
+    cookie_header,
+    token.as_deref(),
+    "agents.v1.AgentsService/CreateAgentV2",
+    body,
+    false,
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(v) => v,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return ProtocolOutcome::FallbackWebView("Cue 创建 Agent 需要授权确认".to_string())
+    }
+  };
+  let Some(agent_val) = created.get("agent").filter(|v| v.is_object()) else {
+    return ProtocolOutcome::FallbackWebView(
+      "Cue 创建 Agent 未返回 agent 对象（服务端可能拒绝了本次创建）".to_string(),
+    );
+  };
+  let Some(mut prof) = parse_cue_agent_object(agent_val) else {
+    return ProtocolOutcome::FallbackWebView(
+      "Cue 创建 Agent 的响应缺少 id 或 sessionUid，未创建成功".to_string(),
+    );
+  };
+  // 官方流程：CreateAgentV2 后紧接 UpdateAgent 落定名字/头像（尽力而为，CreateAgentV2 已带最终名字）。
+  let _ = cue_rpc_post(
+    &client,
+    proxy_url,
+    cookie_header,
+    token.as_deref(),
+    "agents.v1.AgentsService/UpdateAgent",
+    serde_json::json!({
+      "id": prof.agent_uid,
+      "name": name,
+      "icon": icon,
+      "iconType": "ICON_TYPE_CHARACTER"
+    }),
+    true,
+  )
+  .await;
+  prof.name = name.to_string();
+  prof.icon_type = Some("ICON_TYPE_CHARACTER".to_string());
+  prof.icon = Some(icon);
+  prof.is_custom = false;
+  prof.is_channel = false;
+  ProtocolOutcome::Ok(prof)
+}
+
+/// v31.10（需求 2）：解析 `agents.v1.AgentGroupsService/GetAgentGroup` 响应。
+/// 响应结构（来自 Cue 官方 proto 描述符 agents/v1/agent_groups.proto）：
+///   { group: AgentGroup{ id, name, sessionUid, members:[{agentId, sessionId, memberEpoch, joinedOrder}], ... },
+///     agents: [AgentGroupAgentInfo{ agentId, name, email, icon, sessionUid, ownerUserId, iconType }] }
+#[cfg_attr(not(any(desktop, mobile)), allow(dead_code))]
+pub fn parse_cue_group_members_view(
+  group_id: &str,
+  fallback_name: &str,
+  val: &Value,
+) -> crate::storage::CueGroupMembersView {
+  use crate::storage::{CueGroupMemberInfo, CueGroupMembersView};
+  let group_obj = val.get("group").filter(|v| v.is_object());
+  let mut group_name = fallback_name.to_string();
+  let mut order: Vec<(String, Option<u64>, Option<String>)> = Vec::new();
+  if let Some(g) = group_obj {
+    if let Some(n) = g
+      .get("name")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      group_name = n.to_string();
+    }
+    if let Some(arr) = g.get("members").and_then(|v| v.as_array()) {
+      for m in arr {
+        let aid = m
+          .get("agentId")
+          .or_else(|| m.get("agent_id"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string);
+        if let Some(aid) = aid {
+          let joined = m
+            .get("joinedOrder")
+            .or_else(|| m.get("joined_order"))
+            .and_then(|v| {
+              v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+            });
+          let sess = m
+            .get("sessionId")
+            .or_else(|| m.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+          order.push((aid, joined, sess));
+        }
+      }
+    }
+  }
+  let mut infos: Vec<CueGroupMemberInfo> = Vec::new();
+  if let Some(arr) = val.get("agents").and_then(|v| v.as_array()) {
+    for a in arr {
+      let aid = a
+        .get("agentId")
+        .or_else(|| a.get("agent_id"))
+        .or_else(|| a.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let Some(aid) = aid else { continue };
+      if infos.iter().any(|i| i.agent_id == aid) {
+        continue;
+      }
+      let meta = order.iter().find(|(id, _, _)| id == aid);
+      let name = a
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(aid)
+        .to_string();
+      infos.push(CueGroupMemberInfo {
+        agent_id: aid.to_string(),
+        name,
+        email: a
+          .get("email")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string),
+        icon_type: a
+          .get("iconType")
+          .or_else(|| a.get("icon_type"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string),
+        icon: a
+          .get("icon")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string),
+        session_uid: a
+          .get("sessionUid")
+          .or_else(|| a.get("session_uid"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string)
+          .or_else(|| meta.and_then(|m| m.2.clone())),
+        joined_order: meta.and_then(|m| m.1),
+      });
+    }
+  }
+  for (aid, joined, sess) in &order {
+    if !infos.iter().any(|i| &i.agent_id == aid) {
+      infos.push(CueGroupMemberInfo {
+        agent_id: aid.clone(),
+        name: aid.clone(),
+        email: None,
+        icon_type: None,
+        icon: None,
+        session_uid: sess.clone(),
+        joined_order: *joined,
+      });
+    }
+  }
+  infos.sort_by_key(|m| m.joined_order.unwrap_or(u64::MAX));
+  CueGroupMembersView {
+    group_id: group_id.to_string(),
+    name: group_name,
+    members: infos,
+  }
+}
+
+/// v31.10（需求 2）：调用 `agents.v1.AgentGroupsService/GetAgentGroup { id }` 读取群成员。
+#[cfg_attr(not(any(desktop, mobile)), allow(dead_code))]
+pub async fn fetch_cue_group_members(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  group_id: &str,
+  fallback_name: &str,
+) -> ProtocolOutcome<crate::storage::CueGroupMembersView> {
+  let token = extract_cue_token(cookie_header);
+  if token.is_none() && cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("未找到有效的 Cue 登录凭据".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 20) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  match cue_rpc_post(
+    &client,
+    proxy_url,
+    cookie_header,
+    token.as_deref(),
+    "agents.v1.AgentGroupsService/GetAgentGroup",
+    serde_json::json!({ "id": group_id }),
+    true,
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(v) => {
+      ProtocolOutcome::Ok(parse_cue_group_members_view(group_id, fallback_name, &v))
+    }
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      ProtocolOutcome::FallbackWebView("Cue 读取群成员需要授权确认".to_string())
+    }
+  }
+}
+
+/// v31.10（需求 2）：调用 `agents.v1.AgentGroupsService/BatchAddAgentGroupMember { groupId, agentIds }`。
+/// 返回 `failedAgents: [{ agentId, error }]`（空 = 全部添加成功）。
+#[cfg_attr(not(any(desktop, mobile)), allow(dead_code))]
+pub async fn batch_add_cue_group_members(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  group_id: &str,
+  agent_ids: &[String],
+) -> ProtocolOutcome<Vec<(String, String)>> {
+  let token = extract_cue_token(cookie_header);
+  if token.is_none() && cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("未找到有效的 Cue 登录凭据".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 20) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  match cue_rpc_post(
+    &client,
+    proxy_url,
+    cookie_header,
+    token.as_deref(),
+    "agents.v1.AgentGroupsService/BatchAddAgentGroupMember",
+    serde_json::json!({ "groupId": group_id, "agentIds": agent_ids }),
+    false,
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(v) => {
+      let mut failed: Vec<(String, String)> = Vec::new();
+      if let Some(arr) = v
+        .get("failedAgents")
+        .or_else(|| v.get("failed_agents"))
+        .and_then(|x| x.as_array())
+      {
+        for f in arr {
+          let aid = f
+            .get("agentId")
+            .or_else(|| f.get("agent_id"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+          let err = f
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+          failed.push((aid, err));
+        }
+      }
+      ProtocolOutcome::Ok(failed)
+    }
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      ProtocolOutcome::FallbackWebView("Cue 添加群成员需要授权确认".to_string())
+    }
+  }
+}
+
+/// v31.10（需求 2）：调用 `agents.v1.AgentGroupsService/RemoveAgentFromAgentGroup { groupId, agentId }`。
+#[cfg_attr(not(any(desktop, mobile)), allow(dead_code))]
+pub async fn remove_cue_group_member(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  group_id: &str,
+  agent_id: &str,
+) -> ProtocolOutcome<()> {
+  let token = extract_cue_token(cookie_header);
+  if token.is_none() && cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("未找到有效的 Cue 登录凭据".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 20) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  match cue_rpc_post(
+    &client,
+    proxy_url,
+    cookie_header,
+    token.as_deref(),
+    "agents.v1.AgentGroupsService/RemoveAgentFromAgentGroup",
+    serde_json::json!({ "groupId": group_id, "agentId": agent_id }),
+    false,
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(_) => ProtocolOutcome::Ok(()),
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      ProtocolOutcome::FallbackWebView("Cue 移出群成员需要授权确认".to_string())
+    }
+  }
+}
+
+/// v31.10（需求 2）：调用 `agents.v1.AgentGroupsService/UpdateAgentGroup { id, name }` 修改群名。
+#[cfg_attr(not(any(desktop, mobile)), allow(dead_code))]
+pub async fn rename_cue_agent_group(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  group_id: &str,
+  name: &str,
+) -> ProtocolOutcome<()> {
+  let token = extract_cue_token(cookie_header);
+  if token.is_none() && cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("未找到有效的 Cue 登录凭据".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 20) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  match cue_rpc_post(
+    &client,
+    proxy_url,
+    cookie_header,
+    token.as_deref(),
+    "agents.v1.AgentGroupsService/UpdateAgentGroup",
+    serde_json::json!({ "id": group_id, "name": name }),
+    false,
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(_) => ProtocolOutcome::Ok(()),
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      ProtocolOutcome::FallbackWebView("Cue 修改群名需要授权确认".to_string())
+    }
+  }
+}
+
 async fn resolve_session_uid(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
