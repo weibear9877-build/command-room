@@ -11644,6 +11644,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : "general";
 
     const generalTabHtml = `
+      ${renderProtoChatFontSettingsCardHtml()}
       <label class="setting-row" for="modal-language-select">
         <span class="setting-label">${tHtml("界面语言")}</span>
         <select id="modal-language-select" class="modal-input setting-select">
@@ -16061,7 +16062,6 @@ const PROTO_FONT_DEFAULT: ProtoChatFontSettings = { family: "system", size: 14, 
 const PROTO_FONT_STORAGE_KEY = "commandroom.protoChatFont.v1";
 let protoChatFont: ProtoChatFontSettings = { ...PROTO_FONT_DEFAULT };
 let protoChatCustomFontDraft = "";
-let protoChatFontPopoverOpen = false;
 function protoFontSanitizeName(name: string): string {
   return name.replace(/["'\\;{}<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 48);
 }
@@ -16117,55 +16117,52 @@ function loadProtoChatFont(): void {
   protoChatCustomFontDraft = protoChatFont.customName;
   applyProtoChatFont();
 }
-function renderProtoChatFontPopoverHtml(): string {
-  if (!protoChatFontPopoverOpen) return "";
+function renderProtoChatFontSettingsCardHtml(): string {
   const famCss = protoFontFamilyCss(protoChatFont.family);
+  const famOptions = PROTO_FONT_FAMILIES.map(
+    (f) =>
+      `<option value="${f.id}" style="font-family:${escapeHtml(f.css)}" ${f.id === protoChatFont.family ? "selected" : ""}>${escapeHtml(f.label)}</option>`
+  ).join("");
   return `
-    <div class="proto-font-popover" data-proto-font-popover="1" role="dialog" aria-label="${tHtml("聊天字体设置")}">
-      <div class="proto-font-pop-head">
-        <span class="proto-font-pop-title">${tHtml("聊天字体")}</span>
-        <button class="mini-link-btn" data-proto-font-close="1" type="button">${tHtml("关闭")}</button>
-      </div>
-      <div class="proto-font-pop-sec">
-        <div class="proto-font-pop-label">${tHtml("字体格式")}</div>
-        <div class="proto-font-fam-list">
-          ${PROTO_FONT_FAMILIES.map(
-            (f) =>
-              `<button class="proto-font-fam-btn ${f.id === protoChatFont.family ? "active" : ""}" data-proto-font-family="${f.id}" type="button" style="font-family:${escapeHtml(f.css)}"><span class="proto-font-fam-name">${escapeHtml(f.label)}</span>${f.id === protoChatFont.family ? `<span class="proto-font-check">✓</span>` : ""}</button>`
-          ).join("")}
+      <div class="appearance-section proto-font-settings" data-proto-font-settings="1">
+        <div class="appearance-row-head">
+          <div>
+            <div class="appearance-title">${tHtml("协议聊天字体格式与字号")}</div>
+            <div class="appearance-sub">${tHtml("全局作用于 Cue / Muse / Hark / Dot 等所有协议聊天正文，即时生效并自动记忆")}</div>
+          </div>
         </div>
-        <div class="proto-font-custom-row">
-          <input id="proto-font-custom-input" class="modal-input" maxlength="48" placeholder="${tHtml("自定义字体名（任意已安装字体，如：华文中宋）")}" value="${escapeHtml(protoChatCustomFontDraft)}" />
-          <button class="mini-btn proto-font-apply-btn ${protoChatFont.family === "custom" ? "active" : ""}" data-proto-font-apply="1" type="button">${tHtml("应用")}</button>
+        <label class="setting-row" for="proto-font-settings-family">
+          <span class="setting-label">${tHtml("字体格式")}</span>
+          <select id="proto-font-settings-family" class="modal-input setting-select">
+            ${famOptions}
+            <option value="custom" ${protoChatFont.family === "custom" ? "selected" : ""}>${tHtml("自定义字体（在下方输入字体名）")}</option>
+          </select>
+        </label>
+        <div class="setting-row proto-font-custom-setting">
+          <span class="setting-label">${tHtml("自定义字体名")}</span>
+          <div class="proto-font-custom-row">
+            <input id="proto-font-settings-custom-input" class="modal-input" maxlength="48" placeholder="${tHtml("任意已安装字体，如：华文中宋 / 仿宋_GB2312")}" value="${escapeHtml(protoChatCustomFontDraft)}" />
+            <button class="mini-btn proto-font-apply-btn ${protoChatFont.family === "custom" ? "active" : ""}" data-proto-font-apply="1" type="button">${tHtml("应用")}</button>
+          </div>
         </div>
-        ${protoChatFont.family === "custom" ? `<div class="proto-font-current">${tHtml("当前字体：{0}", protoFontFamilyLabel("custom"))}</div>` : ""}
-      </div>
-      <div class="proto-font-pop-sec">
-        <div class="proto-font-pop-label">${tHtml("字体大小")}</div>
-        <div class="proto-font-size-row">
-          <button class="proto-font-step-btn" data-proto-font-step="-1" type="button" aria-label="${tHtml("减小字号")}">−</button>
-          <span class="proto-font-size-val">${protoChatFont.size}px</span>
-          <button class="proto-font-step-btn" data-proto-font-step="1" type="button" aria-label="${tHtml("增大字号")}">＋</button>
+        <div class="setting-row proto-font-size-setting">
+          <span class="setting-label">${tHtml("字体大小")}</span>
+          <div class="proto-font-size-controls">
+            <div class="proto-font-size-row">
+              <button class="proto-font-step-btn" data-proto-font-step="-1" type="button" aria-label="${tHtml("减小字号")}" ${protoChatFont.size <= PROTO_FONT_SIZES[0] ? "disabled" : ""}>−</button>
+              <span class="proto-font-size-val">${protoChatFont.size}px</span>
+              <button class="proto-font-step-btn" data-proto-font-step="1" type="button" aria-label="${tHtml("增大字号")}" ${protoChatFont.size >= PROTO_FONT_SIZES[PROTO_FONT_SIZES.length - 1] ? "disabled" : ""}>＋</button>
+            </div>
+            <input id="proto-font-settings-size-range" class="proto-font-range" type="range" min="${PROTO_FONT_SIZES[0]}" max="${PROTO_FONT_SIZES[PROTO_FONT_SIZES.length - 1]}" step="1" value="${protoChatFont.size}" aria-label="${tHtml("字体大小")}" />
+          </div>
         </div>
-        <div class="proto-font-sizes">
-          ${PROTO_FONT_SIZES.map(
-            (sz) =>
-              `<button class="proto-font-size-btn ${sz === protoChatFont.size ? "active" : ""}" data-proto-font-size="${sz}" type="button">${sz}</button>`
-          ).join("")}
-        </div>
-        <div class="proto-font-preview" style="font-family:${escapeHtml(famCss)};font-size:${protoChatFont.size}px">${tHtml("示例：你好，这是协议聊天的字体预览。")}</div>
+        <div class="proto-font-preview" style="font-family:${escapeHtml(famCss)};font-size:${protoChatFont.size}px">${tHtml("示例：你好，这是协议聊天的字体预览。The quick brown fox jumps over the lazy dog. 0123456789")}</div>
         <div class="proto-font-pop-foot">
+          <span class="proto-font-current">${tHtml("当前字体：{0}", protoFontFamilyLabel(protoChatFont.family))}</span>
           <button class="mini-btn proto-font-reset" data-proto-font-reset="1" type="button">${tHtml("恢复默认")}</button>
         </div>
       </div>
-    </div>
   `;
-}
-function renderProtoChatFontControlHtml(btnClass: string): string {
-  return `<div class="proto-font-wrap">
-    <button class="${btnClass} proto-font-toggle-btn ${protoChatFontPopoverOpen ? "active" : ""}" data-proto-font-toggle="1" type="button" title="${tHtml("聊天字体格式与大小")}" aria-expanded="${protoChatFontPopoverOpen ? "true" : "false"}">Aa</button>
-    ${renderProtoChatFontPopoverHtml()}
-  </div>`;
 }
 loadProtoChatFont();
 
@@ -17140,7 +17137,6 @@ function renderDirectChatShell(
           <button id="direct-export-md-btn" class="btn" type="button" title="${tHtml("导出为 Markdown")}" ${allMessages.length === 0 ? "disabled" : ""}>${ICON_EXPORT}</button>
           ${hasTopics ? `<div class="direct-topics-wrap"><button id="direct-topics-toggle-btn" class="btn ${directTopicsOpen ? "primary" : ""}" type="button" title="${tHtml("切换历史话题")}">${ICON_HISTORY}<span>${tHtml("话题({0})", archivedTopics.length)}</span></button>${topicsPopoverHtml}</div>` : ""}
           <button id="cue-direct-new-topic-btn" class="btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>${tHtml("新对话")}</button>
-          ${renderProtoChatFontControlHtml("btn")}
           ${cfg.extraHeaderActionsHtml}
           ${cfg.logoutBtnHtml ?? ""}
           ${renderDesktopStageHeaderAuxBtns("btn")}
@@ -17165,7 +17161,6 @@ function renderDirectChatShell(
           <button id="direct-search-toggle-btn" class="wx-hdr-btn icon-only ${directSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
           ${hasTopics ? `<div class="direct-topics-wrap"><button id="direct-topics-toggle-btn" class="wx-hdr-btn ${directTopicsOpen ? "active" : ""}" type="button" title="${tHtml("历史话题")}">${tHtml("话题({0})", archivedTopics.length)}</button>${topicsPopoverHtml}</div>` : ""}
           <button id="cue-direct-new-topic-btn" class="wx-hdr-btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>${tHtml("新对话")}</button>
-          ${renderProtoChatFontControlHtml("wx-hdr-btn")}
           ${cfg.extraHeaderActionsHtml}
           ${cfg.logoutBtnHtml ?? ""}
           ${cfg.isModal && !isMobile ? `<button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button>` : ""}
@@ -19526,7 +19521,6 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       <div class="group-header-actions wx-group-hdr-ops">
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
         <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
-        ${renderProtoChatFontControlHtml("wx-hdr-btn")}
         ${renderDesktopStageHeaderAuxBtns()}
       </div>
     </div>
@@ -20761,41 +20755,36 @@ function bindGroupMessageRegionEvents(
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
-  // v31.11：协议聊天字体设置（所有协议聊天顶栏的 Aa 按钮 + 纯实底弹层）
-  document.querySelectorAll<HTMLButtonElement>("[data-proto-font-toggle]").forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      protoChatFontPopoverOpen = !protoChatFontPopoverOpen;
-      rerenderPreservingScroll();
-    });
+  // v31.11：协议聊天字体设置（设置 → 常规 顶部卡片；全局 CSS 变量 + localStorage）
+  const protoFontFamilySelect = document.querySelector<HTMLSelectElement>("#proto-font-settings-family");
+  protoFontFamilySelect?.addEventListener("change", () => {
+    const fid = protoFontFamilySelect.value;
+    if (fid === "custom") {
+      const safe = protoFontSanitizeName(protoChatCustomFontDraft);
+      if (!safe) return;
+      protoChatFont = { ...protoChatFont, family: "custom", customName: safe };
+    } else if (PROTO_FONT_FAMILIES.some((x) => x.id === fid)) {
+      protoChatFont = { ...protoChatFont, family: fid };
+    } else {
+      return;
+    }
+    saveProtoChatFont();
+    rerenderPreservingScroll();
   });
-  document.querySelectorAll<HTMLButtonElement>("[data-proto-font-close]").forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      protoChatFontPopoverOpen = false;
-      rerenderPreservingScroll();
-    });
+  document.querySelector<HTMLInputElement>("#proto-font-settings-custom-input")?.addEventListener("input", (ev) => {
+    protoChatCustomFontDraft = (ev.currentTarget as HTMLInputElement).value;
   });
-  document.querySelectorAll<HTMLButtonElement>("[data-proto-font-family]").forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
+  document.querySelector<HTMLInputElement>("#proto-font-settings-custom-input")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
       ev.stopPropagation();
-      const fid = btn.dataset.protoFontFamily ?? "";
-      if (!fid) return;
-      if (fid === "custom") {
-        const safe = protoFontSanitizeName(protoChatCustomFontDraft);
-        if (!safe) return;
-        protoChatFont = { ...protoChatFont, family: "custom", customName: safe };
-      } else if (PROTO_FONT_FAMILIES.some((x) => x.id === fid)) {
-        protoChatFont = { ...protoChatFont, family: fid };
-      } else {
-        return;
-      }
+      const safe = protoFontSanitizeName(protoChatCustomFontDraft);
+      if (!safe) return;
+      protoChatCustomFontDraft = safe;
+      protoChatFont = { ...protoChatFont, family: "custom", customName: safe };
       saveProtoChatFont();
       rerenderPreservingScroll();
-    });
-  });
-  document.querySelector<HTMLInputElement>("#proto-font-custom-input")?.addEventListener("input", (ev) => {
-    protoChatCustomFontDraft = (ev.currentTarget as HTMLInputElement).value;
+    }
   });
   document.querySelectorAll<HTMLButtonElement>("[data-proto-font-apply]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
@@ -20808,15 +20797,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     });
   });
-  document.querySelectorAll<HTMLButtonElement>("[data-proto-font-size]").forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      const sz = Number(btn.dataset.protoFontSize);
-      if (!PROTO_FONT_SIZES.includes(sz)) return;
-      protoChatFont = { ...protoChatFont, size: sz };
-      saveProtoChatFont();
-      rerenderPreservingScroll();
-    });
+  document.querySelector<HTMLInputElement>("#proto-font-settings-size-range")?.addEventListener("input", (ev) => {
+    const sz = Number((ev.currentTarget as HTMLInputElement).value);
+    if (!PROTO_FONT_SIZES.includes(sz)) return;
+    protoChatFont = { ...protoChatFont, size: sz };
+    saveProtoChatFont();
+    rerenderPreservingScroll();
   });
   document.querySelectorAll<HTMLButtonElement>("[data-proto-font-step]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
@@ -33372,10 +33358,6 @@ async function bootstrap(): Promise<void> {
         cueGroupMembersRenameDraft = "";
         rerenderPreservingScroll();
       }
-    }
-    if (protoChatFontPopoverOpen && !target?.closest?.(".proto-font-wrap")) {
-      protoChatFontPopoverOpen = false;
-      rerenderPreservingScroll();
     }
     if (!cueMenuOpen) return;
     if (target?.closest?.(".cue-menu-wrap")) return;
