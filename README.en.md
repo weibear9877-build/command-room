@@ -12,12 +12,6 @@
 
 If Command Room saves you time, feel free to sponsor a few AI tokens ☕ (free & open source, completely optional!).
 
-<p>
-  <img src="public/sponsor-wechat.jpg" alt="WeChat Pay QR Code" width="180" />
-  <img src="public/sponsor-alipay.jpg" alt="Alipay QR Code" width="180" />
-  <img src="public/sponsor-binance.png" alt="Binance Pay QR Code" width="180" />
-</p>
-
 ---
 
 A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, multi-agent group orchestration, and local/remote computer-use workbench built with Tauri 2. Installed app name: **指挥室** (English UI supported).
