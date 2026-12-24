@@ -7796,21 +7796,7 @@ function bindFpSplitNativeCellEvents(state: ManagerSnapshot): void {
         const baseText = (cueDirectDrafts[draftKey] ?? input?.value ?? "").trim();
         const files = directAttachedFiles[draftKey] ?? [];
         if (!baseText && files.length === 0) return;
-        // v31.8：流式输出中直接回车/点发送 → 自动先取消当前流再发送新消息。
-        // v31.14：只取消当前激活话题里的进行中消息，不碰别的话题（其他 Agent/群聊）的流。
-        const activeChatMsgs =
-          (snapshot?.cueDirectChats ?? []).find(
-            (c) => (c.providerId ?? "cue") === providerId && c.accountUuid === uuid
-          )?.messages ?? [];
-        const busyMsg = activeChatMsgs
-          .slice()
-          .reverse()
-          .find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued");
-        // v31.9：群聊/多 Agent 流式期间占位气泡可能已拆分完成，以「输入中」状态行的锚点消息 id 取消本轮。
-        const typingAnchor = snapshot?.cueStreamTyping?.[uuid]?.anchorMsgId ?? "";
-        const busyMsgCancelId =
-          busyMsg?.id ??
-          (typingAnchor && activeChatMsgs.some((m) => m.id === typingAnchor) ? typingAnchor : "");
+        // v31.15：发送新消息绝不自动停止正在生成的回复——只有用户点「停止」才取消。
         const uploadAllAsBinary = providerId === "muse";
         const textFiles = uploadAllAsBinary
           ? []
@@ -7838,16 +7824,6 @@ function bindFpSplitNativeCellEvents(state: ManagerSnapshot): void {
         forceChatScrollBottomKeys.add(directScrollKey);
         render();
         try {
-          if (busyMsgCancelId) {
-            try {
-              snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
-                providerId,
-                uuid,
-                msgId: busyMsgCancelId,
-              });
-            } catch {
-            }
-          }
           snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
             providerId,
             uuid,
@@ -12144,7 +12120,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.14</div>
+                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.15</div>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -17092,15 +17068,6 @@ function renderDirectChatShell(
                   </div>
                 `;
               }
-              // v31.9：Cue 群聊里「思考占位」不再以群名气泡渲染（输入状态改由独立状态行显示）。
-              if (
-                isCueGroupChat &&
-                (msg.status === "sending" || msg.status === "streaming") &&
-                !msg.content.trim() &&
-                (msg.media?.length ?? 0) === 0
-              ) {
-                return "";
-              }
               // v31.13：Cue 消息已确认送达、只是对方暂未返回回复——不再显示吓人的红色「发送失败」，
               // 改为灰字轻提示「收到，主人」+ 中性重试；真正的断线/超时/鉴权/上传失败仍走红色错误。
               const isCueDeliveredNoReply =
@@ -17111,6 +17078,22 @@ function renderDirectChatShell(
               const isManualStop =
                 msg.status === "error" &&
                 ["已手动停止生成", "已停止生成"].includes((msg.error ?? "").trim());
+              // v31.9：Cue 群聊里「思考占位」不再以群名气泡渲染（输入状态改由独立状态行显示）。
+              // v31.15：Cue 群聊里手动停止 / 未返回有效回复留下的空占位气泡也一并隐藏——
+              // 只要正文/附件/笔记动作全空，就绝不把群名（如「销售员协作群」）当成 Agent 气泡显示；
+              // 真正的断线 / 超时 / 鉴权 / 上传错误仍保留红色错误气泡。
+              if (
+                isCueGroupChat &&
+                !msg.content.trim() &&
+                (msg.media?.length ?? 0) === 0 &&
+                (msg.noteActions?.length ?? 0) === 0 &&
+                (msg.status === "sending" ||
+                  msg.status === "streaming" ||
+                  isManualStop ||
+                  isCueDeliveredNoReply)
+              ) {
+                return "";
+              }
               const statusPill =
                 msg.status === "sending"
                   ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
@@ -17141,7 +17124,7 @@ function renderDirectChatShell(
                   : hasNoteActions
                     ? ""
                     : isCueDeliveredNoReply
-                      ? `<div class="direct-noreply-row"><span class="direct-noreply-hint">${tHtml("收到，主人")}</span></div>`
+                      ? `<div class="group-msg-text md-rendered">${tHtml("收到，主人")}</div>`
                       : isManualStop
                         ? `<div class="direct-stop-row"><span class="direct-stop-hint">${tHtml("已停止生成")}</span></div>`
                         : msg.status === "sending"
@@ -19467,7 +19450,7 @@ function renderGroupMessagesHtml(
                 : hasNoteActions
                   ? ""
                   : isCueDeliveredNoReply
-                    ? `<div class="direct-noreply-row"><span class="direct-noreply-hint">${tHtml("收到，主人")}</span></div>`
+                    ? `<div class="group-msg-text md-rendered">${tHtml("收到，主人")}</div>`
                     : isManualStop
                       ? `<div class="direct-stop-row"><span class="direct-stop-hint">${tHtml("已停止生成")}</span></div>`
                     : msg.status === "queued"
@@ -28557,20 +28540,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const baseText = (cueDirectDrafts[activeDraftKey] ?? cueDirectInput?.value ?? "").trim();
       const files = directAttachedFiles[activeDraftKey] ?? [];
       if (!baseText && files.length === 0) return;
-      // v31.8：若当前正在流式输出（思考中/输入中），自动先停止当前回复，再立刻发送新消息。
-      // v31.14：只处理「当前激活话题」里的进行中消息——不拿别的话题（另一 Agent/群聊）的流去取消。
-      const activeChatMsgs =
-        (snapshot?.cueDirectChats ?? []).find(
-          (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
-        )?.messages ?? [];
-      const busyMsg = activeChatMsgs
-        .slice()
-        .reverse()
-        .find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued");
-      const typingAnchor = snapshot?.cueStreamTyping?.[activeCueUuid]?.anchorMsgId ?? "";
-      const busyMsgCancelId =
-        busyMsg?.id ??
-        (typingAnchor && activeChatMsgs.some((m) => m.id === typingAnchor) ? typingAnchor : "");
+      // v31.15：发送新消息绝不自动停止正在生成的回复——只有用户点「停止」才取消。
       const uploadAllAsBinary = activeDirectPid === "muse";
       const textFiles = uploadAllAsBinary ? [] : files.filter((f) => !f.isBinary && f.textContent != null);
       const binFiles = uploadAllAsBinary
@@ -28590,16 +28560,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       forceChatScrollBottomKeys.add(directScrollKey);
       rerenderPreservingScroll();
       try {
-        if (busyMsgCancelId) {
-          try {
-            snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
-              providerId: activeDirectPid,
-              uuid: activeCueUuid,
-              msgId: busyMsgCancelId,
-            });
-          } catch {
-          }
-        }
         snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
