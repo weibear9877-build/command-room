@@ -2367,6 +2367,44 @@ impl SessionManager {
     .map_err(|e| format!("应用全局快捷键中断: {e}"))?
   }
 
+  /// v31.13：清理快照副本里「已落盘缓存」媒体的内联 base64 data URL（不修改内存 store）。
+  /// 只有 media_cache 文件确实存在时才剥离；文件缺失时保留原 data URL 兜底，确保旧图片照常显示。
+  fn strip_cached_inline_media_from_chats(
+    cache_dir: &Path,
+    groups: &mut [GroupChatRecord],
+    chats: &mut [CueDirectChatRecord],
+  ) {
+    fn strip(cache_dir: &Path, messages: &mut [GroupChatMessage]) {
+      for msg in messages.iter_mut() {
+        for media in msg.media.iter_mut() {
+          if !media.url.starts_with("data:") {
+            continue;
+          }
+          let Some(local) = media
+            .local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+          else {
+            continue;
+          };
+          if cache_dir.join(local).is_file() {
+            media.url.clear();
+          }
+        }
+      }
+    }
+    for group in groups.iter_mut() {
+      strip(cache_dir, &mut group.messages);
+    }
+    for chat in chats.iter_mut() {
+      strip(cache_dir, &mut chat.messages);
+      for topic in chat.archived_topics.iter_mut() {
+        strip(cache_dir, &mut topic.messages);
+      }
+    }
+  }
+
   pub(crate) fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
@@ -2410,6 +2448,15 @@ impl SessionManager {
     static SNAPSHOT_STATE_VERSION: std::sync::atomic::AtomicU64 =
       std::sync::atomic::AtomicU64::new(1);
 
+    // v31.13：已缓存到本地 media_cache 的媒体不再把 base64 data URL 塞进每次广播的 ManagerSnapshot。
+    let mut group_chats = locked.store.group_chats.clone();
+    let mut cue_direct_chats = locked.store.cue_direct_chats.clone();
+    Self::strip_cached_inline_media_from_chats(
+      &locked.app_data_dir.join("media_cache"),
+      &mut group_chats,
+      &mut cue_direct_chats,
+    );
+
     ManagerSnapshot {
       state_version: SNAPSHOT_STATE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
       platform: current_platform_name(),
@@ -2427,11 +2474,11 @@ impl SessionManager {
       settings: locked.store.settings.clone(),
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
-      group_chats: locked.store.group_chats.clone(),
+      group_chats,
       history_starts: locked.storage.history_starts(),
       active_group_id: locked.active_group_id.clone(),
       external_agents: locked.store.external_agents.clone(),
-      cue_direct_chats: locked.store.cue_direct_chats.clone(),
+      cue_direct_chats,
       cue_stream_typing: locked.cue_stream_typing.clone(),
       proxy_pools: locked.store.proxy_pools.clone(),
       account_errors,

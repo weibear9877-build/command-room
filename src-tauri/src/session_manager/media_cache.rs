@@ -220,8 +220,6 @@ impl SessionManager {
     app_data_dir: &std::path::Path,
     text: &str,
   ) -> (String, Vec<GroupMediaAttachment>) {
-    use base64::Engine as _;
-
     const MAX_LOCAL_FILES: usize = 12;
     const MAX_LOCAL_FILE_BYTES: u64 = 50 * 1024 * 1024;
     let cache_dir = app_data_dir.join("media_cache");
@@ -315,18 +313,10 @@ impl SessionManager {
                   let resolved_mime = Self::mime_from_cache_filename(&cache_name).to_string();
                   let text_preview =
                     Self::extract_utf8_text_preview(&bytes, Some(&resolved_mime), Some(&file_name), "");
-                  let inline_url = if kind == "image" && bytes.len() <= 256 * 1024 {
-                    format!(
-                      "data:{};base64,{}",
-                      resolved_mime,
-                      base64::engine::general_purpose::STANDARD.encode(&bytes)
-                    )
-                  } else {
-                    String::new()
-                  };
+                  // v31.13：已落盘缓存的图片不再内联 base64 data URL（前端按需 load_cached_media），省掉快照与 WebView 内存。
                   out_media.push(GroupMediaAttachment {
                     kind: kind.to_string(),
-                    url: inline_url,
+                    url: String::new(),
                     mime_type: Some(resolved_mime),
                     name: Some(file_name.clone()),
                     local_path: Some(cache_name),
@@ -516,7 +506,6 @@ impl SessionManager {
     cookie_header: &str,
     items: Vec<GroupMediaAttachment>,
   ) -> Vec<GroupMediaAttachment> {
-    use base64::Engine as _;
     if items.is_empty() {
       return items;
     }
@@ -606,19 +595,9 @@ impl SessionManager {
               &trimmed_url,
             );
           }
-          if item.kind == "image" && bytes.len() <= 256 * 1024 {
-            let mime = fetched_mime
-              .as_deref()
-              .filter(|s| s.starts_with("image/"))
-              .unwrap_or("image/png");
-            item.url = format!(
-              "data:{};base64,{}",
-              mime,
-              base64::engine::general_purpose::STANDARD.encode(&bytes)
-            );
-          } else if trimmed_url.starts_with("data:") && (item.kind != "image" || bytes.len() > 256 * 1024) {
-            item.url.clear();
-          }
+          // v31.13：已写入 media_cache 的媒体（local_path 已设置）一律不再把 base64 data URL 留在消息/快照里，
+          // 前端按需通过 load_cached_media 读取缓存文件，避免巨量 base64 常驻 ManagerSnapshot 与 WebView 内存。
+          item.url.clear();
         }
       }
 
@@ -735,18 +714,10 @@ impl SessionManager {
       let resolved_mime = mime_opt
         .map(ToString::to_string)
         .unwrap_or_else(|| Self::mime_from_cache_filename(&cache_name).to_string());
-      let inline_url = if kind == "image" && bytes.len() <= 256 * 1024 {
-        format!(
-          "data:{};base64,{}",
-          resolved_mime,
-          base64::engine::general_purpose::STANDARD.encode(&bytes)
-        )
-      } else {
-        String::new()
-      };
+      // v31.13：已落盘缓存的图片不再内联 base64 data URL（前端按需 load_cached_media）。
       out.push(GroupMediaAttachment {
         kind: kind.to_string(),
-        url: inline_url,
+        url: String::new(),
         mime_type: Some(resolved_mime),
         name: Some(att.name.clone()),
         local_path: Some(cache_name),

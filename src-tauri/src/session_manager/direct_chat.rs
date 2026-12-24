@@ -1587,7 +1587,7 @@ impl SessionManager {
     assistant_msg_id: &str,
     update: crate::protocol_cue::CueStreamUpdate,
   ) {
-    let (snap, changed) = {
+    let (snap, _) = {
       let mut locked = self.inner.lock().await;
       let mut changed = false;
       let account_uuid = key.uuid.clone();
@@ -1749,10 +1749,14 @@ impl SessionManager {
           }
         }
       }
-      let snap = Self::snapshot_from_locked(&locked);
+      let snap = if changed {
+        Some(Self::snapshot_from_locked(&locked))
+      } else {
+        None
+      };
       (snap, changed)
     };
-    if changed {
+    if let Some(snap) = snap {
       self.emit_snapshot(app, &snap);
     }
   }
@@ -3185,7 +3189,37 @@ impl SessionManager {
         let px_cue = proxy_url.clone();
         let mut cue_rx = cue_rx;
         Some(tauri::async_runtime::spawn(async move {
-          while let Some(mut upd) = cue_rx.recv().await {
+          // v31.13：流式快照合并节流——Cue 每个 token 块都会发一份累计 CueStreamUpdate，
+          // 这里按 ~100ms 合并成最新一帧再写状态并广播快照（首帧/终态/通道关闭时立即刷出），
+          // 避免 ManagerSnapshot 每 token 克隆+序列化+整页重绘（WebView2 内存与 CPU 大降）。
+          const CUE_STREAM_COALESCE_MS: u64 = 100;
+          let mut last_flush = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(CUE_STREAM_COALESCE_MS))
+            .unwrap_or_else(std::time::Instant::now);
+          'outer: loop {
+            let Some(mut upd) = cue_rx.recv().await else {
+              break 'outer;
+            };
+            let mut channel_closed = false;
+            loop {
+              let remaining = std::time::Duration::from_millis(CUE_STREAM_COALESCE_MS)
+                .saturating_sub(last_flush.elapsed());
+              if remaining.is_zero() {
+                break;
+              }
+              match tokio::time::timeout(remaining, cue_rx.recv()).await {
+                Ok(Some(newer)) => {
+                  // CueStreamUpdate 是累计快照：窗口内只保留最新一帧，无损合并。
+                  upd = newer;
+                }
+                Ok(None) => {
+                  channel_closed = true;
+                  break;
+                }
+                Err(_) => break,
+              }
+            }
+            last_flush = std::time::Instant::now();
             let need_ids: std::collections::HashSet<String> = upd
               .bubbles
               .iter()
@@ -3220,6 +3254,9 @@ impl SessionManager {
             mgr_cue
               .apply_cue_stream_update(&app_cue, &key_cue, &mid_cue, upd)
               .await;
+            if channel_closed {
+              break 'outer;
+            }
           }
         }))
       } else {

@@ -2000,7 +2000,10 @@
     let (cleaned, media) = SessionManager::extract_and_cache_local_markdown_media(&app_dir, &md);
     assert_eq!(media.len(), 4);
     assert_eq!(media[0].kind, "image");
-    assert!(media[0].url.starts_with("data:image/png;base64,"));
+    // v31.13：已落盘缓存的图片不再内联 base64，改为只保留 local_path（前端按需 load_cached_media）。
+    assert!(media[0].url.is_empty());
+    let cached_name = media[0].local_path.as_deref().expect("cached local_path");
+    assert!(app_dir.join("media_cache").join(cached_name).is_file());
     assert_eq!(media[1].kind, "document");
     assert_eq!(media[2].kind, "video");
     assert_eq!(media[3].kind, "file");

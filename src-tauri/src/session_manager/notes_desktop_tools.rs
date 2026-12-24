@@ -976,7 +976,6 @@ impl SessionManager {
     abs_path: &str,
     custom_name: Option<&str>,
   ) -> Option<GroupMediaAttachment> {
-    use base64::Engine as _;
     const MAX_BYTES: usize = 50 * 1024 * 1024;
     let path = std::path::Path::new(abs_path);
     let bytes = std::fs::read(path).ok()?;
@@ -997,18 +996,10 @@ impl SessionManager {
     std::fs::write(cache_dir.join(&cache_name), &bytes).ok()?;
     let resolved_mime = Self::mime_from_cache_filename(&cache_name).to_string();
     let text_preview = Self::extract_utf8_text_preview(&bytes, Some(&resolved_mime), Some(&file_name), "");
-    let inline_url = if kind == "image" && bytes.len() <= 256 * 1024 {
-      format!(
-        "data:{};base64,{}",
-        resolved_mime,
-        base64::engine::general_purpose::STANDARD.encode(&bytes)
-      )
-    } else {
-      String::new()
-    };
+    // v31.13：已落盘缓存的图片不再内联 base64 data URL（前端按需 load_cached_media）。
     Some(GroupMediaAttachment {
       kind: kind.to_string(),
-      url: inline_url,
+      url: String::new(),
       mime_type: Some(resolved_mime),
       name: Some(file_name),
       local_path: Some(cache_name),
