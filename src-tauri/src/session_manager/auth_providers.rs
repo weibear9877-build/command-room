@@ -2317,6 +2317,337 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// v31.10：取 Cue 账号的 (uuid, 代理, Cookie 头)，供远端建 Agent / 群成员管理 RPC 复用。
+  pub(super) async fn cue_rpc_context(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<(String, Option<url::Url>, String), String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::cue(),
+      uuid: uuid.clone(),
+    };
+    let proxy_url = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .ok_or_else(|| "未找到对应的 Cue 账号".to_string())?;
+      Self::resolve_account_effective_proxy(&locked.store, acc)?
+    };
+    let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await?;
+    if cookie_header.trim().is_empty()
+      || crate::protocol_cue::extract_cue_token(&cookie_header).is_none()
+    {
+      return Err("暂未读取到有效的 Cue 登录 Cookie，请稍后重试".to_string());
+    }
+    Ok((uuid, proxy_url, cookie_header))
+  }
+
+  async fn emit_cue_notice_snapshot(&self, app: &AppHandle, notice: String) -> ManagerSnapshot {
+    let mut locked = self.inner.lock().await;
+    locked.notice = Some(notice);
+    let snap = Self::snapshot_from_locked(&locked);
+    drop(locked);
+    self.emit_snapshot(app, &snap);
+    snap
+  }
+
+  /// v31.10（需求 1）：`+ 角色` 在 Cue 远端创建独立 Agent（CreateAgentV2 + UpdateAgent），
+  /// 刷新列表后自动切换到新 Agent；写失败如实返回错误，绝不伪造成功。
+  pub async fn create_cue_remote_agent(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    raw_name: &str,
+    raw_instruction: Option<&str>,
+  ) -> Result<ManagerSnapshot, String> {
+    let name: String = raw_name.trim().chars().take(48).collect();
+    if name.is_empty() {
+      return Err("角色名称不能为空".to_string());
+    }
+    let instruction = raw_instruction
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(|s| s.chars().take(2000).collect::<String>());
+    let (uuid, proxy_url, cookie_header) = self.cue_rpc_context(app, raw_uuid).await?;
+    let prof = match crate::protocol_cue::create_cue_remote_agent(
+      proxy_url.as_ref(),
+      &cookie_header,
+      &name,
+      instruction.as_deref(),
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(p) => p,
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+        let key = AccountKey {
+          provider_id: ProviderId::cue(),
+          uuid: uuid.clone(),
+        };
+        self.apply_logged_out_state(app, key, 0).await;
+        return Err(m);
+      }
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("Cue 创建 Agent 需要授权确认".to_string())
+      }
+    };
+    // 刷新 ListAgentsV2 / ListAgentGroups：让新建 Agent 拥有真实 id/session 并进入列表
+    match crate::protocol_cue::list_cue_agents(proxy_url.as_ref(), &cookie_header).await {
+      crate::protocol_client::ProtocolOutcome::Ok(mut remote) => {
+        if !remote.iter().any(|p| p.agent_uid == prof.agent_uid) {
+          remote.push(prof.clone());
+        }
+        self.apply_remote_cue_agents(app, &uuid, remote).await;
+      }
+      _ => {
+        // 列表刷新失败也要把新建的 Agent 写入本地，保证能立刻切换与看到
+        let snap_opt = {
+          let mut locked = self.inner.lock().await;
+          if let Some(acc) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id.is_cue() && a.uuid == uuid)
+          {
+            if !acc.cue_agents.iter().any(|p| p.agent_uid == prof.agent_uid) {
+              acc.cue_agents.push(prof.clone());
+            }
+            locked.persist_or_notify(MessageWrites::Unchanged);
+            self.mark_store_dirty();
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(s) = snap_opt {
+          self.emit_snapshot(app, &s);
+        }
+      }
+    }
+    self.select_cue_agent(app, &uuid, &prof.agent_uid).await?;
+    let snap = self
+      .emit_cue_notice_snapshot(
+        app,
+        format!("已在 Cue 远端创建并切换新 Agent：{}（独立会话）", prof.name),
+      )
+      .await;
+    Ok(snap)
+  }
+
+  /// v31.10（需求 2）：读取 Cue 群聊成员（GetAgentGroup）。
+  pub async fn get_cue_group_members(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+    raw_group_id: &str,
+  ) -> Result<crate::storage::CueGroupMembersView, String> {
+    let group_id = raw_group_id.trim();
+    if group_id.is_empty() {
+      return Err("无效的群聊标识".to_string());
+    }
+    let (uuid, proxy_url, cookie_header) = self.cue_rpc_context(app, raw_uuid).await?;
+    let fallback_name = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_cue() && a.uuid == uuid)
+        .and_then(|a| {
+          a.cue_agents
+            .iter()
+            .find(|p| p.agent_uid == group_id)
+            .map(|p| p.name.clone())
+        })
+        .unwrap_or_default()
+    };
+    match crate::protocol_cue::fetch_cue_group_members(
+      proxy_url.as_ref(),
+      &cookie_header,
+      group_id,
+      &fallback_name,
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(v) => Ok(v),
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+        let key = AccountKey {
+          provider_id: ProviderId::cue(),
+          uuid: uuid.clone(),
+        };
+        self.apply_logged_out_state(app, key, 0).await;
+        Err(m)
+      }
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => Err(m),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+        Err("Cue 读取群成员需要授权确认".to_string())
+      }
+    }
+  }
+
+  /// v31.10（需求 2）：向 Cue 群聊添加成员（BatchAddAgentGroupMember），成功后刷新群聊列表。
+  pub async fn add_cue_group_members(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+    raw_group_id: &str,
+    raw_agent_ids: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let group_id = raw_group_id.trim().to_string();
+    if group_id.is_empty() {
+      return Err("无效的群聊标识".to_string());
+    }
+    let agent_ids: Vec<String> = raw_agent_ids
+      .into_iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .collect();
+    if agent_ids.is_empty() {
+      return Err("请选择要添加的 Agent".to_string());
+    }
+    let (uuid, proxy_url, cookie_header) = self.cue_rpc_context(app, raw_uuid).await?;
+    match crate::protocol_cue::batch_add_cue_group_members(
+      proxy_url.as_ref(),
+      &cookie_header,
+      &group_id,
+      &agent_ids,
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(failed) => {
+        if !failed.is_empty() {
+          let _ = self.sync_cue_agents(app, &uuid).await;
+          let detail = failed
+            .iter()
+            .map(|(id, err)| {
+              if err.is_empty() {
+                id.clone()
+              } else {
+                format!("{id}（{err}）")
+              }
+            })
+            .collect::<Vec<_>>()
+            .join("；");
+          return Err(format!("部分成员添加失败：{detail}"));
+        }
+      }
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+        let key = AccountKey {
+          provider_id: ProviderId::cue(),
+          uuid: uuid.clone(),
+        };
+        self.apply_logged_out_state(app, key, 0).await;
+        return Err(m);
+      }
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("Cue 添加群成员需要授权确认".to_string())
+      }
+    }
+    let _ = self.sync_cue_agents(app, &uuid).await?;
+    Ok(
+      self
+        .emit_cue_notice_snapshot(app, format!("已向群聊添加 {} 位成员", agent_ids.len()))
+        .await,
+    )
+  }
+
+  /// v31.10（需求 2）：从 Cue 群聊移出成员（RemoveAgentFromAgentGroup），成功后刷新群聊列表。
+  pub async fn remove_cue_group_member_cmd(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+    raw_group_id: &str,
+    raw_agent_id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let group_id = raw_group_id.trim().to_string();
+    let agent_id = raw_agent_id.trim().to_string();
+    if group_id.is_empty() || agent_id.is_empty() {
+      return Err("无效的群聊或成员标识".to_string());
+    }
+    let (uuid, proxy_url, cookie_header) = self.cue_rpc_context(app, raw_uuid).await?;
+    match crate::protocol_cue::remove_cue_group_member(
+      proxy_url.as_ref(),
+      &cookie_header,
+      &group_id,
+      &agent_id,
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(()) => {}
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+        let key = AccountKey {
+          provider_id: ProviderId::cue(),
+          uuid: uuid.clone(),
+        };
+        self.apply_logged_out_state(app, key, 0).await;
+        return Err(m);
+      }
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("Cue 移出群成员需要授权确认".to_string())
+      }
+    }
+    let _ = self.sync_cue_agents(app, &uuid).await?;
+    Ok(
+      self
+        .emit_cue_notice_snapshot(app, "已从群聊移出成员".to_string())
+        .await,
+    )
+  }
+
+  /// v31.10（需求 2）：修改 Cue 群聊名称（UpdateAgentGroup），成功后刷新群聊列表。
+  pub async fn rename_cue_agent_group(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+    raw_group_id: &str,
+    raw_name: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let group_id = raw_group_id.trim().to_string();
+    let name: String = raw_name.trim().chars().take(48).collect();
+    if group_id.is_empty() {
+      return Err("无效的群聊标识".to_string());
+    }
+    if name.is_empty() {
+      return Err("群名不能为空".to_string());
+    }
+    let (uuid, proxy_url, cookie_header) = self.cue_rpc_context(app, raw_uuid).await?;
+    match crate::protocol_cue::rename_cue_agent_group(
+      proxy_url.as_ref(),
+      &cookie_header,
+      &group_id,
+      &name,
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(()) => {}
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+        let key = AccountKey {
+          provider_id: ProviderId::cue(),
+          uuid: uuid.clone(),
+        };
+        self.apply_logged_out_state(app, key, 0).await;
+        return Err(m);
+      }
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("Cue 修改群名需要授权确认".to_string())
+      }
+    }
+    let _ = self.sync_cue_agents(app, &uuid).await?;
+    Ok(
+      self
+        .emit_cue_notice_snapshot(app, format!("已修改群名为：{name}"))
+        .await,
+    )
+  }
+
   pub async fn start_xiaodou_qr_login(
     &self,
     raw_uuid: &str,
