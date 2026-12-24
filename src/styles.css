@@ -17788,3 +17788,183 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
   user-select: none;
   white-space: nowrap;
 }
+
+/* ===== v31.10：+ 角色说明 / 群成员管理弹窗（纯实底，ZERO backdrop-filter） ===== */
+.cue-role-composer-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-sub);
+}
+.cue-group-members-btn {
+  border-color: rgba(0, 100, 224, 0.28);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.cue-gm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(15, 23, 42, 0.38);
+}
+.cue-gm-modal {
+  width: min(560px, 100%);
+  max-height: min(78vh, 680px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-card);
+  color: var(--text-main);
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.28);
+  overflow-y: auto;
+}
+.cue-gm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cue-gm-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cue-gm-rename {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cue-gm-rename .modal-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+}
+.cue-gm-error {
+  margin: 0;
+}
+.cue-gm-body,
+.cue-gm-modal > .cue-gm-section {
+  min-height: 0;
+}
+.cue-gm-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+.cue-gm-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-sub);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cue-gm-refreshing {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--primary);
+}
+.cue-gm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 190px;
+  overflow-y: auto;
+  padding: 2px;
+}
+.cue-gm-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-soft);
+}
+.cue-gm-avatar {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.cue-gm-avatar .cue-agent-avatar-img {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  object-fit: cover;
+}
+.cue-gm-avatar .cue-avatar-emoji,
+.cue-gm-avatar .cue-avatar-initial {
+  width: 28px;
+  height: 28px;
+  font-size: 13px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.cue-gm-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cue-gm-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cue-gm-sub {
+  font-size: 10.5px;
+  color: var(--text-sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cue-gm-row .mini-btn {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+.cue-gm-add-btn {
+  border-color: rgba(0, 100, 224, 0.28);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.cue-gm-remove-btn {
+  color: var(--danger);
+  border-color: rgba(220, 38, 38, 0.28);
+}
+.cue-gm-remove-btn:disabled,
+.cue-gm-add-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.cue-gm-empty {
+  padding: 10px 8px;
+  font-size: 12px;
+  color: var(--text-sub);
+  text-align: center;
+}
+.cue-gm-foot {
+  font-size: 11px;
+  color: var(--text-sub);
+  opacity: 0.85;
+}

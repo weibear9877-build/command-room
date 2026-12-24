@@ -48,7 +48,9 @@ import type {
   BrowserBridgeUpdateResponse,
   CachedMediaPayload,
   ComputerUseApprovalMode,
+  CueAgentProfile,
   CueDirectChatRecord,
+  CueGroupMembersView,
   CustomProviderRecord,
   DesktopControlProgressPayload,
   DesktopPermissionStatus,
@@ -12186,7 +12188,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.9</div>
+                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.10</div>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -16033,8 +16035,18 @@ async function exportConversationMarkdown(
 let cueRoleComposerOpen = false;
 let cueMenuOpen: "agent" | "group" | null = null;
 let cueRoleNameDraft = "";
-let cueRoleSessionDraft = "";
 let cueRolePromptDraft = "";
+
+// ---------- v31.10：Cue 群成员管理弹窗状态（纯实底、零 backdrop-filter） ----------
+let cueGroupMembersOpen = false;
+let cueGroupMembersGroupId = "";
+let cueGroupMembersGroupName = "";
+let cueGroupMembersView: CueGroupMembersView | null = null;
+let cueGroupMembersLoading = false;
+let cueGroupMembersBusy = false;
+let cueGroupMembersError = "";
+let cueGroupMembersRenameDraft = "";
+let cueGroupMembersRequestSeq = 0;
 
 // ---------- v31.8：Cue Agent 头像选择（每个 Agent 可选官方 Cue 头像 / 预设 / 自定义图片） ----------
 // v31.9：新增官方 Cue 风格的可爱吉祥物头像（颜色/形状/表情，呼应 ICON_TYPE_CHARACTER），
@@ -16284,8 +16296,7 @@ function readImageFileAsAvatarDataUrl(file: File): Promise<string> {
 }
 
 function renderCueAvatarPickerHtml(): string {
-  if (cueAvatarPickerUid === null && cueAvatarPickerName === null) return "";
-  const uid = cueAvatarPickerUid ?? "";
+  if (cueAvatarPickerUid === null && cueAvatarPickerName === null) return "";  const uid = cueAvatarPickerUid ?? "";
   const name = cueAvatarPickerName ?? "";
   const current = lookupCueAgentAvatarPref(uid, name);
   return `
@@ -16313,6 +16324,80 @@ function renderCueAvatarPickerHtml(): string {
         <input id="cue-avatar-file-input" type="file" accept="image/*" hidden />
         <button class="mini-btn" data-cue-avatar-upload="1" data-cue-avatar-uid="${escapeHtml(uid)}" data-cue-avatar-name="${escapeHtml(name)}" type="button">${tHtml("上传图片")}</button>
         ${current ? `<button class="mini-btn" data-cue-avatar-reset="1" data-cue-avatar-uid="${escapeHtml(uid)}" data-cue-avatar-name="${escapeHtml(name)}" type="button">${tHtml("恢复默认")}</button>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+/** v31.10（需求 2）：Cue 群成员管理弹窗。纯实底（ZERO backdrop-filter），
+ *  显示当前成员（头像/名字/邮箱或会话）+ 移出按钮、可添加的 Cue Agent（一键添加）、改群名。 */
+function renderCueGroupMembersModalHtml(cueAgents: CueAgentProfile[]): string {
+  if (!cueGroupMembersOpen) return "";
+  const view = cueGroupMembersView;
+  const busy = cueGroupMembersBusy;
+  const members = view?.members ?? [];
+  const memberIds = new Set(members.map((m) => m.agentId));
+  const findLocal = (id: string) => cueAgents.find((a) => a.agentUid === id);
+  const groupName = (view?.name || cueGroupMembersGroupName || "").trim();
+  const memberRows = members
+    .map((m) => {
+      const local = findLocal(m.agentId);
+      const rawName = (m.name || "").trim();
+      const name = rawName && rawName !== m.agentId ? rawName : local?.name || rawName || m.agentId;
+      const sub = [m.email || "", m.sessionUid || ""].filter((s) => s && s.trim()).join(" · ") || m.agentId;
+      const canRemove = !busy && members.length > 1;
+      const removeTitle = members.length <= 1 ? t("群聊至少保留 1 位成员") : busy ? t("处理中…") : t("移出群聊成员");
+      return `
+        <div class="cue-gm-row" data-cue-gm-member="${escapeHtml(m.agentId)}">
+          <span class="cue-gm-avatar">${renderCueAgentAvatarHtml(m.agentId, name, local?.isManus ?? false, { iconType: m.iconType ?? local?.iconType, icon: m.icon ?? local?.icon, avatarUrl: local?.avatarUrl })}</span>
+          <span class="cue-gm-meta">
+            <span class="cue-gm-name">${escapeHtml(name)}</span>
+            <span class="cue-gm-sub" title="${escapeHtml(sub)}">${escapeHtml(sub)}</span>
+          </span>
+          <button class="mini-btn cue-gm-remove-btn" data-cue-gm-remove="${escapeHtml(m.agentId)}" data-cue-gm-remove-name="${escapeHtml(name)}" type="button" ${canRemove ? "" : "disabled"} title="${escapeHtml(removeTitle)}">${tHtml("移出")}</button>
+        </div>`;
+    })
+    .join("");
+  const candidates = cueAgents.filter((a) => !a.isChannel && !a.isCustom && a.agentUid && !memberIds.has(a.agentUid));
+  const candidateRows = candidates
+    .map((a) => {
+      return `
+        <div class="cue-gm-row" data-cue-gm-candidate="${escapeHtml(a.agentUid)}">
+          <span class="cue-gm-avatar">${renderCueAgentAvatarHtml(a.agentUid, a.name, a.isManus, { iconType: a.iconType, icon: a.icon, avatarUrl: a.avatarUrl })}</span>
+          <span class="cue-gm-meta">
+            <span class="cue-gm-name">${escapeHtml(a.name)}</span>
+            <span class="cue-gm-sub">${escapeHtml(a.isManus ? "Manus" : "Agent")}</span>
+          </span>
+          <button class="mini-btn cue-gm-add-btn" data-cue-gm-add="${escapeHtml(a.agentUid)}" data-cue-gm-add-name="${escapeHtml(a.name)}" type="button" ${busy ? "disabled" : ""}>${tHtml("添加")}</button>
+        </div>`;
+    })
+    .join("");
+  const bodyHtml =
+    cueGroupMembersLoading && !view
+      ? `<div class="cue-gm-empty">${tHtml("正在读取群成员…")}</div>`
+      : `
+        <div class="cue-gm-section">
+          <div class="cue-gm-section-title">${tHtml("当前成员（{0}）", members.length)}${cueGroupMembersLoading ? `<span class="cue-gm-refreshing">${tHtml("刷新中…")}</span>` : ""}</div>
+          <div class="cue-gm-list">${memberRows || `<div class="cue-gm-empty">${tHtml("未读取到群成员")}</div>`}</div>
+        </div>
+        <div class="cue-gm-section">
+          <div class="cue-gm-section-title">${tHtml("添加成员")}</div>
+          <div class="cue-gm-list">${candidateRows || `<div class="cue-gm-empty">${tHtml("所有 Cue Agent 都已在群里")}</div>`}</div>
+        </div>`;
+  return `
+    <div class="cue-gm-overlay" data-cue-gm-overlay="1">
+      <div class="cue-gm-modal" role="dialog" aria-modal="true" aria-label="${tHtml("群成员管理")}">
+        <div class="cue-gm-head">
+          <div class="cue-gm-title">${tHtml("群成员管理")}${groupName ? ` · ${escapeHtml(groupName)}` : ""}</div>
+          <button class="mini-link-btn" data-cue-gm-close="1" type="button">${tHtml("关闭")}</button>
+        </div>
+        <div class="cue-gm-rename">
+          <input id="cue-gm-rename-input" class="modal-input" maxlength="48" placeholder="${tHtml("群聊名称")}" value="${escapeHtml(cueGroupMembersRenameDraft)}" ${busy || !view ? "disabled" : ""} />
+          <button class="mini-btn" data-cue-gm-rename="1" type="button" ${busy || !view ? "disabled" : ""}>${tHtml("改群名")}</button>
+        </div>
+        ${cueGroupMembersError ? `<div class="update-error-box cue-gm-error" role="alert">${escapeHtml(tBackend(cueGroupMembersError))}</div>` : ""}
+        ${bodyHtml}
+        <div class="cue-gm-foot">${tHtml("成员变动会实时写入 Cue 服务器，并自动刷新群聊列表。")}</div>
       </div>
     </div>
   `;
@@ -17322,6 +17407,11 @@ function renderNativeDirectStageCard(
                   : ""
               }
             </div>
+            ${
+              activeIsGroup && activeCueProfile
+                ? `<button id="cue-group-members-btn" class="cue-menu-btn cue-group-members-btn" type="button" title="${tHtml("查看并管理当前群聊成员（添加 / 移出）")}">${tHtml("群成员")}</button>`
+                : ""
+            }
           </div>
           <div class="cue-agent-bar-ops">
             <button id="cue-sync-agents-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("同步 Agent")}</button>
@@ -17329,30 +17419,16 @@ function renderNativeDirectStageCard(
           </div>
         </div>
         ${renderCueAvatarPickerHtml()}
+        ${renderCueGroupMembersModalHtml(cueAgents)}
         ${
           cueRoleComposerOpen
             ? `
               <div class="cue-role-composer">
                 <div class="cue-role-composer-row">
                   <input id="cue-role-name-input" class="modal-input" maxlength="48" placeholder="${tHtml("角色名称（如：产品经理 / 审计员）")}" value="${escapeHtml(cueRoleNameDraft)}" ${cueStageBusy ? "disabled" : ""} />
-                  ${
-                    cueAgents.filter((a) => !a.isCustom && !a.isChannel).length > 0
-                      ? `
-                        <select id="cue-role-session-select" class="modal-input modal-select" ${cueStageBusy ? "disabled" : ""}>
-                          <option value="">${tHtml("复用当前 Agent 会话")}</option>
-                          ${cueAgents
-                            .filter((a) => !a.isCustom && !a.isChannel)
-                            .map(
-                              (a) =>
-                                `<option value="${escapeHtml(a.sessionUid)}" ${cueRoleSessionDraft === a.sessionUid ? "selected" : ""}>${tHtml("绑定 Agent：{0}", escapeHtml(a.name))}</option>`
-                            )
-                            .join("")}
-                        </select>
-                      `
-                      : ""
-                  }
                 </div>
-                <textarea id="cue-role-prompt-input" class="modal-textarea" rows="2" maxlength="2000" placeholder="${tHtml("角色设定指令（选填，例如：请始终站在严谨代码审计角度指出边界隐患与性能瓶颈）")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueRolePromptDraft)}</textarea>
+                <div class="cue-role-composer-hint">${tHtml("将在 Cue 远端新建独立 Agent（拥有自己的 agent_uid / 会话），创建成功后自动同步并切换到新 Agent，不再复用当前会话、回复不会混在一起。")}</div>
+                <textarea id="cue-role-prompt-input" class="modal-textarea" rows="2" maxlength="2000" placeholder="${tHtml("Agent 指令（选填，例如：请始终站在严谨代码审计角度指出边界隐患与性能瓶颈）")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueRolePromptDraft)}</textarea>
                 <div class="cue-role-composer-actions">
                   <button id="cue-role-cancel-btn" class="mini-btn" type="button">${tHtml("取消")}</button>
                   <button id="cue-role-save-btn" class="btn mini-test-btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("创建并切换")}</button>
@@ -27208,7 +27284,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#cue-role-cancel-btn")?.addEventListener("click", () => {
       cueRoleComposerOpen = false;
       cueRoleNameDraft = "";
-      cueRoleSessionDraft = "";
       cueRolePromptDraft = "";
       rerenderPreservingScroll();
     });
@@ -27216,13 +27291,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector<HTMLInputElement>("#cue-role-name-input")?.addEventListener("input", (ev) => {
       cueRoleNameDraft = (ev.currentTarget as HTMLInputElement).value;
     });
-    document.querySelector<HTMLSelectElement>("#cue-role-session-select")?.addEventListener("change", (ev) => {
-      cueRoleSessionDraft = (ev.currentTarget as HTMLSelectElement).value;
-    });
     document.querySelector<HTMLTextAreaElement>("#cue-role-prompt-input")?.addEventListener("input", (ev) => {
       cueRolePromptDraft = (ev.currentTarget as HTMLTextAreaElement).value;
     });
 
+    // v31.10（需求 1）：`+ 角色` 不再复用当前会话，直接调用 Cue 远端 CreateAgentV2 创建独立 Agent。
     document.querySelector("#cue-role-save-btn")?.addEventListener("click", () => {
       const roleName = cueRoleNameDraft.trim();
       if (!roleName) {
@@ -27231,17 +27304,183 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("save_cue_custom_role", {
+        snapshot = await invoke<ManagerSnapshot>("create_cue_remote_agent", {
           uuid: activeCueUuid,
-          roleId: null,
           name: roleName,
-          sessionUid: cueRoleSessionDraft.trim() || null,
-          rolePrompt: cueRolePromptDraft.trim() || null,
+          instruction: cueRolePromptDraft.trim() || null,
         });
         cueRoleComposerOpen = false;
         cueRoleNameDraft = "";
-        cueRoleSessionDraft = "";
         cueRolePromptDraft = "";
+        cueMenuOpen = null;
+      });
+    });
+
+    // ---------- v31.10（需求 2）：Cue 群成员管理 ----------
+    const closeCueGroupMembersModal = () => {
+      cueGroupMembersRequestSeq += 1;
+      cueGroupMembersOpen = false;
+      cueGroupMembersGroupId = "";
+      cueGroupMembersGroupName = "";
+      cueGroupMembersView = null;
+      cueGroupMembersLoading = false;
+      cueGroupMembersBusy = false;
+      cueGroupMembersError = "";
+      cueGroupMembersRenameDraft = "";
+    };
+    const loadCueGroupMembersView = async (groupId: string, groupName: string) => {
+      const seq = ++cueGroupMembersRequestSeq;
+      cueGroupMembersLoading = true;
+      cueGroupMembersError = "";
+      rerenderPreservingScroll();
+      try {
+        const view = await invoke<CueGroupMembersView>("get_cue_group_members", {
+          uuid: activeCueUuid,
+          groupId,
+        });
+        if (seq !== cueGroupMembersRequestSeq) return;
+        cueGroupMembersView = view;
+        if (!cueGroupMembersRenameDraft || !cueGroupMembersBusy) {
+          cueGroupMembersRenameDraft = view.name || groupName;
+        }
+      } catch (err) {
+        if (seq !== cueGroupMembersRequestSeq) return;
+        cueGroupMembersError = String(err);
+      } finally {
+        if (seq === cueGroupMembersRequestSeq) {
+          cueGroupMembersLoading = false;
+          rerenderPreservingScroll();
+        }
+      }
+    };
+
+    document.querySelector("#cue-group-members-btn")?.addEventListener("click", () => {
+      const activeAcc = state.accounts.find(
+        (a) => a.providerId === activeDirectPid && a.uuid === activeCueUuid
+      );
+      const cueList = activeAcc?.cueAgents ?? [];
+      const currentUid = activeAcc?.activeCueAgentUid ?? "";
+      const activeUid =
+        currentUid && cueList.some((p) => p.agentUid === currentUid)
+          ? currentUid
+          : cueList[0]?.agentUid ?? "";
+      const activeProf = cueList.find((p) => p.agentUid === activeUid);
+      if (!activeProf?.isChannel) return;
+      cueMenuOpen = null;
+      cueGroupMembersOpen = true;
+      cueGroupMembersGroupId = activeProf.agentUid;
+      cueGroupMembersGroupName = activeProf.name;
+      cueGroupMembersView = null;
+      cueGroupMembersLoading = false;
+      cueGroupMembersBusy = false;
+      cueGroupMembersError = "";
+      cueGroupMembersRenameDraft = activeProf.name;
+      void loadCueGroupMembersView(activeProf.agentUid, activeProf.name);
+    });
+
+    directScopeAll<HTMLButtonElement>("[data-cue-gm-close]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeCueGroupMembersModal();
+        rerenderPreservingScroll();
+      });
+    });
+
+    document.querySelector<HTMLInputElement>("#cue-gm-rename-input")?.addEventListener("input", (ev) => {
+      cueGroupMembersRenameDraft = (ev.currentTarget as HTMLInputElement).value;
+    });
+
+    directScopeAll<HTMLButtonElement>("[data-cue-gm-add]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (cueGroupMembersBusy) return;
+        const agentId = (btn.dataset.cueGmAdd ?? "").trim();
+        const agentName = btn.dataset.cueGmAddName ?? "";
+        if (!agentId || !cueGroupMembersGroupId) return;
+        cueGroupMembersBusy = true;
+        cueGroupMembersError = "";
+        rerenderPreservingScroll();
+        try {
+          snapshot = await invoke<ManagerSnapshot>("add_cue_group_members", {
+            uuid: activeCueUuid,
+            groupId: cueGroupMembersGroupId,
+            agentIds: [agentId],
+          });
+          cueGroupMembersBusy = false;
+          await loadCueGroupMembersView(cueGroupMembersGroupId, cueGroupMembersGroupName);
+          snapshot.notice = t("已添加群成员：{0}", agentName || agentId);
+        } catch (err) {
+          cueGroupMembersError = String(err);
+        } finally {
+          cueGroupMembersBusy = false;
+          rerenderPreservingScroll();
+        }
+      });
+    });
+
+    directScopeAll<HTMLButtonElement>("[data-cue-gm-remove]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (cueGroupMembersBusy) return;
+        const agentId = (btn.dataset.cueGmRemove ?? "").trim();
+        const agentName = btn.dataset.cueGmRemoveName ?? "";
+        if (!agentId || !cueGroupMembersGroupId) return;
+        const currentCount = cueGroupMembersView?.members.length ?? 0;
+        if (currentCount <= 1) {
+          cueGroupMembersError = t("群聊至少保留 1 位成员");
+          rerenderPreservingScroll();
+          return;
+        }
+        cueGroupMembersBusy = true;
+        cueGroupMembersError = "";
+        rerenderPreservingScroll();
+        try {
+          snapshot = await invoke<ManagerSnapshot>("remove_cue_group_member", {
+            uuid: activeCueUuid,
+            groupId: cueGroupMembersGroupId,
+            agentId,
+          });
+          cueGroupMembersBusy = false;
+          await loadCueGroupMembersView(cueGroupMembersGroupId, cueGroupMembersGroupName);
+          snapshot.notice = t("已移出群成员：{0}", agentName || agentId);
+        } catch (err) {
+          cueGroupMembersError = String(err);
+        } finally {
+          cueGroupMembersBusy = false;
+          rerenderPreservingScroll();
+        }
+      });
+    });
+
+    directScopeAll<HTMLButtonElement>("[data-cue-gm-rename]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (cueGroupMembersBusy) return;
+        const nextName = cueGroupMembersRenameDraft.trim();
+        if (!nextName) {
+          cueGroupMembersError = t("群名不能为空");
+          rerenderPreservingScroll();
+          return;
+        }
+        if (!cueGroupMembersGroupId) return;
+        cueGroupMembersBusy = true;
+        cueGroupMembersError = "";
+        rerenderPreservingScroll();
+        try {
+          snapshot = await invoke<ManagerSnapshot>("rename_cue_agent_group", {
+            uuid: activeCueUuid,
+            groupId: cueGroupMembersGroupId,
+            name: nextName,
+          });
+          cueGroupMembersGroupName = nextName;
+          cueGroupMembersBusy = false;
+          await loadCueGroupMembersView(cueGroupMembersGroupId, nextName);
+        } catch (err) {
+          cueGroupMembersError = String(err);
+        } finally {
+          cueGroupMembersBusy = false;
+          rerenderPreservingScroll();
+        }
       });
     });
 
@@ -27259,6 +27498,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const agentUid = btn.dataset.selectCueAgent;
         if (!agentUid) return;
         cueMenuOpen = null;
+        if (cueGroupMembersOpen) closeCueGroupMembersModal();
         void runCueStageAction(async () => {
           snapshot = await invoke<ManagerSnapshot>("select_cue_agent", {
             uuid: activeCueUuid,
@@ -32704,9 +32944,26 @@ async function bootstrap(): Promise<void> {
   ]);
 
   // v31.9：Cue 顶栏双菜单（Agent ▾ / 群聊 ▾）点击外部自动关闭。
+  // v31.10：群成员弹窗点击外部（遮罩 / 其他区域）也自动关闭。
   document.addEventListener("pointerdown", (ev) => {
-    if (!cueMenuOpen) return;
     const target = ev.target as HTMLElement | null;
+    if (cueGroupMembersOpen) {
+      if (target?.closest?.(".cue-gm-modal") || target?.closest?.("#cue-group-members-btn")) {
+        // 弹窗内交互，或点的是打开按钮本身（由其 click 重新加载），不在这里关闭
+      } else {
+        cueGroupMembersRequestSeq += 1;
+        cueGroupMembersOpen = false;
+        cueGroupMembersGroupId = "";
+        cueGroupMembersGroupName = "";
+        cueGroupMembersView = null;
+        cueGroupMembersLoading = false;
+        cueGroupMembersBusy = false;
+        cueGroupMembersError = "";
+        cueGroupMembersRenameDraft = "";
+        rerenderPreservingScroll();
+      }
+    }
+    if (!cueMenuOpen) return;
     if (target?.closest?.(".cue-menu-wrap")) return;
     cueMenuOpen = null;
     rerenderPreservingScroll();
@@ -32736,6 +32993,20 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener("keydown", async (ev) => {
+    if (ev.key === "Escape" && cueGroupMembersOpen) {
+      ev.preventDefault();
+      cueGroupMembersRequestSeq += 1;
+      cueGroupMembersOpen = false;
+      cueGroupMembersGroupId = "";
+      cueGroupMembersGroupName = "";
+      cueGroupMembersView = null;
+      cueGroupMembersLoading = false;
+      cueGroupMembersBusy = false;
+      cueGroupMembersError = "";
+      cueGroupMembersRenameDraft = "";
+      rerenderPreservingScroll();
+      return;
+    }
     if (ev.key === "Escape" && cueMenuOpen) {
       ev.preventDefault();
       cueMenuOpen = null;

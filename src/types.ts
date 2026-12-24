@@ -441,6 +441,24 @@ export interface CueAgentProfile {
   rolePrompt?: string | null;
 }
 
+/** v31.10：Cue 群成员（GetAgentGroup 响应的 agents 详情）。 */
+export interface CueGroupMemberInfo {
+  agentId: string;
+  name: string;
+  email?: string | null;
+  iconType?: string | null;
+  icon?: string | null;
+  sessionUid?: string | null;
+  joinedOrder?: number | null;
+}
+
+/** v31.10：Cue 群成员管理视图（群名 + 当前成员列表）。 */
+export interface CueGroupMembersView {
+  groupId: string;
+  name: string;
+  members: CueGroupMemberInfo[];
+}
+
 export interface AccountRecord {
   providerId: ProviderId;
   uuid: string;
