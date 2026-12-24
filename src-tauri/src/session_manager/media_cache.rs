@@ -378,6 +378,8 @@ impl SessionManager {
     proxy_url: Option<&reqwest::Url>,
     cookie_header: &str,
   ) -> (String, Vec<GroupMediaAttachment>) {
+    // v31.12：先剥离内部 UI 占位标签（如 [[hatch_widget:...]]），避免原始标签泄露进聊天气泡。
+    let raw_text = crate::protocol_client::strip_internal_widget_tags(&raw_text);
     let app_data_dir = {
       let locked = self.inner.lock().await;
       locked.app_data_dir.clone()

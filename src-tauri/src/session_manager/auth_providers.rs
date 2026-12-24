@@ -1252,6 +1252,17 @@ impl SessionManager {
         }
       }
     }
+    // v31.12：绝不把原始短 hex id 当发送者名字。
+    for m in remote_msgs.iter_mut() {
+      if m.role == "assistant"
+        && m.sender_name.as_deref().is_some_and(crate::protocol_cue::looks_like_raw_cue_id)
+      {
+        m.sender_name = m
+          .sender_agent_id
+          .as_deref()
+          .and_then(crate::protocol_cue::cached_cue_agent_name);
+      }
+    }
     let mut prepared = Vec::with_capacity(remote_msgs.len());
     for m in remote_msgs {
       let media = if !m.attachments.is_empty() {
@@ -1422,7 +1433,12 @@ impl SessionManager {
           }
 
           let matched_local = chat.messages.iter_mut().find(|lm| {
-            if lm.remote_id.is_some() || lm.role != m.role {
+            if lm.role != m.role {
+              return false;
+            }
+            // v31.12：assistant 气泡即使已有 remote_id（流式阶段用的是 messageEventId，历史/推送可能用事件 id），
+            // 内容相同且时间接近时也视为同一条，避免重复气泡。user 消息仍只匹配尚无 remote_id 的本地发言。
+            if lm.remote_id.is_some() && (m.role != "assistant" || lm.remote_id.as_deref() == Some(m.id.as_str())) {
               return false;
             }
             if m.created_at_ms > 0 && lm.created_at_ms.abs_diff(m.created_at_ms) > 180_000 {
@@ -1547,6 +1563,9 @@ impl SessionManager {
           dirty = true;
         }
 
+        if Self::reconcile_cue_direct_chat(chat) {
+          dirty = true;
+        }
         if dirty {
           chat.messages.sort_by_key(|m| m.created_at_ms);
         }
@@ -2136,8 +2155,11 @@ impl SessionManager {
           locked.store.cue_direct_chats.len() - 1
         });
 
+      let agents_for_cache = locked.store.accounts[acc_idx].cue_agents.clone();
       let chat = &mut locked.store.cue_direct_chats[chat_pos];
       Self::bind_cue_chat_to_role(chat, &target_agent);
+      // v31.12：切换时立刻刷新 Agent 名称缓存（agent_uid / session_uid -> name），避免气泡回落成原始短 id。
+      crate::protocol_cue::cache_cue_agent_names(&agents_for_cache);
 
       locked.persist_metadata()?;
       self.mark_store_dirty();
@@ -2154,13 +2176,14 @@ impl SessionManager {
       let mgr_sync = Arc::clone(self);
       let app_sync = app.clone();
       let uuid_sync = uuid.clone();
+      // v31.12：历史同步与额度刷新全部放到后台，不阻塞切换（UI 先用本地缓存秒切）。
       tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         mgr_sync.sync_cue_direct_messages(&app_sync, &uuid_sync).await;
-        // v31.9：切到 Cue 角色/群聊时立即刷新一次每周额度（余量 + 百分比实时同步）。
         let _ = mgr_sync.refresh_cue_account_status(&app_sync, &uuid_sync).await;
       });
     }
-    self.emit_snapshot(app, &snap);
+    // v31.12：invoke 直接返回 snapshot，不再额外 emit 一次（减少大快照二次序列化/重绘卡顿）。
     Ok(snap)
   }
 
