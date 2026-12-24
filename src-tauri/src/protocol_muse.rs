@@ -4771,7 +4771,7 @@ async fn finalize_muse_reply_media(
       eprintln!("[muse-media] /chat/history fallback err: {}", err);
     }
   }
-  state.reply_text = strip_muse_sandbox_markdown_placeholders(&state.reply_text);
+  state.reply_text = strip_muse_sandbox_markdown_placeholders(&crate::protocol_client::strip_internal_widget_tags(&state.reply_text));
 }
 
 struct MuseStreamState {

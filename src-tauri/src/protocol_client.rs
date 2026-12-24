@@ -975,6 +975,45 @@ pub async fn fetch_media_as_data_url(
   Some(format!("data:{content_type};base64,{b64}"))
 }
 
+/// v31.12：剥离内部 UI 占位标签（如 Muse 泄露到正文里的 `[[hatch_widget:widget-...]]`），
+/// 并清理因此留下的多余空行/首尾空白。
+pub fn strip_internal_widget_tags(text: &str) -> String {
+  if !text.contains("[[hatch_widget:") {
+    return text.to_string();
+  }
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(start) = rest.find("[[hatch_widget:") {
+    out.push_str(&rest[..start]);
+    let after = &rest[start..];
+    if let Some(end_rel) = after.find("]]") {
+      rest = &after[end_rel + 2..];
+      // 删掉标签后面紧跟的多余换行（标签常独占一行）
+      if rest.starts_with('\r') {
+        rest = &rest[1..];
+      }
+      if rest.starts_with('\n') {
+        rest = &rest[1..];
+      }
+    } else {
+      // 未闭合的标签：整段丢弃
+      rest = "";
+      break;
+    }
+  }
+  out.push_str(rest);
+  // 清理尾部/多余空行
+  let mut lines: Vec<&str> = out.lines().collect();
+  while lines.last().is_some_and(|l| l.trim().is_empty()) {
+    lines.pop();
+  }
+  let mut joined = lines.join("\n");
+  while joined.contains("\n\n\n") {
+    joined = joined.replace("\n\n\n", "\n\n");
+  }
+  joined.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

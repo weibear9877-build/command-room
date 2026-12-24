@@ -3,6 +3,7 @@ use crate::protocol_client::{
   ProtocolReply, SubmissionCheckpoint,
 };
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2318,6 +2319,12 @@ fn cue_agent_name_cache() -> &'static Mutex<HashMap<String, String>> {
   CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// v31.12：session_uid / 别名 id -> 文件名（用于 1v1 事件里只带 session_uid 或短 id 时仍能还原真实 Agent 名称）。
+fn cue_agent_alias_cache() -> &'static Mutex<HashMap<String, String>> {
+  static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+  CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn clean_cached_agent_name(raw: &str) -> Option<String> {
   let t = raw.trim();
   if t.is_empty() || t.eq_ignore_ascii_case("user") || t.eq_ignore_ascii_case("assistant") {
@@ -2327,28 +2334,45 @@ fn clean_cached_agent_name(raw: &str) -> Option<String> {
   }
 }
 
-/// 把已知 Agent（ListAgentsV2 / 账号本地角色列表）的 agent_uid -> name 写入动态缓存。
+/// v31.12：看起来像原始短 hex/uid 的字符串（如 `47dad2`、22/24 位 hex），绝不能当作显示名。
+pub fn looks_like_raw_cue_id(raw: &str) -> bool {
+  let t = raw.trim();
+  if t.len() < 4 || t.len() > 40 {
+    return false;
+  }
+  t.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && t.chars().any(|c| c.is_ascii_digit())
+}
+
+/// 把已知 Agent（ListAgentsV2 / 账号本地角色列表）的 agent_uid / session_uid -> name 写入动态缓存。
 pub fn cache_cue_agent_names(agents: &[crate::storage::CueAgentProfile]) {
   let Ok(mut map) = cue_agent_name_cache().lock() else {
     return;
   };
+  let Ok(mut aliases) = cue_agent_alias_cache().lock() else {
+    return;
+  };
   for ag in agents {
-    if ag.is_channel || ag.is_custom {
-      continue;
-    }
     let id = ag.agent_uid.trim();
-    if id.is_empty() {
+    let sid = ag.session_uid.trim();
+    let Some(name) = clean_cached_agent_name(&ag.name) else {
       continue;
+    };
+    if !id.is_empty() {
+      map.insert(id.to_string(), name.clone());
     }
-    if let Some(name) = clean_cached_agent_name(&ag.name) {
-      map.insert(id.to_string(), name);
+    if !sid.is_empty() {
+      aliases.insert(sid.to_string(), name.clone());
+    }
+    // 群聊也登记（群成员里会有它的名字），但 1v1 名字缓存仍按 agent 优先。
+    if ag.is_channel && !id.is_empty() {
+      aliases.entry(id.to_string()).or_insert(name);
     }
   }
 }
 
 pub fn cache_cue_agent_name_pair(agent_id: &str, name: &str) {
   let id = agent_id.trim();
-  if id.is_empty() {
+  if id.is_empty() || looks_like_raw_cue_id(name) {
     return;
   }
   if let Some(name) = clean_cached_agent_name(name) {
@@ -2363,10 +2387,34 @@ pub fn cached_cue_agent_name(agent_id: &str) -> Option<String> {
   if id.is_empty() {
     return None;
   }
-  cue_agent_name_cache()
-    .lock()
-    .ok()
-    .and_then(|map| map.get(id).cloned())
+  if let Ok(map) = cue_agent_name_cache().lock() {
+    if let Some(n) = map.get(id) {
+      return Some(n.clone());
+    }
+  }
+  if let Ok(aliases) = cue_agent_alias_cache().lock() {
+    if let Some(n) = aliases.get(id) {
+      return Some(n.clone());
+    }
+  }
+  // v31.12：容错匹配——远端事件偶尔只带 agent id 的尾部短码或 session 前缀。
+  if id.len() >= 4 {
+    if let Ok(map) = cue_agent_name_cache().lock() {
+      for (k, v) in map.iter() {
+        if k == id || k.ends_with(id) || (id.len() >= 6 && k.starts_with(id)) {
+          return Some(v.clone());
+        }
+      }
+    }
+    if let Ok(aliases) = cue_agent_alias_cache().lock() {
+      for (k, v) in aliases.iter() {
+        if k.ends_with(id) || (id.len() >= 6 && k.starts_with(id)) {
+          return Some(v.clone());
+        }
+      }
+    }
+  }
+  None
 }
 
 /// 从任意 Cue JSON（sessionView / WS 帧 / groupUpdated invitees）里扫描 `{ agentId, name }`
@@ -2471,8 +2519,20 @@ fn extract_event_sender_agent_id(ev: &serde_json::Map<String, Value>) -> Option<
 /// v31.8：拿到事件发送者显示名：先找显式 name 字段，再用动态 agentId -> name 缓存。
 fn resolve_event_sender_name(ev: &serde_json::Map<String, Value>) -> (Option<String>, Option<String>) {
   let agent_id = extract_event_sender_agent_id(ev);
-  let explicit = extract_event_sender_name(ev);
-  let name = explicit.or_else(|| agent_id.as_deref().and_then(cached_cue_agent_name));
+  let mut explicit = extract_event_sender_name(ev);
+  if explicit.as_deref().is_some_and(looks_like_raw_cue_id) {
+    explicit = None;
+  }
+  let name = explicit
+    .or_else(|| agent_id.as_deref().and_then(cached_cue_agent_name))
+    .or_else(|| {
+      // v31.12：事件里没有 senderId 时，尝试用 sender 字段（可能是 agent uid / session uid）反查真实名字。
+      ev.get("senderId")
+        .or_else(|| ev.get("sender_id"))
+        .or_else(|| ev.get("sender"))
+        .and_then(|v| v.as_str())
+        .and_then(cached_cue_agent_name)
+    });
   (agent_id, name)
 }
 
@@ -2587,35 +2647,161 @@ fn extract_event_content(ev: &serde_json::Map<String, Value>) -> String {
   String::new()
 }
 
+/// v31.12：按多种可能的远端附件结构抽取（attachments / attachmentRefs / 嵌套 contents / groupMessage / replyAttachments / files）。
+/// 每项返回 (url, mime, filename)。
 fn extract_event_attachments(
   ev: &serde_json::Map<String, Value>,
 ) -> Vec<(String, Option<String>, Option<String>)> {
-  let mut out = Vec::new();
-  let Some(atts) = ev.get("attachments").and_then(|v| v.as_array()) else {
-    return out;
-  };
-  for att in atts {
-    let url = att
-      .get("publicUrl")
-      .or_else(|| att.get("url"))
-      .and_then(|v| v.as_str())
-      .map(str::trim)
-      .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
-    if let Some(u) = url {
-      let name = att
-        .get("filename")
-        .or_else(|| att.get("fileName"))
-        .or_else(|| att.get("name"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .map(ToString::to_string);
-      let mime = att
-        .get("mimeType")
-        .or_else(|| att.get("contentType"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .map(ToString::to_string);
-      out.push((u.to_string(), mime, name));
+  fn pick_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+      if let Some(s) = obj.get(*k).and_then(|v| v.as_str()) {
+        let t = s.trim();
+        if !t.is_empty() {
+          return Some(t);
+        }
+      }
+    }
+    None
+  }
+  fn from_attachment_value(att: &Value) -> Option<(String, Option<String>, Option<String>)> {
+    let obj = match att {
+      Value::Object(o) => o,
+      Value::String(s) => {
+        let t = s.trim();
+        if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("data:image/") {
+          return Some((t.to_string(), None, None));
+        }
+        return None;
+      }
+      _ => return None,
+    };
+    // 嵌套形态：contents 里的 { type: "attachment", attachment: {...} } 或 { url: {...} }
+    if let Some(inner) = obj.get("attachment").and_then(|v| v.as_object()) {
+      if let Some(found) = from_attachment_value(&Value::Object(inner.clone())) {
+        return Some(found);
+      }
+    }
+    let url = pick_str(
+      obj,
+      &[
+        "publicUrl",
+        "public_url",
+        "url",
+        "cdnUrl",
+        "cdn_url",
+        "originalUrl",
+        "original_url",
+        "fileUrl",
+        "file_url",
+        "downloadUrl",
+        "download_url",
+        "previewUrl",
+        "preview_url",
+        "canvasPreviewUrl",
+        "s3Url",
+        "s3_url",
+        "imageUrl",
+        "image_url",
+        "src",
+      ],
+    )?;
+    if !(url.starts_with("http://")
+      || url.starts_with("https://")
+      || url.starts_with("data:image/"))
+    {
+      return None;
+    }
+    let name = pick_str(
+      obj,
+      &[
+        "filename",
+        "fileName",
+        "file_name",
+        "name",
+        "title",
+        "displayName",
+        "display_name",
+        "displayFilename",
+        "path",
+      ],
+    )
+    .map(|s| {
+      s.rsplit('/').next().unwrap_or(s).trim().to_string()
+    })
+    .filter(|s| !s.is_empty());
+    let mime = pick_str(
+      obj,
+      &[
+        "mimeType",
+        "mime_type",
+        "contentType",
+        "content_type",
+        "filetype",
+        "fileType",
+      ],
+    )
+    .map(ToString::to_string);
+    Some((url.to_string(), mime, name))
+  }
+  fn push_unique(
+    out: &mut Vec<(String, Option<String>, Option<String>)>,
+    item: Option<(String, Option<String>, Option<String>)>,
+  ) {
+    if let Some((u, m, n)) = item {
+      if !out.iter().any(|(eu, _, _)| eu == &u) {
+        out.push((u, m, n));
+      }
+    }
+  }
+  fn collect_array(
+    out: &mut Vec<(String, Option<String>, Option<String>)>,
+    val: Option<&Value>,
+  ) {
+    match val {
+      Some(Value::Array(arr)) => {
+        for att in arr {
+          push_unique(out, from_attachment_value(att));
+        }
+      }
+      Some(Value::Object(map)) => {
+        // attachmentRefs 形态：{ "ref-1": { url, filename, ... } }
+        for (_k, att) in map {
+          push_unique(out, from_attachment_value(att));
+        }
+      }
+      _ => {}
+    }
+  }
+  let mut out: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+  for key in ["attachments", "attachmentRefs", "attachment_refs", "replyAttachments", "reply_attachments", "files", "media"] {
+    collect_array(&mut out, ev.get(key));
+  }
+  if let Some(gm) = group_message_obj(ev) {
+    for key in ["attachments", "attachmentRefs", "files", "media"] {
+      collect_array(&mut out, gm.get(key));
+    }
+  }
+  // contents 数组里除了文本块，也可能携带图片/文件块（type=attachment/image/file 等）。
+  if let Some(arr) = ev.get("contents").and_then(|v| v.as_array()) {
+    for item in arr {
+      let Some(obj) = item.as_object() else {
+        continue;
+      };
+      let item_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+      if item_type.eq_ignore_ascii_case("text") {
+        continue;
+      }
+      if obj.contains_key("attachment") || obj.contains_key("url") || obj.contains_key("imageUrl") || obj.contains_key("publicUrl") {
+        push_unique(&mut out, from_attachment_value(item));
+      }
+    }
+  }
+  // 有些事件把图片/文件直接挂在 `image` / `file` 单对象字段上。
+  for key in ["image", "file", "attachment"] {
+    if let Some(v) = ev.get(key) {
+      if v.is_object() || v.is_string() {
+        push_unique(&mut out, from_attachment_value(v));
+      }
     }
   }
   out
@@ -2850,6 +3036,64 @@ impl CueStreamAccumulator {
         let content = extract_event_content(ev);
         let content_nonempty = !content.trim().is_empty();
         let mut changed = false;
+        // v31.12：去重——若之前流式 delta 用另一个临时 id（targetEventId）攒出了同样的文本，
+        // 而完整 chat 事件的 id（messageEventId）不同，合并为同一条气泡，避免同一回复显示两遍。
+        if content_nonempty {
+          let cur_agent_id = extract_event_sender_agent_id(ev);
+          let dup_old_ids: Vec<String> = self
+            .streams
+            .iter()
+            .filter(|(k, v)| {
+              let old_t = v.trim();
+              let same_sender = match (
+                self.sender_agent_ids.get(*k),
+                cur_agent_id.as_deref(),
+              ) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+              };
+              k.as_str() != msg_id.as_str()
+                && same_sender
+                && !self.complete_ids.contains(*k)
+                && !old_t.is_empty()
+                && (old_t == content.trim()
+                  || (old_t.chars().count() >= 4
+                    && (content.trim().starts_with(old_t) || old_t.starts_with(content.trim()))))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+          for old_id in dup_old_ids {
+            if let Some(old_text) = self.streams.remove(&old_id) {
+              self.streams.insert(msg_id.clone(), old_text);
+            }
+            if let Some(atts_old) = self.stream_attachments.remove(&old_id) {
+              let entry = self.stream_attachments.entry(msg_id.clone()).or_default();
+              for a in atts_old {
+                if !entry.iter().any(|(u, _, _)| u == &a.0) {
+                  entry.push(a);
+                }
+              }
+            }
+            if let Some(aid) = self.sender_agent_ids.remove(&old_id) {
+              self.sender_agent_ids.entry(msg_id.clone()).or_insert(aid);
+            }
+            if let Some(nm) = self.sender_names.remove(&old_id) {
+              self.sender_names.entry(msg_id.clone()).or_insert(nm);
+            }
+            if let Some(ts) = self.stream_ts.remove(&old_id) {
+              self.stream_ts.entry(msg_id.clone()).or_insert(ts);
+            }
+            self.assistant_msg_ids.retain(|x| x != &old_id);
+            if let Some(pos) = self.active_order.iter().position(|x| x == &old_id) {
+              if !self.active_order.contains(&msg_id) {
+                self.active_order[pos] = msg_id.clone();
+              } else {
+                self.active_order.remove(pos);
+              }
+            }
+            changed = true;
+          }
+        }
         let atts_before = self.attachments.len();
         if !content.is_empty() {
           self.seen_running = true;
@@ -3012,11 +3256,11 @@ impl CueStreamAccumulator {
   }
 
   pub fn combined_text(&self) -> String {
-    let parts: Vec<&str> = self
+    let parts: Vec<String> = self
       .active_order
       .iter()
       .filter_map(|id| self.streams.get(id))
-      .map(|s| s.trim())
+      .map(|s| crate::protocol_client::strip_internal_widget_tags(s.trim()))
       .filter(|s| !s.is_empty())
       .collect();
     parts.join("\n\n")
@@ -3064,6 +3308,20 @@ impl CueStreamAccumulator {
       } else {
         self.settled
       };
+      let trimmed = text.trim();
+      if let Some(prev) = bubbles.iter_mut().find(|b| {
+        !trimmed.is_empty()
+          && b.text.trim() == trimmed
+          && (b.sender_agent_id == sender_agent_id || b.sender_agent_id.is_none() || sender_agent_id.is_none())
+      }) {
+        if done {
+          prev.done = true;
+        }
+        if prev.text.len() < text.len() {
+          prev.text = text.clone();
+        }
+        continue;
+      }
       bubbles.push(CueStreamBubble {
         remote_id: id.clone(),
         text,
@@ -3100,11 +3358,60 @@ impl CueStreamAccumulator {
     }
   }
 
+  /// v31.12：把去重后的气泡列表：同文本（或同 remote_id）只保留一条，优先保留有附件/发送者信息/已完成的那条。
+  fn dedup_bubbles(bubbles: Vec<CueReplyBubble>) -> Vec<CueReplyBubble> {
+    let mut out: Vec<CueReplyBubble> = Vec::new();
+    for b in bubbles {
+      let key_text = b.text.trim();
+      let mut merged = false;
+      for existing in out.iter_mut() {
+        let same_id = !b.remote_id.trim().is_empty() && existing.remote_id == b.remote_id;
+        let same_sender = existing.sender_agent_id.is_none()
+          || b.sender_agent_id.is_none()
+          || existing.sender_agent_id == b.sender_agent_id;
+        let close_ts = existing.created_at_ms == 0
+          || b.created_at_ms == 0
+          || existing.created_at_ms.abs_diff(b.created_at_ms) <= 120_000;
+        let same_text = same_sender && close_ts && !key_text.is_empty() && existing.text.trim() == key_text;
+        if same_id || same_text {
+          if existing.text.trim().is_empty() && !key_text.is_empty() {
+            existing.text = b.text.clone();
+          }
+          if existing.media.is_empty() && !b.media.is_empty() {
+            existing.media = b.media.clone();
+          }
+          if existing.sender_name.is_none() {
+            existing.sender_name = b.sender_name.clone();
+          }
+          if existing.sender_agent_id.is_none() {
+            existing.sender_agent_id = b.sender_agent_id.clone();
+          }
+          if existing.created_at_ms == 0 {
+            existing.created_at_ms = b.created_at_ms;
+          }
+          if existing.remote_id.trim().is_empty() {
+            existing.remote_id = b.remote_id.clone();
+          }
+          merged = true;
+          break;
+        }
+      }
+      if !merged {
+        out.push(b);
+      }
+    }
+    out
+  }
+
   /// v31.8：把累计的每个流（每个 messageEventId）拆成独立气泡，供上层每条建一个独立消息记录。
   pub fn reply_bubbles(&self) -> Vec<CueReplyBubble> {
     let mut out: Vec<CueReplyBubble> = Vec::new();
     for id in &self.active_order {
-      let text = self.streams.get(id).map(|s| s.trim().to_string()).unwrap_or_default();
+      let text = self
+        .streams
+        .get(id)
+        .map(|s| crate::protocol_client::strip_internal_widget_tags(s.trim()))
+        .unwrap_or_default();
       let atts = self.stream_attachments.get(id).cloned().unwrap_or_default();
       if text.is_empty() && atts.is_empty() {
         continue;
@@ -3114,6 +3421,7 @@ impl CueStreamAccumulator {
         .sender_names
         .get(id)
         .cloned()
+        .filter(|s| !looks_like_raw_cue_id(s))
         .or_else(|| sender_agent_id.as_deref().and_then(cached_cue_agent_name));
       out.push(CueReplyBubble {
         remote_id: id.clone(),
@@ -3124,7 +3432,7 @@ impl CueStreamAccumulator {
         media: Vec::new(),
       });
     }
-    out
+    Self::dedup_bubbles(out)
   }
 
   pub fn sender_name_any(&self) -> Option<String> {
@@ -3492,7 +3800,161 @@ async fn open_cue_socketio_ws(
     }));
   }
 
+  // v31.12：等服务器确认已订阅本会话（session_subscriptions）再返回，
+  // 否则刚切 Agent 后首条 user_message 可能在订阅生效前发出而收不到任何回复（表现为「Cue 未返回有效回复」）。
+  let sub_deadline = Instant::now() + Duration::from_millis(2500);
+  loop {
+    let rem = sub_deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+      break;
+    }
+    match tokio::time::timeout(rem, ws.next()).await {
+      Ok(Some(Ok(Message::Text(t)))) => {
+        if t == "2" {
+          let _ = ws.send(Message::Text("3".into())).await;
+          continue;
+        }
+        if let Some((ev_name, payload)) = parse_any_socketio_event_payload(&t) {
+          let top_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+          if ev_name == "message" && top_type == "session_subscriptions" {
+            break;
+          }
+          if payload
+            .get("event")
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get("type"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t == "eventsNotifyEventsAfter")
+          {
+            // 订阅历史推送已到，也说明订阅生效了。
+            break;
+          }
+        }
+      }
+      Ok(Some(Ok(Message::Ping(p)))) => {
+        let _ = ws.send(Message::Pong(p)).await;
+      }
+      Ok(Some(Ok(Message::Pong(_)))) => continue,
+      Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
+      Ok(Some(Ok(_))) => continue,
+      Ok(Some(Err(_))) => break,
+      Err(_) => break,
+    }
+  }
+
   ProtocolOutcome::Ok(ws)
+}
+
+/// v31.12：Cue 真实上传流程（来自官方前端公开 chunk 中的 file/v1/file.proto 与上传代码）：
+/// 1) `file.v1.FileService/SignUrl`（Connect JSON RPC）拿 preSignUrl/cdnUrl；
+/// 2) `PUT preSignUrl` 上传原始字节（Content-Type 为文件 MIME）；
+/// 3) 把 cdnUrl 写入 user_message 的 attachments 字段。
+/// 任一步失败都返回真实错误，绝不假成功。
+pub async fn upload_cue_attachments(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_uid: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+) -> Result<Vec<(String, Option<String>, Option<String>)>, String> {
+  if attachments.is_empty() {
+    return Ok(Vec::new());
+  }
+  let token = extract_cue_token(cookie_header);
+  let client = build_protocol_http_client(proxy_url, 90)
+    .map_err(|e| format!("Cue 上传客户端初始化失败: {e}"))?;
+  let mut out: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+  for att in attachments {
+    let name = att.name.trim().to_string();
+    if name.is_empty() {
+      continue;
+    }
+    let mime = if att.mime_type.trim().is_empty() {
+      "application/octet-stream".to_string()
+    } else {
+      att.mime_type.trim().to_string()
+    };
+    let bytes: Vec<u8> = if !att.data_base64.trim().is_empty() {
+      let trimmed = att.data_base64.trim();
+      let pure = if let Some(rest) = trimmed.strip_prefix("data:") {
+        rest.split_once(',').map(|(_, b)| b).unwrap_or(trimmed)
+      } else {
+        trimmed
+      };
+      base64::engine::general_purpose::STANDARD
+        .decode(pure.trim())
+        .map_err(|e| format!("Cue 上传附件「{name}」base64 解码失败: {e}"))?
+    } else if let Some(local_p) = att.local_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+      std::fs::read(local_p).map_err(|e| format!("Cue 上传附件「{name}」读取本地文件失败: {e}"))?
+    } else {
+      return Err(format!("Cue 上传附件「{name}」缺少文件内容"));
+    };
+    let size = bytes.len();
+    let presign_body = serde_json::json!({
+      "filename": name,
+      "module": "PRE_SIGN_MODULE_SESSION_FILE",
+      "sessionUid": session_uid,
+    });
+    let signed = match cue_rpc_post(
+      &client,
+      proxy_url,
+      cookie_header,
+      token.as_deref(),
+      "file.v1.FileService/SignUrl",
+      presign_body,
+      true,
+    )
+    .await
+    {
+      ProtocolOutcome::Ok(v) => v,
+      ProtocolOutcome::NeedsAuth(m) => return Err(m),
+      ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+    };
+    let pre_sign = signed
+      .get("preSignUrl")
+      .or_else(|| signed.get("pre_sign_url"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| s.starts_with("http"));
+    let cdn_url = signed
+      .get("cdnUrl")
+      .or_else(|| signed.get("cdn_url"))
+      .or_else(|| signed.get("objectUrl"))
+      .or_else(|| signed.get("object_url"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| s.starts_with("http"));
+    let (Some(pre_sign), Some(cdn_url)) = (pre_sign, cdn_url) else {
+      return Err(format!(
+        "Cue 上传预签名失败：SignUrl 响应缺少 preSignUrl/cdnUrl（附件「{name}」）"
+      ));
+    };
+    let put_resp = client
+      .put(pre_sign)
+      .header(reqwest::header::CONTENT_TYPE, mime.clone())
+      .body(bytes)
+      .send()
+      .await
+      .map_err(|e| format!("Cue 上传附件「{name}」失败: {}", crate::protocol_client::format_reqwest_error(&e)))?;
+    let put_status = put_resp.status();
+    if !put_status.is_success() {
+      let body_head = put_resp
+        .text()
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(160)
+        .collect::<String>();
+      return Err(format!(
+        "Cue 上传附件「{name}」失败 HTTP {}{}",
+        put_status.as_u16(),
+        if body_head.trim().is_empty() { String::new() } else { format!(": {}", body_head.trim()) }
+      ));
+    }
+    let _ = size;
+    out.push((cdn_url.to_string(), Some(mime), Some(name)));
+  }
+  Ok(out)
 }
 
 pub async fn send_and_stream_reply(
@@ -3542,11 +4004,39 @@ pub async fn send_and_stream_reply_with_meta(
   stream_tx: Option<tokio::sync::mpsc::UnboundedSender<CueStreamUpdate>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<CueSendResult> {
+  send_and_stream_reply_with_meta_attachments(
+    proxy_url,
+    cookie_header,
+    timezone,
+    prompt,
+    bound_thread_url,
+    last_remote_event_id,
+    progress_tx,
+    stream_tx,
+    &[],
+    checkpoint,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_and_stream_reply_with_meta_attachments(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  timezone: Option<&str>,
+  prompt: &str,
+  bound_thread_url: Option<&str>,
+  last_remote_event_id: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  stream_tx: Option<tokio::sync::mpsc::UnboundedSender<CueStreamUpdate>>,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<CueSendResult> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Cue 登录 Cookie".to_string());
   }
   let token = extract_cue_token(cookie_header);
-  let client = match build_protocol_http_client(proxy_url, 25) {
+  let client = match build_protocol_http_client(proxy_url, 90) {
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
@@ -3558,6 +4048,15 @@ pub async fn send_and_stream_reply_with_meta(
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
+  // v31.12：先真实上传附件（SignUrl -> PUT），失败直接回真实错误。
+  let uploaded_atts: Vec<(String, Option<String>, Option<String>)> = if attachments.is_empty() {
+    Vec::new()
+  } else {
+    match upload_cue_attachments(proxy_url, cookie_header, &session_uid, attachments).await {
+      Ok(v) => v,
+      Err(e) => return ProtocolOutcome::FallbackWebView(e),
+    }
+  };
   let trace = std::env::var("MAAM_CUE_TRACE").as_deref() == Ok("1");
   if trace {
     eprintln!(
@@ -3586,18 +4085,34 @@ pub async fn send_and_stream_reply_with_meta(
 
   let msg_id = gen_cue_id22();
   let sent_at_ms = now_ms();
-  let user_msg_pkt = serde_json::json!([
-    "message",
-    {
-      "id": msg_id,
-      "type": "user_message",
-      "sessionId": session_uid,
-      "timestamp": sent_at_ms,
-      "agentVersion": "agent",
-      "messageType": "text",
-      "content": prompt
+  let upload_atts_json: Vec<Value> = uploaded_atts
+    .iter()
+    .map(|(url, mime, name)| {
+      let kind = classify_cue_attachment_kind(url, mime.as_deref(), name.as_deref());
+      serde_json::json!({
+        "type": if kind == "image" { "image" } else { "file" },
+        "filename": name.clone().unwrap_or_else(|| "attachment".to_string()),
+        "url": url,
+        "path": name.clone().unwrap_or_default(),
+        "contentType": mime.clone().unwrap_or_else(|| "application/octet-stream".to_string()),
+      })
+    })
+    .collect();
+  let mut user_msg_body = serde_json::json!({
+    "id": msg_id,
+    "type": "user_message",
+    "sessionId": session_uid,
+    "timestamp": sent_at_ms,
+    "agentVersion": "agent",
+    "messageType": "text",
+    "content": prompt
+  });
+  if !upload_atts_json.is_empty() {
+    if let Some(obj) = user_msg_body.as_object_mut() {
+      obj.insert("attachments".to_string(), Value::Array(upload_atts_json));
     }
-  ]);
+  }
+  let user_msg_pkt = serde_json::json!(["message", user_msg_body]);
   if let Some(checkpoint) = checkpoint {
     if let Err(error) = checkpoint(true).await {
       return ProtocolOutcome::FallbackWebView(error);
@@ -3647,12 +4162,36 @@ pub async fn send_and_stream_reply_with_meta(
       grace.saturating_duration_since(now)
     } else {
       let base = total_deadline.saturating_duration_since(now).min(Duration::from_secs(30));
-      // v31.9：群聊若服务器没发 groupState，则在收到回复后 8 秒无新帧就收尾，不傻等 90 秒。
-      if acc.group_chat && !acc.group_seen_state && acc.seen_running {
-        if last_activity.elapsed() >= Duration::from_secs(8) {
+      let reply_activity = acc.seen_running
+        || !acc.streams.is_empty()
+        || !acc.complete_ids.is_empty()
+        || !acc.attachments.is_empty();
+      // v31.12：收到回复后更快收尾（不傻等）：
+      // - 1v1 已经出现完整 chat 帧 / 流式内容时，2.5s 无新帧即收尾；
+      // - 群聊没有 groupState 时，2.5s 无新帧即收尾；有 groupState 且进入空闲（waiting/queued 清空）时 600ms。
+      let idle_cap: Option<Duration> = if acc.group_chat {
+        if acc.group_seen_state {
+          if acc.group_idle && reply_activity {
+            Some(Duration::from_millis(600))
+          } else {
+            None
+          }
+        } else if acc.seen_running {
+          Some(Duration::from_millis(2500))
+        } else {
+          None
+        }
+      } else if reply_activity {
+        Some(Duration::from_millis(2500))
+      } else {
+        None
+      };
+      if let Some(cap) = idle_cap {
+        let elapsed = last_activity.elapsed();
+        if elapsed >= cap {
           break;
         }
-        base.min(Duration::from_secs(8).saturating_sub(last_activity.elapsed()))
+        base.min(cap.saturating_sub(elapsed))
       } else {
         base
       }
@@ -3719,6 +4258,18 @@ pub async fn send_and_stream_reply_with_meta(
         if settle_grace_deadline.is_some() {
           break;
         }
+        let reply_activity = acc.seen_running
+          || !acc.streams.is_empty()
+          || !acc.complete_ids.is_empty()
+          || !acc.attachments.is_empty();
+        if acc.group_chat && acc.group_seen_state && acc.group_idle && reply_activity
+          && last_activity.elapsed() >= Duration::from_millis(600)
+        {
+          break;
+        }
+        if reply_activity && last_activity.elapsed() >= Duration::from_millis(2500) {
+          break;
+        }
         if last_activity.elapsed() >= Duration::from_secs(90) {
           break;
         }
@@ -3743,6 +4294,61 @@ pub async fn send_and_stream_reply_with_meta(
   if text.is_empty() && acc.attachments.is_empty() {
     if let Some(err) = acc.error_msg {
       return ProtocolOutcome::FallbackWebView(err);
+    }
+    // v31.12：WS 没有收到回复时（刚切 Agent 订阅延迟等），再从 getSessionView 兜底找本轮回复。
+    let fb_msgs = fetch_cue_recent_assistant_replies(
+      &client,
+      cookie_header,
+      token.as_deref(),
+      &session_uid,
+      sent_at_ms,
+    )
+    .await;
+    if !fb_msgs.is_empty() {
+      let mut fb_bubbles: Vec<CueReplyBubble> = Vec::new();
+      let mut fb_texts: Vec<String> = Vec::new();
+      let mut fb_all_media: Vec<GroupMediaAttachment> = Vec::new();
+      for m in fb_msgs {
+        let media = convert_attachments_to_media(
+          proxy_url,
+          cookie_header,
+          &m.content,
+          m.attachments.clone(),
+        )
+        .await;
+        if !m.content.trim().is_empty() {
+          fb_texts.push(m.content.trim().to_string());
+        }
+        if fb_all_media.is_empty() && !media.is_empty() {
+          fb_all_media = media.clone();
+        }
+        fb_bubbles.push(CueReplyBubble {
+          remote_id: m.id.clone(),
+          text: m.content.trim().to_string(),
+          sender_name: m.sender_name.clone().filter(|s| !looks_like_raw_cue_id(s)),
+          sender_agent_id: m.sender_agent_id.clone(),
+          created_at_ms: m.created_at_ms,
+          media,
+        });
+      }
+      let fb_bubbles = CueStreamAccumulator::dedup_bubbles(fb_bubbles);
+      let fb_text = fb_texts.join("\n\n");
+      if !fb_text.trim().is_empty() || !fb_all_media.is_empty() {
+        let last_id = fb_bubbles.last().map(|b| b.remote_id.clone());
+        let last_name = fb_bubbles.last().and_then(|b| b.sender_name.clone());
+        return ProtocolOutcome::Ok(CueSendResult {
+          reply: ProtocolReply {
+            text: fb_text,
+            media: fb_all_media,
+            thread_url: Some(thread_url),
+          },
+          last_event_id: last_id.clone(),
+          user_remote_id: Some(msg_id),
+          assistant_remote_id: last_id,
+          sender_name: last_name,
+          bubbles: fb_bubbles,
+        });
+      }
     }
     eprintln!(
       "[cue-ws] empty reply for session={} user_acked={} seen_running={} settled={}",
@@ -4060,6 +4666,57 @@ pub async fn fetch_session_messages(
   }
 
   ProtocolOutcome::FallbackWebView(last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()))
+}
+
+/// v31.12：指定 session_uid 直接拉 getSessionView，找回本轮（since_ms 之后）尚未通过 WS 收到的 assistant 回复。
+async fn fetch_cue_recent_assistant_replies(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  token: Option<&str>,
+  session_uid: &str,
+  since_ms: u64,
+) -> Vec<CueRemoteMessage> {
+  for (type_suffix, layout_suffix) in [
+    ("&type=private", "&layout=events"),
+    ("&type=private", ""),
+    ("&type=channel", "&layout=events"),
+    ("", ""),
+  ] {
+    let url = format!(
+      "{CUE_API_ORIGIN}/api/chat/getSessionView?sessionId={session_uid}{type_suffix}{layout_suffix}"
+    );
+    let Ok(resp) = client
+      .get(&url)
+      .headers(cue_rpc_headers(cookie_header, token))
+      .send()
+      .await
+    else {
+      continue;
+    };
+    if !resp.status().is_success() {
+      continue;
+    }
+    let Ok(text) = resp.text().await else {
+      continue;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+      continue;
+    };
+    let (msgs, _latest) = parse_session_view_messages(&parsed);
+    let cutoff = since_ms.saturating_sub(3_000);
+    let picked: Vec<CueRemoteMessage> = msgs
+      .into_iter()
+      .filter(|m| {
+        m.role == "assistant"
+          && (m.created_at_ms == 0 || m.created_at_ms >= cutoff)
+          && (!m.content.trim().is_empty() || !m.attachments.is_empty())
+      })
+      .collect();
+    if !picked.is_empty() {
+      return picked;
+    }
+  }
+  Vec::new()
 }
 
 #[allow(dead_code)]
