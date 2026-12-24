@@ -1264,6 +1264,47 @@ impl SessionManager {
         }
       }
     }
+    // v31.14：启动自愈——Cue 的 active_cue_agent_uid 与当前激活话题 cue-agent-{uid} 必须一致；
+    // 若旧状态把 active 重置成了 1v1 Cue 而话题仍是某个群聊/另一个 Agent，以话题为准把 active 校正回来，绝不让群聊消息显示成 Cue。
+    {
+      let mut active_fixes: Vec<(String, String)> = Vec::new();
+      for chat in &loaded.store.cue_direct_chats {
+        if chat.provider_id.as_ref().is_some_and(|p| !p.is_cue()) {
+          continue;
+        }
+        let Some(topic_uid) = chat
+          .active_topic_id
+          .as_deref()
+          .and_then(|id| id.strip_prefix("cue-agent-"))
+          .map(str::to_string)
+        else {
+          continue;
+        };
+        if let Some(acc) = loaded
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id.is_cue() && a.uuid == chat.account_uuid)
+        {
+          if acc.cue_agents.iter().any(|p| p.agent_uid == topic_uid)
+            && acc.active_cue_agent_uid.as_deref() != Some(topic_uid.as_str())
+          {
+            active_fixes.push((chat.account_uuid.clone(), topic_uid));
+          }
+        }
+      }
+      for (uuid, uid) in active_fixes {
+        if let Some(acc) = loaded
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id.is_cue() && a.uuid == uuid)
+        {
+          acc.active_cue_agent_uid = Some(uid);
+          startup_store_dirty = true;
+        }
+      }
+    }
     if startup_store_dirty && loaded.storage.error().is_none() {
       if let Err(error) = loaded.storage.save(&mut loaded.store, MessageWrites::Unchanged) {
         loaded.startup_notice = Some(error);
