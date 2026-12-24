@@ -1472,6 +1472,53 @@ impl SessionManager {
           .min();
         let total = prepared.len();
         let start_idx = if local_empty && total > 30 { total - 30 } else { 0 };
+        // v31.16：Cue 远端 ev_ts 与本机时钟可能存在几秒到几分钟的偏差。
+        // 历史同步时，先用「已匹配上的本地消息 ↔ 远端消息」估算时钟偏移中位数，
+        // 把远端时间换算到本地时间轴后再顺序插入；实时推送（only_assistant_push）不走偏移校正，直接追加到对话末尾。
+        let history_offset_ms: i64 = if only_assistant_push || msgs.is_empty() {
+          0
+        } else {
+          let mut offsets: Vec<i64> = Vec::new();
+          for (m, _) in prepared.iter().skip(start_idx) {
+            if m.created_at_ms == 0 {
+              continue;
+            }
+            let remote_ts = m.created_at_ms as i64;
+            let clean = m.content.trim();
+            let matched_ts = msgs
+              .iter()
+              .find(|lm| lm.remote_id.as_deref() == Some(m.id.as_str()))
+              .map(|lm| lm.created_at_ms)
+              .or_else(|| {
+                if clean.is_empty() {
+                  return None;
+                }
+                msgs.iter()
+                  .find(|lm| {
+                    let lt = lm.content.trim();
+                    lm.role == m.role
+                      && lm.created_at_ms.abs_diff(m.created_at_ms) <= 180_000
+                      && !lt.is_empty()
+                      && (lt == clean
+                        || (lt.len() >= 12
+                          && (clean.starts_with(lt) || lt.starts_with(clean))))
+                  })
+                  .map(|lm| lm.created_at_ms)
+              });
+            if let Some(local_ts) = matched_ts {
+              let offset = local_ts as i64 - remote_ts;
+              if offset.abs() <= 86_400_000 {
+                offsets.push(offset);
+              }
+            }
+          }
+          if offsets.is_empty() {
+            0
+          } else {
+            offsets.sort_unstable();
+            offsets[offsets.len() / 2]
+          }
+        };
         let mut skip_custom_role_reply = false;
 
         for (m, media) in prepared.into_iter().skip(start_idx) {
@@ -1495,6 +1542,14 @@ impl SessionManager {
           if clean_text.is_empty() && media.is_empty() {
             continue;
           }
+          // v31.16：历史同步把远端 ev_ts 换算到本地时间轴（实时推送不做偏移，只保持单调递增）。
+          let m_cmp_ts: u64 = if m.created_at_ms == 0 {
+            0
+          } else if only_assistant_push {
+            m.created_at_ms
+          } else {
+            (m.created_at_ms as i64 + history_offset_ms).max(0) as u64
+          };
 
           if let Some(existing) = msgs
             .iter_mut()
@@ -1530,7 +1585,7 @@ impl SessionManager {
           }
 
           if let Some(min_ts) = min_local_ts {
-            if m.created_at_ms > 0 && m.created_at_ms + 60_000 < min_ts {
+            if m_cmp_ts > 0 && m_cmp_ts.saturating_add(60_000) < min_ts {
               continue;
             }
           }
@@ -1544,7 +1599,7 @@ impl SessionManager {
             if lm.remote_id.is_some() && (m.role != "assistant" || lm.remote_id.as_deref() == Some(m.id.as_str())) {
               return false;
             }
-            if m.created_at_ms > 0 && lm.created_at_ms.abs_diff(m.created_at_ms) > 180_000 {
+            if m_cmp_ts > 0 && lm.created_at_ms.abs_diff(m_cmp_ts) > 180_000 {
               return false;
             }
             let lt = lm.content.trim();
@@ -1585,7 +1640,7 @@ impl SessionManager {
                 .find(|u| u.role == "user")
                 .map(|u| u.created_at_ms)
                 .unwrap_or(0);
-              if m.created_at_ms == 0 || m.created_at_ms + 5_000 >= prev_user_ts {
+              if m_cmp_ts == 0 || m_cmp_ts.saturating_add(5_000) >= prev_user_ts {
                 let preview = Self::format_notification_preview(
                   &clean_text, !media.is_empty(), self.ui_english.load(Ordering::Relaxed),
                 );
@@ -1618,7 +1673,17 @@ impl SessionManager {
             notify_msg = Some((format!("Cue · {alias}"), preview));
           }
 
-          let created_at_ms = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
+          // v31.16：实时推送 / 本轮回复直接追加到对话末尾并保证时间单调递增（绝不再倒插到更早消息上面）；
+          // 历史同步按校正偏移落位，按顺序插入到已有消息之间，绝不重排现有对话。
+          let raw_ts = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
+          let created_at_ms = if only_assistant_push {
+            let last_ts = msgs.iter().map(|lm| lm.created_at_ms).max().unwrap_or(0);
+            raw_ts.max(last_ts.saturating_add(1))
+          } else if msgs.is_empty() {
+            raw_ts
+          } else {
+            (raw_ts as i64 + history_offset_ms).max(0) as u64
+          };
           let local_msg_id = format!("cue-{}", m.id);
           if only_assistant_push
             && m.role == "assistant"
@@ -1626,7 +1691,7 @@ impl SessionManager {
           {
             desktop_action_target = Some((local_msg_id.clone(), clean_text.clone()));
           }
-          msgs.push(GroupChatMessage {
+          let new_msg = GroupChatMessage {
             id: local_msg_id,
             role: m.role.clone(),
             sender: if m.role == "assistant" {
@@ -1662,16 +1727,24 @@ impl SessionManager {
             note_actions: Vec::new(),
             reply_to_id: None,
             task: None,
-          });
+          };
+          if only_assistant_push {
+            msgs.push(new_msg);
+          } else {
+            let insert_pos = msgs
+              .iter()
+              .position(|lm| lm.created_at_ms > created_at_ms)
+              .unwrap_or(msgs.len());
+            msgs.insert(insert_pos, new_msg);
+          }
           dirty = true;
         }
 
         if Self::reconcile_cue_messages(msgs) {
           dirty = true;
         }
-        if dirty {
-          msgs.sort_by_key(|m| m.created_at_ms);
-        }
+        // v31.16：不再整段 msgs.sort_by_key(created_at_ms) 重排——新消息已在上面按
+        // 「实时追加 / 历史偏移校正后顺序插入」落位，已有对话的相对顺序保持不变。
       }
 
       if !dirty {

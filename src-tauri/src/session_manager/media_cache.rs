@@ -1034,6 +1034,193 @@ impl SessionManager {
     }
   }
 
+  /// v31.16：媒体/文件卡片的统一「下载」后端——当消息里没有本地缓存（localPath）但有可用 URL 时，
+  /// 由后端带着所属账号的 Cookie / 代理真正拉取文件并直接写入电脑下载目录（不只是新开浏览器标签页）。
+  pub async fn download_media_url_to_downloads(
+    &self,
+    app: &AppHandle,
+    url: String,
+    suggested_name: Option<String>,
+    provider_id: Option<String>,
+    account_uuid: Option<String>,
+  ) -> Result<String, String> {
+    let raw_url = url.trim().to_string();
+    if raw_url.is_empty() {
+      return Err("缺少下载地址".to_string());
+    }
+    let requested_pid = provider_id
+      .as_deref()
+      .and_then(ProviderId::parse)
+      .filter(|p| !p.is_external());
+    let mut proxy_url: Option<Url> = None;
+    let mut cookie_header = String::new();
+    let mut fetch_pid: Option<ProviderId> = requested_pid.clone();
+    let mut account_key: Option<AccountKey> = None;
+    {
+      let locked = self.inner.lock().await;
+      let lookup = |pid: &ProviderId| -> Option<AccountRecord> {
+        let by_uuid = account_uuid.as_deref().and_then(|u| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| &a.provider_id == pid && a.uuid == u)
+            .cloned()
+        });
+        by_uuid.or_else(|| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| &a.provider_id == pid && a.auth_state == AuthState::Authenticated)
+            .cloned()
+        })
+      };
+      if let Some(pid) = requested_pid.clone() {
+        if let Some(acc) = lookup(&pid) {
+          proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)
+            .ok()
+            .flatten();
+          if acc.auth_state == AuthState::Authenticated {
+            account_key = Some(AccountKey { provider_id: pid, uuid: acc.uuid.clone() });
+          }
+        }
+      } else {
+        // 没指定账号时，按 URL 域名匹配平台（Cue / Hark / Muse / 小豆 / Dot / Gemini），取该平台已登录账号。
+        for pid in [
+          ProviderId::cue(),
+          ProviderId::hark(),
+          ProviderId::muse(),
+          ProviderId::xiaodou(),
+          ProviderId::dot(),
+          ProviderId::gemini(),
+        ] {
+          if crate::protocol_client::is_provider_first_party_media_url(&pid, &raw_url) {
+            fetch_pid = Some(pid.clone());
+            if let Some(acc) = lookup(&pid) {
+              proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)
+                .ok()
+                .flatten();
+              if acc.auth_state == AuthState::Authenticated {
+                account_key = Some(AccountKey { provider_id: pid, uuid: acc.uuid.clone() });
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+    if let Some(key) = account_key.as_ref() {
+      cookie_header = self
+        .read_protocol_cookie_header_for_key(app, key)
+        .await
+        .unwrap_or_default();
+    }
+
+    let mut mime: Option<String> = None;
+    let mut filename_hint = suggested_name
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string);
+    let bytes: Vec<u8>;
+    if let Some((data_mime, data_bytes)) = Self::decode_data_url_bytes(&raw_url) {
+      mime = Some(data_mime);
+      bytes = data_bytes;
+    } else {
+      let parsed = Url::parse(&raw_url).map_err(|_| "下载地址无效".to_string())?;
+      if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("不支持的下载地址".to_string());
+      }
+      let media_pid = fetch_pid.unwrap_or_else(ProviderId::cue);
+      let Some(mut response) = crate::protocol_client::fetch_media_response(
+        proxy_url.as_ref(),
+        &media_pid,
+        &cookie_header,
+        &raw_url,
+      )
+      .await
+      else {
+        return Err("下载失败：无法访问该地址（链接可能已过期或需要重新登录）".to_string());
+      };
+      if let Some(ct) = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
+        .filter(|v| !v.is_empty())
+      {
+        mime = Some(ct);
+      }
+      if filename_hint.is_none() {
+        if let Some(cd) = response
+          .headers()
+          .get(reqwest::header::CONTENT_DISPOSITION)
+          .and_then(|v| v.to_str().ok())
+        {
+          if let Some(index) = cd.to_ascii_lowercase().find("filename=") {
+            let name = cd[index + 9..]
+              .split(';')
+              .next()
+              .unwrap_or("")
+              .trim()
+              .trim_matches(['"', '\''])
+              .trim();
+            if !name.is_empty() {
+              filename_hint = Some(name.to_string());
+            }
+          }
+        }
+      }
+      let max_bytes = 200 * 1024 * 1024;
+      bytes = crate::protocol_client::read_media_bytes(&mut response, max_bytes)
+        .await
+        .ok_or_else(|| "下载失败：文件过大或读取失败".to_string())?;
+    }
+
+    let url_path_name = Url::parse(&raw_url).ok().and_then(|u| {
+      u.path_segments()
+        .and_then(|mut s| s.next_back())
+        .map(str::to_string)
+    });
+    let base_name = filename_hint
+      .or(url_path_name.filter(|s| s.contains('.')))
+      .unwrap_or_else(|| "附件".to_string());
+    let ext = Self::safe_media_cache_ext(mime.as_deref(), Some(base_name.as_str()), &raw_url);
+    let mut filename = Self::sanitize_download_filename(&base_name);
+    if !filename.contains('.') && !ext.is_empty() {
+      filename.push('.');
+      filename.push_str(ext);
+    }
+
+    #[cfg(mobile)]
+    {
+      let mime_type = mime.clone().unwrap_or_else(|| Self::mime_from_cache_filename(&filename).to_string());
+      Self::save_mobile_export(app, &filename, &bytes, &mime_type).await
+    }
+
+    #[cfg(desktop)]
+    {
+      let directory = self
+        .configured_download_directory()
+        .or_else(|| app.path().download_dir().ok().filter(|path| path.is_dir()))
+        .or_else(|| app.path().desktop_dir().ok())
+        .or_else(|| app.path().app_data_dir().ok())
+        .ok_or_else(|| "无法获取下载目录".to_string())?;
+      let dest = tauri::async_runtime::spawn_blocking(move || {
+        Self::write_download_file(&directory, &filename, |output| {
+          use std::io::Write;
+          output.write_all(&bytes)
+        })
+      })
+      .await
+      .map_err(|err| err.to_string())?
+      .map_err(|err| format!("保存文件失败: {err}"))?;
+      let _ = platform::reveal_path_in_file_manager(&dest);
+      Ok(dest.to_string_lossy().into_owned())
+    }
+  }
+
   #[cfg(mobile)]
   pub(super) async fn save_mobile_export(
     app: &AppHandle,

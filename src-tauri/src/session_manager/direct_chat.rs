@@ -1760,17 +1760,24 @@ impl SessionManager {
                   }
                 }
                 None => {
+                  // v31.16：本轮实时流式收到的 Agent 气泡直接追加到对话末尾；
+                  // 时间不小于锚点、也不小于前一条消息（单调递增），绝不再按远端 ev_ts 倒插到用户提问之前。
+                  let prev_max_ts = msgs.iter().map(|m| m.created_at_ms).max().unwrap_or(0);
+                  let bubble_ts = if bubble.created_at_ms > 0 {
+                    bubble.created_at_ms
+                  } else {
+                    base_ts.saturating_add(idx as u64)
+                  };
+                  let created_at_ms = bubble_ts
+                    .max(base_ts)
+                    .max(prev_max_ts.saturating_add(1));
                   msgs.push(GroupChatMessage {
                     id: format!("cue-{}", bubble.remote_id),
                     role: "assistant".to_string(),
                     sender: Some(key.clone()),
                     sender_name: sender_name.unwrap_or_else(|| fallback_name.clone()),
                     content: bubble.text.clone(),
-                    created_at_ms: if bubble.created_at_ms > 0 {
-                      bubble.created_at_ms
-                    } else {
-                      base_ts.saturating_add(idx as u64)
-                    },
+                    created_at_ms,
                     status,
                     targets: Vec::new(),
                     error: None,
@@ -1788,7 +1795,6 @@ impl SessionManager {
                     reply_to_id: None,
                     task: None,
                   });
-                  msgs.sort_by_key(|m| m.created_at_ms);
                   changed = true;
                 }
               }
@@ -3592,6 +3598,21 @@ impl SessionManager {
                       .find(|m| m.id == assistant_msg_id)
                       .map(|m| m.created_at_ms)
                       .unwrap_or_else(now_ms);
+                    // v31.16：本轮额外气泡的下限时间 = max(锚点占位时间, 本轮用户消息时间)，
+                    // 绝不比用户提问或前一条消息更早（避免远端 ev_ts 时钟差把本轮回复排到提问前面）。
+                    let prev_user_ts = msgs
+                      .iter()
+                      .position(|m| m.id == assistant_msg_id)
+                      .map(|i| {
+                        msgs[..i]
+                          .iter()
+                          .rev()
+                          .find(|m| m.role == "user")
+                          .map(|m| m.created_at_ms)
+                          .unwrap_or(0)
+                      })
+                      .unwrap_or(0);
+                    let bubble_floor_ts = base_ts.max(prev_user_ts);
                     let anchor_fallback_name = msgs
                       .iter()
                       .find(|m| m.id == assistant_msg_id)
@@ -3664,17 +3685,22 @@ impl SessionManager {
                           continue;
                         }
                       }
+                      let prev_max_ts = msgs.iter().map(|m| m.created_at_ms).max().unwrap_or(0);
+                      let bubble_ts = if bubble.created_at_ms > 0 {
+                        bubble.created_at_ms
+                      } else {
+                        base_ts.saturating_add(idx as u64)
+                      };
+                      let created_at_ms = bubble_ts
+                        .max(bubble_floor_ts)
+                        .max(prev_max_ts.saturating_add(1));
                       let extra_msg = GroupChatMessage {
                         id: format!("cue-{}", bubble.remote_id),
                         role: "assistant".to_string(),
                         sender: Some(key.clone()),
                         sender_name: clean_name.unwrap_or_else(|| anchor_fallback_name.clone()),
                         content: bubble.text.clone(),
-                        created_at_ms: if bubble.created_at_ms > 0 {
-                          bubble.created_at_ms
-                        } else {
-                          base_ts.saturating_add(idx as u64)
-                        },
+                        created_at_ms,
                         status: GroupReplyStatus::Done,
                         targets: Vec::new(),
                         error: None,
@@ -3689,7 +3715,6 @@ impl SessionManager {
                         task: None,
                       };
                       msgs.push(extra_msg);
-                      msgs.sort_by_key(|m| m.created_at_ms);
                       appended_extra = true;
                     }
                   }
