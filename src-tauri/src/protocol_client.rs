@@ -584,9 +584,15 @@ pub fn extract_markdown_media(text: &str) -> Vec<GroupMediaAttachment> {
             .next()
             .unwrap_or("")
             .trim_matches(['<', '>']);
-          let allowed_scheme = url.starts_with("https://")
-            || url.starts_with("http://")
-            || (is_image_syntax && url.starts_with("data:image/"));
+          // v31.15：Cue / Manus 正文里残留的 `device-attachments/attachment:...` 占位链接
+          // 是失效的临时引用（访问返回 InvalidKey），绝不能当成第二个媒体附件再渲染一张破图。
+          let url_low = url.to_ascii_lowercase();
+          let is_broken_device_attachment =
+            url_low.starts_with("attachment:") || url_low.contains("/device-attachments/attachment:");
+          let allowed_scheme = !is_broken_device_attachment
+            && (url.starts_with("https://")
+              || url.starts_with("http://")
+              || (is_image_syntax && url.starts_with("data:image/")));
           let keep = allowed_scheme
             && (is_image_syntax || looks_like_link_media_url(url, label));
           if keep && seen.insert(url.to_string()) {
