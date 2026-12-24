@@ -17428,7 +17428,7 @@ function renderNativeDirectStageCard(
             <span class="cue-menu-item-name">${escapeHtml(ag.name)}</span>
             <span class="cue-agent-tag">${escapeHtml(kindTag)}</span>
           </button>
-          ${ag.isCustom ? `<button class="cue-agent-del-btn" data-delete-cue-role="${escapeHtml(ag.agentUid)}" type="button" title="${tHtml("删除自定义角色")}" ${cueStageBusy ? "disabled" : ""}>×</button>` : ""}
+          ${ag.isCustom ? `<button class="cue-agent-del-btn" data-delete-cue-role="${escapeHtml(ag.agentUid)}" type="button" title="${tHtml("删除自定义 Agent")}" ${cueStageBusy ? "disabled" : ""}>×</button>` : ""}
         </div>
       `;
     };
@@ -17444,14 +17444,24 @@ function renderNativeDirectStageCard(
         </div>
       `;
     };
+    // v31.11：右侧 4 个 Cue 风格胶囊按钮的统一线性图标
+    const CUE_ICO_AGENT = `<svg class="cue-menu-ico" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 12a4 4 0 1 0-4-4 4 4 0 0 0 4 4Z"/><path d="M4 20a8 8 0 0 1 16 0"/></svg>`;
+    const CUE_ICO_GROUP = `<svg class="cue-menu-ico" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
+    const CUE_ICO_SYNC = `<svg class="cue-menu-ico" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>`;
+    const CUE_ICO_PLUS = `<svg class="cue-menu-ico" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+    const cueAgentByUid = new Map(cueAgents.map((a) => [a.agentUid, a]));
     const cueTabsStripHtml = cueOpenTabs.length
       ? `<div class="cue-tab-strip" role="tablist" aria-label="${tHtml("已打开的 Agent / 群聊")}">
           ${cueOpenTabs
             .map((tab) => {
               const tabActive = tab.uid === activeCueUid;
-              return `<span class="cue-tab ${tabActive ? "active" : ""}" data-cue-tab="${escapeHtml(tab.uid)}">
+              const live = cueAgentByUid.get(tab.uid);
+              const tabAvatar = tab.isChannel
+                ? `<span class="cue-tab-avatar cue-tab-avatar-group">${CUE_ICO_GROUP}</span>`
+                : `<span class="cue-tab-avatar">${renderCueAgentAvatarHtml(tab.uid, tab.name, live?.isManus ?? false, { iconType: live?.iconType, icon: live?.icon, avatarUrl: live?.avatarUrl })}</span>`;
+              return `<span class="cue-tab ${tab.isChannel ? "is-group" : "is-agent"} ${tabActive ? "active" : ""}" data-cue-tab="${escapeHtml(tab.uid)}">
+                ${tabAvatar}
                 <button class="cue-tab-main" data-cue-tab-select="${escapeHtml(tab.uid)}" type="button" role="tab" aria-selected="${tabActive ? "true" : "false"}" title="${escapeHtml(t("切换到 {0}", tab.name))}">
-                  <span class="cue-tab-kind">${tab.isChannel ? tHtml("群聊") : "Agent"}</span>
                   <span class="cue-tab-name">${escapeHtml(tab.name)}</span>
                 </button>
                 <button class="cue-tab-close" data-cue-tab-close="${escapeHtml(tab.uid)}" type="button" title="${tHtml("关闭标签")}" aria-label="${tHtml("关闭标签")}">×</button>
@@ -17463,10 +17473,12 @@ function renderNativeDirectStageCard(
     const cueAgentBarHtml = isCue
       ? `
         <div class="cue-agent-bar cue-menu-bar">
-          <div class="cue-menu-group">
+          <div class="cue-menu-left">${cueTabsStripHtml}</div>
+          <div class="cue-menu-right">
+            <div class="cue-menu-group">
             <div class="cue-menu-wrap">
-              <button class="cue-menu-btn ${cueMenuOpen === "agent" ? "open" : ""} ${!activeIsGroup && activeCueProfile ? "current" : ""}" data-cue-menu-toggle="agent" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "agent" ? "true" : "false"}">
-                <span class="cue-menu-btn-text">${escapeHtml(agentMenuBtnLabel)}</span><span class="cue-menu-caret" aria-hidden="true">▾</span>
+              <button class="cue-menu-btn cue-pill-btn ${cueMenuOpen === "agent" ? "open" : ""} ${!activeIsGroup && activeCueProfile ? "current" : ""}" data-cue-menu-toggle="agent" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "agent" ? "true" : "false"}">
+                ${CUE_ICO_AGENT}<span class="cue-menu-btn-text">${escapeHtml(agentMenuBtnLabel)}</span><span class="cue-menu-caret" aria-hidden="true">▾</span>
               </button>
               ${
                 cueMenuOpen === "agent"
@@ -17481,8 +17493,8 @@ function renderNativeDirectStageCard(
               }
             </div>
             <div class="cue-menu-wrap">
-              <button class="cue-menu-btn ${cueMenuOpen === "group" ? "open" : ""} ${activeIsGroup ? "current" : ""}" data-cue-menu-toggle="group" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "group" ? "true" : "false"}">
-                <span class="cue-menu-btn-text">${escapeHtml(groupMenuBtnLabel)}</span><span class="cue-menu-caret" aria-hidden="true">▾</span>
+              <button class="cue-menu-btn cue-pill-btn ${cueMenuOpen === "group" ? "open" : ""} ${activeIsGroup ? "current" : ""}" data-cue-menu-toggle="group" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "group" ? "true" : "false"}">
+                ${CUE_ICO_GROUP}<span class="cue-menu-btn-text">${escapeHtml(groupMenuBtnLabel)}</span><span class="cue-menu-caret" aria-hidden="true">▾</span>
               </button>
               ${
                 cueMenuOpen === "group"
@@ -17496,11 +17508,11 @@ function renderNativeDirectStageCard(
                   : ""
               }
             </div>
-            ${cueTabsStripHtml}
-          </div>
-          <div class="cue-agent-bar-ops">
-            <button id="cue-sync-agents-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("同步 Agent")}</button>
-            <button id="cue-toggle-role-form-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueRoleComposerOpen ? t("收起") : t("+ 角色")}</button>
+            </div>
+            <div class="cue-agent-bar-ops">
+              <button id="cue-sync-agents-btn" class="mini-link-btn cue-pill-btn cue-pill-soft" type="button" ${cueStageBusy ? "disabled" : ""}>${CUE_ICO_SYNC}<span>${tHtml("同步 Agent")}</span></button>
+              <button id="cue-toggle-role-form-btn" class="mini-link-btn cue-pill-btn cue-pill-primary" type="button" ${cueStageBusy ? "disabled" : ""}>${CUE_ICO_PLUS}<span>${cueRoleComposerOpen ? tHtml("收起") : tHtml("增加Agent")}</span></button>
+            </div>
           </div>
         </div>
         ${renderCueAvatarPickerHtml()}
@@ -17510,7 +17522,7 @@ function renderNativeDirectStageCard(
             ? `
               <div class="cue-role-composer">
                 <div class="cue-role-composer-row">
-                  <input id="cue-role-name-input" class="modal-input" maxlength="48" placeholder="${tHtml("角色名称（如：产品经理 / 审计员）")}" value="${escapeHtml(cueRoleNameDraft)}" ${cueStageBusy ? "disabled" : ""} />
+                  <input id="cue-role-name-input" class="modal-input" maxlength="48" placeholder="${tHtml("Agent 名称（如：产品经理 / 审计员）")}" value="${escapeHtml(cueRoleNameDraft)}" ${cueStageBusy ? "disabled" : ""} />
                 </div>
                 <div class="cue-role-composer-hint">${tHtml("将在 Cue 远端新建独立 Agent（拥有自己的 agent_uid / 会话），创建成功后自动同步并切换到新 Agent，不再复用当前会话、回复不会混在一起。")}</div>
                 <textarea id="cue-role-prompt-input" class="modal-textarea" rows="2" maxlength="2000" placeholder="${tHtml("Agent 指令（选填，例如：请始终站在严谨代码审计角度指出边界隐患与性能瓶颈）")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cueRolePromptDraft)}</textarea>
@@ -27394,7 +27406,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#cue-role-save-btn")?.addEventListener("click", () => {
       const roleName = cueRoleNameDraft.trim();
       if (!roleName) {
-        cueStageError = t("角色名称不能为空");
+        cueStageError = t("Agent 名称不能为空");
         rerenderPreservingScroll();
         return;
       }
