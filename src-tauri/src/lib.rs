@@ -3248,6 +3248,24 @@ async fn save_cached_media_to_downloads(
 }
 
 #[tauri::command]
+async fn download_media_url_to_downloads(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  url: String,
+  suggested_name: Option<String>,
+  provider_id: Option<String>,
+  account_uuid: Option<String>,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以下载附件".to_string());
+  }
+  mgr
+    .download_media_url_to_downloads(&app, url, suggested_name, provider_id, account_uuid)
+    .await
+}
+
+#[tauri::command]
 async fn sync_group_message_reply(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -4670,6 +4688,7 @@ pub fn run() {
       load_cached_media,
       load_chat_history,
       save_cached_media_to_downloads,
+      download_media_url_to_downloads,
       sync_group_message_reply,
       clear_group_messages,
       start_group_new_topic,

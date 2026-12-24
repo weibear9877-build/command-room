@@ -1220,10 +1220,10 @@ fn format_cue_weekly_reset(window_end_ms: u64) -> Option<String> {
 fn build_cue_weekly_quota(q: CueWeeklyQuota) -> (Option<String>, Option<u8>, Option<QuotaDetail>) {
   let rem = q.remaining_pct;
   let used = q.used_pct;
-  // v31.9：同时显示百分比与精确数字，例如「余 99% (4954/5000)」。
+  // v31.16：「余」容易被听成数字 1，统一写「剩余」；同时显示百分比与精确数字，例如「剩余 99% (4954/5000)」。
   let value = match (q.remaining_amount, q.limit_amount) {
     (Some(rem_amt), Some(limit_amt)) if limit_amt > 0.0 => format!(
-      "余 {rem}% ({}/{})",
+      "剩余 {rem}% ({}/{})",
       fmt_cue_credit_amount(rem_amt),
       fmt_cue_credit_amount(limit_amt)
     ),
@@ -1253,7 +1253,7 @@ fn build_cue_daily_quota(
 ) -> (Option<String>, Option<u8>, Option<QuotaDetail>) {
   let value = match (remaining_amount, limit_amount) {
     (Some(r), Some(l)) if l > 0.0 => format!(
-      "余 {rem_pct}% ({}/{})",
+      "剩余 {rem_pct}% ({}/{})",
       fmt_cue_credit_amount(r),
       fmt_cue_credit_amount(l)
     ),

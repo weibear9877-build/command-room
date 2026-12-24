@@ -584,6 +584,11 @@ fn parse_muse_subscription_response(body: &str) -> Option<(Option<String>, Optio
 fn extract_muse_sub_action_id_from_script(js: &str) -> Option<String> {
   let needle = "fetchSubscriptionAction";
   let pos = js.find(needle)?;
+  extract_muse_hex_ref_before(js, pos)
+}
+
+/// 在 `pos` 之前的 220 字符窗口里找 `createServerReference("...")` 的 32~64 位十六进制 Server Action ID。
+fn extract_muse_hex_ref_before(js: &str, pos: usize) -> Option<String> {
   let window_start = pos.saturating_sub(220);
   let slice = &js[window_start..pos];
   let ref_idx = slice.rfind("createServerReference").unwrap_or(0);
@@ -595,51 +600,98 @@ fn extract_muse_sub_action_id_from_script(js: &str) -> Option<String> {
   None
 }
 
-async fn discover_muse_sub_action_id(
-  client: &reqwest::Client,
-  cookie_header: &str,
-) -> Option<String> {
-  let html = client
-    .get(format!("{MUSE_ORIGIN}/"))
-    .headers(muse_headers(cookie_header))
-    .send()
-    .await
-    .ok()?
-    .text()
-    .await
-    .ok()?;
-  let mut script_paths = Vec::new();
-  let mut rest = html.as_str();
+/// v31.16：从 Next.js 页面 HTML 里收集全部 `/_next/static/*.js` 块路径（不再限制 12 个）。
+fn collect_muse_script_paths(html: &str, out: &mut Vec<String>) {
+  let mut rest = html;
   while let Some(idx) = rest.find("/_next/static/") {
     let sub = &rest[idx..];
     if let Some(end) = sub.find(['"', '\'']) {
-      let path = &sub[..end];
-      if path.ends_with(".js") && !script_paths.contains(&path.to_string()) {
-        script_paths.push(path.to_string());
-        if script_paths.len() >= 12 {
-          break;
-        }
+      let raw = &sub[..end];
+      let path = raw.split(['?', '#']).next().unwrap_or(raw);
+      if path.ends_with(".js") && !out.iter().any(|p| p == path) {
+        out.push(path.to_string());
       }
       rest = &sub[end..];
     } else {
       break;
     }
   }
-  for path in script_paths {
+}
+
+/// v31.16：兜底——某个 chunk 里找不到 fetchSubscriptionAction 字样、但包含 includeAgreement
+/// （同一个 Server Action 的入参关键字）时，收集该 chunk 里所有 createServerReference 的 Server Action ID 作为候选。
+fn collect_muse_server_ref_ids_from_script(js: &str) -> Vec<String> {
+  let mut ids: Vec<String> = Vec::new();
+  let marker = "createServerReference";
+  let mut rest = js;
+  while let Some(idx) = rest.find(marker) {
+    let after = &rest[idx + marker.len()..];
+    if let Some(q) = after.find(['"', '\'']) {
+      let quote = after.as_bytes()[q] as char;
+      let body = &after[q + 1..];
+      if let Some(end) = body.find(quote) {
+        let part = &body[..end];
+        if (32..=64).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_hexdigit()) {
+          let id = part.to_string();
+          if !ids.contains(&id) {
+            ids.push(id);
+          }
+        }
+      }
+    }
+    rest = &rest[idx + marker.len()..];
+  }
+  ids
+}
+
+async fn discover_muse_sub_action_ids(
+  client: &reqwest::Client,
+  cookie_header: &str,
+) -> Vec<String> {
+  // v31.16：取消 12 个脚本上限，扫描首页与 /settings 页引用的全部 /_next/static/*.js 块。
+  let mut script_paths: Vec<String> = Vec::new();
+  for page in [format!("{MUSE_ORIGIN}/"), format!("{MUSE_ORIGIN}/settings")] {
     if let Ok(resp) = client
-      .get(format!("{MUSE_ORIGIN}{path}"))
+      .get(&page)
       .headers(muse_headers(cookie_header))
       .send()
       .await
     {
-      if let Ok(js) = resp.text().await {
-        if let Some(id) = extract_muse_sub_action_id_from_script(&js) {
-          return Some(id);
+      if let Ok(html) = resp.text().await {
+        collect_muse_script_paths(&html, &mut script_paths);
+      }
+    }
+  }
+  let mut strict: Vec<String> = Vec::new();
+  let mut loose: Vec<String> = Vec::new();
+  for path in script_paths {
+    let Ok(resp) = client
+      .get(format!("{MUSE_ORIGIN}{path}"))
+      .headers(muse_headers(cookie_header))
+      .send()
+      .await
+    else {
+      continue;
+    };
+    let Ok(js) = resp.text().await else {
+      continue;
+    };
+    if let Some(id) = extract_muse_sub_action_id_from_script(&js) {
+      if !strict.contains(&id) {
+        strict.push(id);
+      }
+      continue;
+    }
+    if js.contains("includeAgreement") {
+      for id in collect_muse_server_ref_ids_from_script(&js) {
+        if !loose.contains(&id) && loose.len() < 6 {
+          loose.push(id);
         }
       }
     }
   }
-  None
+  strict.extend(loose);
+  strict
 }
 
 async fn post_muse_sub_action(
@@ -698,12 +750,19 @@ pub async fn fetch_account_status(
 
   let mut parsed = post_muse_sub_action(&client, cookie_header, &action_id).await;
   if parsed.is_none() {
-    if let Some(fresh_id) = discover_muse_sub_action_id(&client, cookie_header).await {
-      if fresh_id != action_id {
+    // v31.16：旧 ID 失效时全量扫描首页 / settings 的脚本块，逐个验证候选 ID。
+    let mut tried: Vec<String> = vec![action_id.clone()];
+    for fresh_id in discover_muse_sub_action_ids(&client, cookie_header).await {
+      if tried.contains(&fresh_id) {
+        continue;
+      }
+      tried.push(fresh_id.clone());
+      if let Some(res) = post_muse_sub_action(&client, cookie_header, &fresh_id).await {
         if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
-          *g = Some(fresh_id.clone());
+          *g = Some(fresh_id);
         }
-        parsed = post_muse_sub_action(&client, cookie_header, &fresh_id).await;
+        parsed = Some(res);
+        break;
       }
     }
   }
@@ -9035,6 +9094,22 @@ mod tests {
       extract_muse_sub_action_id_from_script("createServerReference)(\"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\",\"x\",\"fetchSubscriptionAction\")").as_deref(),
       Some("40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63")
     );
+  }
+
+  #[test]
+  fn muse_discovery_scans_all_scripts_and_include_agreement_fallback() {
+    let mut html = String::new();
+    for i in 0..20 {
+      html.push_str(&format!("<script src=\"/_next/static/chunks/c{i}.js\"></script>"));
+    }
+    html.push_str("<script src=\"/_next/static/chunks/settings.js?dpl=1\"></script>");
+    let mut paths = Vec::new();
+    collect_muse_script_paths(&html, &mut paths);
+    assert_eq!(paths.len(), 21);
+    assert!(paths.contains(&"/_next/static/chunks/settings.js".to_string()));
+    let js = "const a=createServerReference)(\"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\",callServer,void 0,x,\"someOtherAction\"); fn({includeAgreement:!0})";
+    let ids = collect_muse_server_ref_ids_from_script(js);
+    assert_eq!(ids, vec!["40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63".to_string()]);
   }
 
   #[test]
