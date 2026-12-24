@@ -6826,19 +6826,29 @@ body,
   cursor: default;
 }
 
-/* v31.13：Cue 已送达但对方暂未返回回复——中性灰轻提示「收到，主人」+ 克制重试，不再标红 */
-.direct-noreply-row {
+/* v31.14：Cue 已送达但对方暂未返回回复 / 手动停止——正常回复字号的中性灰字，左下与气泡正文对齐，不再带重试按钮 */
+.direct-noreply-row,
+.direct-stop-row {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  gap: 8px;
   color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.4;
+  font-size: 13.5px;
+  font-weight: 400;
+  line-height: 1.56;
+  text-align: left;
+  white-space: nowrap;
 }
-.direct-noreply-hint {
+.direct-noreply-hint,
+.direct-stop-hint {
   color: var(--text-muted);
-  font-weight: 500;
+  font-size: inherit;
+  font-weight: 400;
+  line-height: inherit;
+  white-space: nowrap;
+  word-break: keep-all;
 }
 .direct-noreply-retry {
   color: var(--text-muted);
@@ -6852,13 +6862,16 @@ body,
 
 .group-msg-noreply-row {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 8px;
   padding: 2px 6px 2px 46px;
   color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.4;
+  font-size: 13.5px;
+  font-weight: 400;
+  line-height: 1.56;
+  text-align: left;
+  white-space: nowrap;
 }
 
 /* v31.13：Cue 官方吉祥物 DIY 选择器（底色 / 身形 / 表情 三行独立选择 + 实时预览；纯实底，无毛玻璃） */

@@ -7797,13 +7797,20 @@ function bindFpSplitNativeCellEvents(state: ManagerSnapshot): void {
         const files = directAttachedFiles[draftKey] ?? [];
         if (!baseText && files.length === 0) return;
         // v31.8：流式输出中直接回车/点发送 → 自动先取消当前流再发送新消息。
-        const busyMsg = (snapshot?.cueDirectChats ?? [])
-          .find((c) => (c.providerId ?? "cue") === providerId && c.accountUuid === uuid)
-          ?.messages.slice()
+        // v31.14：只取消当前激活话题里的进行中消息，不碰别的话题（其他 Agent/群聊）的流。
+        const activeChatMsgs =
+          (snapshot?.cueDirectChats ?? []).find(
+            (c) => (c.providerId ?? "cue") === providerId && c.accountUuid === uuid
+          )?.messages ?? [];
+        const busyMsg = activeChatMsgs
+          .slice()
           .reverse()
           .find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued");
         // v31.9：群聊/多 Agent 流式期间占位气泡可能已拆分完成，以「输入中」状态行的锚点消息 id 取消本轮。
-        const busyMsgCancelId = busyMsg?.id ?? snapshot?.cueStreamTyping?.[uuid]?.anchorMsgId ?? "";
+        const typingAnchor = snapshot?.cueStreamTyping?.[uuid]?.anchorMsgId ?? "";
+        const busyMsgCancelId =
+          busyMsg?.id ??
+          (typingAnchor && activeChatMsgs.some((m) => m.id === typingAnchor) ? typingAnchor : "");
         const uploadAllAsBinary = providerId === "muse";
         const textFiles = uploadAllAsBinary
           ? []
@@ -7862,14 +7869,6 @@ function bindFpSplitNativeCellEvents(state: ManagerSnapshot): void {
       input?.addEventListener("input", () => {
         cueDirectDrafts[draftKey] = input.value;
         autoResizeComposerTextarea(input);
-        const hasContent = Boolean(input.value.trim()) || (directAttachedFiles[draftKey] ?? []).length > 0;
-        const hasStop = Boolean(chatRoot.querySelector("[data-fp-split-stop]"));
-        chatRoot.querySelectorAll<HTMLElement>("[data-fp-split-stop]").forEach((el) => {
-          el.classList.toggle("is-hidden", hasContent);
-        });
-        chatRoot.querySelectorAll<HTMLElement>("[data-fp-split-send]").forEach((el) => {
-          if (hasStop) el.classList.toggle("is-hidden", !hasContent);
-        });
       });
       input?.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey && !isImeComposingKeyEvent(e)) {
@@ -7880,19 +7879,6 @@ function bindFpSplitNativeCellEvents(state: ManagerSnapshot): void {
       chatRoot
         .querySelector<HTMLButtonElement>("[data-fp-split-send]")
         ?.addEventListener("click", () => void submit());
-      chatRoot
-        .querySelector<HTMLButtonElement>("[data-fp-split-stop]")
-        ?.addEventListener("click", (ev) => {
-          const msgId = (ev.currentTarget as HTMLButtonElement).dataset.stopMsgId ?? "";
-          if (!msgId) return;
-          void runSplitAction(busyKey, async () => {
-            snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
-              providerId,
-              uuid,
-              msgId,
-            });
-          });
-        });
       chatRoot
         .querySelector<HTMLButtonElement>("[data-fp-split-attach]")
         ?.addEventListener("click", () => {
@@ -12158,7 +12144,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.13</div>
+                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.14</div>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -17024,24 +17010,27 @@ function renderDirectChatShell(
   const draftVal = cueDirectDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
   const cueAgentDirectory = cfg.providerId === "cue" ? (cfg.cueAgents ?? []) : [];
+  // v31.14：Cue 视图的 Agent/群聊身份以「当前激活话题 cue-agent-{uid}」为准（与后端 active_cue_agent_uid 锁步），
+  // 话题是群聊就按群聊显示、话题是 1v1 就按该 1v1 Agent 显示，绝不出现「群聊消息套着 1v1 Cue 名字+头像」的串台。
+  const cueTopicAgentUid = (() => {
+    const tid = directChat?.activeTopicId ?? "";
+    return tid.startsWith("cue-agent-") ? tid.slice("cue-agent-".length) : "";
+  })();
   const cueActiveAgent =
+    (cueTopicAgentUid
+      ? cueAgentDirectory.find((a) => a.agentUid === cueTopicAgentUid)
+      : undefined) ??
     cueAgentDirectory.find((a) => a.agentUid === cfg.cueActiveAgentUid) ??
     cueAgentDirectory.find((a) => !a.isChannel);
   // v31.9：「输入中」状态行（按 Agent 名字单独显示，与每条独立气泡解耦）
-  const cueTyping = cfg.providerId === "cue" ? state.cueStreamTyping?.[cfg.uuid] : undefined;
+  // v31.14：只有锚点消息就在当前激活话题里才显示（切换标签后，别的群聊/1v1 的「输入中」不会串到当前视图）。
+  const cueTypingRaw = cfg.providerId === "cue" ? state.cueStreamTyping?.[cfg.uuid] : undefined;
+  const cueTyping =
+    cueTypingRaw && allMessages.some((m) => m.id === cueTypingRaw.anchorMsgId) ? cueTypingRaw : undefined;
   const cueTypingNames = cueTyping?.names ?? [];
   const cueTypingActive = cueTypingNames.length > 0;
   const isCueGroupChat = cfg.providerId === "cue" && Boolean(cueActiveAgent?.isChannel);
-  const hasBusyMsg =
-    allMessages.some(
-      (m) => m.status === "sending" || m.status === "streaming" || m.status === "queued"
-    ) || cueTypingActive;
-  // v31.8：流式输入中也能直接打字回车发送（自动先停止当前流再发送）。
-  const composerHasContent = Boolean(draftVal.trim()) || attached.length > 0;
-  const stopTargetMsgId =
-    allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ??
-    cueTyping?.anchorMsgId ??
-    "";
+  // v31.14：输入栏右侧始终保留「发送」（不再被「停止」替换）；停止入口保留在「输入中… 停止」状态行与气泡旁。
 
   const isMobile = isMobilePlatform(state.platform);
   let prevDirectMsgMs: number | null = null;
@@ -17118,6 +17107,10 @@ function renderDirectChatShell(
                 cfg.providerId === "cue" &&
                 msg.status === "error" &&
                 (msg.error ?? "").trim() === "Cue 未返回有效回复";
+              // v31.14：手动点「停止」不是发送失败——不标红、不显示错误框，只给一行平静的灰字「已停止生成」。
+              const isManualStop =
+                msg.status === "error" &&
+                ["已手动停止生成", "已停止生成"].includes((msg.error ?? "").trim());
               const statusPill =
                 msg.status === "sending"
                   ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
@@ -17127,7 +17120,7 @@ function renderDirectChatShell(
                       ? `<span class="group-status-pill warn">${tHtml("待授权确认")}</span>`
                       : msg.status === "needs_auth"
                         ? `<span class="group-status-pill warn">${tHtml("需重新授权")}</span>`
-                        : msg.status === "error" && !isCueDeliveredNoReply
+                        : msg.status === "error" && !isCueDeliveredNoReply && !isManualStop
                           ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
                           : "";
               const mediaItems = msg.media ?? [];
@@ -17148,12 +17141,14 @@ function renderDirectChatShell(
                   : hasNoteActions
                     ? ""
                     : isCueDeliveredNoReply
-                      ? `<div class="direct-noreply-row"><span class="direct-noreply-hint">${tHtml("收到，主人")}</span><button class="mini-link-btn direct-noreply-retry" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重试")}</button></div>`
-                      : msg.status === "sending"
-                        ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
-                        : msg.status === "streaming"
-                          ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
-                          : "";
+                      ? `<div class="direct-noreply-row"><span class="direct-noreply-hint">${tHtml("收到，主人")}</span></div>`
+                      : isManualStop
+                        ? `<div class="direct-stop-row"><span class="direct-stop-hint">${tHtml("已停止生成")}</span></div>`
+                        : msg.status === "sending"
+                          ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
+                          : msg.status === "streaming"
+                            ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
+                            : "";
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
                   ? `<div class="direct-approval-card">
@@ -17171,7 +17166,7 @@ function renderDirectChatShell(
                     </div>`
                   : "";
               const errHtml =
-                msg.status === "needs_auth" || (msg.status === "error" && !isCueDeliveredNoReply)
+                msg.status === "needs_auth" || (msg.status === "error" && !isCueDeliveredNoReply && !isManualStop)
                   ? `<div class="group-error-box">
                       ${msg.error ? `<span>${escapeHtml(tBackend(msg.error))}</span>` : ""}
                       <div class="direct-error-inline-actions">
@@ -17193,27 +17188,41 @@ function renderDirectChatShell(
               // v31.12：原始短 hex / 账号 uuid 片段（如 47dad2）绝不是显示名。
               const looksLikeRawCueId = (s: string): boolean =>
                 /^[0-9a-f-]{4,40}$/i.test(s) && /\d/.test(s);
+              // v31.14：账号邮箱别名（如 weinybear@outlook.com）也不是群成员显示名。
               const cueSenderNameClean =
-                cueMsgSenderName && !looksLikeRawCueId(cueMsgSenderName) ? cueMsgSenderName : "";
+                cueMsgSenderName &&
+                !looksLikeRawCueId(cueMsgSenderName) &&
+                !cueMsgSenderName.includes("@") &&
+                cueMsgSenderName !== cfg.displayName
+                  ? cueMsgSenderName
+                  : "";
+              const cueSenderProfile = cueSenderNameClean
+                ? cueAgentDirectory.find((a) => a.name === cueSenderNameClean)
+                : undefined;
               let assistantSenderLabel = cfg.displayName;
               if (cfg.providerId === "cue") {
-                const looksLikeAlias =
-                  Boolean(cueSenderNameClean) &&
-                  !Boolean(cueActiveAgent?.isChannel) &&
-                  (cueSenderNameClean === cfg.displayName || cueSenderNameClean.includes("@"));
-                if (cueActiveAgent && !cueActiveAgent.isChannel && cueActiveAgent.name) {
-                  // 1v1 独立 Agent：始终显示当前选中的真实 Agent 名（带对应吉祥物/自定义头像）。
-                  assistantSenderLabel = cueActiveAgent.name;
-                } else if (cueSenderNameClean && !looksLikeAlias) {
+                if (cueActiveAgent?.isChannel) {
+                  // v31.14：群聊话题——每条气泡按真实发言成员显示名字与头像；取不到名字时兜底为群名，
+                  // 绝不再被 1v1 Cue 的名字或红心头像覆盖。
+                  assistantSenderLabel = cueSenderNameClean || cueActiveAgent.name || cfg.displayName;
+                } else if (
+                  cueSenderNameClean &&
+                  cueSenderProfile &&
+                  cueActiveAgent &&
+                  cueSenderProfile.agentUid !== cueActiveAgent.agentUid
+                ) {
+                  // v31.14：msg.senderName 明确指向另一位已知 Agent/群成员（非邮箱别名、非原始 hex）→ 保留真实发送者，绝不强制改写。
                   assistantSenderLabel = cueSenderNameClean;
-                } else if (cueActiveAgent?.name) {
+                } else if (cueActiveAgent && cueActiveAgent.name) {
+                  // 1v1 独立 Agent 话题：统一显示该话题 Agent 的名字（不会拿账号邮箱或别的成员名覆盖）。
                   assistantSenderLabel = cueActiveAgent.name;
                 } else if (cueSenderNameClean) {
                   assistantSenderLabel = cueSenderNameClean;
                 }
               }
               const cueSpeakerProfile = cfg.providerId === "cue"
-                ? cueAgentDirectory.find((a) => a.name === assistantSenderLabel) ??
+                ? cueSenderProfile ??
+                  cueAgentDirectory.find((a) => a.name === assistantSenderLabel) ??
                   (cueActiveAgent && cueActiveAgent.name === assistantSenderLabel
                     ? cueActiveAgent
                     : undefined)
@@ -17257,7 +17266,7 @@ function renderDirectChatShell(
                   <div class="group-msg-avatar${cfg.providerId === "cue" ? " cue-agent-bubble-avatar" : ""}"${cueAvatarAttrHtml}>${bubbleAvatarHtml}</div>
                   <div class="group-msg-main">
                     ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
-                    <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" && !isCueDeliveredNoReply ? "has-error" : ""}">
+                    <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" && !isCueDeliveredNoReply && !isManualStop ? "has-error" : ""}">
                       ${bodyContent}
                       ${approvalHtml}
                       ${noteActionsHtml}
@@ -17417,12 +17426,7 @@ function renderDirectChatShell(
               placeholder="${escapeHtml(inputPlaceholder)}"
             >${escapeHtml(draftVal)}</textarea>
           </div>
-          ${
-            hasBusyMsg
-              ? `<button id="${idp}cue-direct-stop-btn" class="btn danger-outline group-send-btn ${composerHasContent ? "is-hidden" : ""}" type="button" data-stop-msg-id="${escapeHtml(stopTargetMsgId)}" ${isSplitCell ? `data-fp-split-stop="${splitSlotIdx}"` : ""}>${tHtml("停止")}</button>
-                 <button id="${idp}cue-direct-send-btn" class="btn primary group-send-btn ${composerHasContent ? "" : "is-hidden"}" type="button" ${cueDirectSending ? "disabled" : ""} ${isSplitCell ? `data-fp-split-send="${splitSlotIdx}"` : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
-              : `<button id="${idp}cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""} ${isSplitCell ? `data-fp-split-send="${splitSlotIdx}"` : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
-          }
+          <button id="${idp}cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""} ${isSplitCell ? `data-fp-split-send="${splitSlotIdx}"` : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>
         </div>
       </div>
     </${wrapTag}>
@@ -17747,6 +17751,16 @@ function renderNativeDirectStageCard(
     const cueGroupAgents = cueAgents.filter((a) => a.isChannel);
     const activeCueProfile = cueAgents.find((a) => a.agentUid === activeCueUid);
     const activeIsGroup = Boolean(activeCueProfile?.isChannel);
+    if (isCue && activeCueProfile && !cueOpenTabs.some((t) => t.uid === activeCueProfile.agentUid)) {
+      // v31.14：当前激活的 Agent/群聊标签必须始终在顶栏可见（刷新/重开/选群聊后自动补回标签，避免误以为还在 1v1 Cue）。
+      ensureCueOpenTab(
+        activeCueProfile.agentUid,
+        activeCueProfile.name,
+        Boolean(activeCueProfile.isChannel),
+        acc.providerId,
+        acc.uuid
+      );
+    }
     // v31.11：顶栏只显示固定文案「Agent」「Agent群聊」（当前选中的具体名字只在下拉里高亮，不进顶栏）
     const agentMenuBtnLabel = t("Agent");
     const groupMenuBtnLabel = t("Agent群聊");
@@ -19378,7 +19392,6 @@ function renderGroupMessagesHtml(
                 ${timeDividerHtml}
                 <div class="group-msg-noreply-row" data-silent-round-hint="1">
                   <span class="direct-noreply-hint">${escapeHtml(silentHintText)}</span>
-                  <button class="mini-link-btn direct-noreply-retry" data-retry-msg-id="${escapeHtml(info.firstMsgId)}" type="button">${tHtml("重试")}</button>
                 </div>
               `;
             }
@@ -19413,6 +19426,10 @@ function renderGroupMessagesHtml(
               senderKey?.providerId === "cue" &&
               msg.status === "error" &&
               (msg.error ?? "").trim() === "Cue 未返回有效回复";
+            // v31.14：手动停止不算发送失败，不标红、不出错误框。
+            const isManualStop =
+              msg.status === "error" &&
+              ["已手动停止生成", "已停止生成"].includes((msg.error ?? "").trim());
             const statusPill =
               msg.status === "queued"
                 ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
@@ -19424,7 +19441,7 @@ function renderGroupMessagesHtml(
                       ? `<span class="group-status-pill warn">${tHtml("待交互确认")}</span>`
                       : msg.status === "needs_auth"
                         ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
-                        : msg.status === "error" && !isCueDeliveredNoReply
+                        : msg.status === "error" && !isCueDeliveredNoReply && !isManualStop
                           ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
                           : "";
             const stagePill = msg.stageLabel
@@ -19450,7 +19467,9 @@ function renderGroupMessagesHtml(
                 : hasNoteActions
                   ? ""
                   : isCueDeliveredNoReply
-                    ? `<div class="direct-noreply-row"><span class="direct-noreply-hint">${tHtml("收到，主人")}</span><button class="mini-link-btn direct-noreply-retry" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button></div>`
+                    ? `<div class="direct-noreply-row"><span class="direct-noreply-hint">${tHtml("收到，主人")}</span></div>`
+                    : isManualStop
+                      ? `<div class="direct-stop-row"><span class="direct-stop-hint">${tHtml("已停止生成")}</span></div>`
                     : msg.status === "queued"
                       ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
                       : msg.status === "sending"
@@ -19530,6 +19549,8 @@ function renderGroupMessagesHtml(
                 `
                 : isCueDeliveredNoReply
                   ? ""
+                  : isManualStop
+                    ? ""
                   : msg.status === "error" && msg.error
                     ? `
                     <div class="group-error-box">
@@ -19557,7 +19578,7 @@ function renderGroupMessagesHtml(
                     ${stagePill}
                     ${statusPill}
                   </div>
-                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" && !isCueDeliveredNoReply ? "has-error" : ""}">
+                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" && !isCueDeliveredNoReply && !isManualStop ? "has-error" : ""}">
                     ${bodyContent}
                     ${noteActionsHtml}
                     ${groupApprovalCard}
@@ -27762,10 +27783,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
       });
     };
-    document.querySelector("#cue-direct-stop-btn")?.addEventListener("click", (ev) => {
-      const msgId = (ev.currentTarget as HTMLButtonElement).dataset.stopMsgId ?? "";
-      cancelDirectMsg(msgId);
-    });
     directScopeAll<HTMLButtonElement>("[data-direct-cancel-msg-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         cancelDirectMsg(btn.dataset.directCancelMsgId ?? "");
@@ -28535,27 +28552,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     const cueDirectInput = document.querySelector<HTMLTextAreaElement>("#cue-direct-input");
-    const syncComposerSendStopButtons = (root: ParentNode, hasContent: boolean) => {
-      const hasStop = Boolean(root.querySelector("[id$='cue-direct-stop-btn']"));
-      root.querySelectorAll<HTMLElement>("[id$='cue-direct-stop-btn']").forEach((el) => {
-        el.classList.toggle("is-hidden", hasContent);
-      });
-      root.querySelectorAll<HTMLElement>("[id$='cue-direct-send-btn']").forEach((el) => {
-        el.classList.toggle("is-hidden", hasStop && !hasContent);
-      });
-    };
     const submitCueDirect = async () => {
       if (cueDirectSending) return;
       const baseText = (cueDirectDrafts[activeDraftKey] ?? cueDirectInput?.value ?? "").trim();
       const files = directAttachedFiles[activeDraftKey] ?? [];
       if (!baseText && files.length === 0) return;
       // v31.8：若当前正在流式输出（思考中/输入中），自动先停止当前回复，再立刻发送新消息。
-      const busyMsg = (snapshot?.cueDirectChats ?? [])
-        .find((c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid)
-        ?.messages.slice()
+      // v31.14：只处理「当前激活话题」里的进行中消息——不拿别的话题（另一 Agent/群聊）的流去取消。
+      const activeChatMsgs =
+        (snapshot?.cueDirectChats ?? []).find(
+          (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
+        )?.messages ?? [];
+      const busyMsg = activeChatMsgs
+        .slice()
         .reverse()
         .find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued");
-      const busyMsgCancelId = busyMsg?.id ?? snapshot?.cueStreamTyping?.[activeCueUuid]?.anchorMsgId ?? "";
+      const typingAnchor = snapshot?.cueStreamTyping?.[activeCueUuid]?.anchorMsgId ?? "";
+      const busyMsgCancelId =
+        busyMsg?.id ??
+        (typingAnchor && activeChatMsgs.some((m) => m.id === typingAnchor) ? typingAnchor : "");
       const uploadAllAsBinary = activeDirectPid === "muse";
       const textFiles = uploadAllAsBinary ? [] : files.filter((f) => !f.isBinary && f.textContent != null);
       const binFiles = uploadAllAsBinary
@@ -28606,11 +28621,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cueDirectInput?.addEventListener("input", () => {
       cueDirectDrafts[activeDraftKey] = cueDirectInput.value;
       autoResizeComposerTextarea(cueDirectInput);
-      const stageRoot = cueDirectInput.closest<HTMLElement>(".cue-direct-stage") ?? document;
-      syncComposerSendStopButtons(
-        stageRoot,
-        Boolean(cueDirectInput.value.trim()) || (directAttachedFiles[activeDraftKey] ?? []).length > 0
-      );
     });
     const handleDirectPaste = (e: ClipboardEvent) => {
       const pasted = extractClipboardFiles(e.clipboardData);
