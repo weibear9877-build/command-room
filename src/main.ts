@@ -18711,30 +18711,56 @@ function extractComposerAtMentions(
 }
 
 function renderPlainTextWithMentions(content: string, memberAliases: string[]): string {
+  const sanitized = stripBrokenDeviceAttachmentMarkdown(content);
   const hits = scanTextMentions(
-    content,
+    sanitized,
     memberAliases.map((alias) => ({ alias }))
   );
   if (hits.length === 0) {
-    return escapeHtml(content);
+    return escapeHtml(sanitized);
   }
   let out = "";
   let cursor = 0;
   for (const hit of hits) {
     if (hit.start > cursor) {
-      out += escapeHtml(content.slice(cursor, hit.start));
+      out += escapeHtml(sanitized.slice(cursor, hit.start));
     }
-    out += `<span class="group-mention-tag">${escapeHtml(content.slice(hit.start, hit.end))}</span>`;
+    out += `<span class="group-mention-tag">${escapeHtml(sanitized.slice(hit.start, hit.end))}</span>`;
     cursor = hit.end;
   }
-  if (cursor < content.length) {
-    out += escapeHtml(content.slice(cursor));
+  if (cursor < sanitized.length) {
+    out += escapeHtml(sanitized.slice(cursor));
   }
   return out;
 }
 
+// v31.15：剥掉失效的 `![...](https://.../device-attachments/attachment:...)` 图片/链接语法
+// （Cue / Manus 正文里残留的临时引用，点击返回 InvalidKey，也不能出现 `!女性肖像` 这种破链接）。
+function stripBrokenDeviceAttachmentMarkdown(text: string): string {
+  const isBrokenAttachmentUrl = (target: string): boolean => {
+    const url = target.trim().split(/\s+/)[0]?.replace(/^<|>$/g, "") ?? "";
+    const low = url.toLowerCase();
+    return low.startsWith("attachment:") || low.includes("/device-attachments/attachment:");
+  };
+  let out = text.replace(/!\[[^\]\n]*\]\(([^)\n]*)\)/g, (whole: string, target: string) =>
+    isBrokenAttachmentUrl(target) ? "" : whole
+  );
+  // 再处理普通链接 `[label](url)`（避免匹配到已经被上面剥掉的图片语法）。
+  out = out.replace(
+    /(^|[^!])\[([^\]\n]+)\]\(([^)\n]*)\)/g,
+    (whole: string, prefix: string, _label: string, target: string) =>
+      isBrokenAttachmentUrl(target) ? prefix : whole
+  );
+  return out
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 function renderInlineMarkdown(text: string, memberAliases: string[]): string {
-  const codeSegments = text.split(/(`[^`\n]+`)/g);
+  const cleanedText = stripBrokenDeviceAttachmentMarkdown(text);
+  const codeSegments = cleanedText.split(/(`[^`\n]+`)/g);
   return codeSegments
     .map((seg) => {
       if (seg.startsWith("`") && seg.endsWith("`") && seg.length >= 2) {
@@ -18884,7 +18910,10 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
       pLines.push(lines[i]);
       i++;
     }
-    out.push(`<p class="md-p">${renderInlineMarkdown(pLines.join("\n"), memberAliases)}</p>`);
+    const pInlineHtml = renderInlineMarkdown(pLines.join("\n"), memberAliases);
+    if (pInlineHtml.trim()) {
+      out.push(`<p class="md-p">${pInlineHtml}</p>`);
+    }
   }
   return out.join("");
 }
