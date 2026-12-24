@@ -6799,6 +6799,177 @@ body,
   padding: 0;
 }
 
+/* v31.13：聊天消息列表 DOM 分页「加载更早消息（还有 N 条）」按钮（胶囊型、干净克制） */
+.chat-history-more-row {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 4px;
+}
+.chat-history-more-btn {
+  border: 1px solid var(--border);
+  background: var(--list-bg);
+  color: var(--primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 5px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.chat-history-more-btn:hover {
+  background: var(--bg-soft);
+  border-color: var(--primary);
+}
+.chat-history-more-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* v31.13：Cue 已送达但对方暂未返回回复——中性灰轻提示「收到，主人」+ 克制重试，不再标红 */
+.direct-noreply-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.direct-noreply-hint {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+.direct-noreply-retry {
+  color: var(--text-muted);
+  font-weight: 500;
+  opacity: 0.85;
+}
+.direct-noreply-retry:hover {
+  color: var(--primary);
+  opacity: 1;
+}
+
+.group-msg-noreply-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 6px 2px 46px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+/* v31.13：Cue 官方吉祥物 DIY 选择器（底色 / 身形 / 表情 三行独立选择 + 实时预览；纯实底，无毛玻璃） */
+.cue-mascot-combo {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.cue-mascot-combo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+.cue-mascot-combo-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cue-mascot-combo-preview {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  overflow: hidden;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+}
+.cue-mascot-combo-preview img {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.cue-mascot-combo-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.cue-mascot-row-label {
+  flex: 0 0 auto;
+  width: 28px;
+  padding-top: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.cue-mascot-color-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 1 auto;
+  padding-top: 3px;
+  align-items: center;
+}
+.cue-mascot-color-chip {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--card-bg, #ffffff);
+  box-shadow: 0 0 0 1px var(--border);
+  cursor: pointer;
+  padding: 0;
+}
+.cue-mascot-color-chip.active {
+  box-shadow: 0 0 0 2px var(--primary);
+}
+.cue-mascot-btn-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.cue-mascot-chip {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  width: 44px;
+  padding: 3px 2px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-soft);
+  color: var(--text-sub);
+  font-size: 9.5px;
+  line-height: 1.1;
+  cursor: pointer;
+}
+.cue-mascot-chip img {
+  width: 26px;
+  height: 26px;
+  display: block;
+}
+.cue-mascot-chip.face {
+  width: 36px;
+}
+.cue-mascot-chip.active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
+  color: var(--primary);
+  font-weight: 600;
+}
+
 .pool-account-list {
   display: flex;
   flex-direction: column;
@@ -17551,6 +17722,8 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: min(440px, 58vh);
+  overflow-y: auto;
 }
 .cue-avatar-picker-head {
   display: flex;

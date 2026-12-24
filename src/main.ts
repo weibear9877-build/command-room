@@ -718,7 +718,6 @@ type ModalMode =
     }
   | { kind: "update" }
   | { kind: "thanks"; loading: boolean; data: SpecialThanksInfo | null; error?: string }
-  | { kind: "sponsor" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
       kind: "custom-provider";
@@ -1521,8 +1520,8 @@ function renderMessageMediaHtml(
 
       if (m.kind === "image") {
         const imgTag = m.localPath
-          ? `<img class="group-media-img" ${imgSrc ? `src="${escapeHtml(imgSrc)}"` : ""} data-cache-file="${safeCache}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`
-          : `<img class="group-media-img" src="${safeUrl}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`;
+          ? `<img class="group-media-img" ${imgSrc ? `src="${escapeHtml(imgSrc)}"` : ""} data-cache-file="${safeCache}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} loading="lazy" decoding="async" alt="${escapeHtml(m.name || t("生成图片"))}" />`
+          : `<img class="group-media-img" src="${safeUrl}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} loading="lazy" decoding="async" alt="${escapeHtml(m.name || t("生成图片"))}" />`;
         return `
           <div class="group-media-thumb-wrap">
             <button
@@ -2133,7 +2132,6 @@ const ICON_PANEL_RIGHT_OPEN = `<svg width="15" height="15" viewBox="0 0 24 24" f
 const ICON_PANEL_RIGHT_CLOSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="15" y1="3" x2="15" y2="21"/><polyline points="10 9 13 12 10 15"/></svg>`;
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
-const ICON_SPONSOR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-4.5-9.2-8.5C1 9.1 2.7 5 6.5 5c2.2 0 4 1.2 5.5 3 1.5-1.8 3.3-3 5.5-3C21.3 5 23 9.1 21.2 12.5 19 16.5 12 21 12 21z"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
 const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>`;
@@ -10867,34 +10865,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "update") {
     return renderUpdateModal();
   }
-  if (modal.kind === "sponsor") {
-    return `
-      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card sponsor-modal-card">
-          <div class="modal-title">${tHtml("Token 赞助")}</div>
-          <div class="modal-desc">${tHtml("如果「指挥室」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕")}</div>
-          <div class="sponsor-qr-grid">
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("微信支付")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-wechat.jpg" alt="${tHtml("微信支付二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("支付宝")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-alipay.jpg" alt="${tHtml("支付宝二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("币安支付")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-binance.png" alt="${tHtml("币安支付二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-          </div>
-          <div class="community-tip-box">${tHtml("开源免费、纯属自愿，感谢每一份支持！")}</div>
-          <div class="modal-footer">
-            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
   if (modal.kind === "thanks") {
     const info = modal.data;
     const renderThanksSection = (
@@ -10959,7 +10929,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="thanks-open-sponsor-btn" class="btn" type="button">${tHtml("Token 赞助")}</button>
             <button id="thanks-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新名单")}</button>
           </div>
         </div>
@@ -12189,7 +12158,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.12</div>
+                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.13</div>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -14534,7 +14503,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { label: state.cloudAccount?.loggedIn ? t("管理指挥室账号与设备") : t("登录 / 注册指挥室账号"), tag: t("账号"), action: "open-account" },
       { label: t("打开外观与毛玻璃设置"), tag: t("设置"), action: "open-appearance" },
       { label: t("切换浅色 / 深色主题"), tag: t("主题"), action: "cycle-theme" },
-      { label: t("Token 赞助支持"), tag: t("赞赏"), action: "open-sponsor" },
     ];
     for (const qc of quickCmds) {
       if (!q || qc.label.toLowerCase().includes(q)) {
@@ -15809,14 +15777,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-val">${themeLabel(themeMode)}</span>
             <span class="me-cell-arrow">›</span>
           </button>
-          <button id="sponsor-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_SPONSOR}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Token 赞助")}</span>
-              <span class="me-cell-sub">${tHtml("微信支付 · 支付宝 · 币安支付")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
         </div>
       </div>
     </div>
@@ -16247,62 +16207,180 @@ type CueAvatarPreset = {
   bg?: string;
 };
 
-/** v31.9：把 Cue 官方 ICON_TYPE_CHARACTER 的描述（background=%238c8c8c&shape=shape7&face=face10）
- *  或预设配色画成 Cue 官方风格的可爱吉祥物 SVG（data URL，纯矢量、无模糊）。 */
+/** v31.13：Cue 官方 ICON_TYPE_CHARACTER 同款可爱吉祥物（data URL，纯矢量、无模糊）。
+ *  官方规格：5 种官方底色（灰 #8c8c8c / 蓝 #5f9fe8 / 红 #db665a / 黄 #efb63c / 棕 #aa7a64）
+ *  × 10 种身形 shape1..shape10 × 10 种表情 face1..face10；另外支持 4 个柔和扩展色。 */
+const CUE_MASCOT_DARK = "#1f2430";
+const CUE_MASCOT_ROSE = "#ff7a90";
+const CUE_MASCOT_WHITE = "#ffffff";
+
+type CueMascotShapeSpec = {
+  idx: number;
+  label: string;
+  body: (c: string) => string;
+  /** 表情整体缩放 / 垂直微调，保证五官在每个身形里都居中、留白均衡。 */
+  scale?: number;
+  dy?: number;
+};
+
+const CUE_MASCOT_SHAPES: CueMascotShapeSpec[] = [
+  {
+    idx: 1,
+    label: "圆团子",
+    body: (c) => `<circle cx="48" cy="52" r="34" fill="${c}"/>`,
+  },
+  {
+    idx: 2,
+    label: "猫耳",
+    body: (c) => `<path d="M22 40 L17 13 L42 26 Z" fill="${c}"/><path d="M74 40 L79 13 L54 26 Z" fill="${c}"/><rect x="14" y="24" width="68" height="61" rx="29" fill="${c}"/><path d="M25 33 L23 21 L34 27 Z" fill="#ffffff" opacity="0.32"/><path d="M71 33 L73 21 L62 27 Z" fill="#ffffff" opacity="0.32"/>`,
+  },
+  {
+    idx: 3,
+    label: "熊耳",
+    body: (c) => `<circle cx="24" cy="26" r="12" fill="${c}"/><circle cx="72" cy="26" r="12" fill="${c}"/><circle cx="24" cy="26" r="6" fill="#ffffff" opacity="0.28"/><circle cx="72" cy="26" r="6" fill="#ffffff" opacity="0.28"/><rect x="14" y="24" width="68" height="61" rx="29" fill="${c}"/>`,
+  },
+  {
+    idx: 4,
+    label: "爱心",
+    scale: 0.84,
+    dy: 4,
+    body: (c) => `<path d="M48 88 C 18 68 8 46 17 30 C 26 13 44 15 48 31 C 52 15 70 13 79 30 C 88 46 78 68 48 88 Z" fill="${c}"/>`,
+  },
+  {
+    idx: 5,
+    label: "花朵",
+    scale: 0.86,
+    dy: 2,
+    body: (c) => `<g fill="${c}"><circle cx="48" cy="17" r="15"/><circle cx="75" cy="32" r="15"/><circle cx="75" cy="64" r="15"/><circle cx="48" cy="79" r="15"/><circle cx="21" cy="64" r="15"/><circle cx="21" cy="32" r="15"/><circle cx="48" cy="48" r="23"/></g>`,
+  },
+  {
+    idx: 6,
+    label: "云朵",
+    scale: 0.86,
+    dy: 2,
+    body: (c) => `<path d="M27 78 C 12 78 7 61 20 54 C 18 37 37 28 47 39 C 55 22 80 27 78 47 C 93 50 92 78 76 78 Z" fill="${c}"/>`,
+  },
+  {
+    idx: 7,
+    label: "星星",
+    scale: 0.72,
+    dy: 5,
+    body: (c) => `<path d="M48 9 L59.8 34.8 L88 38 L67 58 L73.2 87 L48 72 L22.8 87 L29 58 L8 38 L36.2 34.8 Z" fill="${c}" stroke="${c}" stroke-width="7" stroke-linejoin="round"/>`,
+  },
+  {
+    idx: 8,
+    label: "水滴",
+    scale: 0.84,
+    dy: 7,
+    body: (c) => `<path d="M48 6 C 48 6 18 44 18 63 C 18 81 31 91 48 91 C 65 91 78 81 78 63 C 78 44 48 6 48 6 Z" fill="${c}"/>`,
+  },
+  {
+    idx: 9,
+    label: "小太阳",
+    scale: 0.82,
+    dy: 1,
+    body: (c) => `<g stroke="${c}" stroke-width="6" stroke-linecap="round"><line x1="48" y1="8" x2="48" y2="20"/><line x1="48" y1="80" x2="48" y2="92"/><line x1="8" y1="50" x2="20" y2="50"/><line x1="76" y1="50" x2="88" y2="50"/><line x1="20" y1="22" x2="29" y2="31"/><line x1="67" y1="69" x2="76" y2="78"/><line x1="76" y1="22" x2="67" y2="31"/><line x1="29" y1="69" x2="20" y2="78"/></g><circle cx="48" cy="50" r="25" fill="${c}"/>`,
+  },
+  {
+    idx: 10,
+    label: "皇冠",
+    scale: 0.78,
+    dy: -7,
+    body: (c) => `<path d="M17 68 L10 24 L32 42 L48 16 L64 42 L86 24 L79 68 Z" fill="${c}" stroke="${c}" stroke-width="5" stroke-linejoin="round"/><rect x="16" y="68" width="64" height="14" rx="6" fill="${c}"/><circle cx="10" cy="24" r="5" fill="${c}"/><circle cx="48" cy="16" r="5" fill="${c}"/><circle cx="86" cy="24" r="5" fill="${c}"/>`,
+  },
+];
+
+const CUE_MASCOT_FACES: Array<{ idx: number; label: string }> = [
+  { idx: 1, label: "微笑" },
+  { idx: 2, label: "开心" },
+  { idx: 3, label: "眨眼" },
+  { idx: 4, label: "星星眼" },
+  { idx: 5, label: "圆眼" },
+  { idx: 6, label: "吐舌" },
+  { idx: 7, label: "猫嘴" },
+  { idx: 8, label: "惊讶" },
+  { idx: 9, label: "困困" },
+  { idx: 10, label: "亲亲" },
+];
+
+const CUE_MASCOT_COLORS: Array<{ color: string; label: string; official?: boolean }> = [
+  { color: "#8c8c8c", label: "官方灰", official: true },
+  { color: "#5f9fe8", label: "官方蓝", official: true },
+  { color: "#db665a", label: "官方红", official: true },
+  { color: "#efb63c", label: "官方黄", official: true },
+  { color: "#aa7a64", label: "官方棕", official: true },
+  { color: "#62d4a8", label: "薄荷" },
+  { color: "#a78bfa", label: "薰衣草" },
+  { color: "#ffa25c", label: "蜜桃" },
+  { color: "#42c9c3", label: "青碧" },
+];
+
+function buildCueMascotFaceSvg(faceIdx: number): string {
+  const dark = CUE_MASCOT_DARK;
+  const white = CUE_MASCOT_WHITE;
+  const rose = CUE_MASCOT_ROSE;
+  const blush = `<circle cx="25.5" cy="60" r="4" fill="${rose}" opacity="0.35"/><circle cx="70.5" cy="60" r="4" fill="${rose}" opacity="0.35"/>`;
+  let parts = "";
+  if (faceIdx === 1) {
+    parts = `<circle cx="36" cy="50" r="5.6" fill="${dark}"/><circle cx="60" cy="50" r="5.6" fill="${dark}"/><path d="M40 64 Q48 73 56 64" fill="none" stroke="${dark}" stroke-width="4.2" stroke-linecap="round"/>`;
+  } else if (faceIdx === 2) {
+    parts = `<path d="M28 52 Q36 43 44 52" fill="none" stroke="${dark}" stroke-width="4.4" stroke-linecap="round"/><path d="M52 52 Q60 43 68 52" fill="none" stroke="${dark}" stroke-width="4.4" stroke-linecap="round"/><path d="M39 63 Q48 75 57 63 Z" fill="${rose}" stroke="${dark}" stroke-width="2.6" stroke-linejoin="round"/>`;
+  } else if (faceIdx === 3) {
+    parts = `<circle cx="36" cy="50" r="5.6" fill="${dark}"/><path d="M53 51 Q60 45 67 51" fill="none" stroke="${dark}" stroke-width="4.4" stroke-linecap="round"/><path d="M40 64 Q48 73 56 64" fill="none" stroke="${dark}" stroke-width="4.2" stroke-linecap="round"/>`;
+  } else if (faceIdx === 4) {
+    parts = `<path d="M36 39 L38.9 47.1 L47 50 L38.9 52.9 L36 61 L33.1 52.9 L25 50 L33.1 47.1 Z" fill="${dark}"/><path d="M60 39 L62.9 47.1 L71 50 L62.9 52.9 L60 61 L57.1 52.9 L49 50 L57.1 47.1 Z" fill="${dark}"/><path d="M41 65 Q48 72 55 65" fill="none" stroke="${dark}" stroke-width="4.2" stroke-linecap="round"/>`;
+  } else if (faceIdx === 5) {
+    parts = `<circle cx="35" cy="50" r="9.6" fill="${white}"/><circle cx="36.5" cy="50" r="5.6" fill="${dark}"/><circle cx="38.4" cy="48" r="1.9" fill="${white}"/><circle cx="61" cy="50" r="9.6" fill="${white}"/><circle cx="62.5" cy="50" r="5.6" fill="${dark}"/><circle cx="64.4" cy="48" r="1.9" fill="${white}"/><path d="M43 67 Q48 71 53 67" fill="none" stroke="${dark}" stroke-width="4" stroke-linecap="round"/>`;
+  } else if (faceIdx === 6) {
+    parts = `<circle cx="36" cy="50" r="5.6" fill="${dark}"/><circle cx="60" cy="50" r="5.6" fill="${dark}"/><path d="M40 63 Q48 69 56 63" fill="none" stroke="${dark}" stroke-width="4" stroke-linecap="round"/><path d="M44 67 Q48 78 52 67 Z" fill="${rose}" stroke="${dark}" stroke-width="1.8" stroke-linejoin="round"/>`;
+  } else if (faceIdx === 7) {
+    parts = `<circle cx="36" cy="50" r="5.6" fill="${dark}"/><circle cx="60" cy="50" r="5.6" fill="${dark}"/><path d="M40 63 Q44 69 48 63 Q52 69 56 63" fill="none" stroke="${dark}" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>`;
+  } else if (faceIdx === 8) {
+    parts = `<circle cx="36" cy="49" r="6.4" fill="${dark}"/><circle cx="60" cy="49" r="6.4" fill="${dark}"/><ellipse cx="48" cy="68" rx="4.5" ry="6" fill="${dark}"/>`;
+  } else if (faceIdx === 9) {
+    parts = `<path d="M28 50 Q36 56 44 50" fill="none" stroke="${dark}" stroke-width="4.2" stroke-linecap="round"/><path d="M52 50 Q60 56 68 50" fill="none" stroke="${dark}" stroke-width="4.2" stroke-linecap="round"/><path d="M43 67 Q48 70 53 67" fill="none" stroke="${dark}" stroke-width="4" stroke-linecap="round"/>`;
+  } else {
+    parts = `<path d="M28 51 Q36 44 44 51" fill="none" stroke="${dark}" stroke-width="4.2" stroke-linecap="round"/><path d="M52 51 Q60 44 68 51" fill="none" stroke="${dark}" stroke-width="4.2" stroke-linecap="round"/><path d="M48 73 C 42 69 39 63 43 60 C 46 58 48 60 48 62 C 48 60 50 58 53 60 C 57 63 54 69 48 73 Z" fill="${rose}" stroke="${dark}" stroke-width="1.4" stroke-linejoin="round"/>`;
+  }
+  return blush + parts;
+}
+
 function buildCueMascotDataUrl(color: string, shapeIdx: number, faceIdx: number): string {
-  const c = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : "#4c9dff";
-  const shape = Math.abs(Math.trunc(shapeIdx)) % 4;
-  const face = Math.abs(Math.trunc(faceIdx)) % 6;
-  const dark = "#1f2430";
-  const white = "#ffffff";
-  // 身体外轮廓（4 种形状：机器人 / 猫耳 / 圆团子 / 小熊）
-  let body = "";
-  if (shape === 0) {
-    body = `<rect x="40" y="16" width="16" height="16" rx="4" fill="${c}"/>
-      <rect x="16" y="28" width="64" height="52" rx="16" fill="${c}"/>
-      <rect x="6" y="46" width="12" height="20" rx="6" fill="${c}" transform="rotate(-10 12 56)"/>
-      <rect x="78" y="46" width="12" height="20" rx="6" fill="${c}" transform="rotate(10 84 56)"/>`;
-  } else if (shape === 1) {
-    body = `<path d="M24 38 L20 16 L42 28 Z" fill="${c}"/>
-      <path d="M72 38 L76 16 L54 28 Z" fill="${c}"/>
-      <rect x="16" y="26" width="64" height="56" rx="24" fill="${c}"/>`;
-  } else if (shape === 2) {
-    body = `<line x1="48" y1="14" x2="48" y2="26" stroke="${c}" stroke-width="5" stroke-linecap="round"/>
-      <circle cx="48" cy="12" r="6" fill="${c}"/>
-      <circle cx="48" cy="54" r="32" fill="${c}"/>`;
-  } else {
-    body = `<circle cx="26" cy="26" r="11" fill="${c}"/>
-      <circle cx="70" cy="26" r="11" fill="${c}"/>
-      <rect x="16" y="26" width="64" height="56" rx="26" fill="${c}"/>`;
-  }
-  // 表情（6 种）
-  let faceSvg = "";
-  if (face === 0) {
-    faceSvg = `<circle cx="35" cy="52" r="13" fill="${white}"/>
-      <ellipse cx="36" cy="52" rx="6" ry="8" fill="${dark}"/>
-      <path d="M63 42 L51 52 L63 62" fill="none" stroke="${dark}" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`;
-  } else if (face === 1) {
-    faceSvg = `<circle cx="35" cy="52" r="6" fill="${dark}"/><circle cx="61" cy="52" r="6" fill="${dark}"/>
-      <path d="M40 65 Q48 73 56 65" fill="none" stroke="${dark}" stroke-width="4.5" stroke-linecap="round"/>`;
-  } else if (face === 2) {
-    faceSvg = `<path d="M26 54 Q35 43 44 54" fill="none" stroke="${dark}" stroke-width="5" stroke-linecap="round"/>
-      <path d="M52 54 Q61 43 70 54" fill="none" stroke="${dark}" stroke-width="5" stroke-linecap="round"/>
-      <path d="M39 66 Q48 75 57 66" fill="none" stroke="${dark}" stroke-width="4.5" stroke-linecap="round"/>`;
-  } else if (face === 3) {
-    faceSvg = `<circle cx="35" cy="52" r="8" fill="${white}"/><circle cx="36" cy="52" r="5" fill="${dark}"/>
-      <circle cx="61" cy="52" r="8" fill="${white}"/><circle cx="62" cy="52" r="5" fill="${dark}"/>
-      <path d="M42 68 Q48 71 54 68" fill="none" stroke="${dark}" stroke-width="4" stroke-linecap="round"/>`;
-  } else if (face === 4) {
-    faceSvg = `<circle cx="36" cy="54" r="11" fill="${white}"/><circle cx="37" cy="54" r="5" fill="${dark}"/>
-      <circle cx="63" cy="56" r="4" fill="${dark}"/>
-      <ellipse cx="49" cy="68" rx="5" ry="4" fill="${dark}"/>`;
-  } else {
-    faceSvg = `<circle cx="34" cy="52" r="6" fill="${dark}"/><circle cx="62" cy="52" r="6" fill="${dark}"/>
-      <circle cx="36" cy="50" r="2" fill="${white}"/><circle cx="64" cy="50" r="2" fill="${white}"/>
-      <path d="M42 66 Q48 70 54 66" fill="none" stroke="${dark}" stroke-width="4.5" stroke-linecap="round"/>`;
-  }
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">${body}${faceSvg}</svg>`;
+  const c = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : "#5f9fe8";
+  const normIdx = (v: number): number => {
+    const n = Number.isFinite(v) ? Math.trunc(v) : 1;
+    return n <= 0 ? 1 : ((n - 1) % 10) + 1;
+  };
+  const sh = normIdx(shapeIdx);
+  const fa = normIdx(faceIdx);
+  const spec = CUE_MASCOT_SHAPES[sh - 1];
+  const faceSvg = buildCueMascotFaceSvg(fa);
+  const scale = spec.scale ?? 1;
+  const dy = spec.dy ?? 0;
+  const faceWrap =
+    scale === 1 && dy === 0
+      ? faceSvg
+      : `<g transform="translate(48 ${52 + dy}) scale(${scale}) translate(-48 -52)">${faceSvg}</g>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">${spec.body(c)}${faceWrap}</svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/** 解析「DIY 组合」pref：`mascot:#5f9fe8:4:3`（颜色/身形/表情）；普通预设 id（mascot-blue 等）返回 null。 */
+function parseCueMascotComboPref(pref: string): { color: string; shape: number; face: number } | null {
+  if (!pref.startsWith("mascot:")) return null;
+  const parts = pref.split(":");
+  if (parts.length !== 4) return null;
+  const color = parts[1];
+  const shape = Number(parts[2]);
+  const face = Number(parts[3]);
+  if (!/^#[0-9a-fA-F]{3,8}$/.test(color || "")) return null;
+  if (!Number.isInteger(shape) || shape < 1 || shape > 10) return null;
+  if (!Number.isInteger(face) || face < 1 || face > 10) return null;
+  return { color, shape, face };
+}
+
+function cueMascotComboPref(color: string, shape: number, face: number): string {
+  return `mascot:${color}:${shape}:${face}`;
 }
 
 function parseCueCharacterIcon(icon?: string | null): { color: string; shape: number; face: number } | null {
@@ -16311,26 +16389,33 @@ function parseCueCharacterIcon(icon?: string | null): { color: string; shape: nu
   if (/^https?:\/\//i.test(raw)) return null;
   const params = new URLSearchParams(raw.includes("=") ? raw : "");
   const bg = (params.get("background") || params.get("bg") || "").trim();
-  const shape = Number(((params.get("shape") || "").match(/\d+/) || ["0"])[0]);
-  const face = Number(((params.get("face") || "").match(/\d+/) || ["0"])[0]);
+  const shapeRaw = Number(((params.get("shape") || "").match(/\d+/) || ["1"])[0]);
+  const faceRaw = Number(((params.get("face") || "").match(/\d+/) || ["1"])[0]);
   if (!bg && !params.get("shape") && !params.get("face")) return null;
   return {
     color: /^#[0-9a-fA-F]{3,8}$/.test(bg) ? bg : "#8c8c8c",
-    shape: Number.isFinite(shape) ? shape : 0,
-    face: Number.isFinite(face) ? face : 0,
+    shape: Number.isFinite(shapeRaw) && shapeRaw >= 1 && shapeRaw <= 10 ? Math.trunc(shapeRaw) : 1,
+    face: Number.isFinite(faceRaw) && faceRaw >= 1 && faceRaw <= 10 ? Math.trunc(faceRaw) : 1,
   };
 }
 
 const CUE_MASCOT_PRESET_SPECS: Array<{ id: string; label: string; color: string; shape: number; face: number }> = [
-  { id: "mascot-blue", label: "可爱蓝", color: "#4c9dff", shape: 0, face: 0 },
-  { id: "mascot-coral", label: "珊瑚粉", color: "#ff8f8f", shape: 1, face: 3 },
-  { id: "mascot-brown", label: "暖棕", color: "#b9835f", shape: 0, face: 1 },
-  { id: "mascot-slate", label: "石板灰", color: "#8f98a3", shape: 3, face: 2 },
-  { id: "mascot-mint", label: "薄荷绿", color: "#62d4a8", shape: 2, face: 4 },
-  { id: "mascot-purple", label: "葡萄紫", color: "#a78bfa", shape: 0, face: 2 },
-  { id: "mascot-yellow", label: "柠檬黄", color: "#ffd166", shape: 1, face: 1 },
-  { id: "mascot-orange", label: "蜜桃橙", color: "#ffa25c", shape: 3, face: 0 },
-  { id: "mascot-teal", label: "青碧绿", color: "#42c9c3", shape: 2, face: 3 },
+  { id: "mascot-blue", label: "可爱蓝", color: "#5f9fe8", shape: 1, face: 1 },
+  { id: "mascot-coral", label: "爱心红", color: "#db665a", shape: 4, face: 3 },
+  { id: "mascot-brown", label: "暖棕熊", color: "#aa7a64", shape: 3, face: 1 },
+  { id: "mascot-slate", label: "石板猫", color: "#8c8c8c", shape: 2, face: 4 },
+  { id: "mascot-yellow", label: "太阳黄", color: "#efb63c", shape: 9, face: 2 },
+  { id: "mascot-mint", label: "薄荷花", color: "#62d4a8", shape: 5, face: 6 },
+  { id: "mascot-purple", label: "葡萄星", color: "#a78bfa", shape: 7, face: 4 },
+  { id: "mascot-orange", label: "蜜桃滴", color: "#ffa25c", shape: 8, face: 2 },
+  { id: "mascot-teal", label: "青碧云", color: "#42c9c3", shape: 6, face: 3 },
+  { id: "mascot-crown", label: "皇冠金", color: "#efb63c", shape: 10, face: 10 },
+  { id: "mascot-heart-yellow", label: "爱心黄", color: "#efb63c", shape: 4, face: 7 },
+  { id: "mascot-cloud-purple", label: "云朵紫", color: "#a78bfa", shape: 6, face: 5 },
+  { id: "mascot-cat-red", label: "猫耳红", color: "#db665a", shape: 2, face: 2 },
+  { id: "mascot-star-blue", label: "星星蓝", color: "#5f9fe8", shape: 7, face: 4 },
+  { id: "mascot-flower-peach", label: "花朵橙", color: "#ffa25c", shape: 5, face: 10 },
+  { id: "mascot-sun-red", label: "太阳红", color: "#db665a", shape: 9, face: 3 },
 ];
 
 const CUE_AVATAR_PRESETS: CueAvatarPreset[] = [
@@ -16371,6 +16456,9 @@ let cueAgentAvatarPrefs: Record<string, string> = (() => {
 let cueAvatarPickerUid: string | null = null;
 let cueAvatarPickerName: string | null = null;
 let cueAvatarUrlDraft = "";
+// v31.13：Cue 官方吉祥物 DIY 组合（底色 / 身形 / 表情 三行独立选择 + 实时预览）。
+let cueMascotDraft: { color: string; shape: number; face: number } = { color: "#5f9fe8", shape: 1, face: 1 };
+let cueMascotDraftOwner = "";
 
 function persistCueAgentAvatarPrefs(): void {
   try {
@@ -16412,6 +16500,10 @@ function renderCueAgentAvatarHtml(
     return `<img src="${escapeHtml(url)}" alt="" class="cue-agent-avatar-img" draggable="false" />`;
   }
   if (pref) {
+    const combo = parseCueMascotComboPref(pref);
+    if (combo) {
+      return `<img src="${escapeHtml(buildCueMascotDataUrl(combo.color, combo.shape, combo.face))}" alt="" class="cue-agent-avatar-img" draggable="false" />`;
+    }
     const preset = CUE_AVATAR_PRESETS.find((p) => p.id === pref);
     if (preset) {
       if (preset.img) {
@@ -16506,6 +16598,39 @@ function renderCueAvatarPickerHtml(): string {
             <span class="cue-avatar-preset-label">${escapeHtml(p.label)}</span>
           </button>`;
         }).join("")}
+      </div>
+      <div class="cue-mascot-combo" data-cue-mascot-combo="1">
+        <div class="cue-mascot-combo-head">
+          <span class="cue-mascot-combo-title">${tHtml("官方吉祥物 DIY · 底色 / 身形 / 表情（10 身形 × 10 表情 × 5 官方色）")}</span>
+          <span class="cue-mascot-combo-preview" title="${tHtml("实时预览")}"><img src="${escapeHtml(buildCueMascotDataUrl(cueMascotDraft.color, cueMascotDraft.shape, cueMascotDraft.face))}" alt="" draggable="false" /></span>
+        </div>
+        <div class="cue-mascot-combo-row">
+          <span class="cue-mascot-row-label">${tHtml("底色")}</span>
+          <div class="cue-mascot-color-row">
+            ${CUE_MASCOT_COLORS.map((c) => {
+              const active = cueMascotDraft.color.toLowerCase() === c.color.toLowerCase();
+              return `<button class="cue-mascot-color-chip ${active ? "active" : ""}" data-cue-mascot-color="${escapeHtml(c.color)}" title="${escapeHtml(c.label)}${c.official ? " · 官方色" : ""}" aria-label="${escapeHtml(c.label)}" type="button" style="background:${escapeHtml(c.color)}"></button>`;
+            }).join("")}
+          </div>
+        </div>
+        <div class="cue-mascot-combo-row">
+          <span class="cue-mascot-row-label">${tHtml("身形")}</span>
+          <div class="cue-mascot-btn-grid">
+            ${CUE_MASCOT_SHAPES.map((sp) => {
+              const active = cueMascotDraft.shape === sp.idx;
+              return `<button class="cue-mascot-chip ${active ? "active" : ""}" data-cue-mascot-shape="${sp.idx}" title="${escapeHtml(sp.label)}" type="button"><img src="${escapeHtml(buildCueMascotDataUrl(cueMascotDraft.color, sp.idx, cueMascotDraft.face))}" alt="" draggable="false" /><span>${escapeHtml(sp.label)}</span></button>`;
+            }).join("")}
+          </div>
+        </div>
+        <div class="cue-mascot-combo-row">
+          <span class="cue-mascot-row-label">${tHtml("表情")}</span>
+          <div class="cue-mascot-btn-grid cue-mascot-face-grid">
+            ${CUE_MASCOT_FACES.map((fc) => {
+              const active = cueMascotDraft.face === fc.idx;
+              return `<button class="cue-mascot-chip face ${active ? "active" : ""}" data-cue-mascot-face="${fc.idx}" title="${escapeHtml(fc.label)}" type="button"><img src="${escapeHtml(buildCueMascotDataUrl(cueMascotDraft.color, cueMascotDraft.shape, fc.idx))}" alt="" draggable="false" /><span>${escapeHtml(fc.label)}</span></button>`;
+            }).join("")}
+          </div>
+        </div>
       </div>
       <div class="cue-avatar-picker-custom">
         <input id="cue-avatar-url-input" class="modal-input" type="text" placeholder="${tHtml("粘贴图片 URL 或 data:image…")}" value="${escapeHtml(cueAvatarUrlDraft)}" />
@@ -16688,6 +16813,13 @@ let earlierMessages: {
   lastRecent: GroupChatMessage[];
 } | null = null;
 
+// v31.13：协议聊天（Cue / Muse / Hark / Dot / 群聊）DOM 分页：默认只渲染最近 100 条，
+// 更早消息仍完整保留在状态/磁盘里；顶部「加载更早消息（还有 N 条）」每次再展开 100 条。
+const CHAT_PAGE_SIZE = 100;
+const chatVisibleLimits: Record<string, number> = {};
+// 记录本次整页 render 实际渲染到的聊天 owner；切到别的会话后未再渲染的 owner 自动重置回默认 100 条。
+let renderedChatOwners = new Set<string>();
+
 function getRecentMessagesForOwner(state: ManagerSnapshot, owner: string): GroupChatMessage[] {
   if (owner.startsWith("group:")) {
     const gid = owner.slice("group:".length);
@@ -16713,6 +16845,7 @@ function getRecentMessagesForOwner(state: ManagerSnapshot, owner: string): Group
 }
 
 function chatPage(state: ManagerSnapshot, owner: string, recent: GroupChatMessage[], query: string) {
+  renderedChatOwners.add(owner);
   const start = state.historyStarts?.[owner] ?? 0;
   if (earlierMessages && earlierMessages.owner !== owner) {
     earlierMessages = null;
@@ -16746,17 +16879,37 @@ function chatPage(state: ManagerSnapshot, owner: string, recent: GroupChatMessag
   const before = earlierMessages ? earlierMessages.from : start;
   const matches = (m: GroupChatMessage) =>
     m.content.toLowerCase().includes(query) || (m.senderName ?? "").toLowerCase().includes(query);
-  const messages = query ? recent.filter(matches) : recent;
-  const history = query ? loaded.filter(matches) : loaded;
+  const allMessages = query ? recent.filter(matches) : recent;
+  const allHistory = query ? loaded.filter(matches) : loaded;
+  // v31.13：默认只渲染最近 CHAT_PAGE_SIZE 条（搜索时显示全部命中）；被折叠的更早消息仍在状态里，点按钮再展开。
+  let messages = allMessages;
+  let history = allHistory;
+  let hiddenOlder = 0;
+  if (!query) {
+    const limit = Math.max(CHAT_PAGE_SIZE, chatVisibleLimits[owner] ?? CHAT_PAGE_SIZE);
+    const overflow = Math.max(0, allHistory.length + allMessages.length - limit);
+    if (overflow > 0) {
+      hiddenOlder = overflow;
+      if (overflow >= allHistory.length) {
+        messages = allMessages.slice(overflow - allHistory.length);
+        history = [];
+      } else {
+        messages = allMessages;
+        history = allHistory.slice(overflow);
+      }
+    }
+  }
   return {
     owner, messages, history, before,
     visible: messages.length + history.length, total: recent.length + loaded.length,
+    remainingOlder: hiddenOlder + before,
   };
 }
 
-function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>): string {
-  const button = before > 0
-    ? `<button class="mini-link-btn" type="button" data-history-owner="${escapeHtml(owner)}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
+function renderHistory({ owner, before, history, remainingOlder }: ReturnType<typeof chatPage>): string {
+  const remaining = remainingOlder ?? before;
+  const button = remaining > 0
+    ? `<div class="chat-history-more-row"><button class="chat-history-more-btn" type="button" data-history-owner="${escapeHtml(owner)}" data-history-before="${before}">${tHtml("加载更早消息（还有 {0} 条）", String(remaining))}</button></div>`
     : "";
   return button + history.map((message) => {
     const name = message.role === "user" ? t("我") : message.senderName;
@@ -16774,45 +16927,69 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
   }).join("");
 }
 
-async function loadHistory(button: HTMLButtonElement): Promise<void> {
+async function loadEarlierPageIntoState(owner: string, before: number): Promise<boolean> {
+  if (!snapshot) return false;
+  const prevRecent = getRecentMessagesForOwner(snapshot, owner).slice();
+  let page: GroupChatMessage[];
+  try {
+    page = await invoke<GroupChatMessage[]>("load_chat_history", { owner, before });
+  } catch (error) {
+    showInlineNotice(String(error));
+    return false;
+  }
+  if (!page.length || !snapshot) return false;
+  const curStart = snapshot.historyStarts?.[owner] ?? 0;
+  const curRecent = getRecentMessagesForOwner(snapshot, owner);
+  if (earlierMessages?.owner === owner && earlierMessages.from === before) {
+    earlierMessages = {
+      ...earlierMessages,
+      from: Math.max(0, before - page.length),
+      messages: [...page, ...earlierMessages.messages],
+    };
+  } else if (!earlierMessages && curStart >= before) {
+    const delta = curStart - before;
+    if (delta > prevRecent.length) return false;
+    const curRecentIds = new Set(curRecent.map((m) => m.id));
+    const pageIds = new Set(page.map((m) => m.id));
+    const slid = prevRecent
+      .slice(0, delta)
+      .filter((m) => !curRecentIds.has(m.id) && !pageIds.has(m.id));
+    earlierMessages = {
+      owner,
+      from: Math.max(0, before - page.length),
+      to: curStart,
+      messages: slid.length ? [...page, ...slid] : page,
+      lastRecent: curRecent.slice(),
+    };
+  } else {
+    return false;
+  }
+  return true;
+}
+
+async function expandOlderMessages(button: HTMLButtonElement): Promise<void> {
   const owner = button.dataset.historyOwner;
-  const before = Number(button.dataset.historyBefore);
   const container = button.closest<HTMLElement>("[data-chat-scroll-key]");
-  const start = owner && snapshot?.historyStarts?.[owner];
-  if (!owner || !start || !container || button.disabled) return;
-  const prevRecent = snapshot ? getRecentMessagesForOwner(snapshot, owner).slice() : [];
+  if (!owner || !container || !snapshot || button.disabled) return;
+  const height = container.scrollHeight;
+  const top = container.scrollTop;
+  const key = container.dataset.chatScrollKey!;
   button.disabled = true;
   try {
-    const page = await invoke<GroupChatMessage[]>("load_chat_history", { owner, before });
-    if (!button.isConnected || !page.length) return;
-    const curStart = snapshot?.historyStarts?.[owner] ?? 0;
-    const curRecent = snapshot ? getRecentMessagesForOwner(snapshot, owner) : [];
-    const height = container.scrollHeight;
-    const top = container.scrollTop;
-    const key = container.dataset.chatScrollKey!;
-    if (earlierMessages?.owner === owner && earlierMessages.from === before) {
-      earlierMessages = {
-        ...earlierMessages,
-        from: Math.max(0, before - page.length),
-        messages: [...page, ...earlierMessages.messages],
-      };
-    } else if (!earlierMessages && curStart >= before) {
-      const delta = curStart - before;
-      if (delta > prevRecent.length) return;
-      const curRecentIds = new Set(curRecent.map((m) => m.id));
-      const pageIds = new Set(page.map((m) => m.id));
-      const slid = prevRecent
-        .slice(0, delta)
-        .filter((m) => !curRecentIds.has(m.id) && !pageIds.has(m.id));
-      earlierMessages = {
-        owner,
-        from: Math.max(0, before - page.length),
-        to: curStart,
-        messages: slid.length ? [...page, ...slid] : page,
-        lastRecent: curRecent.slice(),
-      };
-    } else {
-      return;
+    // v31.13：每次点击再多展开 100 条；状态窗口里不够时再按需从磁盘拉更早历史（40 条/页，直到凑够或取完）。
+    chatVisibleLimits[owner] = (chatVisibleLimits[owner] ?? CHAT_PAGE_SIZE) + CHAT_PAGE_SIZE;
+    for (let i = 0; i < 8; i += 1) {
+      if (!snapshot) break;
+      const start = snapshot.historyStarts?.[owner] ?? 0;
+      const cursor = earlierMessages?.owner === owner ? earlierMessages.from : start;
+      if (cursor <= 0) break;
+      const loadedCount =
+        (earlierMessages?.owner === owner ? earlierMessages.messages.length : 0) +
+        getRecentMessagesForOwner(snapshot, owner).length;
+      const limit = chatVisibleLimits[owner] ?? CHAT_PAGE_SIZE;
+      if (loadedCount >= limit) break;
+      const ok = await loadEarlierPageIntoState(owner, cursor);
+      if (!ok) break;
     }
     rerenderPreservingScroll();
     const updated = document.querySelector<HTMLElement>(`[data-chat-scroll-key="${CSS.escape(key)}"]`);
@@ -16935,6 +17112,12 @@ function renderDirectChatShell(
               ) {
                 return "";
               }
+              // v31.13：Cue 消息已确认送达、只是对方暂未返回回复——不再显示吓人的红色「发送失败」，
+              // 改为灰字轻提示「收到，主人」+ 中性重试；真正的断线/超时/鉴权/上传失败仍走红色错误。
+              const isCueDeliveredNoReply =
+                cfg.providerId === "cue" &&
+                msg.status === "error" &&
+                (msg.error ?? "").trim() === "Cue 未返回有效回复";
               const statusPill =
                 msg.status === "sending"
                   ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
@@ -16944,7 +17127,7 @@ function renderDirectChatShell(
                       ? `<span class="group-status-pill warn">${tHtml("待授权确认")}</span>`
                       : msg.status === "needs_auth"
                         ? `<span class="group-status-pill warn">${tHtml("需重新授权")}</span>`
-                        : msg.status === "error"
+                        : msg.status === "error" && !isCueDeliveredNoReply
                           ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
                           : "";
               const mediaItems = msg.media ?? [];
@@ -16964,11 +17147,13 @@ function renderDirectChatShell(
                   ? `${displayDirectContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayDirectContent, [])}</div>` : ""}${mediaHtml}`
                   : hasNoteActions
                     ? ""
-                    : msg.status === "sending"
-                      ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
-                      : msg.status === "streaming"
-                        ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
-                        : "";
+                    : isCueDeliveredNoReply
+                      ? `<div class="direct-noreply-row"><span class="direct-noreply-hint">${tHtml("收到，主人")}</span><button class="mini-link-btn direct-noreply-retry" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重试")}</button></div>`
+                      : msg.status === "sending"
+                        ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
+                        : msg.status === "streaming"
+                          ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
+                          : "";
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
                   ? `<div class="direct-approval-card">
@@ -16986,7 +17171,7 @@ function renderDirectChatShell(
                     </div>`
                   : "";
               const errHtml =
-                msg.status === "error" || msg.status === "needs_auth"
+                msg.status === "needs_auth" || (msg.status === "error" && !isCueDeliveredNoReply)
                   ? `<div class="group-error-box">
                       ${msg.error ? `<span>${escapeHtml(tBackend(msg.error))}</span>` : ""}
                       <div class="direct-error-inline-actions">
@@ -17072,7 +17257,7 @@ function renderDirectChatShell(
                   <div class="group-msg-avatar${cfg.providerId === "cue" ? " cue-agent-bubble-avatar" : ""}"${cueAvatarAttrHtml}>${bubbleAvatarHtml}</div>
                   <div class="group-msg-main">
                     ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
-                    <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
+                    <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" && !isCueDeliveredNoReply ? "has-error" : ""}">
                       ${bodyContent}
                       ${approvalHtml}
                       ${noteActionsHtml}
@@ -19061,6 +19246,46 @@ function renderGroupMessagesHtml(
     groupAliasCounts.set(k, (groupAliasCounts.get(k) ?? 0) + 1);
   }
   let prevGroupMsgMs: number | null = null;
+  // v31.13：群聊里 Cue 成员「已送达但全员沉默」（全员均为 Cue 未返回有效回复、无正文无附件）时，
+  // 不再渲染 3 个假的失败气泡，而是合并成一条灰字轻提示：`成员A、成员B：收到，主人`。
+  const cueSilentNoReplyMsg = (m: GroupChatMessage): boolean =>
+    m.role === "assistant" &&
+    m.status === "error" &&
+    (m.error ?? "").trim() === "Cue 未返回有效回复" &&
+    m.sender?.providerId === "cue" &&
+    !m.content.trim() &&
+    (m.media?.length ?? 0) === 0;
+  const silentRoundHintById = new Map<string, { names: string[]; firstMsgId: string }>();
+  const suppressedSilentIds = new Set<string>();
+  {
+    const groupsByRound = new Map<string, GroupChatMessage[]>();
+    const roundOrder: string[] = [];
+    let lastUserKey = "start";
+    page.messages.forEach((m, idx) => {
+      if (m.role === "user") {
+        lastUserKey = `u:${m.id || idx}`;
+        return;
+      }
+      if (m.role !== "assistant") return;
+      const key = m.task?.userMsgId ? `t:${m.task.userMsgId}` : lastUserKey;
+      if (!groupsByRound.has(key)) {
+        groupsByRound.set(key, []);
+        roundOrder.push(key);
+      }
+      groupsByRound.get(key)!.push(m);
+    });
+    for (const key of roundOrder) {
+      const list = groupsByRound.get(key) ?? [];
+      if (list.length === 0 || !list.every(cueSilentNoReplyMsg)) continue;
+      const names: string[] = [];
+      for (const am of list) {
+        const nm = resolveGroupMessageSenderName(state, am).trim();
+        if (nm && !names.includes(nm)) names.push(nm);
+        suppressedSilentIds.add(am.id);
+      }
+      silentRoundHintById.set(list[0].id, { names, firstMsgId: list[0].id });
+    }
+  }
   return renderHistory(page) + (activeGroup.messages.length === 0
     ? `
       <div class="group-empty-chat">
@@ -19144,6 +19369,20 @@ function renderGroupMessagesHtml(
               `;
             }
 
+            if (suppressedSilentIds.has(msg.id)) {
+              const info = silentRoundHintById.get(msg.id);
+              if (!info) return "";
+              const silentNames = info.names.join("、");
+              const silentHintText = silentNames ? t("{0}：收到，主人", silentNames) : t("收到，主人");
+              return `
+                ${timeDividerHtml}
+                <div class="group-msg-noreply-row" data-silent-round-hint="1">
+                  <span class="direct-noreply-hint">${escapeHtml(silentHintText)}</span>
+                  <button class="mini-link-btn direct-noreply-retry" data-retry-msg-id="${escapeHtml(info.firstMsgId)}" type="button">${tHtml("重试")}</button>
+                </div>
+              `;
+            }
+
             const senderKey = msg.sender;
             const meta = senderKey ? resolveMemberMeta(state, senderKey) : null;
             const senderDisplayName = resolveGroupMessageSenderName(state, msg);
@@ -19169,6 +19408,11 @@ function renderGroupMessagesHtml(
                 ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
                 : `data-jump-provider="${escapeHtml(senderKey.providerId)}" data-jump-uuid="${escapeHtml(senderKey.uuid)}"`
               : "";
+            // v31.13：Cue 已送达但暂未回复——灰字轻提示，不标红「发送受阻/发送失败」。
+            const isCueDeliveredNoReply =
+              senderKey?.providerId === "cue" &&
+              msg.status === "error" &&
+              (msg.error ?? "").trim() === "Cue 未返回有效回复";
             const statusPill =
               msg.status === "queued"
                 ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
@@ -19180,7 +19424,7 @@ function renderGroupMessagesHtml(
                       ? `<span class="group-status-pill warn">${tHtml("待交互确认")}</span>`
                       : msg.status === "needs_auth"
                         ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
-                        : msg.status === "error"
+                        : msg.status === "error" && !isCueDeliveredNoReply
                           ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
                           : "";
             const stagePill = msg.stageLabel
@@ -19205,13 +19449,15 @@ function renderGroupMessagesHtml(
                 ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayGroupContent, memberAliases)}</div>` : ""}${mediaHtml}`
                 : hasNoteActions
                   ? ""
-                  : msg.status === "queued"
-                    ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
-                    : msg.status === "sending"
-                      ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
-                      : msg.status === "streaming"
-                        ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
-                        : "";
+                  : isCueDeliveredNoReply
+                    ? `<div class="direct-noreply-row"><span class="direct-noreply-hint">${tHtml("收到，主人")}</span><button class="mini-link-btn direct-noreply-retry" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button></div>`
+                    : msg.status === "queued"
+                      ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
+                      : msg.status === "sending"
+                        ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
+                        : msg.status === "streaming"
+                          ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
+                          : "";
 
             const canSyncReply = Boolean(
               senderKey &&
@@ -19282,8 +19528,10 @@ function renderGroupMessagesHtml(
                     </div>
                   </div>
                 `
-                : msg.status === "error" && msg.error
-                  ? `
+                : isCueDeliveredNoReply
+                  ? ""
+                  : msg.status === "error" && msg.error
+                    ? `
                     <div class="group-error-box">
                       <span>${escapeHtml(tBackend(msg.error))}</span>
                       <div class="group-error-ops">
@@ -19309,7 +19557,7 @@ function renderGroupMessagesHtml(
                     ${stagePill}
                     ${statusPill}
                   </div>
-                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
+                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" && !isCueDeliveredNoReply ? "has-error" : ""}">
                     ${bodyContent}
                     ${noteActionsHtml}
                     ${groupApprovalCard}
@@ -19867,6 +20115,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  renderedChatOwners = new Set<string>();
   document.documentElement.dataset.platform = snapshot.platform;
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
@@ -20229,6 +20478,10 @@ function render(): void {
         onSelect: (el) => el.click(),
       }
     );
+  }
+  // v31.13：切到别的会话后，不再渲染的聊天分页上限重置回默认 100 条。
+  for (const ownerKey of Object.keys(chatVisibleLimits)) {
+    if (!renderedChatOwners.has(ownerKey)) delete chatVisibleLimits[ownerKey];
   }
   hydrateCachedMediaElements();
   if (accountInputSelection) {
@@ -22212,11 +22465,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerenderPreservingScroll();
   });
 
-  document.querySelector("#sponsor-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "none") return;
-    void setModal({ kind: "sponsor" });
-  });
-
   document.querySelector("#fp-kernel-btn")?.addEventListener("click", async () => {
     // v30（问题 #8）：点指纹内核按钮 → 统一的「指纹内核管理」弹窗（自动下载 / 手动导入 zip / 一键清理旧内核），
     // 不再连弹原生 confirm 绕「取消后才给手动导入入口」；全程不弹顶条 toast。
@@ -23211,10 +23459,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind === "thanks" && !modal.loading) {
       void openSpecialThanksModal(true);
     }
-  });
-
-  document.querySelector("#thanks-open-sponsor-btn")?.addEventListener("click", () => {
-    void setModal({ kind: "sponsor" });
   });
 
   // v13：主窗口拖动改为「文档级事件委托 + 统一判定」，不再给每个 [data-wx-drag] 元素逐个绑 mousedown：
@@ -27949,6 +28193,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cueAvatarPickerUid = btn.dataset.cueAvatarUid ?? "";
         cueAvatarPickerName = btn.dataset.cueAvatarName ?? "";
         cueAvatarUrlDraft = "";
+        // v31.13：初始化 DIY 组合草稿（当前头像若已是吉祥物/预设则回显，否则默认官方蓝圆团子）。
+        const owner = cueAvatarPickerUid || cueAvatarPickerName;
+        if (cueMascotDraftOwner !== owner) {
+          cueMascotDraftOwner = owner;
+          const curPref = lookupCueAgentAvatarPref(cueAvatarPickerUid, cueAvatarPickerName);
+          const combo = parseCueMascotComboPref(curPref);
+          const spec = CUE_MASCOT_PRESET_SPECS.find((sp) => sp.id === curPref);
+          if (combo) {
+            cueMascotDraft = { color: combo.color, shape: combo.shape, face: combo.face };
+          } else if (spec) {
+            cueMascotDraft = { color: spec.color, shape: spec.shape, face: spec.face };
+          } else {
+            cueMascotDraft = { color: "#5f9fe8", shape: 1, face: 1 };
+          }
+        }
         rerenderPreservingScroll();
       };
       btn.addEventListener("click", openCueAvatarPicker);
@@ -27973,6 +28232,40 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cueAvatarPickerName = null;
         cueAvatarUrlDraft = "";
         rerenderPreservingScroll();
+      });
+    });
+    // v31.13：吉祥物 DIY 三行独立选择（底色 / 身形 / 表情），点一下立即生效并保持选择器打开，方便连续微调。
+    const applyCueMascotDraft = (): void => {
+      const ownerUid = (cueAvatarPickerUid ?? "").trim();
+      const ownerName = (cueAvatarPickerName ?? "").trim();
+      saveCueAgentAvatarPref(ownerUid, ownerName, cueMascotComboPref(cueMascotDraft.color, cueMascotDraft.shape, cueMascotDraft.face));
+      rerenderPreservingScroll();
+    };
+    directScopeAll<HTMLButtonElement>("[data-cue-mascot-color]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const color = (btn.dataset.cueMascotColor ?? "").trim();
+        if (!/^#[0-9a-fA-F]{3,8}$/.test(color)) return;
+        cueMascotDraft = { ...cueMascotDraft, color };
+        applyCueMascotDraft();
+      });
+    });
+    directScopeAll<HTMLButtonElement>("[data-cue-mascot-shape]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const shape = Number(btn.dataset.cueMascotShape ?? "");
+        if (!Number.isInteger(shape) || shape < 1 || shape > 10) return;
+        cueMascotDraft = { ...cueMascotDraft, shape };
+        applyCueMascotDraft();
+      });
+    });
+    directScopeAll<HTMLButtonElement>("[data-cue-mascot-face]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const face = Number(btn.dataset.cueMascotFace ?? "");
+        if (!Number.isInteger(face) || face < 1 || face > 10) return;
+        cueMascotDraft = { ...cueMascotDraft, face };
+        applyCueMascotDraft();
       });
     });
     const cueAvatarUrlInput = document.querySelector<HTMLInputElement>("#cue-avatar-url-input");
@@ -32599,8 +32892,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         await openSettingsModal("appearance");
       } else if (act === "cycle-theme") {
         cycleThemeMode();
-      } else if (act === "open-sponsor") {
-        await setModal({ kind: "sponsor" });
       } else if (act && snapshot && !isMobilePlatform(snapshot.platform)) {
         const extCtx = buildDesktopExtensionContext(snapshot);
         for (const ext of getDesktopExtensions()) {
@@ -33396,7 +33687,7 @@ async function bootstrap(): Promise<void> {
     }
     const historyButton = target?.closest<HTMLButtonElement>("button[data-history-owner]");
     if (historyButton) {
-      void loadHistory(historyButton);
+      void expandOlderMessages(historyButton);
       return;
     }
     const anchor = target?.closest<HTMLAnchorElement>("a.md-link[href], a.group-media-file[href], a.group-media-img-link[href], .group-media-doc-ops a[href], .modal-footer a.btn[href]");
