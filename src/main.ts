@@ -1498,28 +1498,50 @@ function renderMessageMediaHtml(
     localPath?: string | null;
     textPreview?: string | null;
     sizeBytes?: number | null;
-  }>
+  }>,
+  ctx?: { providerId?: string; accountUuid?: string }
 ): string {
   if (!mediaItems || mediaItems.length === 0) return "";
-  const cards = mediaItems
+  // v31.16：屏蔽旧历史记录里残留的 /device-attachments/attachment: 裂图占位（除非有有效本地缓存）。
+  const visibleItems = mediaItems.filter((m) => {
+    const u = (m.url || "").trim();
+    const broken = u.includes("/device-attachments/attachment:") || u.startsWith("attachment:");
+    return !(broken && !(m.localPath && m.localPath.trim()));
+  });
+  if (visibleItems.length === 0) return "";
+  const ctxAttrs = [
+    ctx?.providerId ? ` data-media-download-provider="${escapeHtml(ctx.providerId)}"` : "",
+    ctx?.accountUuid ? ` data-media-download-account="${escapeHtml(ctx.accountUuid)}"` : "",
+  ].join("");
+  const cards = visibleItems
     .map((m) => {
       const displayName = m.name?.trim() || t("附件");
       const safeName = escapeHtml(displayName);
       const safeUrl = escapeHtml(m.url);
-      const safeCache = m.localPath ? escapeHtml(m.localPath) : "";
+      const hasLocal = Boolean(m.localPath && m.localPath.trim());
+      const safeCache = hasLocal ? escapeHtml(m.localPath as string) : "";
       const safeMime = m.mimeType ? escapeHtml(m.mimeType) : "";
       const safePreview = m.textPreview ? escapeHtml(m.textPreview.slice(0, 1500)) : "";
       const sizeStr = formatFileBytes(m.sizeBytes);
-      const readyBlob = m.localPath ? mediaObjectUrlCache.get(m.localPath) ?? "" : "";
+      const readyBlob = hasLocal ? mediaObjectUrlCache.get(m.localPath as string) ?? "" : "";
       const imgSrc = readyBlob || m.url;
       const dimKey = m.localPath || m.url;
       const cachedDim = dimKey ? mediaImageDimensions.get(dimKey) : undefined;
       const dimAttrs = cachedDim
         ? ` width="${cachedDim.width}" height="${cachedDim.height}" style="width:${cachedDim.width}px;height:${cachedDim.height}px"`
         : "";
+      // v31.16：全媒体/全文件统一只放一个「下载」按钮（不再出现「保存」+「下载」两个）。
+      // 有本地缓存 → 走本地保存；没有本地缓存但有 http(s)/data URL → 后端带 Cookie/代理拉取并直接存进下载目录。
+      const rawUrl = (m.url || "").trim();
+      const urlDownloadable = !hasLocal && (isSafeExternalHttpUrl(rawUrl) || rawUrl.startsWith("data:"));
+      const downloadBtnHtml = hasLocal
+        ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("下载")}</button>`
+        : urlDownloadable
+          ? `<button class="mini-btn" data-media-download-url="${safeUrl}" data-media-download-name="${safeName}"${ctxAttrs} type="button">${tHtml("下载")}</button>`
+          : "";
 
       if (m.kind === "image") {
-        const imgTag = m.localPath
+        const imgTag = hasLocal
           ? `<img class="group-media-img" ${imgSrc ? `src="${escapeHtml(imgSrc)}"` : ""} data-cache-file="${safeCache}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} loading="lazy" decoding="async" alt="${escapeHtml(m.name || t("生成图片"))}" />`
           : `<img class="group-media-img" src="${safeUrl}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} loading="lazy" decoding="async" alt="${escapeHtml(m.name || t("生成图片"))}" />`;
         return `
@@ -1535,38 +1557,31 @@ function renderMessageMediaHtml(
               data-media-name="${safeName}"
               title="${escapeHtml(m.name || t("点击查看大图"))}"
             >${imgTag}</button>
-            ${
-              m.localPath
-                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button></div>`
-                : ""
-            }
+            ${downloadBtnHtml ? `<div class="group-media-doc-ops">${downloadBtnHtml}</div>` : ""}
           </div>
         `;
       }
 
       if (m.kind === "video") {
-        const srcAttr = m.localPath
+        const srcAttr = hasLocal
           ? `${readyBlob ? `src="${escapeHtml(readyBlob)}" ` : ""}data-cache-file="${safeCache}"`
           : `src="${safeUrl}"`;
         return `
           <div class="group-media-video-wrap">
             <video class="group-media-video" ${srcAttr} controls preload="metadata"></video>
-            <div class="group-media-doc-ops">
-              ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存到下载")}</button>` : ""}
-              ${!m.localPath && isSafeExternalHttpUrl(m.url) ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开链接")}</a>` : ""}
-            </div>
+            ${downloadBtnHtml ? `<div class="group-media-doc-ops">${downloadBtnHtml}</div>` : ""}
           </div>
         `;
       }
 
       if (m.kind === "audio") {
-        const srcAttr = m.localPath
+        const srcAttr = hasLocal
           ? `${readyBlob ? `src="${escapeHtml(readyBlob)}" ` : ""}data-cache-file="${safeCache}"`
           : `src="${safeUrl}"`;
         return `
           <div class="group-media-audio-wrap">
             <audio class="group-media-audio" ${srcAttr} controls preload="metadata"></audio>
-            ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button>` : ""}
+            ${downloadBtnHtml ? `<div class="group-media-doc-ops">${downloadBtnHtml}</div>` : ""}
           </div>
         `;
       }
@@ -1576,7 +1591,7 @@ function renderMessageMediaHtml(
       const snippet = m.textPreview
         ? m.textPreview.trim().slice(0, 140)
         : "";
-      const previewUrl = m.localPath && m.url.startsWith("data:") ? "" : safeUrl;
+      const previewUrl = hasLocal && m.url.startsWith("data:") ? "" : safeUrl;
       return `
         <div class="group-media-doc-card">
           <div class="group-media-doc-head">
@@ -1593,22 +1608,41 @@ function renderMessageMediaHtml(
                 ? `<button class="mini-btn primary-text" type="button" data-media-preview-btn="1" data-media-kind="${escapeHtml(m.kind === "document" ? "document" : "file")}" data-media-url="${previewUrl}" data-media-cache="${safeCache}" data-media-mime="${safeMime}" data-media-name="${safeName}" data-media-preview-text="${safePreview}" data-media-size="${m.sizeBytes ?? ""}">${tHtml("预览")}</button>`
                 : ""
             }
-            ${
-              m.localPath
-                ? `<button class="mini-btn" type="button" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}">${tHtml("保存")}</button>`
-                : ""
-            }
-            ${
-              !m.localPath && isSafeExternalHttpUrl(m.url)
-                ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开")}</a>`
-                : ""
-            }
+            ${downloadBtnHtml}
           </div>
         </div>
       `;
     })
     .join("");
   return `<div class="group-msg-media">${cards}</div>`;
+}
+
+// v31.16：媒体/文件卡片「下载」按钮（无本地缓存、仅有 URL 时）——由后端带 Cookie/代理拉取并写入下载目录。
+function bindMediaDownloadUrlButtons(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>("[data-media-download-url]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const url = btn.dataset.mediaDownloadUrl ?? "";
+      const name = btn.dataset.mediaDownloadName || null;
+      const providerId = btn.dataset.mediaDownloadProvider || null;
+      const accountUuid = btn.dataset.mediaDownloadAccount || null;
+      if (!url) return;
+      const prevText = btn.textContent ?? t("下载");
+      btn.textContent = t("下载中…");
+      try {
+        const savedPath = await invoke<string>("download_media_url_to_downloads", {
+          url,
+          suggestedName: name,
+          providerId,
+          accountUuid,
+        });
+        showInlineNotice(t("已保存：{0}", savedPath));
+      } catch (err) {
+        showInlineNotice(String(err));
+      } finally {
+        btn.textContent = prevText;
+      }
+    });
+  });
 }
 
 let directTopicsOpen = false;
@@ -5086,13 +5120,119 @@ interface SidebarQuotaSummary {
   title: string;
 }
 
+// ===== v31.16：额度统一展示规则 =====
+// 全部平台只显示「剩余百分比」：有周期的加周期前缀（5h剩 / 日剩 / 周剩 / 月剩），没有周期的写「剩余 XX%」；
+// 不再出现「已用」和「余」（语音会听成 1）；进度条填充比例统一按剩余百分比画（剩 95% → 填 95%）。
+type QuotaCycleUnit = "5h" | "日" | "周" | "月" | "";
+
+function quotaCycleFromText(text: string | null | undefined): QuotaCycleUnit {
+  const s = (text ?? "").toLowerCase();
+  if (!s) return "";
+  if (/5\s*小时|5\s*h\b|5h/.test(s)) return "5h";
+  if (/周|week/.test(s)) return "周";
+  if (/月|month/.test(s)) return "月";
+  if (/日|天|daily|day/.test(s)) return "日";
+  return "";
+}
+
+function quotaResetSpanHours(subtext: string | null | undefined): number | null {
+  const s = (subtext ?? "").trim();
+  if (!s) return null;
+  let hours = 0;
+  let any = false;
+  const d = s.match(/(\d+(?:\.\d+)?)\s*(?:天|day)/i);
+  const h = s.match(/(\d+)\s*(?:小时|h\b|hour)/i);
+  const m = s.match(/(\d+)\s*(?:分钟|分|min)/i);
+  if (d) { hours += parseFloat(d[1]) * 24; any = true; }
+  if (h) { hours += parseInt(h[1], 10); any = true; }
+  if (m) { hours += parseInt(m[1], 10) / 60; any = true; }
+  return any ? hours : null;
+}
+
+function quotaRemainingPercent(usedPercent: number | null | undefined): number | null {
+  if (typeof usedPercent !== "number" || !Number.isFinite(usedPercent)) return null;
+  return Math.max(0, Math.min(100, Math.round(100 - usedPercent)));
+}
+
+function quotaCyclePrefix(unit: QuotaCycleUnit): string {
+  if (unit === "5h") return t("5h剩");
+  if (unit === "日") return t("日剩");
+  if (unit === "周") return t("周剩");
+  if (unit === "月") return t("月剩");
+  return "";
+}
+
+/** 根据标签 / 重置跨度自动决定周期前缀，并拼出「周剩 95% / 剩余 95%」/「额外剩余 20%」。 */
+function quotaRemainingLabel(
+  usedPercent: number | null | undefined,
+  label: string | null | undefined,
+  subtext: string | null | undefined,
+  opts?: { extra?: boolean; fallbackText?: string }
+): string {
+  const rem = quotaRemainingPercent(usedPercent);
+  if (rem === null) {
+    const fbRaw = (opts?.fallbackText ?? "").trim();
+    const mUsed = fbRaw.match(/已(?:使用|用)\s*(\d+)\s*%/);
+    if (mUsed) {
+      // 没有百分数字段、只有「已使用 X%」文案时，换算成剩余百分比再显示。
+      return quotaRemainingLabel(parseInt(mUsed[1], 10), label, subtext, opts);
+    }
+    const fb = fbRaw.replace(/^余\s*/, "剩余 ");
+    return fb ? tBackend(fb) : "";
+  }
+  if (opts?.extra && /额外的使用额度|额外额度|额外/.test(label ?? "")) {
+    return t("额外剩余 {0}%", rem);
+  }
+  let unit = quotaCycleFromText(label);
+  if (!unit) {
+    // Muse 等：标签里没写周期时，按重置距离判断（> 24h 视为周额度）。
+    const span = quotaResetSpanHours(subtext);
+    if (span !== null && span > 24) unit = "周";
+  }
+  const prefix = quotaCyclePrefix(unit);
+  return prefix ? `${prefix} ${rem}%` : t("剩余 {0}%", rem);
+}
+
+/** 详情/悬停卡片里重置行的文案：重置：xxx 后重置；有效期说明（如「从不过期」）写成 有效期：xxx。 */
+function quotaResetLineText(raw: string | null | undefined, kind: "plan" | "extra"): string {
+  const clean = (raw ?? "").trim();
+  if (!clean) return "";
+  const short = kind === "plan" ? formatShortResetText(clean) : tBackend(clean);
+  if (!short) return "";
+  if (/重置|reset/i.test(short)) {
+    return t("重置：{0}", short);
+  }
+  if (/有效期至/.test(short)) {
+    return short;
+  }
+  if (/过期|有效|expire|valid/i.test(short)) {
+    return t("有效期：{0}", short);
+  }
+  return short;
+}
+
+/** Cue 每周/每日额度后面的精确数字，如 (4760/5000)。 */
+function quotaValueNumbers(raw: string | null | undefined): string {
+  const m = (raw ?? "").match(/^剩?余\s*\d+(?:\.\d+)?%\s*[（(]([^）)]+)[）)]/);
+  return m ? ` (${m[1].trim()})` : "";
+}
+
 function formatCompactSidebarReset(raw: string | null): string {
   const short = formatShortResetText(raw);
   if (!short) return "";
   if (!/(重置|有效|后|天|小时|分|秒|reset|expire|valid|\d)/i.test(short)) {
     return "";
   }
-  return short.replace(/^约\s*/, "").trim();
+  if (/即将重置/.test(short)) return t("即将");
+  const day = short.match(/(\d+)\s*天/);
+  const hour = short.match(/(\d+)\s*(?:小时|h\b)/i);
+  const min = short.match(/(\d+)\s*(?:分钟|分|m\b)/i);
+  const parts: string[] = [];
+  if (day) parts.push(`${day[1]}天`);
+  if (hour) parts.push(`${hour[1]}h`);
+  if (min) parts.push(`${min[1]}m`);
+  if (parts.length > 0) return parts.join("");
+  return short.replace(/^约\s*/, "").replace(/(后)?重置$/, "").trim();
 }
 
 function buildSidebarQuotaSummary(
@@ -5118,114 +5258,98 @@ function buildSidebarQuotaSummary(
 
   const resetText = formatCompactSidebarReset(d?.planSubtext ?? null);
 
-  if (tone === "limited") {
-    const limitedLabel =
-      quotaState.label && quotaState.label !== t("用尽") ? quotaState.label : t("已限额");
-    return {
-      tone: "limited",
-      barPct: 100,
-      wideText: limitedLabel,
-      narrowText: t("已限额"),
-      resetText,
-      title: [acc.quotaText ? tBackend(acc.quotaText) : limitedLabel, d?.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
-    };
-  }
-
   if (d) {
-    const extraIsCap = Boolean(d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel));
-    if (extraIsCap) {
-      const primaryPct =
-        typeof d.planUsedPercent === "number"
-          ? Math.max(0, Math.min(100, d.planUsedPercent))
-          : null;
-      const secondaryPct =
-        typeof d.extraUsedPercent === "number"
-          ? Math.max(0, Math.min(100, d.extraUsedPercent))
-          : null;
-      const primaryKey = /5小时|5h/i.test(d.planLabel) ? "5h {0}%" : "日 {0}%";
-      const secondaryKey = /周|weekly/i.test(d.extraLabel || "") ? "周 {0}%" : "月 {0}%";
-      const parts: string[] = [];
-      if (primaryPct !== null) parts.push(t(primaryKey, primaryPct));
-      if (secondaryPct !== null) parts.push(t(secondaryKey, secondaryPct));
-      const fallback = tBackend(splitQuotaValue(d.planValue).main || acc.quotaText || "");
-      const wideText = parts.length > 0 ? parts.join(" · ") : fallback;
-      const narrowText = primaryPct !== null ? t(primaryKey, primaryPct) : fallback;
+    const planRem = quotaRemainingPercent(d.planUsedPercent);
+    const extraRem = quotaRemainingPercent(d.extraUsedPercent);
+    const hasExtra = Boolean(
+      d.extraLabel || d.extraValue || d.extraUsedPercent !== null || d.extraSubtext
+    );
+    const accPct =
+      typeof acc.quotaPercent === "number"
+        ? Math.max(0, Math.min(100, Math.round(acc.quotaPercent)))
+        : null;
+    const mainRem = planRem !== null ? planRem : accPct;
+    const planLabelText = quotaRemainingLabel(
+      d.planUsedPercent !== null ? d.planUsedPercent : accPct !== null ? 100 - accPct : null,
+      d.planLabel,
+      d.planSubtext,
+      { fallbackText: splitQuotaValue(d.planValue).main || acc.quotaText || "" }
+    );
+    const extraLabelText = hasExtra
+      ? quotaRemainingLabel(d.extraUsedPercent, d.extraLabel, d.extraSubtext, {
+          extra: true,
+          fallbackText: d.extraValue ?? "",
+        })
+      : "";
+    const titleParts = [
+      acc.quotaText ? tBackend(acc.quotaText) : "",
+      d.planSubtext ? tBackend(d.planSubtext) : "",
+      d.extraLabel ? tBackend(d.extraLabel) : "",
+      d.extraSubtext ? tBackend(d.extraSubtext) : "",
+    ].filter(Boolean);
+
+    if (tone === "limited") {
+      let limitedText =
+        quotaState.label && quotaState.label !== t("用尽") ? quotaState.label : t("已限额");
+      if (planRem === 0) {
+        limitedText = planLabelText || limitedText;
+      } else if (hasExtra && extraRem === 0) {
+        limitedText = extraLabelText || limitedText;
+      }
+      const limitedBar = planRem === 0 ? 0 : hasExtra && extraRem === 0 ? 0 : mainRem ?? 0;
       return {
-        tone,
-        barPct: primaryPct,
-        wideText,
-        narrowText,
+        tone: "limited",
+        barPct: limitedBar,
+        wideText: limitedText,
+        narrowText: limitedText,
         resetText,
-        title: [acc.quotaText ? tBackend(acc.quotaText) : wideText, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
+        title: titleParts.join(" · ") || limitedText,
       };
     }
 
     if (quotaState.status === "extra") {
-      const shortExtra = formatShortExtraText(d, quotaState.extraDepleted) || t("用额外");
-      const extraPct =
-        typeof d.extraUsedPercent === "number"
-          ? Math.max(0, Math.min(100, d.extraUsedPercent))
-          : null;
+      const wideText = extraLabelText || t("额外");
       return {
         tone: "extra",
-        barPct: extraPct ?? 100,
-        wideText: shortExtra,
-        narrowText: extraPct !== null ? t("额外 {0}%", extraPct) : t("用额外"),
-        resetText: formatCompactSidebarReset(d.extraSubtext ?? d.planSubtext ?? null),
-        title:
-          [
-            d.extraLabel ? tBackend(d.extraLabel) : "",
-            d.extraValue ? tBackend(d.extraValue) : "",
-            d.extraSubtext ? tBackend(d.extraSubtext) : "",
-          ].filter(Boolean).join(" · ") || shortExtra,
-      };
-    }
-
-    if (typeof d.planUsedPercent === "number") {
-      const usedPct = Math.max(0, Math.min(100, d.planUsedPercent));
-      const hasUsableExtra =
-        Boolean(d.extraLabel || d.extraValue || d.extraUsedPercent !== null) &&
-        !quotaState.extraDepleted;
-      const baseText = t("已用 {0}%", usedPct);
-      const wideText = hasUsableExtra ? `${baseText} · ${t("+额外")}` : baseText;
-      return {
-        tone,
-        barPct: usedPct,
+        barPct: extraRem,
         wideText,
-        narrowText: `${usedPct}%`,
-        resetText,
-        title: [acc.quotaText ? tBackend(acc.quotaText) : wideText, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
+        narrowText: wideText,
+        resetText: formatCompactSidebarReset(d.extraSubtext ?? d.planSubtext ?? null),
+        title: titleParts.join(" · ") || wideText,
       };
     }
 
-    const parsedMain = tBackend(splitQuotaValue(d.planValue).main || acc.quotaText || "");
-    const pct =
-      typeof acc.quotaPercent === "number"
-        ? Math.max(0, Math.min(100, acc.quotaPercent))
-        : null;
+    // 主额度一行紧凑显示；若带有周期上限的额外额度（如 Hark 每日 + 每月），并列在一行里。
+    const extraIsCap = Boolean(d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel));
+    const parts: string[] = [];
+    if (planLabelText) parts.push(planLabelText);
+    if (extraIsCap && extraLabelText) parts.push(extraLabelText);
+    const wideText = parts.length > 0 ? parts.join(" ") : planLabelText;
     return {
       tone,
-      barPct: pct,
-      wideText: parsedMain,
-      narrowText: parsedMain,
+      barPct: mainRem,
+      wideText,
+      narrowText: planLabelText || wideText,
       resetText,
-      title: [acc.quotaText ? tBackend(acc.quotaText) : parsedMain, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
+      title: titleParts.join(" · ") || wideText,
     };
   }
 
   const remPct =
     typeof acc.quotaPercent === "number"
-      ? Math.max(0, Math.min(100, acc.quotaPercent))
+      ? Math.max(0, Math.min(100, Math.round(acc.quotaPercent)))
       : null;
-  const usedBar = remPct !== null ? Math.max(0, Math.min(100, 100 - remPct)) : null;
-  const text =
-    (acc.quotaText ? tBackend(acc.quotaText.trim()) : "") || (usedBar !== null ? t("已用 {0}%", usedBar) : "");
+  let text = acc.quotaText ? tBackend(acc.quotaText.trim().replace(/^余\s*/, "剩余 ")) : "";
+  if (remPct !== null && (!text || /已用|已使用|^余\s/.test(text))) {
+    text = t("剩余 {0}%", remPct);
+  }
+  if (!text && remPct !== null) text = t("剩余 {0}%", remPct);
   if (!text) return null;
   return {
     tone,
-    barPct: usedBar,
+    barPct: remPct,
     wideText: text,
-    narrowText: usedBar !== null ? `${usedBar}%` : text,
+    narrowText: remPct !== null ? t("剩余 {0}%", remPct) : text,
     resetText: "",
     title: text,
   };
@@ -5238,7 +5362,7 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
       ? `<span class="wx-quota-bar ${summary.tone}"><i style="width:${summary.barPct}%"></i></span>`
       : "";
   const resetHtml = summary.resetText
-    ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
+    ? `<span class="wx-quota-reset">· ${escapeHtml(summary.resetText)}</span>`
     : "";
   return `
     <div class="wx-quota-strip ${summary.tone}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}">
@@ -5309,11 +5433,7 @@ function showQuotaHoverPopover(stripEl: HTMLElement, fromRerender = false): void
           ? t("额度偏低")
           : t("在线可用");
   const detailHtml = acc.quotaDetail
-    ? `${renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)}${
-        acc.quotaDetail.extraSubtext
-          ? `<div class="wx-quota-popover-note">${escapeHtml(tBackend(acc.quotaDetail.extraSubtext))}</div>`
-          : ""
-      }`
+    ? renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)
     : `<div class="wx-quota-popover-fallback">${escapeHtml(tBackend(acc.quotaText || ""))}</div>`;
 
   const nextHtml = `
@@ -9424,51 +9544,6 @@ function formatShortResetText(raw: string | null): string {
   return tBackend(clean);
 }
 
-function formatShortExtraText(
-  detail: QuotaDetail,
-  extraDepleted: boolean
-): string | null {
-  if (
-    !detail.extraLabel &&
-    !detail.extraValue &&
-    detail.extraUsedPercent === null
-  ) {
-    return null;
-  }
-  const prefix =
-    detail.extraLabel && /月|monthly/i.test(detail.extraLabel)
-      ? t("月")
-      : detail.extraLabel && /周|weekly/i.test(detail.extraLabel)
-        ? t("周")
-        : t("额外");
-  if (extraDepleted) {
-    return t("{0} 100% · 已耗尽", prefix);
-  }
-  const parsed = splitQuotaValue(detail.extraValue ?? "");
-  const pctPart =
-    typeof detail.extraUsedPercent === "number"
-      ? `${detail.extraUsedPercent}%`
-      : tBackend(parsed.main.replace(/^已使用\s*/, "").trim());
-  const rawNote = parsed.note
-    ? parsed.note
-        .replace(/个?口令$/, "")
-        .replace(/\s*tokens?$/i, "")
-        .trim()
-    : "";
-  const remMatch = rawNote.match(/^剩余\s*(.+)$/);
-  const notePart = remMatch ? t("余 {0}", remMatch[1].trim()) : tBackend(rawNote);
-  if (pctPart && notePart) {
-    return `${prefix} ${pctPart} · ${notePart}`;
-  }
-  if (notePart) {
-    return `${prefix} · ${notePart}`;
-  }
-  if (pctPart) {
-    return `${prefix} ${pctPart}`;
-  }
-  return detail.extraLabel ? tBackend(detail.extraLabel) : t("额外额度");
-}
-
 type CookieExpiryTone = "normal" | "warn" | "critical" | "expired" | "session";
 
 interface CookieExpiryDisplay {
@@ -9553,22 +9628,41 @@ function renderQuotaDetailPanel(
   status: QuotaStatus,
   extraDepleted: boolean
 ): string {
-  const shortVal =
-    typeof detail.planUsedPercent === "number"
-      ? `${detail.planUsedPercent}%`
-      : tBackend(splitQuotaValue(detail.planValue).main);
-  const clamped =
-    typeof detail.planUsedPercent === "number"
-      ? Math.max(0, Math.min(100, detail.planUsedPercent))
-      : null;
-  const barHtml =
-    clamped !== null
-      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}" style="width:${clamped}%"></div></div>`
+  // v31.16：悬停白板与详情抽屉统一分块对齐——
+  // 每块：  [周期/标签]  [按剩余百分比填充的进度条]  [周剩 95% / 剩余 95% / 额外剩余 20%]
+  //        下一行： 重置：约 9小时57分 后重置（有效期说明写「有效期：从不过期」）
+  const buildBarHtml = (pct: number | null, tone: QuotaStatus): string =>
+    pct !== null
+      ? `<div class="quota-bar-track ${tone}"><div class="quota-bar-fill ${tone} ${pct > 0 ? "has-fill" : ""}" style="width:${pct}%"></div></div>`
       : `<div class="quota-compact-spacer"></div>`;
 
-  const rawReset = tBackend(detail.planSubtext ?? "");
-  const shortReset = formatShortResetText(detail.planSubtext ?? null);
-  const shortExtra = formatShortExtraText(detail, extraDepleted);
+  const planRem = quotaRemainingPercent(detail.planUsedPercent);
+  const planText = quotaRemainingLabel(detail.planUsedPercent, detail.planLabel, detail.planSubtext, {
+    fallbackText: splitQuotaValue(detail.planValue).main,
+  });
+  const planRight =
+    planRem !== null && quotaValueNumbers(detail.planValue)
+      ? `${planText}${quotaValueNumbers(detail.planValue)}`
+      : planText;
+  const planReset = quotaResetLineText(detail.planSubtext, "plan");
+  const rawPlanReset = tBackend(detail.planSubtext ?? "");
+
+  const hasExtra = Boolean(
+    detail.extraLabel || detail.extraValue || detail.extraUsedPercent !== null || detail.extraSubtext
+  );
+  const extraRem = quotaRemainingPercent(detail.extraUsedPercent);
+  const extraTone: QuotaStatus = extraDepleted
+    ? "critical"
+    : extraRem !== null && extraRem <= 15
+      ? "low"
+      : "normal";
+  const extraText = hasExtra
+    ? quotaRemainingLabel(detail.extraUsedPercent, detail.extraLabel, detail.extraSubtext, {
+        extra: true,
+        fallbackText: detail.extraValue ?? "",
+      })
+    : "";
+  const extraReset = hasExtra ? quotaResetLineText(detail.extraSubtext, "extra") : "";
   const fullExtraTitle = [
     detail.extraLabel ? tBackend(detail.extraLabel) : "",
     detail.extraValue ? tBackend(detail.extraValue) : "",
@@ -9577,23 +9671,28 @@ function renderQuotaDetailPanel(
     .filter(Boolean)
     .join(" · ");
 
-  const metaHtml =
-    shortReset || shortExtra
-      ? `
-        <div class="quota-compact-meta">
-          <span class="quota-sub-text" title="${escapeHtml(rawReset)}">${escapeHtml(shortReset)}</span>
-          ${shortExtra ? `<span class="quota-extra-pill ${status}" title="${escapeHtml(fullExtraTitle)}">${escapeHtml(shortExtra)}</span>` : ""}
-        </div>
-      `
-      : "";
+  const extraBlock = hasExtra
+    ? `
+    <div class="quota-block quota-block-extra" title="${escapeHtml(fullExtraTitle)}">
+      <div class="quota-block-row">
+        <span class="quota-plan-label extra">${escapeHtml(tBackend(detail.extraLabel || t("额外额度")))}</span>
+        ${buildBarHtml(extraRem, extraTone)}
+        <span class="quota-val extra">${escapeHtml(extraText)}</span>
+      </div>
+      ${extraReset ? `<div class="quota-block-reset">${escapeHtml(extraReset)}</div>` : ""}
+    </div>`
+    : "";
 
   return `
-    <div class="quota-compact-main">
-      <span class="quota-plan-label ${status}">${escapeHtml(tBackend(detail.planLabel))}</span>
-      ${barHtml}
-      <span class="quota-val ${status}">${escapeHtml(shortVal)}</span>
+    <div class="quota-block quota-block-plan">
+      <div class="quota-block-row">
+        <span class="quota-plan-label ${status}">${escapeHtml(tBackend(detail.planLabel))}</span>
+        ${buildBarHtml(planRem, status)}
+        <span class="quota-val ${status}" title="${escapeHtml(planRight)}">${escapeHtml(planRight)}</span>
+      </div>
+      ${planReset ? `<div class="quota-block-reset" title="${escapeHtml(rawPlanReset)}">${escapeHtml(planReset)}</div>` : ""}
     </div>
-    ${metaHtml}
+    ${extraBlock}
   `;
 }
 
@@ -12120,7 +12219,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.15</div>
+                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.16</div>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -14762,8 +14861,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="media-preview-stage">${bodyHtml}</div>
           <div class="modal-footer">
             ${previewText ? `<button id="media-preview-copy-btn" class="btn" type="button">${tHtml("复制全文")}</button>` : ""}
-            ${mp.localPath ? `<button class="btn primary" data-media-save-cache="${escapeHtml(mp.localPath)}" data-media-save-name="${escapeHtml(mp.name)}" type="button">${tHtml("保存到下载")}</button>` : ""}
-            ${!mp.localPath && isSafeExternalHttpUrl(mp.url) ? `<a class="btn primary" href="${escapeHtml(mp.url)}" target="_blank" rel="noopener noreferrer">${tHtml("打开原链接")}</a>` : ""}
+            ${mp.localPath ? `<button class="btn primary" data-media-save-cache="${escapeHtml(mp.localPath)}" data-media-save-name="${escapeHtml(mp.name)}" type="button">${tHtml("下载")}</button>` : ""}
+            ${!mp.localPath && (isSafeExternalHttpUrl(mp.url) || mp.url.startsWith("data:")) ? `<button class="btn primary" data-media-download-url="${escapeHtml(mp.url)}" data-media-download-name="${escapeHtml(mp.name)}" type="button">${tHtml("下载")}</button>` : ""}
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
           </div>
         </div>
@@ -17045,7 +17144,7 @@ function renderDirectChatShell(
               }
               if (msg.role === "user") {
                 const userMedia = msg.media ?? [];
-                const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia) : "";
+                const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia, { providerId: cfg.providerId, accountUuid: cfg.uuid }) : "";
                 // v31.8：用户消息状态——发送中显示「发送中…」，已发出且完成显示「已读」。
                 const userStatusHtml =
                   msg.status === "sending" || msg.status === "queued"
@@ -17107,7 +17206,7 @@ function renderDirectChatShell(
                           ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
                           : "";
               const mediaItems = msg.media ?? [];
-              const mediaHtml = renderMessageMediaHtml(mediaItems);
+              const mediaHtml = renderMessageMediaHtml(mediaItems, { providerId: cfg.providerId, accountUuid: cfg.uuid });
               const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
               const displayDirectContent = hasNoteActions
                 ? stripNoteActionBlocksForDisplay(msg.content)
@@ -17636,22 +17735,31 @@ function renderNativeDirectStageCard(
     const headerAvatar = headerAvatarUrl
       ? `<img src="${escapeHtml(headerAvatarUrl)}" alt="" class="cue-direct-avatar" />`
       : `<div class="cue-direct-logo">${renderProviderLogo(provider)}</div>`;
-    // v31.8：Cue 每周额度顶栏保持紧凑的「每周额度 · 剩余 XX%」；每周重置倒计时放到 title 悬停提示里。
-    const cueQuotaLabel = acc.quotaDetail
-      ? [
-          tBackend(acc.quotaDetail.planLabel),
-          tBackend(
-            isCue
-              ? acc.quotaDetail.planValue
-              : acc.quotaDetail.planSubtext || acc.quotaDetail.planValue
-          ),
-          acc.quotaDetail.extraValue ? t("额外 {0}", tBackend(acc.quotaDetail.extraValue)) : "",
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : acc.quotaText && acc.quotaText !== "协议已连接"
-        ? tBackend(acc.quotaText)
-        : "";
+    // v31.16：顶栏额度与左栏/白板/详情统一为剩余百分比（周期前缀 + 剩余 XX%），Cue 保留精确数字如 (4760/5000)。
+    const cueQuotaDetail = acc.quotaDetail;
+    let cueQuotaLabel = "";
+    if (cueQuotaDetail) {
+      const d = cueQuotaDetail;
+      const planLabelRem = quotaRemainingLabel(d.planUsedPercent, d.planLabel, d.planSubtext, {
+        fallbackText: splitQuotaValue(d.planValue).main,
+      });
+      const planRemPart =
+        quotaRemainingPercent(d.planUsedPercent) !== null && quotaValueNumbers(d.planValue)
+          ? `${planLabelRem}${quotaValueNumbers(d.planValue)}`
+          : planLabelRem;
+      const parts = [tBackend(d.planLabel), planRemPart];
+      if (d.extraLabel || d.extraUsedPercent !== null || d.extraValue) {
+        parts.push(
+          quotaRemainingLabel(d.extraUsedPercent, d.extraLabel, d.extraSubtext, {
+            extra: true,
+            fallbackText: d.extraValue ?? "",
+          })
+        );
+      }
+      cueQuotaLabel = parts.filter(Boolean).join(" · ");
+    } else if (acc.quotaText && acc.quotaText !== "协议已连接") {
+      cueQuotaLabel = tBackend(acc.quotaText.replace(/^余\s*/, "剩余 "));
+    }
     const cueQuotaTitle = [
       acc.quotaDetail?.extraSubtext ? tBackend(acc.quotaDetail.extraSubtext) : "",
       isCue && acc.quotaDetail?.planSubtext ? tBackend(acc.quotaDetail.planSubtext) : "",
@@ -19461,7 +19569,7 @@ function renderGroupMessagesHtml(
               : "";
 
             const mediaItems = msg.media ?? [];
-            const mediaHtml = renderMessageMediaHtml(mediaItems);
+            const mediaHtml = renderMessageMediaHtml(mediaItems, { providerId: senderKey?.providerId, accountUuid: senderKey?.uuid });
 
             const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
             const displayGroupContent = hasNoteActions
@@ -20830,6 +20938,7 @@ function bindGroupMessageRegionEvents(
       }
     });
   });
+  bindMediaDownloadUrlButtons(scopeRoot);
 
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-sync-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -23833,6 +23942,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
   });
+  bindMediaDownloadUrlButtons(document);
 
   document.querySelector("#media-preview-copy-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "media-preview") return;
