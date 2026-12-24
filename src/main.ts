@@ -344,16 +344,24 @@ function resolvePoolNodeDisplayName(pool: ProxyPool, nodeId: string | null | und
   return found ? found.name : null;
 }
 
+function resolvePoolNodeIndex(pool: ProxyPool, nodeId: string | null | undefined): number | null {
+  const clean = (nodeId ?? "").trim();
+  if (!clean || clean.startsWith("manual:")) return null;
+  const idx = (pool.subscriptionNodes ?? []).findIndex((n) => n.id === clean);
+  return idx >= 0 ? idx + 1 : null;
+}
+
 function resolveAccountPoolSummary(
   snapshot: ManagerSnapshot,
   acc: AccountRecord
-): { poolName: string; pinnedNodeName: string | null } | null {
+): { poolName: string; pinnedNodeName: string | null; pinnedNodeIndex: number | null } | null {
   if (!acc.proxyPoolId) return null;
   const pool = (snapshot.proxyPools ?? []).find((pl) => pl.id === acc.proxyPoolId);
   if (!pool) return null;
   return {
     poolName: pool.name,
     pinnedNodeName: resolvePoolNodeDisplayName(pool, acc.proxyPoolNodeId),
+    pinnedNodeIndex: resolvePoolNodeIndex(pool, acc.proxyPoolNodeId),
   };
 }
 
@@ -7465,13 +7473,85 @@ function fpAccountRouteLabel(state: ManagerSnapshot, acc: AccountRecord): string
   return acc.proxyUrl ? t("独立代理") : t("直连");
 }
 
-/** v31.8：顶栏代理胶囊只保留「代理池: 池名 · 节点名（含地区/序号）」前缀，
- *  去掉 `| 电信移动联通推荐` 这类运营商/推荐后缀；完整文案继续放在 title 里悬停可见。 */
-function shortRoutePillLabel(label: string): string {
+/** v31.9：从机场节点名里识别国家/地区（只认常见中英文写法，找不到返回空）。 */
+function detectProxyCountry(text: string): string {
+  const s = (text ?? "").toUpperCase();
+  const rules: Array<[string, RegExp]> = [
+    ["香港", /香港|HONG\s*KONG|(?:^|[^A-Z])HK(?:[^A-Z]|$)/],
+    ["台湾", /台湾|台灣|TAIWAN|(?:^|[^A-Z])TW(?:[^A-Z]|$)|台北/],
+    ["澳门", /澳门|澳門|MACAU|(?:^|[^A-Z])MO(?:[^A-Z]|$)/],
+    ["日本", /日本|JAPAN|(?:^|[^A-Z])JP(?:[^A-Z]|$)|东京|大阪|TOKYO|OSAKA/],
+    ["新加坡", /新加坡|狮城|SINGAPORE|(?:^|[^A-Z])SG(?:[^A-Z]|$)/],
+    ["韩国", /韩国|韓國|KOREA|(?:^|[^A-Z])KR(?:[^A-Z]|$)|首尔|SEOUL/],
+    ["美国", /美国|美國|UNITED\s*STATES|(?:^|[^A-Z])US(?:[^A-Z]|$)|USA|洛杉矶|圣何塞|硅谷|纽约|西雅图|达拉斯|芝加哥|LOS\s*ANGELES|SAN\s*JOSE|SEATTLE|NEW\s*YORK|DALLAS|CHICAGO/],
+    ["英国", /英国|英國|BRITAIN|ENGLAND|(?:^|[^A-Z])UK(?:[^A-Z]|$)|(?:^|[^A-Z])GB(?:[^A-Z]|$)|伦敦|LONDON/],
+    ["德国", /德国|德國|GERMANY|(?:^|[^A-Z])DE(?:[^A-Z]|$)|法兰克福|FRANKFURT/],
+    ["法国", /法国|法國|FRANCE|(?:^|[^A-Z])FR(?:[^A-Z]|$)|巴黎|PARIS/],
+    ["荷兰", /荷兰|荷蘭|NETHERLANDS|(?:^|[^A-Z])NL(?:[^A-Z]|$)|阿姆斯特丹/],
+    ["加拿大", /加拿大|CANADA|(?:^|[^A-Z])CA(?:[^A-Z]|$)|多伦多|温哥华|TORONTO|VANCOUVER/],
+    ["澳大利亚", /澳大利亚|澳洲|AUSTRALIA|(?:^|[^A-Z])AU(?:[^A-Z]|$)|悉尼|SYDNEY/],
+    ["俄罗斯", /俄罗斯|俄羅斯|RUSSIA|(?:^|[^A-Z])RU(?:[^A-Z]|$)|莫斯科/],
+    ["印度", /印度|INDIA|(?:^|[^A-Z])IN(?:[^A-Z]|$)|孟买|MUMBAI/],
+    ["土耳其", /土耳其|TURKEY|(?:^|[^A-Z])TR(?:[^A-Z]|$)|伊斯坦布尔/],
+    ["迪拜", /迪拜|DUBAI|(?:^|[^A-Z])AE(?:[^A-Z]|$)|阿联酋/],
+    ["马来西亚", /马来西亚|馬來西亞|MALAYSIA|(?:^|[^A-Z])MY(?:[^A-Z]|$)/],
+    ["泰国", /泰国|泰國|THAILAND|(?:^|[^A-Z])TH(?:[^A-Z]|$)|曼谷/],
+    ["越南", /越南|VIETNAM|(?:^|[^A-Z])VN(?:[^A-Z]|$)/],
+    ["菲律宾", /菲律宾|PHILIPPINES|(?:^|[^A-Z])PH(?:[^A-Z]|$)/],
+    ["印尼", /印尼|印度尼西亚|INDONESIA|(?:^|[^A-Z])ID(?:[^A-Z]|$)/],
+    ["巴西", /巴西|BRAZIL|(?:^|[^A-Z])BR(?:[^A-Z]|$)/],
+    ["阿根廷", /阿根廷|ARGENTINA|(?:^|[^A-Z])AR(?:[^A-Z]|$)/],
+    ["南非", /南非|SOUTH\s*AFRICA|(?:^|[^A-Z])ZA(?:[^A-Z]|$)/],
+    ["瑞士", /瑞士|SWITZERLAND|(?:^|[^A-Z])CH(?:[^A-Z]|$)/],
+    ["瑞典", /瑞典|SWEDEN|(?:^|[^A-Z])SE(?:[^A-Z]|$)/],
+    ["波兰", /波兰|POLAND|(?:^|[^A-Z])PL(?:[^A-Z]|$)/],
+    ["意大利", /意大利|ITALY|(?:^|[^A-Z])IT(?:[^A-Z]|$)/],
+    ["西班牙", /西班牙|SPAIN|(?:^|[^A-Z])ES(?:[^A-Z]|$)/],
+    ["新西兰", /新西兰|NEW\s*ZEALAND|(?:^|[^A-Z])NZ(?:[^A-Z]|$)/],
+    ["墨西哥", /墨西哥|MEXICO|(?:^|[^A-Z])MX(?:[^A-Z]|$)/],
+    ["中国", /中国|中國|CHINA|回国|(?:^|[^A-Z])CN(?:[^A-Z]|$)/],
+  ];
+  for (const [name, re] of rules) {
+    if (re.test(s)) return name;
+  }
+  return "";
+}
+
+/** v31.9：顶栏代理池胶囊只显示「国家 + 序号」（如「日本 01」「美国 03」）：
+ *  节点名里的国家/地区 + 节点名末位序号（无序号时回退到该节点在池里的 1 基序号）；
+ *  完整「代理池: 池名 · 节点名」仍保留在 title 悬停提示里。 */
+function shortRoutePillLabel(label: string, indexFallback?: number | null): string {
   const raw = (label ?? "").trim();
   if (!raw) return "";
-  const head = raw.split("|")[0].trim();
-  return head || raw;
+  if (raw === "独立代理" || raw === "直连") return raw;
+  let nodeName = "";
+  if (raw.includes(" · ")) {
+    nodeName = raw.slice(raw.lastIndexOf(" · ") + 3).trim();
+  }
+  nodeName = nodeName.split("|")[0].trim();
+  if (!nodeName) {
+    const poolName = raw.replace(/^代理池[:：]\s*/, "").trim();
+    if (!poolName) return t("直连");
+    return poolName.length > 8 ? `${poolName.slice(0, 8)}…` : poolName;
+  }
+  const country = detectProxyCountry(nodeName);
+  let numStr = "";
+  const digitMatch = nodeName.match(/(\d{1,3})(?!.*\d)/);
+  if (digitMatch) {
+    const n = Number(digitMatch[1]);
+    if (n > 0) numStr = n < 100 ? String(n).padStart(2, "0") : String(n);
+  }
+  if (!numStr && indexFallback && indexFallback > 0) {
+    numStr = indexFallback < 100 ? String(indexFallback).padStart(2, "0") : String(indexFallback);
+  }
+  if (country) return numStr ? `${country} ${numStr}` : country;
+  if (numStr) return numStr;
+  return nodeName.length > 10 ? `${nodeName.slice(0, 10)}…` : nodeName;
+}
+
+function shortRoutePillLabelFor(state: ManagerSnapshot, acc: AccountRecord, label: string): string {
+  const summary = resolveAccountPoolSummary(state, acc);
+  return shortRoutePillLabel(label, summary?.pinnedNodeIndex ?? null);
 }
 
 function isFpSplitEmbeddableAccount(state: ManagerSnapshot, acc: AccountRecord): boolean {
@@ -7597,7 +7677,7 @@ function renderFpSplitStageGrid(state: ManagerSnapshot): string {
               : ""
           }
           ${modeSegHtml}
-          ${acc ? `<span class="wx-stage-route-pill wx-split-cell-route" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabel(routeLabel))}</span>` : ""}
+          ${acc ? `<span class="wx-stage-route-pill wx-split-cell-route" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabelFor(state, acc, routeLabel))}</span>` : ""}
           ${acc && !isNative ? `<span class="wx-stage-fp-pill wx-split-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>` : ""}
           ${barActions}
         </div>
@@ -7722,6 +7802,8 @@ function bindFpSplitNativeCellEvents(state: ManagerSnapshot): void {
           ?.messages.slice()
           .reverse()
           .find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued");
+        // v31.9：群聊/多 Agent 流式期间占位气泡可能已拆分完成，以「输入中」状态行的锚点消息 id 取消本轮。
+        const busyMsgCancelId = busyMsg?.id ?? snapshot?.cueStreamTyping?.[uuid]?.anchorMsgId ?? "";
         const uploadAllAsBinary = providerId === "muse";
         const textFiles = uploadAllAsBinary
           ? []
@@ -7749,12 +7831,12 @@ function bindFpSplitNativeCellEvents(state: ManagerSnapshot): void {
         forceChatScrollBottomKeys.add(directScrollKey);
         render();
         try {
-          if (busyMsg) {
+          if (busyMsgCancelId) {
             try {
               snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
                 providerId,
                 uuid,
-                msgId: busyMsg.id,
+                msgId: busyMsgCancelId,
               });
             } catch {
             }
@@ -8109,7 +8191,7 @@ function renderFpAuthStage(
           <span class="wx-stage-title">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
           <span class="wx-brand-tag">${escapeHtml(providerShort)}</span>
           <span class="wx-stage-mode-pill auth-pending" title="${tHtml("正在等待外部浏览器完成 OAuth 授权")}">${tHtml("授权登录中")}</span>
-          <span class="wx-stage-route-pill" id="fp-auth-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabel(routeLabel))}</span>
+          <span class="wx-stage-route-pill" id="fp-auth-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabelFor(state, acc, routeLabel))}</span>
           <span class="wx-stage-fp-pill" data-fp-seed-uuid="${escapeHtml(acc.uuid)}" data-fp-seed-auth="1" title="${tHtml("当前指纹种子号（独立授权目录 account-{0}）", acc.uuid)}">FP #…</span>
         </div>
         <div class="wx-stage-actions">
@@ -8280,7 +8362,7 @@ function renderDesktopStageArea(
                   ? `<span class="wx-stage-quota-pill ${quotaState.status}">${escapeHtml(tBackend(activeAcc.quotaText))}</span>`
                   : ""
             }
-            ${routeLabel ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabel(routeLabel))}</span>` : ""}
+            ${routeLabel ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabelFor(state, activeAcc, routeLabel))}</span>` : ""}
             ${activeDupExit ? `<span class="wx-stage-dup-pill" title="${escapeHtml(t("与账号 {0} 解析到相同出口 IP：{1}", activeDupExit.peers.join("、"), activeDupExit.ip))}">⚠ ${tHtml("与另一账号同出口 IP")}</span>` : ""}
             ${isWindowsFp ? `<span id="fp-seed-pill" class="wx-stage-fp-pill" data-fp-seed-uuid="${escapeHtml(activeAcc.uuid)}" title="${tHtml("当前指纹种子号")}">FP #…</span>` : ""}
           </div>
@@ -12103,6 +12185,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     `
                   )
                   .join("")}
+                <div class="settings-nav-footer">
+                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.9</div>
+                </div>
               </aside>
               <div class="settings-content-col">
                 <div class="settings-content-head">
@@ -15843,7 +15928,7 @@ type DirectShellConfig = {
   fpSeedPillHtml?: string;
   limitBannerHtml?: string;
   cueAgentBarHtml?: string;
-  cueAgents?: Array<{ agentUid: string; name: string; isChannel?: boolean; isManus?: boolean }>;
+  cueAgents?: Array<{ agentUid: string; name: string; isChannel?: boolean; isManus?: boolean; avatarUrl?: string | null; iconType?: string | null; icon?: string | null }>;
   cueActiveAgentUid?: string;
   extraHeaderActionsHtml: string;
   drawerHtml?: string;
@@ -15946,11 +16031,13 @@ async function exportConversationMarkdown(
 }
 
 let cueRoleComposerOpen = false;
+let cueMenuOpen: "agent" | "group" | null = null;
 let cueRoleNameDraft = "";
 let cueRoleSessionDraft = "";
 let cueRolePromptDraft = "";
 
 // ---------- v31.8：Cue Agent 头像选择（每个 Agent 可选官方 Cue 头像 / 预设 / 自定义图片） ----------
+// v31.9：新增官方 Cue 风格的可爱吉祥物头像（颜色/形状/表情，呼应 ICON_TYPE_CHARACTER），
 type CueAvatarPreset = {
   id: string;
   label: string;
@@ -15958,8 +16045,100 @@ type CueAvatarPreset = {
   emoji?: string;
   bg?: string;
 };
+
+/** v31.9：把 Cue 官方 ICON_TYPE_CHARACTER 的描述（background=%238c8c8c&shape=shape7&face=face10）
+ *  或预设配色画成 Cue 官方风格的可爱吉祥物 SVG（data URL，纯矢量、无模糊）。 */
+function buildCueMascotDataUrl(color: string, shapeIdx: number, faceIdx: number): string {
+  const c = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : "#4c9dff";
+  const shape = Math.abs(Math.trunc(shapeIdx)) % 4;
+  const face = Math.abs(Math.trunc(faceIdx)) % 6;
+  const dark = "#1f2430";
+  const white = "#ffffff";
+  // 身体外轮廓（4 种形状：机器人 / 猫耳 / 圆团子 / 小熊）
+  let body = "";
+  if (shape === 0) {
+    body = `<rect x="40" y="16" width="16" height="16" rx="4" fill="${c}"/>
+      <rect x="16" y="28" width="64" height="52" rx="16" fill="${c}"/>
+      <rect x="6" y="46" width="12" height="20" rx="6" fill="${c}" transform="rotate(-10 12 56)"/>
+      <rect x="78" y="46" width="12" height="20" rx="6" fill="${c}" transform="rotate(10 84 56)"/>`;
+  } else if (shape === 1) {
+    body = `<path d="M24 38 L20 16 L42 28 Z" fill="${c}"/>
+      <path d="M72 38 L76 16 L54 28 Z" fill="${c}"/>
+      <rect x="16" y="26" width="64" height="56" rx="24" fill="${c}"/>`;
+  } else if (shape === 2) {
+    body = `<line x1="48" y1="14" x2="48" y2="26" stroke="${c}" stroke-width="5" stroke-linecap="round"/>
+      <circle cx="48" cy="12" r="6" fill="${c}"/>
+      <circle cx="48" cy="54" r="32" fill="${c}"/>`;
+  } else {
+    body = `<circle cx="26" cy="26" r="11" fill="${c}"/>
+      <circle cx="70" cy="26" r="11" fill="${c}"/>
+      <rect x="16" y="26" width="64" height="56" rx="26" fill="${c}"/>`;
+  }
+  // 表情（6 种）
+  let faceSvg = "";
+  if (face === 0) {
+    faceSvg = `<circle cx="35" cy="52" r="13" fill="${white}"/>
+      <ellipse cx="36" cy="52" rx="6" ry="8" fill="${dark}"/>
+      <path d="M63 42 L51 52 L63 62" fill="none" stroke="${dark}" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`;
+  } else if (face === 1) {
+    faceSvg = `<circle cx="35" cy="52" r="6" fill="${dark}"/><circle cx="61" cy="52" r="6" fill="${dark}"/>
+      <path d="M40 65 Q48 73 56 65" fill="none" stroke="${dark}" stroke-width="4.5" stroke-linecap="round"/>`;
+  } else if (face === 2) {
+    faceSvg = `<path d="M26 54 Q35 43 44 54" fill="none" stroke="${dark}" stroke-width="5" stroke-linecap="round"/>
+      <path d="M52 54 Q61 43 70 54" fill="none" stroke="${dark}" stroke-width="5" stroke-linecap="round"/>
+      <path d="M39 66 Q48 75 57 66" fill="none" stroke="${dark}" stroke-width="4.5" stroke-linecap="round"/>`;
+  } else if (face === 3) {
+    faceSvg = `<circle cx="35" cy="52" r="8" fill="${white}"/><circle cx="36" cy="52" r="5" fill="${dark}"/>
+      <circle cx="61" cy="52" r="8" fill="${white}"/><circle cx="62" cy="52" r="5" fill="${dark}"/>
+      <path d="M42 68 Q48 71 54 68" fill="none" stroke="${dark}" stroke-width="4" stroke-linecap="round"/>`;
+  } else if (face === 4) {
+    faceSvg = `<circle cx="36" cy="54" r="11" fill="${white}"/><circle cx="37" cy="54" r="5" fill="${dark}"/>
+      <circle cx="63" cy="56" r="4" fill="${dark}"/>
+      <ellipse cx="49" cy="68" rx="5" ry="4" fill="${dark}"/>`;
+  } else {
+    faceSvg = `<circle cx="34" cy="52" r="6" fill="${dark}"/><circle cx="62" cy="52" r="6" fill="${dark}"/>
+      <circle cx="36" cy="50" r="2" fill="${white}"/><circle cx="64" cy="50" r="2" fill="${white}"/>
+      <path d="M42 66 Q48 70 54 66" fill="none" stroke="${dark}" stroke-width="4.5" stroke-linecap="round"/>`;
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">${body}${faceSvg}</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function parseCueCharacterIcon(icon?: string | null): { color: string; shape: number; face: number } | null {
+  const raw = (icon ?? "").trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) return null;
+  const params = new URLSearchParams(raw.includes("=") ? raw : "");
+  const bg = (params.get("background") || params.get("bg") || "").trim();
+  const shape = Number(((params.get("shape") || "").match(/\d+/) || ["0"])[0]);
+  const face = Number(((params.get("face") || "").match(/\d+/) || ["0"])[0]);
+  if (!bg && !params.get("shape") && !params.get("face")) return null;
+  return {
+    color: /^#[0-9a-fA-F]{3,8}$/.test(bg) ? bg : "#8c8c8c",
+    shape: Number.isFinite(shape) ? shape : 0,
+    face: Number.isFinite(face) ? face : 0,
+  };
+}
+
+const CUE_MASCOT_PRESET_SPECS: Array<{ id: string; label: string; color: string; shape: number; face: number }> = [
+  { id: "mascot-blue", label: "可爱蓝", color: "#4c9dff", shape: 0, face: 0 },
+  { id: "mascot-coral", label: "珊瑚粉", color: "#ff8f8f", shape: 1, face: 3 },
+  { id: "mascot-brown", label: "暖棕", color: "#b9835f", shape: 0, face: 1 },
+  { id: "mascot-slate", label: "石板灰", color: "#8f98a3", shape: 3, face: 2 },
+  { id: "mascot-mint", label: "薄荷绿", color: "#62d4a8", shape: 2, face: 4 },
+  { id: "mascot-purple", label: "葡萄紫", color: "#a78bfa", shape: 0, face: 2 },
+  { id: "mascot-yellow", label: "柠檬黄", color: "#ffd166", shape: 1, face: 1 },
+  { id: "mascot-orange", label: "蜜桃橙", color: "#ffa25c", shape: 3, face: 0 },
+  { id: "mascot-teal", label: "青碧绿", color: "#42c9c3", shape: 2, face: 3 },
+];
+
 const CUE_AVATAR_PRESETS: CueAvatarPreset[] = [
   { id: "cue", label: "Cue 官方", img: "/logos/cue.png" },
+  ...CUE_MASCOT_PRESET_SPECS.map((m) => ({
+    id: m.id,
+    label: m.label,
+    img: buildCueMascotDataUrl(m.color, m.shape, m.face),
+  })),
   { id: "blue-bot", label: "蓝机器人", emoji: "🤖", bg: "linear-gradient(135deg,#3b82f6,#1d4ed8)" },
   { id: "violet-brain", label: "紫思考", emoji: "🧠", bg: "linear-gradient(135deg,#8b5cf6,#5b21b6)" },
   { id: "teal-case", label: "青公文", emoji: "💼", bg: "linear-gradient(135deg,#14b8a6,#0f766e)" },
@@ -16022,7 +16201,8 @@ function saveCueAgentAvatarPref(
 function renderCueAgentAvatarHtml(
   agentUid?: string | null,
   agentName?: string | null,
-  isManus?: boolean
+  isManus?: boolean,
+  official?: { iconType?: string | null; icon?: string | null; avatarUrl?: string | null }
 ): string {
   const name = (agentName ?? "").trim();
   const pref = lookupCueAgentAvatarPref(agentUid, name);
@@ -16038,6 +16218,22 @@ function renderCueAgentAvatarHtml(
       }
       return `<span class="cue-avatar-emoji" style="background:${preset.bg ?? "#3b82f6"}">${escapeHtml(preset.emoji ?? "")}</span>`;
     }
+  }
+  // v31.9：官方 ICON_TYPE_CHARACTER（background/shape/face）→ 渲染同风格可爱吉祥物
+  const iconType = (official?.iconType ?? "").trim().toUpperCase();
+  const iconRaw = (official?.icon ?? "").trim();
+  if (iconType === "ICON_TYPE_CHARACTER") {
+    const ch = parseCueCharacterIcon(iconRaw);
+    if (ch) {
+      return `<img src="${escapeHtml(buildCueMascotDataUrl(ch.color, ch.shape, ch.face))}" alt="" class="cue-agent-avatar-img" draggable="false" />`;
+    }
+  }
+  if (iconType === "ICON_TYPE_URL" && /^https?:\/\//i.test(iconRaw)) {
+    return `<img src="${escapeHtml(iconRaw)}" alt="" class="cue-agent-avatar-img" draggable="false" />`;
+  }
+  const avatarUrl = (official?.avatarUrl ?? "").trim();
+  if (/^https?:\/\//i.test(avatarUrl) || avatarUrl.startsWith("data:image/")) {
+    return `<img src="${escapeHtml(avatarUrl)}" alt="" class="cue-agent-avatar-img" draggable="false" />`;
   }
   if (isManus || name.toLowerCase() === "cue") {
     return `<img src="/logos/cue.png" alt="" class="cue-agent-avatar-img" draggable="false" />`;
@@ -16385,6 +16581,21 @@ function renderDirectChatShell(
   const cueActiveAgent =
     cueAgentDirectory.find((a) => a.agentUid === cfg.cueActiveAgentUid) ??
     cueAgentDirectory.find((a) => !a.isChannel);
+  // v31.9：「输入中」状态行（按 Agent 名字单独显示，与每条独立气泡解耦）
+  const cueTyping = cfg.providerId === "cue" ? state.cueStreamTyping?.[cfg.uuid] : undefined;
+  const cueTypingNames = cueTyping?.names ?? [];
+  const cueTypingActive = cueTypingNames.length > 0;
+  const isCueGroupChat = cfg.providerId === "cue" && Boolean(cueActiveAgent?.isChannel);
+  const hasBusyMsg =
+    allMessages.some(
+      (m) => m.status === "sending" || m.status === "streaming" || m.status === "queued"
+    ) || cueTypingActive;
+  // v31.8：流式输入中也能直接打字回车发送（自动先停止当前流再发送）。
+  const composerHasContent = Boolean(draftVal.trim()) || attached.length > 0;
+  const stopTargetMsgId =
+    allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ??
+    cueTyping?.anchorMsgId ??
+    "";
 
   const isMobile = isMobilePlatform(state.platform);
   let prevDirectMsgMs: number | null = null;
@@ -16435,9 +16646,18 @@ function renderDirectChatShell(
                   </div>
                 `;
               }
+              // v31.9：Cue 群聊里「思考占位」不再以群名气泡渲染（输入状态改由独立状态行显示）。
+              if (
+                isCueGroupChat &&
+                (msg.status === "sending" || msg.status === "streaming") &&
+                !msg.content.trim() &&
+                (msg.media?.length ?? 0) === 0
+              ) {
+                return "";
+              }
               const statusPill =
                 msg.status === "sending"
-                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
+                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>``
                   : msg.status === "streaming"
                     ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
                     : msg.status === "waiting_approval"
@@ -16509,6 +16729,7 @@ function renderDirectChatShell(
               if (cfg.providerId === "cue") {
                 const looksLikeAlias =
                   Boolean(cueMsgSenderName) &&
+                  !Boolean(cueActiveAgent?.isChannel) &&
                   (cueMsgSenderName === cfg.displayName || cueMsgSenderName.includes("@"));
                 if (cueMsgSenderName && !looksLikeAlias) {
                   assistantSenderLabel = cueMsgSenderName;
@@ -16525,12 +16746,24 @@ function renderDirectChatShell(
                       ? cueActiveAgent.agentUid
                       : undefined)
                   : undefined;
+              const cueSpeakerProfile =
+                cfg.providerId === "cue"
+                  ? cueAgentDirectory.find((a) => a.agentUid === cueSpeakerUid) ??
+                    cueAgentDirectory.find((a) => a.name === assistantSenderLabel)
+                  : undefined;
               const bubbleAvatarHtml =
                 cfg.providerId === "cue"
                   ? renderCueAgentAvatarHtml(
-                      cueSpeakerUid,
+                      cueSpeakerUid ?? cueSpeakerProfile?.agentUid,
                       assistantSenderLabel,
-                      cueAgentDirectory.find((a) => a.agentUid === cueSpeakerUid)?.isManus
+                      cueSpeakerProfile?.isManus,
+                      cueSpeakerProfile
+                        ? {
+                            iconType: cueSpeakerProfile.iconType,
+                            icon: cueSpeakerProfile.icon,
+                            avatarUrl: cueSpeakerProfile.avatarUrl,
+                          }
+                        : undefined
                     )
                   : cfg.avatarHtml;
               const metaParts = [
@@ -16540,10 +16773,14 @@ function renderDirectChatShell(
               ]
                 .filter(Boolean)
                 .join("");
+              const cueAvatarAttrHtml =
+                cfg.providerId === "cue"
+                  ? ` data-cue-avatar-pick="1" data-cue-avatar-uid="${escapeHtml(cueSpeakerUid ?? cueSpeakerProfile?.agentUid ?? "")}" data-cue-avatar-name="${escapeHtml(assistantSenderLabel)}" title="${tHtml("右击更换头像")}"`
+                  : "";
               return `
                 ${timeDividerHtml}
                 <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}">
-                  <div class="group-msg-avatar${cfg.providerId === "cue" ? " cue-agent-bubble-avatar" : ""}">${bubbleAvatarHtml}</div>
+                  <div class="group-msg-avatar${cfg.providerId === "cue" ? " cue-agent-bubble-avatar" : ""}"${cueAvatarAttrHtml}>${bubbleAvatarHtml}</div>
                   <div class="group-msg-main">
                     ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
                     <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
@@ -16678,7 +16915,13 @@ function renderDirectChatShell(
       }
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
-      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
+      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}${cueTypingActive
+        ? `<div class="cue-typing-row" data-cue-typing-row="1">
+            <span class="cue-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="cue-typing-label">${escapeHtml(t("{0} 输入中…", cueTypingNames.join("、")))}</span>
+            <button class="mini-link-btn cue-typing-stop" data-direct-cancel-msg-id="${escapeHtml(cueTyping?.anchorMsgId ?? "")}" type="button">${tHtml("停止")}</button>
+          </div>`
+        : ""}</div>
       <div class="group-composer cue-direct-composer">
         ${isSplitCell ? "" : `<input id="direct-file-input" type="file" multiple hidden />`}
         <div id="${idp}direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -16702,7 +16945,7 @@ function renderDirectChatShell(
           </div>
           ${
             hasBusyMsg
-              ? `<button id="${idp}cue-direct-stop-btn" class="btn danger-outline group-send-btn ${composerHasContent ? "is-hidden" : ""}" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}" ${isSplitCell ? `data-fp-split-stop="${splitSlotIdx}"` : ""}>${tHtml("停止")}</button>
+              ? `<button id="${idp}cue-direct-stop-btn" class="btn danger-outline group-send-btn ${composerHasContent ? "is-hidden" : ""}" type="button" data-stop-msg-id="${escapeHtml(stopTargetMsgId)}" ${isSplitCell ? `data-fp-split-stop="${splitSlotIdx}"` : ""}>${tHtml("停止")}</button>
                  <button id="${idp}cue-direct-send-btn" class="btn primary group-send-btn ${composerHasContent ? "" : "is-hidden"}" type="button" ${cueDirectSending ? "disabled" : ""} ${isSplitCell ? `data-fp-split-send="${splitSlotIdx}"` : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
               : `<button id="${idp}cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""} ${isSplitCell ? `data-fp-split-send="${splitSlotIdx}"` : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
           }
@@ -16811,7 +17054,7 @@ function renderNativeAuthStageShell(
       ? t("独立代理")
       : "";
   const routePillHtml = routeLabel
-    ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabel(routeLabel))}</span>`
+    ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabelFor(state, acc, routeLabel))}</span>`
     : "";
   const fpSeedPillHtml =
     state.platform === "windows"
@@ -17013,43 +17256,77 @@ function renderNativeDirectStageCard(
       acc.activeCueAgentUid && cueAgents.some((p) => p.agentUid === acc.activeCueAgentUid)
         ? acc.activeCueAgentUid
         : cueAgents[0]?.agentUid ?? "";
+    const cueRegularAgents = cueAgents.filter((a) => !a.isChannel);
+    const cueGroupAgents = cueAgents.filter((a) => a.isChannel);
+    const activeCueProfile = cueAgents.find((a) => a.agentUid === activeCueUid);
+    const activeIsGroup = Boolean(activeCueProfile?.isChannel);
+    const agentMenuBtnLabel =
+      !activeIsGroup && activeCueProfile ? t("Agent · {0}", activeCueProfile.name) : t("Agent");
+    const groupMenuBtnLabel =
+      activeIsGroup && activeCueProfile ? t("群聊 · {0}", activeCueProfile.name) : t("群聊");
+    const renderCueAgentMenuItem = (ag: (typeof cueAgents)[number]): string => {
+      const active = ag.agentUid === activeCueUid;
+      const kindTag = ag.isCustom ? t("自定义") : ag.isManus ? "Manus" : "Agent";
+      return `
+        <div class="cue-menu-item ${active ? "active" : ""}" role="menuitem">
+          <button class="cue-agent-avatar-btn cue-menu-avatar" data-cue-avatar-pick="1" data-cue-avatar-uid="${escapeHtml(ag.agentUid)}" data-cue-avatar-name="${escapeHtml(ag.name)}" type="button" title="${tHtml("右击更换头像")}">
+            ${renderCueAgentAvatarHtml(ag.agentUid, ag.name, ag.isManus, { iconType: ag.iconType, icon: ag.icon, avatarUrl: ag.avatarUrl })}
+          </button>
+          <button class="cue-menu-item-btn" data-select-cue-agent="${escapeHtml(ag.agentUid)}" type="button" title="${escapeHtml(ag.rolePrompt || ag.description || ag.name)}" ${cueStageBusy ? "disabled" : ""}>
+            <span class="cue-menu-item-name">${escapeHtml(ag.name)}</span>
+            <span class="cue-agent-tag">${escapeHtml(kindTag)}</span>
+          </button>
+          ${ag.isCustom ? `<button class="cue-agent-del-btn" data-delete-cue-role="${escapeHtml(ag.agentUid)}" type="button" title="${tHtml("删除自定义角色")}" ${cueStageBusy ? "disabled" : ""}>×</button>` : ""}
+        </div>
+      `;
+    };
+    const renderCueGroupMenuItem = (ag: (typeof cueAgents)[number]): string => {
+      const active = ag.agentUid === activeCueUid;
+      return `
+        <div class="cue-menu-item ${active ? "active" : ""}" role="menuitem">
+          <button class="cue-menu-item-btn" data-select-cue-agent="${escapeHtml(ag.agentUid)}" type="button" title="${escapeHtml(ag.description || ag.name)}" ${cueStageBusy ? "disabled" : ""}>
+            <span class="cue-menu-item-name">${escapeHtml(ag.name)}</span>
+            <span class="cue-agent-tag">${tHtml("群聊")}</span>
+          </button>
+        </div>
+      `;
+    };
     const cueAgentBarHtml = isCue
       ? `
-        <div class="cue-agent-bar">
-          <div class="cue-agent-pills">
-            <span class="cue-agent-bar-label">${tHtml("角色")}</span>
-            ${
-              cueAgents.length === 0
-                ? `<span class="cue-agent-empty">${tHtml("未拉取 Agent，点右侧同步或直接发送自动创建")}</span>`
-                : cueAgents
-                    .map((ag) => {
-                      const active = ag.agentUid === activeCueUid;
-                      const kindTag = ag.isChannel
-                        ? t("群聊")
-                        : ag.isCustom
-                          ? t("自定义")
-                          : ag.isManus
-                            ? "Manus"
-                            : "Agent";
-                      return `
-                        <div class="cue-agent-pill-wrap ${active ? "active" : ""}">
-                          <button class="cue-agent-avatar-btn" data-cue-avatar-pick="1" data-cue-avatar-uid="${escapeHtml(ag.agentUid)}" data-cue-avatar-name="${escapeHtml(ag.name)}" type="button" title="${tHtml("给「{0}」选择头像", escapeHtml(ag.name))}">
-                            ${renderCueAgentAvatarHtml(ag.agentUid, ag.name, ag.isManus)}
-                          </button>
-                          <button class="cue-agent-pill-btn ${active ? "active" : ""}" data-select-cue-agent="${escapeHtml(ag.agentUid)}" type="button" title="${escapeHtml(ag.rolePrompt || ag.description || ag.name)}" ${cueStageBusy ? "disabled" : ""}>
-                            <span class="cue-agent-tag">${escapeHtml(kindTag)}</span>
-                            <span>${escapeHtml(ag.name)}</span>
-                          </button>
-                          ${
-                            ag.isCustom
-                              ? `<button class="cue-agent-del-btn" data-delete-cue-role="${escapeHtml(ag.agentUid)}" type="button" title="${tHtml("删除自定义角色")}" ${cueStageBusy ? "disabled" : ""}>×</button>`
-                              : ""
-                          }
-                        </div>
-                      `;
-                    })
-                    .join("")
-            }
+        <div class="cue-agent-bar cue-menu-bar">
+          <div class="cue-menu-group">
+            <div class="cue-menu-wrap">
+              <button class="cue-menu-btn ${cueMenuOpen === "agent" ? "open" : ""}" data-cue-menu-toggle="agent" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "agent" ? "true" : "false"}">
+                <span class="cue-menu-btn-text">${escapeHtml(agentMenuBtnLabel)}</span><span class="cue-menu-caret" aria-hidden="true">▾</span>
+              </button>
+              ${
+                cueMenuOpen === "agent"
+                  ? `<div class="cue-menu-dropdown" role="menu">
+                      ${
+                        cueRegularAgents.length === 0
+                          ? `<div class="cue-menu-empty">${tHtml("未拉取 Agent，点右侧同步或直接发送自动创建")}</div>`
+                          : cueRegularAgents.map(renderCueAgentMenuItem).join("")
+                      }
+                    </div>`
+                  : ""
+              }
+            </div>
+            <div class="cue-menu-wrap">
+              <button class="cue-menu-btn ${cueMenuOpen === "group" ? "open" : ""}" data-cue-menu-toggle="group" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "group" ? "true" : "false"}">
+                <span class="cue-menu-btn-text">${escapeHtml(groupMenuBtnLabel)}</span><span class="cue-menu-caret" aria-hidden="true">▾</span>
+              </button>
+              ${
+                cueMenuOpen === "group"
+                  ? `<div class="cue-menu-dropdown" role="menu">
+                      ${
+                        cueGroupAgents.length === 0
+                          ? `<div class="cue-menu-empty">${tHtml("还没有建好的群聊")}</div>`
+                          : cueGroupAgents.map(renderCueGroupMenuItem).join("")
+                      }
+                    </div>`
+                  : ""
+              }
+            </div>
           </div>
           <div class="cue-agent-bar-ops">
             <button id="cue-sync-agents-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("同步 Agent")}</button>
@@ -17102,7 +17379,7 @@ function renderNativeDirectStageCard(
         ? t("独立代理")
         : "";
     const routePillHtml = routeLabel
-      ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabel(routeLabel))}</span>`
+      ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeLabel)}">${escapeHtml(shortRoutePillLabelFor(state, acc, routeLabel))}</span>`
       : "";
     const fpSeedPillHtml =
       state.platform === "windows"
@@ -17132,6 +17409,9 @@ function renderNativeDirectStageCard(
             name: a.name,
             isChannel: a.isChannel,
             isManus: a.isManus,
+            avatarUrl: a.avatarUrl,
+            iconType: a.iconType,
+            icon: a.icon,
           }))
         : undefined,
       cueActiveAgentUid: isCue ? activeCueUid : undefined,
@@ -26970,10 +27250,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
+    directScopeAll<HTMLButtonElement>("[data-cue-menu-toggle]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const which = btn.dataset.cueMenuToggle === "group" ? "group" : "agent";
+        cueMenuOpen = cueMenuOpen === which ? null : which;
+        rerenderPreservingScroll();
+      });
+    });
+
     directScopeAll<HTMLButtonElement>("[data-select-cue-agent]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const agentUid = btn.dataset.selectCueAgent;
         if (!agentUid) return;
+        cueMenuOpen = null;
         void runCueStageAction(async () => {
           snapshot = await invoke<ManagerSnapshot>("select_cue_agent", {
             uuid: activeCueUuid,
@@ -26997,15 +27287,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-    // v31.8：Cue Agent 头像选择器（官方 Cue 头像 / 预设 / 自定义图片 URL 或上传，存 localStorage）。
-    directScopeAll<HTMLButtonElement>("[data-cue-avatar-pick]").forEach((btn) => {
-      btn.addEventListener("click", (ev) => {
+    // v31.9：Cue Agent 头像——右击（或左击）头像即打开该 Agent 的头像选择器。
+    directScopeAll<HTMLElement>("[data-cue-avatar-pick]").forEach((btn) => {
+      const openCueAvatarPicker = (ev: Event) => {
+        if (ev.type === "contextmenu") {
+          ev.preventDefault();
+        }
         ev.stopPropagation();
+        cueMenuOpen = null;
         cueAvatarPickerUid = btn.dataset.cueAvatarUid ?? "";
         cueAvatarPickerName = btn.dataset.cueAvatarName ?? "";
         cueAvatarUrlDraft = "";
         rerenderPreservingScroll();
-      });
+      };
+      btn.addEventListener("click", openCueAvatarPicker);
+      btn.addEventListener("contextmenu", openCueAvatarPicker);
     });
     directScopeAll<HTMLButtonElement>("[data-cue-avatar-close]").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
@@ -27315,6 +27611,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ?.messages.slice()
         .reverse()
         .find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued");
+      const busyMsgCancelId = busyMsg?.id ?? snapshot?.cueStreamTyping?.[activeCueUuid]?.anchorMsgId ?? "";
       const uploadAllAsBinary = activeDirectPid === "muse";
       const textFiles = uploadAllAsBinary ? [] : files.filter((f) => !f.isBinary && f.textContent != null);
       const binFiles = uploadAllAsBinary
@@ -27334,12 +27631,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       forceChatScrollBottomKeys.add(directScrollKey);
       rerenderPreservingScroll();
       try {
-        if (busyMsg) {
+        if (busyMsgCancelId) {
           try {
             snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
               providerId: activeDirectPid,
               uuid: activeCueUuid,
-              msgId: busyMsg.id,
+              msgId: busyMsgCancelId,
             });
           } catch {
           }
@@ -32411,6 +32708,15 @@ async function bootstrap(): Promise<void> {
     ),
   ]);
 
+  // v31.9：Cue 顶栏双菜单（Agent ▾ / 群聊 ▾）点击外部自动关闭。
+  document.addEventListener("pointerdown", (ev) => {
+    if (!cueMenuOpen) return;
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest?.(".cue-menu-wrap")) return;
+    cueMenuOpen = null;
+    rerenderPreservingScroll();
+  });
+
   document.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;
     if (target?.closest(".group-round-toggle")) {
@@ -32435,6 +32741,12 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener("keydown", async (ev) => {
+    if (ev.key === "Escape" && cueMenuOpen) {
+      ev.preventDefault();
+      cueMenuOpen = null;
+      rerenderPreservingScroll();
+      return;
+    }
     if (
       snapshot &&
       !isMobilePlatform(snapshot.platform) &&

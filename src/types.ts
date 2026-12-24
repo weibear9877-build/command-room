@@ -432,6 +432,9 @@ export interface CueAgentProfile {
   name: string;
   description?: string | null;
   avatarUrl?: string | null;
+  /** v31.9：Cue 官方头像类型（ICON_TYPE_URL / ICON_TYPE_CHARACTER）与角色描述符（background/shape/face）。 */
+  iconType?: string | null;
+  icon?: string | null;
   isManus: boolean;
   isCustom?: boolean;
   isChannel?: boolean;
@@ -754,6 +757,12 @@ export interface CueDirectChatRecord {
   messages: GroupChatMessage[];
 }
 
+/** v31.9：Cue 流式回复的「输入中」状态行（按账号 uuid，与每条 Agent 气泡解耦）。 */
+export interface CueStreamTyping {
+  names: string[];
+  anchorMsgId: string;
+}
+
 export interface CloudAccountSnapshot {
   loggedIn: boolean;
   serverUrl: string;
@@ -816,6 +825,7 @@ export interface ManagerSnapshot {
   activeGroupId: string | null;
   externalAgents: ExternalAgentRecord[];
   cueDirectChats?: CueDirectChatRecord[];
+  cueStreamTyping?: Record<string, CueStreamTyping>;
   proxyPools?: ProxyPool[];
   accountErrors?: AccountPageError[];
   cueBrowserWaitingUuid?: string | null;
