@@ -4296,14 +4296,25 @@ pub async fn send_and_stream_reply_with_meta_attachments(
       return ProtocolOutcome::FallbackWebView(err);
     }
     // v31.12：WS 没有收到回复时（刚切 Agent 订阅延迟等），再从 getSessionView 兜底找本轮回复。
-    let fb_msgs = fetch_cue_recent_assistant_replies(
-      &client,
-      cookie_header,
-      token.as_deref(),
-      &session_uid,
-      sent_at_ms,
-    )
-    .await;
+    // v31.13：首条消息常见「对方已收到，但会话视图晚 1~2 秒才落地」——空手时每 1.5 秒重拉一次，
+    // 最多 3 次（约 3 秒），避免把已送达的消息误报成「未返回有效回复」。
+    let mut fb_msgs = Vec::new();
+    for attempt in 0..3 {
+      fb_msgs = fetch_cue_recent_assistant_replies(
+        &client,
+        cookie_header,
+        token.as_deref(),
+        &session_uid,
+        sent_at_ms,
+      )
+      .await;
+      if !fb_msgs.is_empty() {
+        break;
+      }
+      if attempt < 2 {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+      }
+    }
     if !fb_msgs.is_empty() {
       let mut fb_bubbles: Vec<CueReplyBubble> = Vec::new();
       let mut fb_texts: Vec<String> = Vec::new();

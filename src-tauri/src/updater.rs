@@ -1029,7 +1029,8 @@ const COMMUNITY_QR_JSON_URL: &str =
   "https://raw.githubusercontent.com/weibear9877-build/command-room/main/community.json";
 const COMMUNITY_DISCUSSIONS_URL: &str =
   "https://github.com/weibear9877-build/command-room/discussions";
-const COMMUNITY_TELEGRAM_URL: &str = "https://t.me/+MvesIGdQFGxiODk9";
+// v31.13：清理上游残留的 Telegram 拉群链接（不再内置任何作者群组/拉群链接）。
+const COMMUNITY_TELEGRAM_URL: &str = "";
 const MAX_QR_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 static COMMUNITY_QR_CACHE: tokio::sync::OnceCell<
   tokio::sync::Mutex<Option<(std::time::Instant, CommunityQrInfo)>>,
