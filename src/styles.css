@@ -29,6 +29,21 @@
   --card-bg: var(--list-bg);
   --panel-bg: var(--stage-bg);
   --text: var(--text-main);
+  /* v31.11：补齐历史别名变量（全部指向实底主题色，随明/暗主题自动取值），
+     避免 var(--x) 未定义导致弹窗/菜单/下拉背景变透明。 */
+  --bg-panel: var(--stage-bg);
+  --bg-surface: var(--list-bg);
+  --surface-alt: var(--stage-bg);
+  --bg-card: var(--list-bg);
+  --bg-rail: var(--rail-bg);
+  --accent-soft: var(--primary-soft);
+  --border-subtle: var(--border);
+  --hover-bg: var(--rail-hover);
+  --muted: var(--text-muted);
+  --text-primary: var(--text-main);
+  --text-secondary: var(--text-sub);
+  --glass-bg: var(--list-bg);
+  --wx-green: #07c160;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
   font-size: 13.5px;
   color: var(--text-main);
@@ -17528,7 +17543,7 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
 }
 .cue-avatar-picker {
   border-bottom: 1px solid var(--border);
-  background: var(--bg-card);
+  background: var(--card-bg, #ffffff);
   padding: 8px 14px 10px;
   display: flex;
   flex-direction: column;
@@ -17629,7 +17644,7 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
   padding: 4px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
-  background: var(--bg-card);
+  background: var(--card-bg, #ffffff);
   color: var(--text-main);
   font-size: 12px;
   font-weight: 600;
@@ -17638,8 +17653,18 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
   white-space: nowrap;
   transition: none;
 }
+.cue-menu-btn.current {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: #ffffff;
+  box-shadow: 0 0 0 1px rgba(0, 100, 224, 0.18);
+}
+:root[data-theme="dark"] .cue-menu-btn.current {
+  background: #182030;
+}
 .cue-menu-btn:hover,
-.cue-menu-btn.open {
+.cue-menu-btn.open,
+.cue-menu-btn.current.open {
   border-color: var(--primary);
   color: var(--primary);
   background: var(--primary-soft);
@@ -17659,19 +17684,25 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
   position: absolute;
   top: calc(100% + 4px);
   left: 0;
-  z-index: 60;
+  z-index: 120;
   min-width: 220px;
   max-width: 320px;
   max-height: min(55vh, 380px);
   overflow-y: auto;
   padding: 5px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 10px;
-  background: var(--bg-card);
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+  /* v31.11：显式纯实底（浅色 #ffffff / 暗色 #151b28），绝不依赖未定义变量、零 backdrop-filter */
+  background: #ffffff;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+:root[data-theme="dark"] .cue-menu-dropdown {
+  background: #151b28;
+  border-color: var(--border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
 }
 .cue-menu-empty {
   padding: 8px 10px;
@@ -17731,6 +17762,128 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+/* v31.11：群聊下拉每一行右侧「管理」按钮（不改切换当前群聊，直接打开群成员管理弹窗） */
+.cue-menu-manage-btn {
+  flex-shrink: 0;
+  margin-right: 2px;
+  padding: 3px 9px;
+  border: 1px solid rgba(0, 100, 224, 0.28);
+  border-radius: 6px;
+  background: #ffffff;
+  color: var(--primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cue-menu-manage-btn:hover:not(:disabled) {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+}
+.cue-menu-manage-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+:root[data-theme="dark"] .cue-menu-manage-btn {
+  background: #182030;
+  border-color: rgba(59, 130, 246, 0.4);
+}
+/* v31.11：顶栏已打开的 Agent / 群聊标签（横向滚动，不撑破顶栏；纯实底无 backdrop-filter） */
+.cue-tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: thin;
+  padding: 1px 2px;
+}
+.cue-tab {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 190px;
+  height: 26px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: #ffffff;
+  color: var(--text-main);
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+:root[data-theme="dark"] .cue-tab {
+  background: #182030;
+  border-color: var(--border-strong);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+.cue-tab.active {
+  border-color: var(--primary);
+  background: #eaf2ff;
+  box-shadow: 0 0 0 1px rgba(0, 100, 224, 0.25);
+}
+:root[data-theme="dark"] .cue-tab.active {
+  background: #1a2a47;
+  border-color: var(--primary);
+}
+.cue-tab-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 6px 0 8px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cue-tab-kind {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--text-sub);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.cue-tab.active .cue-tab-kind {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.cue-tab-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cue-tab-close {
+  flex-shrink: 0;
+  width: 20px;
+  height: 100%;
+  border: none;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.cue-tab-close:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 .cue-agent-bubble-avatar[data-cue-avatar-pick] {
   cursor: pointer;
@@ -17817,12 +17970,21 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px 12px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 14px;
-  background: var(--bg-card);
+  /* v31.11：显式纯实底（原 var(--bg-card) 未定义导致整个弹窗透明） */
+  background: #ffffff;
   color: var(--text-main);
   box-shadow: 0 18px 48px rgba(15, 23, 42, 0.28);
   overflow-y: auto;
+}
+:root[data-theme="dark"] .cue-gm-modal {
+  background: #151b28;
+  border-color: var(--border-strong);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+}
+:root[data-theme="dark"] .cue-gm-row {
+  background: #1b2234;
 }
 .cue-gm-head {
   display: flex;
@@ -17847,6 +18009,14 @@ body.fp-split-cell-dragging .wx-split-cell-bar {
   flex: 1 1 auto;
   min-width: 0;
   height: 28px;
+}
+.cue-gm-rename .mini-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  background: #ffffff;
+}
+:root[data-theme="dark"] .cue-gm-rename .mini-btn {
+  background: #182030;
 }
 .cue-gm-error {
   margin: 0;

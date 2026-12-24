@@ -12188,7 +12188,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.10</div>
+                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.11</div>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -16037,6 +16037,66 @@ let cueMenuOpen: "agent" | "group" | null = null;
 let cueRoleNameDraft = "";
 let cueRolePromptDraft = "";
 
+// ---------- v31.11：Cue 顶栏已打开标签（每个 Cue 账号单独持久化到 localStorage） ----------
+type CueOpenTab = { uid: string; name: string; isChannel: boolean };
+let cueOpenTabs: CueOpenTab[] = [];
+let cueOpenTabsAccountKey = "";
+function cueTabsStorageKey(pid: string, uuid: string): string {
+  return `commandroom.cueTabs.v1:${pid}:${uuid}`;
+}
+function readCueTabs(pid: string, uuid: string): CueOpenTab[] {
+  try {
+    const raw = window.localStorage.getItem(cueTabsStorageKey(pid, uuid));
+    if (!raw) return [];
+    const arr = JSON.parse(raw) as unknown;
+    if (!Array.isArray(arr)) return [];
+    const out: CueOpenTab[] = [];
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const uid = typeof rec.uid === "string" ? rec.uid.trim() : "";
+      if (!uid || out.some((t) => t.uid === uid)) continue;
+      const rawName = typeof rec.name === "string" ? rec.name.trim() : "";
+      out.push({ uid, name: rawName || uid, isChannel: Boolean(rec.isChannel) });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+function writeCueTabs(pid: string, uuid: string, tabs: CueOpenTab[]): void {
+  try {
+    window.localStorage.setItem(cueTabsStorageKey(pid, uuid), JSON.stringify(tabs));
+  } catch {
+    // localStorage 不可用时静默降级为仅内存状态
+  }
+}
+function loadCueOpenTabsFor(pid: string, uuid: string): void {
+  const key = `${pid}:${uuid}`;
+  if (cueOpenTabsAccountKey === key) return;
+  cueOpenTabsAccountKey = key;
+  cueOpenTabs = readCueTabs(pid, uuid);
+}
+function ensureCueOpenTab(uid: string, name: string, isChannel: boolean, pid: string, uuid: string): void {
+  if (!uid) return;
+  loadCueOpenTabsFor(pid, uuid);
+  const existing = cueOpenTabs.find((t) => t.uid === uid);
+  if (existing) {
+    if (name) existing.name = name;
+    existing.isChannel = isChannel;
+  } else {
+    cueOpenTabs.push({ uid, name: name || uid, isChannel });
+  }
+  writeCueTabs(pid, uuid, cueOpenTabs);
+}
+function removeCueOpenTab(uid: string, pid: string, uuid: string): void {
+  loadCueOpenTabsFor(pid, uuid);
+  const idx = cueOpenTabs.findIndex((t) => t.uid === uid);
+  if (idx < 0) return;
+  cueOpenTabs.splice(idx, 1);
+  writeCueTabs(pid, uuid, cueOpenTabs);
+}
+
 // ---------- v31.10：Cue 群成员管理弹窗状态（纯实底、零 backdrop-filter） ----------
 let cueGroupMembersOpen = false;
 let cueGroupMembersGroupId = "";
@@ -17332,6 +17392,19 @@ function renderNativeDirectStageCard(
         : "";
 
     const cueAgents = isCue ? (acc.cueAgents ?? []) : [];
+    // v31.11：加载当前 Cue 账号已打开的顶栏标签，并用最新 Agent/群聊列表刷新名字与类型
+    if (isCue) {
+      loadCueOpenTabsFor(acc.providerId, acc.uuid);
+      if (cueAgents.length > 0) {
+        const tabAgentMap = new Map(cueAgents.map((a) => [a.agentUid, a]));
+        cueOpenTabs = cueOpenTabs
+          .filter((tab) => tabAgentMap.has(tab.uid))
+          .map((tab) => {
+            const live = tabAgentMap.get(tab.uid)!;
+            return { uid: tab.uid, name: live.name || tab.name, isChannel: Boolean(live.isChannel) };
+          });
+      }
+    }
     const activeCueUid =
       acc.activeCueAgentUid && cueAgents.some((p) => p.agentUid === acc.activeCueAgentUid)
         ? acc.activeCueAgentUid
@@ -17340,10 +17413,9 @@ function renderNativeDirectStageCard(
     const cueGroupAgents = cueAgents.filter((a) => a.isChannel);
     const activeCueProfile = cueAgents.find((a) => a.agentUid === activeCueUid);
     const activeIsGroup = Boolean(activeCueProfile?.isChannel);
-    const agentMenuBtnLabel =
-      !activeIsGroup && activeCueProfile ? t("Agent · {0}", activeCueProfile.name) : t("Agent");
-    const groupMenuBtnLabel =
-      activeIsGroup && activeCueProfile ? t("群聊 · {0}", activeCueProfile.name) : t("群聊");
+    // v31.11：顶栏只显示固定文案「Agent」「Agent群聊」（当前选中的具体名字只在下拉里高亮，不进顶栏）
+    const agentMenuBtnLabel = t("Agent");
+    const groupMenuBtnLabel = t("Agent群聊");
     const renderCueAgentMenuItem = (ag: (typeof cueAgents)[number]): string => {
       const active = ag.agentUid === activeCueUid;
       const kindTag = ag.isCustom ? t("自定义") : ag.isManus ? "Manus" : "Agent";
@@ -17368,15 +17440,32 @@ function renderNativeDirectStageCard(
             <span class="cue-menu-item-name">${escapeHtml(ag.name)}</span>
             <span class="cue-agent-tag">${tHtml("群聊")}</span>
           </button>
+          <button class="cue-menu-manage-btn" data-cue-gm-manage="${escapeHtml(ag.agentUid)}" data-cue-gm-manage-name="${escapeHtml(ag.name)}" type="button" title="${tHtml("管理该群聊成员")}" ${cueStageBusy ? "disabled" : ""}>${tHtml("管理")}</button>
         </div>
       `;
     };
+    const cueTabsStripHtml = cueOpenTabs.length
+      ? `<div class="cue-tab-strip" role="tablist" aria-label="${tHtml("已打开的 Agent / 群聊")}">
+          ${cueOpenTabs
+            .map((tab) => {
+              const tabActive = tab.uid === activeCueUid;
+              return `<span class="cue-tab ${tabActive ? "active" : ""}" data-cue-tab="${escapeHtml(tab.uid)}">
+                <button class="cue-tab-main" data-cue-tab-select="${escapeHtml(tab.uid)}" type="button" role="tab" aria-selected="${tabActive ? "true" : "false"}" title="${escapeHtml(t("切换到 {0}", tab.name))}">
+                  <span class="cue-tab-kind">${tab.isChannel ? tHtml("群聊") : "Agent"}</span>
+                  <span class="cue-tab-name">${escapeHtml(tab.name)}</span>
+                </button>
+                <button class="cue-tab-close" data-cue-tab-close="${escapeHtml(tab.uid)}" type="button" title="${tHtml("关闭标签")}" aria-label="${tHtml("关闭标签")}">×</button>
+              </span>`;
+            })
+            .join("")}
+        </div>`
+      : "";
     const cueAgentBarHtml = isCue
       ? `
         <div class="cue-agent-bar cue-menu-bar">
           <div class="cue-menu-group">
             <div class="cue-menu-wrap">
-              <button class="cue-menu-btn ${cueMenuOpen === "agent" ? "open" : ""}" data-cue-menu-toggle="agent" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "agent" ? "true" : "false"}">
+              <button class="cue-menu-btn ${cueMenuOpen === "agent" ? "open" : ""} ${!activeIsGroup && activeCueProfile ? "current" : ""}" data-cue-menu-toggle="agent" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "agent" ? "true" : "false"}">
                 <span class="cue-menu-btn-text">${escapeHtml(agentMenuBtnLabel)}</span><span class="cue-menu-caret" aria-hidden="true">▾</span>
               </button>
               ${
@@ -17392,7 +17481,7 @@ function renderNativeDirectStageCard(
               }
             </div>
             <div class="cue-menu-wrap">
-              <button class="cue-menu-btn ${cueMenuOpen === "group" ? "open" : ""}" data-cue-menu-toggle="group" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "group" ? "true" : "false"}">
+              <button class="cue-menu-btn ${cueMenuOpen === "group" ? "open" : ""} ${activeIsGroup ? "current" : ""}" data-cue-menu-toggle="group" type="button" aria-haspopup="menu" aria-expanded="${cueMenuOpen === "group" ? "true" : "false"}">
                 <span class="cue-menu-btn-text">${escapeHtml(groupMenuBtnLabel)}</span><span class="cue-menu-caret" aria-hidden="true">▾</span>
               </button>
               ${
@@ -17407,11 +17496,7 @@ function renderNativeDirectStageCard(
                   : ""
               }
             </div>
-            ${
-              activeIsGroup && activeCueProfile
-                ? `<button id="cue-group-members-btn" class="cue-menu-btn cue-group-members-btn" type="button" title="${tHtml("查看并管理当前群聊成员（添加 / 移出）")}">${tHtml("群成员")}</button>`
-                : ""
-            }
+            ${cueTabsStripHtml}
           </div>
           <div class="cue-agent-bar-ops">
             <button id="cue-sync-agents-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("同步 Agent")}</button>
@@ -26913,6 +26998,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       Array.from(document.querySelectorAll<T>(selector)).filter(
         (el) => !el.closest(".wx-split-native-body")
       );
+    // v31.11：当前 Cue 账号正在查看的 Agent / 群聊 uid（与渲染时口径一致）
+    const currentCueActiveUid = (): string => {
+      const acc =
+        snapshot?.accounts.find(
+          (a) => a.providerId === activeDirectPid && a.uuid === activeCueUuid
+        ) ?? null;
+      const list = acc?.cueAgents ?? [];
+      const cur = acc?.activeCueAgentUid ?? "";
+      return cur && list.some((p) => p.agentUid === cur) ? cur : list[0]?.agentUid ?? "";
+    };
     const runCueStageAction = async (fn: () => Promise<void>) => {
       if (cueStageBusy) return;
       cueStageBusy = true;
@@ -27309,6 +27404,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           name: roleName,
           instruction: cueRolePromptDraft.trim() || null,
         });
+        // v31.11：新建的独立 Agent 自动加入顶栏标签
+        const accAfter = snapshot.accounts.find(
+          (a) => a.providerId === activeDirectPid && a.uuid === activeCueUuid
+        );
+        const newUid = accAfter?.activeCueAgentUid ?? "";
+        const newProf = accAfter?.cueAgents?.find((p) => p.agentUid === newUid);
+        if (newUid && newProf) {
+          ensureCueOpenTab(
+            newUid,
+            newProf.name,
+            Boolean(newProf.isChannel),
+            activeDirectPid,
+            activeCueUuid
+          );
+        }
         cueRoleComposerOpen = false;
         cueRoleNameDraft = "";
         cueRolePromptDraft = "";
@@ -27354,28 +27464,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     };
 
-    document.querySelector("#cue-group-members-btn")?.addEventListener("click", () => {
-      const activeAcc = state.accounts.find(
-        (a) => a.providerId === activeDirectPid && a.uuid === activeCueUuid
-      );
-      const cueList = activeAcc?.cueAgents ?? [];
-      const currentUid = activeAcc?.activeCueAgentUid ?? "";
-      const activeUid =
-        currentUid && cueList.some((p) => p.agentUid === currentUid)
-          ? currentUid
-          : cueList[0]?.agentUid ?? "";
-      const activeProf = cueList.find((p) => p.agentUid === activeUid);
-      if (!activeProf?.isChannel) return;
+    // v31.11：群成员管理入口改为「群聊 ▾」下拉每个群聊行右侧的「管理」按钮。
+    const openCueGroupMembersModal = (groupId: string, groupName: string) => {
+      if (!groupId) return;
       cueMenuOpen = null;
       cueGroupMembersOpen = true;
-      cueGroupMembersGroupId = activeProf.agentUid;
-      cueGroupMembersGroupName = activeProf.name;
+      cueGroupMembersGroupId = groupId;
+      cueGroupMembersGroupName = groupName;
       cueGroupMembersView = null;
       cueGroupMembersLoading = false;
       cueGroupMembersBusy = false;
       cueGroupMembersError = "";
-      cueGroupMembersRenameDraft = activeProf.name;
-      void loadCueGroupMembersView(activeProf.agentUid, activeProf.name);
+      cueGroupMembersRenameDraft = groupName;
+      void loadCueGroupMembersView(groupId, groupName);
+    };
+    directScopeAll<HTMLButtonElement>("[data-cue-gm-manage]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (cueStageBusy) return;
+        const groupId = (btn.dataset.cueGmManage ?? "").trim();
+        const groupName = btn.dataset.cueGmManageName ?? "";
+        openCueGroupMembersModal(groupId, groupName);
+      });
     });
 
     directScopeAll<HTMLButtonElement>("[data-cue-gm-close]").forEach((btn) => {
@@ -27497,6 +27607,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       btn.addEventListener("click", () => {
         const agentUid = btn.dataset.selectCueAgent;
         if (!agentUid) return;
+        // v31.11：从下拉里选中的 Agent / 群聊加入顶栏标签（已存在则不重复）
+        const accNow =
+          snapshot?.accounts.find(
+            (a) => a.providerId === activeDirectPid && a.uuid === activeCueUuid
+          ) ?? null;
+        const prof = accNow?.cueAgents?.find((p) => p.agentUid === agentUid);
+        ensureCueOpenTab(
+          agentUid,
+          prof?.name ?? agentUid,
+          Boolean(prof?.isChannel),
+          activeDirectPid,
+          activeCueUuid
+        );
         cueMenuOpen = null;
         if (cueGroupMembersOpen) closeCueGroupMembersModal();
         void runCueStageAction(async () => {
@@ -27505,6 +27628,67 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             agentUid,
           });
         });
+      });
+    });
+
+    // v31.11：顶栏标签单击切换聊天（已激活则仅刷新），点 × 关闭并切到相邻标签/默认 Agent
+    directScopeAll<HTMLButtonElement>("[data-cue-tab-select]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const tabUid = (btn.dataset.cueTabSelect ?? "").trim();
+        if (!tabUid) return;
+        cueMenuOpen = null;
+        if (cueGroupMembersOpen) closeCueGroupMembersModal();
+        if (tabUid === currentCueActiveUid()) {
+          rerenderPreservingScroll();
+          return;
+        }
+        void runCueStageAction(async () => {
+          snapshot = await invoke<ManagerSnapshot>("select_cue_agent", {
+            uuid: activeCueUuid,
+            agentUid: tabUid,
+          });
+        });
+      });
+    });
+    directScopeAll<HTMLButtonElement>("[data-cue-tab-close]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const tabUid = (btn.dataset.cueTabClose ?? "").trim();
+        if (!tabUid) return;
+        const closingIdx = cueOpenTabs.findIndex((t) => t.uid === tabUid);
+        if (closingIdx < 0) return;
+        const activeNowUid = currentCueActiveUid();
+        const closingActive = tabUid === activeNowUid;
+        removeCueOpenTab(tabUid, activeDirectPid, activeCueUuid);
+        if (!closingActive) {
+          rerenderPreservingScroll();
+          return;
+        }
+        const adjacent = cueOpenTabs[closingIdx] ?? cueOpenTabs[closingIdx - 1];
+        let fallbackUid = adjacent?.uid ?? "";
+        if (!fallbackUid) {
+          const accNow =
+            snapshot?.accounts.find(
+              (a) => a.providerId === activeDirectPid && a.uuid === activeCueUuid
+            ) ?? null;
+          const agents = accNow?.cueAgents ?? [];
+          const fallback =
+            agents.find((a) => !a.isChannel && !a.isCustom) ??
+            agents.find((a) => !a.isChannel) ??
+            agents[0];
+          fallbackUid = fallback?.agentUid ?? "";
+        }
+        if (fallbackUid && fallbackUid !== activeNowUid) {
+          void runCueStageAction(async () => {
+            snapshot = await invoke<ManagerSnapshot>("select_cue_agent", {
+              uuid: activeCueUuid,
+              agentUid: fallbackUid,
+            });
+          });
+        } else {
+          rerenderPreservingScroll();
+        }
       });
     });
 
@@ -32948,7 +33132,7 @@ async function bootstrap(): Promise<void> {
   document.addEventListener("pointerdown", (ev) => {
     const target = ev.target as HTMLElement | null;
     if (cueGroupMembersOpen) {
-      if (target?.closest?.(".cue-gm-modal") || target?.closest?.("#cue-group-members-btn")) {
+      if (target?.closest?.(".cue-gm-modal") || target?.closest?.("[data-cue-gm-manage]")) {
         // 弹窗内交互，或点的是打开按钮本身（由其 click 重新加载），不在这里关闭
       } else {
         cueGroupMembersRequestSeq += 1;
