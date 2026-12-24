@@ -178,6 +178,14 @@ const APP_COMMANDS: &[&str] = &[
   "clear_fp_browser_cache",
   "scan_old_fp_kernels",
   "remove_old_fp_kernels",
+  "create_cue_remote_agent",
+  "get_cue_group_members",
+  "add_cue_group_members",
+  "remove_cue_group_member",
+  "rename_cue_agent_group",
+  "read_clipboard_image",
+  "convert_heic_to_jpeg",
+  "get_desktop_queue_status",
 ];
 
 fn inject_local_build_env() {
