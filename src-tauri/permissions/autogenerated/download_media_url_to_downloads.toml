@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-download-media-url-to-downloads"
+description = "Enables the download_media_url_to_downloads command without any pre-configured scope."
+commands.allow = ["download_media_url_to_downloads"]
+
+[[permission]]
+identifier = "deny-download-media-url-to-downloads"
+description = "Denies the download_media_url_to_downloads command without any pre-configured scope."
+commands.deny = ["download_media_url_to_downloads"]
