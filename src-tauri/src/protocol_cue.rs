@@ -2433,10 +2433,10 @@ impl CueStreamAccumulator {
           self.group_chat = true;
         }
         let content = extract_event_content(ev);
+        let content_nonempty = !content.trim().is_empty();
         let mut changed = false;
         let atts_before = self.attachments.len();
-        if !content.is_empty() { 
-          self.group_chat = self.group_chat || group_message_obj(ev).is_some();
+        if !content.is_empty() {
           self.seen_running = true;
           self.settled = false;
           if msg_id != "_default" && !self.assistant_msg_ids.contains(&msg_id) {
@@ -2469,7 +2469,7 @@ impl CueStreamAccumulator {
           }
         }
         // v31.9：收到完整 chat 事件（有正文或附件）→ 这条 Agent 消息已成型，可立刻以独立气泡呈现。
-        let has_full_msg = !content.trim().is_empty() || self.attachments.len() > atts_before;
+        let has_full_msg = content_nonempty || self.attachments.len() > atts_before;
         if has_full_msg {
           self.complete_ids.insert(msg_id.clone());
           if let Some(aid) = extract_event_sender_agent_id(ev) {
