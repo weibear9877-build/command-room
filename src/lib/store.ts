@@ -11,10 +11,7 @@ import type {
 } from "../types";
 import * as api from "./ipc";
 import { applyTheme, loadSavedTheme, type ThemeMode } from "./theme";
-import {
-  isCustomProviderId,
-  usesNativeDirectStage,
-} from "./quota";
+import { isCustomProviderId } from "./quota";
 import { loadCueAgentAvatarPrefs } from "./cue";
 import { onEvent } from "./ipc";
 import { tBackend } from "../i18n";
@@ -49,6 +46,10 @@ export interface AppState {
   splitSelectedSlots: number[];
   splitPickerSlot: number;
   splitDetailSlot: number;
+  /** v33.0: 分屏格头拖动换位时当前悬停的目标格索引（-1 = 无）。 */
+  splitSwapHover: number;
+  /** v33.0: 单屏顶栏 × —— 右侧舞台清空为「图标 + Helm」空白画布（不动后台账号与浏览器窗口）。 */
+  stageCleared: boolean;
   detailDrawerOpen: boolean;
   sidebarSearch: string;
   theme: ThemeMode;
@@ -137,6 +138,8 @@ let state: AppState = {
   splitSelectedSlots: [],
   splitPickerSlot: -1,
   splitDetailSlot: -1,
+  splitSwapHover: -1,
+  stageCleared: false,
   detailDrawerOpen: false,
   sidebarSearch: "",
   theme: loadSavedTheme(),
@@ -381,7 +384,7 @@ export function setPlatformFilter(filter: PlatformFilter): void {
 
 export function selectGroup(groupId: string): void {
   clearUnread("group", "", groupId);
-  setState({ switchingKey: null });
+  setState({ switchingKey: null, stageCleared: false });
   void (async () => {
     try {
       const snap = await api.selectGroupChat(groupId);
@@ -394,8 +397,9 @@ export function selectGroup(groupId: string): void {
 
 export async function switchToAccount(providerId: string, uuid: string): Promise<void> {
   clearUnread("acc", providerId, uuid);
+  // v33.0：选中账号一定重新显示右侧舞台（清除「× 关闭屏幕」的空白画布）。
+  if (state.stageCleared) setState({ stageCleared: false });
   const snapNow = state.snapshot;
-  const acc = snapNow?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
   if (snapNow?.platform === "windows" && state.splitMode > 1) {
     await activateFpSplitAccount(providerId, uuid);
     return;
@@ -409,14 +413,13 @@ export async function switchToAccount(providerId: string, uuid: string): Promise
   } finally {
     setState({ switchingKey: null });
   }
-  // Web-mode accounts: ask the backend to start / show the native fingerprint browser.
-  if (acc && snapNow && !usesNativeDirectStage(acc, snapNow.platform)) {
-    try {
-      await api.ensureFpAccountRunning(providerId, uuid, true);
-    } catch (err) {
-      notifyInlineError(err);
-    }
-  }
+  // v33.0 路线B：切换到网页账号只显示右侧状态卡，绝不自动拉起独立浏览器窗口 ——
+  // 只有显式点「打开 / 置顶浏览器窗口」、侧栏网页图标、右键菜单或「协议 → 网页」切换才拉起。
+}
+
+/** v33.0：单屏顶栏 × —— 只清空右侧舞台（显示图标 + Helm），不关闭/不休眠任何账号与浏览器窗口。 */
+export function clearStage(): void {
+  setState({ stageCleared: true, splitPickerSlot: -1, splitDetailSlot: -1, splitSwapHover: -1 });
 }
 
 export function notifyInlineError(err: unknown): void {
@@ -485,6 +488,8 @@ export function setSplitMode(nextMode: 1 | 2 | 4): void {
       splitSelectedSlots: [],
       splitPickerSlot: -1,
       splitDetailSlot: -1,
+      splitSwapHover: -1,
+      stageCleared: false,
     });
     saveSplitLayout();
     return;
@@ -513,6 +518,8 @@ export function setSplitMode(nextMode: 1 | 2 | 4): void {
       splitSelectedSlots: [],
       splitPickerSlot: -1,
       splitDetailSlot: -1,
+      splitSwapHover: -1,
+      stageCleared: false,
     });
     saveSplitLayout();
     if (carry) {
@@ -521,10 +528,7 @@ export function setSplitMode(nextMode: 1 | 2 | 4): void {
         try {
           const next = await api.switchAccount(carry!.providerId, carry!.uuid);
           acceptSnapshot(next);
-          const acc = next.accounts.find((a) => a.providerId === carry!.providerId && a.uuid === carry!.uuid);
-          if (acc && next.platform === "windows" && !usesNativeDirectStage(acc, next.platform)) {
-            await api.ensureFpAccountRunning(carry!.providerId, carry!.uuid, true);
-          }
+          // v33.0 路线B：2 选 1 进单屏只切到该账号（协议聊天直接显示，网页账号显示状态卡），不自动拉起浏览器窗口。
         } catch (err) {
           notifyInlineError(err);
         } finally {
@@ -535,7 +539,10 @@ export function setSplitMode(nextMode: 1 | 2 | 4): void {
     return;
   }
   // 4 -> 2 or 2 -> 4
+  // v33.0：「4 选 2 → 2 分屏」按格位顺序取选中的那 2 格（勾选顺序无关），把它们原样带进 2 分屏。
   const selectedKeys = [...state.splitSelectedSlots]
+    .slice()
+    .sort((a, b) => a - b)
     .map((i) => state.splitSlots[i] || "")
     .filter(Boolean);
   let nextSlots: string[];
@@ -553,6 +560,8 @@ export function setSplitMode(nextMode: 1 | 2 | 4): void {
     splitSelectedSlots: [],
     splitPickerSlot: -1,
     splitDetailSlot: -1,
+    splitSwapHover: -1,
+    stageCleared: false,
   });
   saveSplitLayout();
 }
@@ -631,6 +640,7 @@ export async function activateFpSplitAccount(providerId: string, uuid: string): 
 }
 
 export function toggleSplitSelect(idx: number): void {
+  if (!state.splitSlots[idx]) return; // v33.0：空位不参与 4 选 2 / 2 选 1
   const cur = state.splitSelectedSlots;
   if (cur.includes(idx)) {
     setState({ splitSelectedSlots: cur.filter((s) => s !== idx) });

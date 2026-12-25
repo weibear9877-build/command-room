@@ -29,6 +29,8 @@ export interface FpSyncContext {
   activeGroupId: string | null;
   pickerSlot: number;
   showDock: boolean;
+  /** v33.0：单屏顶栏 × 已把右侧舞台清空（空白画布）——不再把当前账号当作在屏活跃。 */
+  stageCleared: boolean;
 }
 
 function fpWaitingKindOf(snap: ManagerSnapshot, acc: AccountRecord): string | null {
@@ -71,6 +73,7 @@ export function buildFpSyncContext(s: AppState): FpSyncContext {
     activeGroupId: snap?.activeGroupId ?? null,
     pickerSlot: s.splitPickerSlot,
     showDock: s.showDock,
+    stageCleared: s.stageCleared,
   };
 }
 
@@ -87,6 +90,7 @@ export function fpCtxEqual(a: FpSyncContext, b: FpSyncContext): boolean {
     a.waitingKind === b.waitingKind &&
     a.detailDrawerOpen === b.detailDrawerOpen &&
     a.activeGroupId === b.activeGroupId &&
+    a.stageCleared === b.stageCleared &&
     a.splitSlots.join("|") === b.splitSlots.join("|") &&
     a.activeAccount?.providerId === b.activeAccount?.providerId &&
     a.activeAccount?.uuid === b.activeAccount?.uuid
@@ -139,15 +143,17 @@ function pushSplit(ctx: FpSyncContext): void {
   const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
   const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
   const pinnedUuids: string[] = [];
-  if (ctx.splitMode > 1 && !ctx.groupsView) {
-    for (let i = 0; i < ctx.splitMode; i += 1) {
-      const parsed = parseSlotKey(ctx.splitSlots[i] || "");
-      if (parsed) pinnedUuids.push(parsed.uuid);
+  if (!ctx.stageCleared) {
+    if (ctx.splitMode > 1 && !ctx.groupsView) {
+      for (let i = 0; i < ctx.splitMode; i += 1) {
+        const parsed = parseSlotKey(ctx.splitSlots[i] || "");
+        if (parsed) pinnedUuids.push(parsed.uuid);
+      }
+    } else if (!ctx.groupsView && ctx.activeAccount) {
+      pinnedUuids.push(ctx.activeAccount.uuid);
     }
-  } else if (!ctx.groupsView && ctx.activeAccount) {
-    pinnedUuids.push(ctx.activeAccount.uuid);
   }
-  const key = `${ctx.splitMode}|${ctx.stageKind}|${ctx.detailDrawerOpen ? "drawer" : "nodrawer"}|${ctx.activeGroupId ?? ""}|${ctx.groupsView ? "g" : "a"}|${ctx.showDock ? "dock" : "nodock"}|${r(vw)}|${r(vh)}|${pinnedUuids.join(",")}`;
+  const key = `${ctx.splitMode}|${ctx.stageKind}|${ctx.stageCleared ? "cleared" : "shown"}|${ctx.detailDrawerOpen ? "drawer" : "nodrawer"}|${ctx.activeGroupId ?? ""}|${ctx.groupsView ? "g" : "a"}|${ctx.showDock ? "dock" : "nodock"}|${r(vw)}|${r(vh)}|${pinnedUuids.join(",")}`;
   if (lastSplitKey === key) return;
   lastSplitKey = key;
   void setFpSplitLayout({
@@ -305,6 +311,8 @@ const NO_DRAG_SELECTOR = [
   ".composer",
   ".topics-popover",
   ".split-picker",
+  // v33.0：分屏格头拖动 = 格与格互换账号/位置（SplitLayout 自己的指针手势），绝不再被窗口拖动抢走。
+  ".split-cell-bar",
   ".chat-scroll",
   ".drawer-body",
 ].join(", ");
