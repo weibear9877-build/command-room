@@ -3,6 +3,7 @@ import type { AccountRecord, CueAgentProfile, DirectUploadAttachment, GroupChatM
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
+  clearStage,
   confirmAction,
   notifyInlineError,
   switchToAccount,
@@ -262,16 +263,12 @@ export function DirectChatPane({
 
   const switchToWeb = async () => {
     try {
+      // v33.0：后端 set_account_lightweight_chat(false) 会对当前账号只拉起一次独立原生浏览器窗口；
+      // 前端不再补 ensure（否则与后端重复，关掉窗口后会被第二个补拉出来）。
       const snap = await api.setAccountLightweightChat(acc.providerId, acc.uuid, false);
       acceptSnapshot(snap);
-      // v32.1: UI switches immediately; push the new .fp-single-hole rect right away and run
-      // ensureFpAccountRunning in the background (never block the mode switch on Chrome launch).
       forceResyncCurrentFp();
       requestAnimationFrame(() => forceResyncCurrentFp());
-      void api
-        .ensureFpAccountRunning(acc.providerId, acc.uuid, true)
-        .catch(() => {})
-        .finally(() => forceResyncCurrentFp());
     } catch (err) {
       setStageError(String(err));
     }
@@ -495,6 +492,8 @@ export function DirectChatPane({
             }}
           />
           <IconButton name="more" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
+          {/* v33.0：单屏顶栏 × —— 只清空右侧舞台，不关闭/不休眠该账号或浏览器窗口 */}
+          <IconButton name="close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
         </div>
       </header>
 

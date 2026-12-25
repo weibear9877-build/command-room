@@ -3,6 +3,7 @@ import type { AccountRecord, ManagerSnapshot, ProviderInfo } from "../types";
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
+  clearStage,
   notifyInlineError,
   setModal,
   switchToAccount,
@@ -223,6 +224,8 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
             onClick={() => void api.reloadAccount(acc.providerId, acc.uuid).then(acceptSnapshot).catch(notifyInlineError)}
           />
           <IconButton name="more" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
+          {/* v33.0：单屏顶栏 × —— 只清空右侧舞台，不关闭/不休眠任何后台账号与浏览器窗口 */}
+          <IconButton name="close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
         </div>
       </header>
       <div className="web-stage-body">
@@ -394,6 +397,7 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
           <button type="button" className="hdr-btn" onClick={() => void cancelWaiting()}>
             {t("取消等待")}
           </button>
+          <IconButton name="close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
         </div>
       </header>
       <div className="auth-stage-body">
@@ -466,8 +470,23 @@ export function Stage() {
   const snapshot = useStore((s) => s.snapshot);
   const splitMode = useStore((s) => s.splitMode);
   const detailDrawerOpen = useStore((s) => s.detailDrawerOpen);
+  const stageCleared = useStore((s) => s.stageCleared);
 
   if (!snapshot) return <main className="stage" />;
+
+  // v33.0：单屏顶栏 × 清空右侧舞台 —— 只显示钦银信标图标 + Helm，不动任何后台账号与浏览器窗口。
+  if (stageCleared) {
+    return (
+      <main className="stage">
+        <div className="stage-empty helm-rest wx-drag-region">
+          <div className="helm-rest-inner">
+            <img src="/logos/app-logo.png" alt="" className="helm-rest-logo" draggable={false} />
+            <div className="helm-rest-name">Helm</div>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
   const activeGroup = snapshot.activeGroupId ? snapshot.groupChats.find((g) => g.id === snapshot.activeGroupId) : undefined;
   const isWindows = snapshot.platform === "windows";

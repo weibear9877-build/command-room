@@ -273,17 +273,11 @@ export function DetailDrawer({
                 const next = !native;
                 void (async () => {
                   try {
+                    // v33.0：协议 → 网页 由后端拉起一次独立原生窗口；前端不再补 ensure（防双拉）。
                     const snap = await api.setAccountLightweightChat(account.providerId, account.uuid, next);
                     acceptSnapshot(snap);
-                    // v32.1: push the new stage geometry immediately; attach Chrome in background.
                     forceResyncCurrentFp();
                     requestAnimationFrame(() => forceResyncCurrentFp());
-                    if (!next) {
-                      void api
-                        .ensureFpAccountRunning(account.providerId, account.uuid, true)
-                        .catch(() => {})
-                        .finally(() => forceResyncCurrentFp());
-                    }
                   } catch (err) {
                     notifyInlineError(err);
                   }

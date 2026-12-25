@@ -7,6 +7,7 @@ import {
   clearUnread,
   confirmAction,
   getActiveAccountDrag,
+  getState,
   HELM_ACCOUNT_MIME,
   notifyInlineError,
   openSettings,
@@ -128,6 +129,10 @@ interface AccountRowProps {
   dragOver: boolean;
   /** v32.3: windows web-capable provider — show the 1-click globe button (open / focus standalone browser window). */
   canOpenWindow: boolean;
+  /** v33.0: 支持协议模式的服务（Muse / Hark / 小豆 / Cue / Dot / Gemini）— 悬停操作条左侧的「协议聊天」图标。 */
+  canOpenProtocol: boolean;
+  /** v33.0: 当前模式小徽标：协议（淡绿）/ 网页（淡蓝灰）。 */
+  modeKind: "proto" | "web";
   onClick: (acc: AccountRecord) => void;
   onContextMenu: (ev: React.MouseEvent, acc: AccountRecord) => void;
   onToggleCheck: (key: string) => void;
@@ -135,6 +140,7 @@ interface AccountRowProps {
   onRemove: (acc: AccountRecord) => void;
   onHoverQuota: (acc: AccountRecord, el: HTMLElement | null) => void;
   onOpenWindow: (acc: AccountRecord) => void;
+  onOpenProtocol: (acc: AccountRecord) => void;
   onDragStart: (acc: AccountRecord, ev: React.DragEvent) => void;
   onDragOver: (acc: AccountRecord, ev: React.DragEvent) => void;
   onDragLeave: (acc: AccountRecord) => void;
@@ -160,6 +166,8 @@ const AccountRow = React.memo(function AccountRow({
   dragging,
   dragOver,
   canOpenWindow,
+  canOpenProtocol,
+  modeKind,
   onClick,
   onContextMenu,
   onToggleCheck,
@@ -167,6 +175,7 @@ const AccountRow = React.memo(function AccountRow({
   onRemove,
   onHoverQuota,
   onOpenWindow,
+  onOpenProtocol,
   onDragStart,
   onDragOver,
   onDragLeave,
@@ -220,6 +229,12 @@ const AccountRow = React.memo(function AccountRow({
       <div className="sb-row-main">
         <div className="sb-row-top">
           <span className="sb-name">{localizeAccountAlias(acc.alias)}</span>
+          <span
+            className={`sb-mode-badge ${modeKind}`}
+            title={modeKind === "proto" ? t("当前为协议模式（原生协议聊天）") : t("当前为网页模式（独立指纹浏览器窗口）")}
+          >
+            {modeKind === "proto" ? t("协议") : t("网页")}
+          </span>
           {timeText ? <span className="sb-time">{timeText}</span> : null}
         </div>
         {preview ? <div className={`sb-preview ${previewWarn ? "warn" : ""}`}>{preview}</div> : null}
@@ -236,6 +251,17 @@ const AccountRow = React.memo(function AccountRow({
       {unread > 0 ? <span className="sb-unread">{unread > 99 ? "99+" : unread}</span> : null}
       {!batchMode ? (
         <span className="sb-row-ops" onClick={(ev) => ev.stopPropagation()}>
+          {canOpenProtocol ? (
+            <button
+              type="button"
+              className="sb-op proto-chat"
+              title={t("打开协议聊天")}
+              aria-label={t("打开协议聊天")}
+              onClick={() => onOpenProtocol(acc)}
+            >
+              <Icon name="proto-chat" size={13} />
+            </button>
+          ) : null}
           {canOpenWindow ? (
             <button type="button" className="sb-op globe" title={t("打开 / 置顶浏览器窗口")} aria-label={t("打开 / 置顶浏览器窗口")} onClick={() => onOpenWindow(acc)}>
               <Icon name="globe" size={13} />
@@ -292,6 +318,11 @@ const GroupRow = React.memo(function GroupRow({ snapshot, group, active, preview
 // v32.3 路线B：这些纯协议服务的账号没有可打开的网页窗口（其余 Windows 账号都可一键打开/置顶独立浏览器窗口）。
 function providerHasWebWindow(providerId: string): boolean {
   return providerId !== "cue" && providerId !== "dot" && providerId !== "gemini";
+}
+
+// v33.0：侧栏悬停「协议聊天」图标 — 支持协议模式的服务（Muse / Hark / 小豆，以及原生协议的 Cue / Dot / Gemini）。
+function accountSupportsProtocol(acc: AccountRecord, platform?: string): boolean {
+  return usesNativeDirectStage(acc, platform) || supportsLightweightMode(acc, platform);
 }
 
 // ---------- Context menu ----------
@@ -485,6 +516,7 @@ export function Sidebar() {
   const switchingKey = useStore((s) => s.switchingKey);
   const unread = useStore((s) => s.unread);
   const showDock = useStore((s) => s.showDock);
+  const stageCleared = useStore((s) => s.stageCleared);
   const [query, setQuery] = useState("");
   const [pins, setPins] = useState<Set<string>>(() => new Set(loadStringArray(PINNED_KEY)));
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(loadStringArray(COLLAPSED_KEY)));
@@ -507,11 +539,27 @@ export function Sidebar() {
     void api.ensureFpAccountRunning(acc.providerId, acc.uuid, true).catch((err) => notifyInlineError(err));
   }, []);
 
+  // v33.0：悬停「协议聊天」图标 — 不管之前是不是网页模式，一键切成协议模式并在右侧舞台立即打开它的协议聊天。
+  const handleOpenProtocol = useCallback((acc: AccountRecord) => {
+    void (async () => {
+      try {
+        const platform = getState().snapshot?.platform;
+        if (!usesNativeDirectStage(acc, platform)) {
+          const snap = await api.setAccountLightweightChat(acc.providerId, acc.uuid, true);
+          acceptSnapshot(snap);
+        }
+        await switchToAccount(acc.providerId, acc.uuid);
+      } catch (err) {
+        notifyInlineError(err);
+      }
+    })();
+  }, []);
+
   const handleRowDragStart = useCallback((acc: AccountRecord, ev: React.DragEvent) => {
     const payload = { providerId: acc.providerId, uuid: acc.uuid };
     setActiveAccountDrag(payload);
     try {
-      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.effectAllowed = "copyMove";
       ev.dataTransfer.setData(HELM_ACCOUNT_MIME, JSON.stringify(payload));
       ev.dataTransfer.setData("text/plain", `${acc.providerId}:${acc.uuid}`);
     } catch {
@@ -652,7 +700,7 @@ export function Sidebar() {
   const groupsView = Boolean(snapshot?.activeGroupId);
   const openKeys = useMemo(() => {
     const keys = new Set<string>();
-    if (!snapshot) return keys;
+    if (!snapshot || stageCleared) return keys;
     if (snapshot.platform === "windows" && splitMode > 1 && !groupsView) {
       for (const s of splitSlots) {
         const p = parseSplitSlotKey(s);
@@ -662,9 +710,9 @@ export function Sidebar() {
       keys.add(splitKeyOf(snapshot.activeAccount));
     }
     return keys;
-  }, [snapshot, splitMode, splitSlots, groupsView]);
+  }, [snapshot, splitMode, splitSlots, groupsView, stageCleared]);
 
-  const activeKey = snapshot?.activeAccount && !groupsView ? splitKeyOf(snapshot.activeAccount) : "";
+  const activeKey = snapshot?.activeAccount && !groupsView && !stageCleared ? splitKeyOf(snapshot.activeAccount) : "";
 
   const handleAccountClick = useCallback(
     (acc: AccountRecord) => {
@@ -765,6 +813,8 @@ export function Sidebar() {
     const key = splitKeyOf(acc);
     const switching = Boolean(switchingKey && switchingKey.providerId === acc.providerId && switchingKey.uuid === acc.uuid);
     const canOpenWindow = snapshot.platform === "windows" && providerHasWebWindow(acc.providerId);
+    const canOpenProtocol = accountSupportsProtocol(acc, snapshot.platform);
+    const modeKind: "proto" | "web" = usesNativeDirectStage(acc, snapshot.platform) ? "proto" : "web";
     return (
       <AccountRow
         key={`${acc.providerId}:${acc.uuid}`}
@@ -785,6 +835,8 @@ export function Sidebar() {
         dragging={draggingKey === key}
         dragOver={dragOverKey === key}
         canOpenWindow={canOpenWindow}
+        canOpenProtocol={canOpenProtocol}
+        modeKind={modeKind}
         onClick={handleAccountClick}
         onContextMenu={handleContextMenu}
         onToggleCheck={toggleChecked}
@@ -792,6 +844,7 @@ export function Sidebar() {
         onRemove={handleRemove}
         onHoverQuota={handleHoverQuota}
         onOpenWindow={handleOpenWindow}
+        onOpenProtocol={handleOpenProtocol}
         onDragStart={handleRowDragStart}
         onDragOver={handleRowDragOver}
         onDragLeave={handleRowDragLeave}

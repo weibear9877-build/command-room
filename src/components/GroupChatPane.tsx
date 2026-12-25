@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { DirectUploadAttachment, GroupChatMessage, GroupChatRecord, ManagerSnapshot } from "../types";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, confirmAction, notifyInlineError, setModal, toggleDetailDrawer } from "../lib/store";
+import { acceptSnapshot, clearStage, confirmAction, notifyInlineError, setModal, toggleDetailDrawer } from "../lib/store";
 import { formatChatDividerTime } from "../lib/format";
 import { localizeAccountAlias } from "../lib/quota";
 import { MessageList } from "./MessageList";
@@ -220,6 +220,8 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
           <IconButton name="edit" title={t("编辑群名与成员")} onClick={() => void setModal({ kind: "group", group })} />
           <IconButton name="trash" title={t("清空群聊记录")} disabled={messages.length === 0} onClick={clearMessages} />
           <IconButton name="more" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
+          {/* v33.0：单屏顶栏 × —— 只清空右侧舞台（保留群聊记录与全部账号） */}
+          <IconButton name="close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
         </div>
       </header>
       {memberChips}

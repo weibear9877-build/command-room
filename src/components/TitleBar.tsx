@@ -9,9 +9,16 @@ export function TitleBar() {
   const snapshot = useStore((s) => s.snapshot);
   const theme = useStore((s) => s.theme);
   const splitMode = useStore((s) => s.splitMode);
+  const splitSelectedSlots = useStore((s) => s.splitSelectedSlots);
+  const splitSlots = useStore((s) => s.splitSlots);
   const platform = snapshot?.platform ?? "";
   const isWindows = platform === "windows";
   const isMac = platform === "macos";
+  const canOpenSplit = Boolean(isWindows && snapshot && !snapshot.activeGroupId);
+  // v33.0：「4 选 2 → 2 分屏」与「2 选 1 → 进入单屏」确认按钮（只统计选中且真实的格）。
+  const selectedCount = splitSelectedSlots.filter((i) => Boolean(splitSlots[i])).length;
+  const showTo2 = canOpenSplit && splitMode === 4 && selectedCount > 0;
+  const showTo1 = canOpenSplit && splitMode === 2 && selectedCount === 1;
 
   return (
     <header className={`titlebar wx-drag-region ${isMac ? "is-mac" : ""}`}>
@@ -32,6 +39,27 @@ export function TitleBar() {
               { value: 4, label: t("4分屏"), title: t("4分屏") },
             ]}
           />
+        ) : null}
+        {showTo2 ? (
+          <button
+            type="button"
+            className="split-confirm-btn"
+            disabled={selectedCount !== 2}
+            onClick={() => setSplitMode(2)}
+            title={selectedCount === 2 ? t("把选中的 2 个格子保存到 2 分屏") : t("再点一格的选择圆点，共选 2 格")}
+          >
+            {selectedCount === 2 ? t("转入 2 分屏") : t("再选 1 格 · {0}/2", selectedCount)}
+          </button>
+        ) : null}
+        {showTo1 ? (
+          <button
+            type="button"
+            className="split-confirm-btn"
+            onClick={() => setSplitMode(1)}
+            title={t("进入单屏并显示选中的那个账号")}
+          >
+            {t("进入单屏")}
+          </button>
         ) : null}
         <button
           type="button"

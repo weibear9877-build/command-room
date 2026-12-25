@@ -22,6 +22,7 @@ export type IconName =
   | "settings"
   | "fingerprint"
   | "globe"
+  | "proto-chat"
   | "bolt"
   | "sort"
   | "sync"
@@ -126,11 +127,21 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <path d="M9 6.8a6 6 0 0 1 9 5.2v2" />
     </>
   ),
+  // v33.0：苹果 SF Symbols 风浏览器图标（Safari 指南针）：圆环 + 实心指针 + 中心点，与置顶/删除同笔触（1.8）。
   globe: (
     <>
       <circle cx="12" cy="12" r="9" />
-      <path d="M3.6 9h16.8M3.6 15h16.8" />
-      <path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18" />
+      <path d="M15.75 8.25 13.72 13.72 8.25 15.75 10.28 10.28Z" fill="currentColor" fillOpacity="0.18" />
+      <circle cx="12" cy="12" r="1.05" fill="currentColor" stroke="none" />
+    </>
+  ),
+  // v33.0：苹果 SF Symbols 风「协议聊天」图标（圆润对话气泡 + 三个点），放在侧栏网页图标左侧。
+  "proto-chat": (
+    <>
+      <path d="M12 4.1c-4.7 0-8.5 3.2-8.5 7.1 0 1.9 1.02 3.62 2.66 4.86L4.9 19.7l3.86-1.6c1.01.29 2.08.45 3.24.45 4.7 0 8.5-3.2 8.5-7.1S16.7 4.1 12 4.1Z" />
+      <circle cx="8.6" cy="11.2" r="0.95" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="11.2" r="0.95" fill="currentColor" stroke="none" />
+      <circle cx="15.4" cy="11.2" r="0.95" fill="currentColor" stroke="none" />
     </>
   ),
   bolt: <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />,

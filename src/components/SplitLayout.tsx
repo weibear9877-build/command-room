@@ -6,6 +6,7 @@ import {
   accountDragActive,
   activateFpSplitAccount,
   clearSplitSlot,
+  getState,
   notifyInlineError,
   openAuthModal,
   parseSplitSlotKey,
@@ -63,6 +64,8 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
   const [busy, setBusy] = useState<"" | "open" | "sleep">("");
   const [launching, setLaunching] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [grabActive, setGrabActive] = useState(false);
+  const swapHover = useStore((s) => s.splitSwapHover);
   const dragDepthRef = useRef(0);
   const dragRef = useRef<{ startX: number; startY: number; dragging: boolean; srcIdx: number } | null>(null);
   const suppressClickRef = useRef(0);
@@ -134,17 +137,20 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
     }
   };
 
-  // v32.3: drag an account row from the sidebar onto this slot to place it here.
+  // v33.0 固定 #1：根因是 dragstart 的 `effectAllowed = "move"` 与 dragover 的 `dropEffect = "copy"`
+  // 不匹配（WebView2 直接判定不可放置 → 红圈 🚫、drop 不触发）。现两边统一为 move/copyMove，
+  // dragenter/dragover 全部 preventDefault；整格（含子元素冒泡）都可接收，空位与已占格一视同仁。
   const onCellDragEnter = (ev: React.DragEvent) => {
     if (!accountDragActive(ev)) return;
     ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
     dragDepthRef.current += 1;
     setDragOver(true);
   };
   const onCellDragOver = (ev: React.DragEvent) => {
     if (!accountDragActive(ev)) return;
     ev.preventDefault();
-    ev.dataTransfer.dropEffect = "copy";
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
     if (!dragOver) setDragOver(true);
   };
   const onCellDragLeave = (ev: React.DragEvent) => {
@@ -153,6 +159,7 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
     if (dragDepthRef.current === 0) setDragOver(false);
   };
   const onCellDrop = (ev: React.DragEvent) => {
+    if (!accountDragActive(ev)) return;
     const payload = readAccountDragPayload(ev);
     dragDepthRef.current = 0;
     setDragOver(false);
@@ -162,38 +169,61 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
     void placeFpSplitAccount(idx, payload.providerId, payload.uuid);
   };
 
+  // v33.0 固定 #2：格头（`.split-cell-bar`）用指针手势拖到另一格 → 互换账号/位置（空位 → 把账号移过去）。
+  // fp.ts 已把 `.split-cell-bar` 从窗口拖动区排除，手势不再被窗口拖动抢走；悬停 grab / 拖动中 grabbing。
+  const slotIndexAtPoint = (x: number, y: number): number => {
+    const el = document.elementFromPoint(x, y) as HTMLElement | null;
+    const cell = el?.closest<HTMLElement>("[data-fp-slot-index]");
+    const n = cell ? Number(cell.dataset.fpSlotIndex) : NaN;
+    return Number.isFinite(n) ? n : -1;
+  };
   const onHeadPointerDown = (ev: React.PointerEvent) => {
     if ((ev.target as HTMLElement).closest("button")) return;
     if (ev.button !== 0) return;
     suppressClickRef.current = 0;
     dragRef.current = { startX: ev.clientX, startY: ev.clientY, dragging: false, srcIdx: idx };
-    (ev.currentTarget as HTMLElement).setPointerCapture(ev.pointerId);
+    try {
+      (ev.currentTarget as HTMLElement).setPointerCapture(ev.pointerId);
+    } catch {
+      // ignore
+    }
   };
   const onHeadPointerMove = (ev: React.PointerEvent) => {
     const d = dragRef.current;
     if (!d) return;
-    if (!d.dragging && Math.hypot(ev.clientX - d.startX, ev.clientY - d.startY) > 8) d.dragging = true;
+    if (!d.dragging && Math.hypot(ev.clientX - d.startX, ev.clientY - d.startY) > 8) {
+      d.dragging = true;
+      setGrabActive(true);
+    }
+    if (d.dragging) {
+      const dst = slotIndexAtPoint(ev.clientX, ev.clientY);
+      const nextHover = dst >= 0 && dst !== d.srcIdx ? dst : -1;
+      if (getState().splitSwapHover !== nextHover) setState({ splitSwapHover: nextHover });
+    }
+  };
+  const endHeadDrag = () => {
+    dragRef.current = null;
+    setGrabActive(false);
+    if (getState().splitSwapHover !== -1) setState({ splitSwapHover: -1 });
   };
   const onHeadPointerUp = (ev: React.PointerEvent) => {
     const d = dragRef.current;
-    dragRef.current = null;
+    endHeadDrag();
     if (!d) return;
     if (!d.dragging) {
-      // plain click: select the pane (active + selection for 2-screen switching)
+      // plain click: select the pane (active + selection for 2-screen switching; empty slots never selectable)
       setState({ splitActiveSlot: idx });
-      toggleSplitSelect(idx);
+      if (acc) toggleSplitSelect(idx);
       return;
     }
     suppressClickRef.current = Date.now();
-    const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
-    const cell = el?.closest<HTMLElement>("[data-fp-slot-index]");
-    const dst = cell ? Number(cell.dataset.fpSlotIndex) : NaN;
-    if (Number.isFinite(dst) && dst !== d.srcIdx) swapFpSplitSlots(d.srcIdx, dst);
+    const dst = slotIndexAtPoint(ev.clientX, ev.clientY);
+    if (dst >= 0 && dst !== d.srcIdx) swapFpSplitSlots(d.srcIdx, dst);
   };
 
   return (
     <div
-      className={`split-cell ${isActive ? "active" : ""} ${isSelected ? "selected" : ""} ${acc ? "has-account" : "empty"} ${dragOver ? "drag-over" : ""}`}
+      className={`split-cell ${isActive ? "active" : ""} ${isSelected ? "selected" : ""} ${acc ? "has-account" : "empty"} ${dragOver ? "drag-over" : ""} ${grabActive ? "swapping" : ""} ${swapHover === idx ? "swap-over" : ""}`}
       data-fp-slot-index={idx}
       onMouseDown={() => {
         if (!acc) return;
@@ -205,15 +235,26 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
       onDrop={onCellDrop}
     >
       <div
-        className="split-cell-bar wx-drag-region"
+        className={`split-cell-bar wx-drag-region ${grabActive ? "grabbing" : ""}`}
         onPointerDown={onHeadPointerDown}
         onPointerMove={onHeadPointerMove}
         onPointerUp={onHeadPointerUp}
-        onPointerCancel={() => {
-          dragRef.current = null;
-        }}
+        onPointerCancel={endHeadDrag}
       >
-        {isSelected ? <span className="split-sel-badge">✓{selectedOrder}</span> : null}
+        {acc ? (
+          <button
+            type="button"
+            className={`split-pick-pill ${isSelected ? "on" : ""}`}
+            title={isSelected ? t("取消选择本格") : t("选择本格（用于切换 2 分屏 / 单屏）")}
+            aria-pressed={isSelected}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              toggleSplitSelect(idx);
+            }}
+          >
+            {isSelected ? selectedOrder : null}
+          </button>
+        ) : null}
         {presence ? <PresenceDot state={presence.state} title={presence.label} /> : null}
         <span className="split-cell-index">{idx + 1}</span>
         <span className="split-cell-name" title={acc ? localizeAccountAlias(acc.alias) : ""}>
