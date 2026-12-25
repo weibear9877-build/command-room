@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-fp-kernels"
+description = "Enables the list_fp_kernels command without any pre-configured scope."
+commands.allow = ["list_fp_kernels"]
+
+[[permission]]
+identifier = "deny-list-fp-kernels"
+description = "Denies the list_fp_kernels command without any pre-configured scope."
+commands.deny = ["list_fp_kernels"]
