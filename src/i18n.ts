@@ -16,7 +16,7 @@ function loadLanguage(): AppLanguage {
 
 let language = loadLanguage();
 document.documentElement.lang = language;
-document.title = language === "en" ? "Command Room · AI Account Manager" : "指挥室";
+document.title = language === "en" ? "Helm · AI Account Manager" : "Helm · AI 助手多账号工作台";
 
 export function getLanguage(): AppLanguage {
   return language;
@@ -25,7 +25,7 @@ export function getLanguage(): AppLanguage {
 export function setLanguage(next: AppLanguage): void {
   language = next;
   document.documentElement.lang = next;
-  document.title = next === "en" ? "Command Room · AI Account Manager" : "指挥室";
+  document.title = next === "en" ? "Helm · AI Account Manager" : "Helm · AI 助手多账号工作台";
   try {
     localStorage.setItem(LANGUAGE_STORAGE_KEY, next);
   } catch {

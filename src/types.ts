@@ -1030,3 +1030,158 @@ export interface DiagnosticSubmitResult {
   byteSize: number;
   message: string;
 }
+
+// ---------- v32.0 light shell: payload types used by the new frontend ----------
+
+export interface ProxyPoolNodeTestResult {
+  nodeId?: string;
+  proxy: string;
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface ProxyPoolNodeTestProgressPayload {
+  nodeId?: string;
+  label?: string;
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface AccountProxyHealthResult {
+  providerId: ProviderId;
+  uuid: string;
+  configured: boolean;
+  ok: boolean;
+  latencyMs: number | null;
+  message: string;
+  routeLabel?: string;
+  exitIp?: string;
+  exitLocation?: string;
+}
+
+export interface FpKernelStatus {
+  installed: boolean;
+  path?: string | null;
+  dir?: string | null;
+  supported?: boolean;
+  version?: string | null;
+  asset_tag?: string | null;
+  pinned_version?: string | null;
+  needs_upgrade?: boolean;
+}
+
+export interface FpKernelUpdateInfo {
+  currentVersion?: string | null;
+  currentAssetTag?: string | null;
+  currentLabel: string;
+  releaseTag: string;
+  releaseName: string;
+  releaseUrl: string;
+  publishedAt: string;
+  notes: string;
+  assetName?: string | null;
+  assetVersion?: string | null;
+  assetTag?: string | null;
+  downloadUrl?: string | null;
+  sizeBytes: number;
+  sha256?: string | null;
+  updateAvailable: boolean;
+}
+
+export interface InstalledKernelInfo {
+  name: string;
+  path: string;
+  exePath: string;
+  version?: string | null;
+  assetTag?: string | null;
+  label: string;
+  sizeBytes: number;
+  active: boolean;
+  inUse: boolean;
+  isMoltskin: boolean;
+}
+
+export interface InstalledKernelList {
+  activeName: string;
+  activePath: string;
+  activeVersion?: string | null;
+  activeLabel: string;
+  kernels: InstalledKernelInfo[];
+}
+
+export interface FpCacheClearResult {
+  freedBytes: number;
+  skipped: number;
+  accounts: number;
+}
+
+export interface OldKernelDirInfo {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  current: boolean;
+  inUse: boolean;
+}
+
+export interface OldKernelScan {
+  currentName: string;
+  currentPath: string;
+  currentSizeBytes: number;
+  oldDirs: OldKernelDirInfo[];
+  oldTotalBytes: number;
+  legacyDataDir?: OldKernelDirInfo | null;
+  legacyDataBytes: number;
+  protected: string[];
+}
+
+export interface OldKernelRemoveResult {
+  removed: OldKernelDirInfo[];
+  skipped: OldKernelDirInfo[];
+  freedBytes: number;
+  scan: OldKernelScan;
+}
+
+export interface FpAccountState {
+  uuid: string;
+  seed: number;
+  customSeed: boolean;
+  detached: boolean;
+  running: boolean;
+}
+
+export interface FpKernelProgressPayload {
+  stage: string;
+  downloaded?: number;
+  total?: number;
+  percent?: number;
+  message?: string;
+}
+
+export interface UpdateProgressEvent {
+  stage: string;
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  message: string;
+}
+
+export interface XiaodouQrStartResult {
+  token: string;
+  qrDataUrl: string;
+  expireTime: number;
+}
+
+export interface XiaodouQrPollResult {
+  status: "new" | "scanned" | "confirmed" | "expired" | "refused" | "error";
+  message?: string | null;
+  snapshot?: ManagerSnapshot | null;
+}
+
+export interface OptimizeBackgroundResult {
+  convertedToProtocol: number;
+  closedChrome: number;
+  closedWarmViews: number;
+  snapshot: ManagerSnapshot;
+}
