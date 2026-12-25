@@ -350,6 +350,13 @@ impl SessionManager {
       if switch_and_sync {
         self.schedule_auth_cloud_push(app);
         let _ = self.switch_account_internal(app, created_key.clone(), false).await?;
+        // v33.0 路线B：新建账号「创建并打开」= 用户明确要打开网页 → 显式拉起一次它的独立原生窗口（纯协议服务自动跳过）。
+        #[cfg(windows)]
+        {
+          let _ = self
+            .ensure_fp_account_running(app, created_key.provider_id.as_str(), created_key.uuid.as_str(), true)
+            .await;
+        }
         let snap = {
           let mut locked = self.inner.lock().await;
           locked.notice = Some("已通过 Cookie 添加一个账号".to_string());
@@ -376,8 +383,15 @@ impl SessionManager {
       // v31.4：回退 v31.3 的「新建账号直开纯原生大窗」（用户原话：「同时不用单独大窗登录了 因为不是大窗问题」）。
       // 新建账号点「创建并打开」恢复直接贴靠进单屏，配合 fp_browser 的 1 秒零 CDP 原生 F5 首启轻推秒出页面；
       // 手动「弹出大窗 / 收回贴靠」的纯原生大窗能力仍完整保留。
-      let snap = self.switch_account_internal(app, created_key.clone(), false).await?;
-      Ok((Some(snap), created_key, resolved_alias, needs_singbox_sync))
+      let _ = self.switch_account_internal(app, created_key.clone(), false).await?;
+      // v33.0 路线B：新建账号「创建并打开」是用户明确要打开网页 → 显式拉起一次独立原生窗口。
+      #[cfg(windows)]
+      {
+        let _ = self
+          .ensure_fp_account_running(app, created_key.provider_id.as_str(), created_key.uuid.as_str(), true)
+          .await;
+      }
+      Ok((Some(self.get_snapshot().await), created_key, resolved_alias, needs_singbox_sync))
     } else {
       Ok((None, created_key, resolved_alias, needs_singbox_sync))
     }

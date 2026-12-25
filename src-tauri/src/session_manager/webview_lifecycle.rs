@@ -1142,16 +1142,20 @@ impl SessionManager {
         } => {
           #[cfg(windows)]
           {
-            // 后台账号浏览器可能因 5 分钟休眠（或意外退出）已不在运行：
-            // 切回该账号时自动重新拉起 fingerprint-chromium（资料目录与 Cookie 完好保留）。
-            let mgr_fp = Arc::clone(self);
-            let app_fp = app.clone();
-            let key_fp = key.clone();
-            tauri::async_runtime::spawn(async move {
-              mgr_fp
-                .ensure_external_fp_running(&app_fp, &key_fp, view_instance_id)
-                .await;
-            });
+            if !crate::fp_browser::NATIVE_STANDALONE_WINDOWS {
+              // 旧贴靠模式：后台账号浏览器可能因 5 分钟休眠（或意外退出）已不在运行，
+              // 切回该账号时自动重新拉起 fingerprint-chromium（资料目录与 Cookie 完好保留）。
+              // v33.0 路线B：切到网页账号只显示状态卡，绝不自动拉起独立浏览器窗口——
+              // 只有显式点「打开 / 置顶浏览器窗口」、侧栏网页图标、右键菜单或「协议 → 网页」切换才拉起。
+              let mgr_fp = Arc::clone(self);
+              let app_fp = app.clone();
+              let key_fp = key.clone();
+              tauri::async_runtime::spawn(async move {
+                mgr_fp
+                  .ensure_external_fp_running(&app_fp, &key_fp, view_instance_id)
+                  .await;
+              });
+            }
           }
           if need_identity_watcher {
             self.spawn_desktop_identity_watcher(app.clone(), key, view_instance_id, probe_notify);
@@ -2427,21 +2431,34 @@ impl SessionManager {
             .is_some_and(|a| a.auth_state == AuthState::Authenticated);
           self.auto_approve.load(Ordering::SeqCst) && authed
         };
-        crate::fp_browser::launch_account_page(
-          app,
-          &key.uuid,
-          key.provider_id.as_str(),
-          &profile_dir,
-          proxy_url.as_ref(),
-          entry_url.as_str(),
-          &cookies,
-          &chrome,
-          auto_approve_for_page,
-          single_narrow,
-          false,
-          timezone.as_deref(),
-        )
-        .await?;
+        // v33.0 路线B：切入/切换到网页账号只准备隐藏的 about:blank 底板，绝不在这里自动拉起 Chrome ——
+        // 只有显式点「打开 / 置顶浏览器窗口」/ 侧栏网页图标 / 右键菜单 / 「协议 → 网页」切换（前端 ensure_fp_account_running 一次）才拉起；
+        // 彻底避免「attach 在途 + 前端 ensure」双拉，关掉窗口后又被补拉出来。
+        if !crate::fp_browser::NATIVE_STANDALONE_WINDOWS {
+          crate::fp_browser::launch_account_page(
+            app,
+            &key.uuid,
+            key.provider_id.as_str(),
+            &profile_dir,
+            proxy_url.as_ref(),
+            entry_url.as_str(),
+            &cookies,
+            &chrome,
+            auto_approve_for_page,
+            single_narrow,
+            false,
+            timezone.as_deref(),
+          )
+          .await?;
+        } else {
+          let _ = (
+            &cookies,
+            &chrome,
+            auto_approve_for_page,
+            single_narrow,
+            proxy_url.as_ref(),
+          );
+        }
         // v31（需求 2）：与「刷新」/分屏 ensure 保持同一时序——拉起后立即重算桌面布局并通知前端重测 hole，
         // 让单屏首次打开（尚未上报 hole 时内核已拉起）也能立即得到正确的 single_slot 并贴靠显示。
         if let Some(mgr_state) = app
@@ -2751,7 +2768,8 @@ impl SessionManager {
     }
     // v32.2：只有真正有 attach 任务在途时才短暂等待它把内核登记进运行表（35ms 粒度，最多 2.5 秒），
     // 否则立即拉起 Chrome，绝不空等。
-    if crate::fp_browser::attach_in_flight(&uuid) {
+    // v33.0 路线B：attach 只准备隐藏的 about:blank 底板、不再拉起 Chrome，所以无需等待，立即拉起（单次）。
+    if !crate::fp_browser::NATIVE_STANDALONE_WINDOWS && crate::fp_browser::attach_in_flight(&uuid) {
       let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
       while tokio::time::Instant::now() < deadline {
         if crate::fp_browser::is_running(&uuid) {

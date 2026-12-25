@@ -1193,7 +1193,17 @@ impl SessionManager {
     // v28（问题 #7）：切换协议/网页后同步清理非主屏的 warm_pool WebView2 条目。
     self.sweep_inactive_warm_entries(app).await;
     if !enabled && is_active {
-      return self.switch_account_internal(app, key, true).await;
+      let snap_after = self.switch_account_internal(app, key.clone(), true).await?;
+      // v33.0 路线B：「协议 → 网页」是用户主动要打开网页 —— 后端在这里只拉起这一次独立原生浏览器窗口；
+      // attach 只准备隐藏底板、不会再拉第二次（彻底杠绝双拉：关掉窗口后又被补拉出来）。
+      #[cfg(windows)]
+      {
+        let _ = self
+          .ensure_fp_account_running(app, key.provider_id.as_str(), key.uuid.as_str(), true)
+          .await;
+      }
+      let _ = snap_after;
+      return Ok(self.get_snapshot().await);
     }
     if enabled && (!is_authed || provider_id.is_dot() || provider_id.is_xiaodou()) {
       let _ = self.refresh_lightweight_account_status(app, key, false).await;
