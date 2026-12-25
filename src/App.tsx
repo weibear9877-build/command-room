@@ -1,6 +1,13 @@
 import { useEffect, useRef } from "react";
-import { initApp, setState, useStore } from "./lib/store";
-import { installWindowRuntime, forceFpLayoutResync, syncFpLayoutNow, type FpSyncContext } from "./lib/fp";
+import { initApp, setState, useStore, type AppState } from "./lib/store";
+import {
+  installWindowRuntime,
+  forceFpLayoutResync,
+  syncFpLayoutNow,
+  buildFpSyncContext,
+  fpCtxEqual,
+  type FpSyncContext,
+} from "./lib/fp";
 import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import { Stage } from "./components/Stage";
@@ -13,32 +20,11 @@ import { Spinner } from "./components/common";
 import { t } from "./i18n";
 
 function ctxEqual(a: FpSyncContext, b: FpSyncContext): boolean {
-  return (
-    a.platform === b.platform &&
-    a.modalActive === b.modalActive &&
-    a.view === b.view &&
-    a.splitMode === b.splitMode &&
-    a.groupsView === b.groupsView &&
-    a.pickerSlot === b.pickerSlot &&
-    a.showDock === b.showDock &&
-    a.splitSlots.join("|") === b.splitSlots.join("|") &&
-    a.activeAccount?.providerId === b.activeAccount?.providerId &&
-    a.activeAccount?.uuid === b.activeAccount?.uuid
-  );
+  return fpCtxEqual(a, b);
 }
 
-function makeCtx(s: ReturnType<typeof useStore<ReturnType<typeof import("./lib/store").getState>>>): FpSyncContext {
-  return {
-    platform: s.snapshot?.platform ?? "",
-    modalActive: s.modal.kind !== "none",
-    view: "chats",
-    splitMode: s.splitMode,
-    splitSlots: s.splitSlots,
-    groupsView: Boolean(s.snapshot?.activeGroupId),
-    activeAccount: s.snapshot?.activeAccount ?? null,
-    pickerSlot: s.splitPickerSlot,
-    showDock: s.showDock,
-  };
+function makeCtx(s: AppState): FpSyncContext {
+  return buildFpSyncContext(s);
 }
 
 export function App() {
@@ -46,7 +32,7 @@ export function App() {
   const bootError = useStore((s) => s.bootError);
   const showDock = useStore((s) => s.showDock);
   const authNotice = useStore((s) => s.authNotice);
-  const ctx = useStore((s) => makeCtx(s as never), ctxEqual);
+  const ctx = useStore((s) => makeCtx(s), ctxEqual);
   const ctxRef = useRef(ctx);
   ctxRef.current = ctx;
 
@@ -66,16 +52,51 @@ export function App() {
     window.addEventListener("commandroom:fp-resync", onResync);
     window.addEventListener("commandroom:fp-force-resync", onForce);
     window.addEventListener("resize", onResync);
+    // v32.1: observe .workspace AND .stage (and stage sub-regions that mount/unmount with the
+    // stage kind: proto ↔ web, auth wait, split grid). Gracefully re-attach whenever the DOM changes.
+    const OBSERVE_SELECTORS = [".workspace", ".stage", ".stage-primary", ".split-grid", ".auth-stage-body"];
+    const observed = new Set<Element>();
     let ro: ResizeObserver | null = null;
-    const stageEl = document.querySelector(".workspace");
-    if (typeof ResizeObserver !== "undefined" && stageEl) {
-      ro = new ResizeObserver(() => syncFpLayoutNow(ctxRef.current));
-      ro.observe(stageEl);
-    }
+    const syncObserved = () => {
+      if (typeof ResizeObserver === "undefined") return;
+      if (!ro) ro = new ResizeObserver(() => syncFpLayoutNow(ctxRef.current));
+      const current = new Set<Element>();
+      for (const sel of OBSERVE_SELECTORS) {
+        const el = document.querySelector(sel);
+        if (el) current.add(el);
+      }
+      for (const el of Array.from(observed)) {
+        if (!current.has(el)) {
+          ro.unobserve(el);
+          observed.delete(el);
+        }
+      }
+      for (const el of Array.from(current)) {
+        if (!observed.has(el)) {
+          ro.observe(el);
+          observed.add(el);
+        }
+      }
+    };
+    syncObserved();
+    let attachRaf: number | null = null;
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            if (attachRaf !== null) return;
+            attachRaf = requestAnimationFrame(() => {
+              attachRaf = null;
+              syncObserved();
+            });
+          })
+        : null;
+    mo?.observe(document.body, { childList: true, subtree: true });
     return () => {
       window.removeEventListener("commandroom:fp-resync", onResync);
       window.removeEventListener("commandroom:fp-force-resync", onForce);
       window.removeEventListener("resize", onResync);
+      if (attachRaf !== null) cancelAnimationFrame(attachRaf);
+      mo?.disconnect();
       ro?.disconnect();
     };
   }, []);
