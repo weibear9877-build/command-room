@@ -428,13 +428,43 @@ export function notifyInlineError(err: unknown): void {
 }
 
 // ---------- split layout ----------
-function ensureSlotRunning(slotKey: string): void {
-  const parsed = parseSplitSlotKey(slotKey);
-  const snap = state.snapshot;
-  if (!parsed || !snap || snap.platform !== "windows") return;
-  const acc = snap.accounts.find((a) => a.providerId === parsed.providerId && a.uuid === parsed.uuid);
-  if (acc && usesNativeDirectStage(acc, snap.platform)) return;
-  void api.ensureFpAccountRunning(parsed.providerId, parsed.uuid).catch(() => {});
+// v32.3 路线B：分屏格里的网页账号不再贴靠裁剪 Chrome 窗口（改在格内显示状态卡 + 「打开 / 置顶窗口」按钮），
+// 因此切分屏 / 放账号进格 / 换格都只改 UI，不自动拉起或休眠任何独立浏览器窗口。
+
+// ---------- v32.3 sidebar account drag & drop (row → split slot / row → row reorder) ----------
+export const HELM_ACCOUNT_MIME = "application/x-helm-account";
+let activeAccountDrag: AccountKey | null = null;
+
+export function setActiveAccountDrag(payload: AccountKey | null): void {
+  activeAccountDrag = payload;
+}
+
+export function getActiveAccountDrag(): AccountKey | null {
+  return activeAccountDrag;
+}
+
+/** True while an account row drag is in progress (same-window drags use the module-level payload, fallback to dataTransfer types). */
+export function accountDragActive(ev: { dataTransfer: DataTransfer | null }): boolean {
+  if (activeAccountDrag) return true;
+  const types = ev.dataTransfer?.types;
+  return Boolean(types && Array.from(types).includes(HELM_ACCOUNT_MIME));
+}
+
+/** Read the dragged account payload (module-level first; dataTransfer getData as fallback). */
+export function readAccountDragPayload(ev: { dataTransfer: DataTransfer | null }): AccountKey | null {
+  if (activeAccountDrag) return activeAccountDrag;
+  try {
+    const raw = ev.dataTransfer?.getData(HELM_ACCOUNT_MIME) || "";
+    if (raw) {
+      const p = JSON.parse(raw) as { providerId?: unknown; uuid?: unknown };
+      if (typeof p.providerId === "string" && typeof p.uuid === "string") {
+        return { providerId: p.providerId, uuid: p.uuid };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 export function setSplitMode(nextMode: 1 | 2 | 4): void {
@@ -457,7 +487,6 @@ export function setSplitMode(nextMode: 1 | 2 | 4): void {
       splitDetailSlot: -1,
     });
     saveSplitLayout();
-    for (const s of slots) if (s) ensureSlotRunning(s);
     return;
   }
   if (prevMode > 1 && nextMode === 1) {
@@ -526,7 +555,6 @@ export function setSplitMode(nextMode: 1 | 2 | 4): void {
     splitDetailSlot: -1,
   });
   saveSplitLayout();
-  for (const s of nextSlots) if (s) ensureSlotRunning(s);
 }
 
 export async function placeFpSplitAccount(slotIdx: number, providerId: string, uuid: string): Promise<void> {
@@ -554,15 +582,6 @@ export async function placeFpSplitAccount(slotIdx: number, providerId: string, u
     splitPickerSlot: -1,
   });
   saveSplitLayout();
-  const snap = state.snapshot;
-  const acc = snap?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
-  if (acc && snap && !usesNativeDirectStage(acc, snap.platform)) {
-    try {
-      await api.ensureFpAccountRunning(providerId, uuid);
-    } catch (err) {
-      notifyInlineError(err);
-    }
-  }
 }
 
 export function swapFpSplitSlots(srcIdx: number, dstIdx: number): void {
@@ -580,17 +599,12 @@ export function swapFpSplitSlots(srcIdx: number, dstIdx: number): void {
   else if (detailSlot === dstIdx) detailSlot = srcIdx;
   setState({ splitSlots: slots, splitSelectedSlots: selected, splitActiveSlot: activeSlot, splitDetailSlot: detailSlot, splitPickerSlot: -1 });
   saveSplitLayout();
-  for (const idx of [srcIdx, dstIdx]) {
-    const k = slots[idx] || "";
-    if (k) ensureSlotRunning(k);
-  }
 }
 
 export function clearSplitSlot(idx: number): void {
   const slots = [...state.splitSlots];
   const key = slots[idx] || "";
   slots[idx] = "";
-  const parsed = parseSplitSlotKey(key);
   setState({
     splitSlots: slots,
     splitSelectedSlots: state.splitSelectedSlots.filter((s) => s !== idx),
@@ -598,7 +612,7 @@ export function clearSplitSlot(idx: number): void {
     splitDetailSlot: state.splitDetailSlot === idx ? -1 : state.splitDetailSlot,
   });
   saveSplitLayout();
-  if (parsed) void api.sleepFpAccount(parsed.uuid).catch(() => {});
+  void key;
 }
 
 export async function activateFpSplitAccount(providerId: string, uuid: string): Promise<void> {
@@ -609,7 +623,6 @@ export async function activateFpSplitAccount(providerId: string, uuid: string): 
   if (existingIdx >= 0) {
     setState({ splitActiveSlot: existingIdx, splitPickerSlot: -1 });
     saveSplitLayout();
-    ensureSlotRunning(key);
     return;
   }
   const emptyIdx = slots.findIndex((s) => !s);

@@ -117,19 +117,6 @@ let pendingCtx: FpSyncContext | null = null;
 let lastCtx: FpSyncContext | null = null;
 const r = (v: number) => Math.round(v);
 
-/** v32.2: clamp a DOM rect into the current viewport (CSS px, integer) — never report negative/overflowing rects. */
-function clampRectToViewport(rect: DOMRect, vw: number, vh: number): { x: number; y: number; width: number; height: number } | null {
-  if (!(vw > 1) || !(vh > 1) || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)) return null;
-  const x0 = Math.max(0, Math.min(vw, r(rect.left)));
-  const y0 = Math.max(0, Math.min(vh, r(rect.top)));
-  const x1 = Math.max(0, Math.min(vw, r(rect.right)));
-  const y1 = Math.max(0, Math.min(vh, r(rect.bottom)));
-  const width = x1 - x0;
-  const height = y1 - y0;
-  if (width <= 1 || height <= 1) return null;
-  return { x: x0, y: y0, width, height };
-}
-
 function parseSlotKey(key: string): { providerId: string; uuid: string } | null {
   const idx = key.indexOf(":");
   if (idx <= 0) return null;
@@ -140,16 +127,17 @@ function parseSlotKey(key: string): { providerId: string; uuid: string } | null 
 }
 export { parseSlotKey as parseFpSlotKey };
 
+/**
+ * v32.3 路线B：所有指纹网页账号都跑在独立原生 Moltskin 159 浏览器窗口里（AdsPower / BitBrowser 风格）。
+ * 前端不再上报任何贴靠裁剪洞（.fp-single-hole / [data-fp-slot-hole]）几何：Chrome 窗口永远不被隐藏、
+ * 裁剪、或被塞到 Helm 底下。这里只同步布局模式（用于底板 WebView2 的显隐）与舞台上活跃账号名单
+ * （供「优化后台」跳过）。
+ */
 function pushSplit(ctx: FpSyncContext): void {
   splitRaf = null;
   if (ctx.platform !== "windows") return;
   const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
   const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
-  const blocked = ctx.modalActive || ctx.view !== "chats";
-  const pickerSlot = ctx.splitMode > 1 && ctx.pickerSlot >= 0 ? ctx.pickerSlot : -1;
-  let singleSlot: { uuid: string; x: number; y: number; width: number; height: number } | null = null;
-  const slots: Array<{ uuid: string; x: number; y: number; width: number; height: number }> = [];
-  const rectParts: string[] = [];
   const pinnedUuids: string[] = [];
   if (ctx.splitMode > 1 && !ctx.groupsView) {
     for (let i = 0; i < ctx.splitMode; i += 1) {
@@ -159,70 +147,20 @@ function pushSplit(ctx: FpSyncContext): void {
   } else if (!ctx.groupsView && ctx.activeAccount) {
     pinnedUuids.push(ctx.activeAccount.uuid);
   }
-  if (!blocked && !ctx.groupsView) {
-    if (ctx.splitMode > 1) {
-      const holes = document.querySelectorAll<HTMLElement>("[data-fp-slot-hole]");
-      holes.forEach((el) => {
-        const idx = Number(el.dataset.fpSlotHole);
-        if (idx === pickerSlot) return;
-        const parsed = parseSlotKey(ctx.splitSlots[idx] || "");
-        if (!parsed) return;
-        const r2 = el.getBoundingClientRect();
-        // v32.2：把上报矩形夹进当前视口，绝不把越界坐标/尺寸交给后端贴靠。
-        const rr = clampRectToViewport(r2, vw, vh);
-        if (rr) {
-          // v32.2 防御：分屏格网页区必须严格位于本格 .split-cell-bar 之下（绝不盖住格头）。
-          const bar = el.closest(".split-cell")?.querySelector<HTMLElement>(":scope > .split-cell-bar");
-          const barBottom = bar ? Math.ceil(bar.getBoundingClientRect().bottom) : 0;
-          if (barBottom > rr.y) {
-            const bottom = rr.y + rr.height;
-            if (bottom - barBottom > 1) {
-              rr.y = barBottom;
-              rr.height = bottom - barBottom;
-            }
-          }
-          slots.push({ uuid: parsed.uuid, ...rr });
-          rectParts.push(`${parsed.uuid}:${rr.x},${rr.y},${rr.width},${rr.height}`);
-        }
-      });
-    } else if (ctx.activeAccount) {
-      const holeEl = document.querySelector<HTMLElement>(".fp-single-hole");
-      if (holeEl) {
-        const r2 = holeEl.getBoundingClientRect();
-        const rr = clampRectToViewport(r2, vw, vh);
-        if (rr) {
-          // v32.2 防御：单窗网页区必须严格从 .pane-header 底边以下开始（绝不盖住顶栏）。
-          const hdr = holeEl.parentElement?.querySelector<HTMLElement>(":scope > .pane-header");
-          const hdrBottom = hdr ? Math.ceil(hdr.getBoundingClientRect().bottom) : 0;
-          if (hdrBottom > rr.y) {
-            const bottom = rr.y + rr.height;
-            if (bottom - hdrBottom > 1) {
-              rr.y = hdrBottom;
-              rr.height = bottom - hdrBottom;
-            }
-          }
-          singleSlot = { uuid: ctx.activeAccount.uuid, ...rr };
-        }
-      }
-    }
-  }
-  const singlePart = singleSlot
-    ? `${singleSlot.uuid}:${singleSlot.x},${singleSlot.y},${singleSlot.width},${singleSlot.height}`
-    : "none";
-  const key = `${ctx.splitMode}|${ctx.stageKind}|${ctx.detailDrawerOpen ? "drawer" : "nodrawer"}|${ctx.activeGroupId ?? ""}|${blocked ? "blocked" : "open"}|${ctx.groupsView ? "g" : "a"}|${pickerSlot}|${ctx.showDock ? "dock" : "nodock"}|${r(vw)}|${r(vh)}|${singlePart}|${pinnedUuids.join(",")}|${rectParts.join(";")}`;
+  const key = `${ctx.splitMode}|${ctx.stageKind}|${ctx.detailDrawerOpen ? "drawer" : "nodrawer"}|${ctx.activeGroupId ?? ""}|${ctx.groupsView ? "g" : "a"}|${ctx.showDock ? "dock" : "nodock"}|${r(vw)}|${r(vh)}|${pinnedUuids.join(",")}`;
   if (lastSplitKey === key) return;
   lastSplitKey = key;
   void setFpSplitLayout({
     mode: ctx.splitMode,
     viewW: vw,
     viewH: vh,
-    slots,
+    slots: [],
     pinnedUuids,
-    singleUuid: singleSlot ? singleSlot.uuid : null,
-    singleX: singleSlot ? singleSlot.x : null,
-    singleY: singleSlot ? singleSlot.y : null,
-    singleWidth: singleSlot ? singleSlot.width : null,
-    singleHeight: singleSlot ? singleSlot.height : null,
+    singleUuid: null,
+    singleX: null,
+    singleY: null,
+    singleWidth: null,
+    singleHeight: null,
   }).catch(() => {});
 }
 
@@ -429,7 +367,17 @@ export function installWindowRuntime(): void {
   const resizeFail = (err: unknown) => console.warn("[helm] window resize failed:", err);
   const dragFail = (err: unknown) => console.warn("[helm] window drag failed:", err);
 
-  // 4-edge + corner resize (capture phase so buttons / text underneath never swallow the edge press).
+  // v32.3: custom 4-edge/corner resize loop (the frameless window has no WS_THICKFRAME, so Windows ignores
+  // WM_NCLBUTTONDOWN(HT*) sizing requests). mousedown on an edge -> resize_begin (Rust snapshots window rect
+  // + cursor); every mousemove -> resize_step (Rust SetWindowPos from cursor delta); mouseup/blur -> resize_end.
+  let resizingDir: string | null = null;
+  const endResize = () => {
+    if (!resizingDir) return;
+    resizingDir = null;
+    document.body.style.cursor = "";
+    void windowControl("resize_end", null).catch(resizeFail);
+  };
+
   window.addEventListener(
     "mousedown",
     (ev) => {
@@ -441,7 +389,12 @@ export function installWindowRuntime(): void {
       ev.preventDefault();
       ev.stopPropagation();
       ev.stopImmediatePropagation();
-      void windowControl("start_resize", dir).catch(resizeFail);
+      resizingDir = dir;
+      document.body.style.cursor = cursorFor(dir);
+      void windowControl("resize_begin", dir).catch((err) => {
+        resizingDir = null;
+        resizeFail(err);
+      });
     },
     true
   );
@@ -449,19 +402,29 @@ export function installWindowRuntime(): void {
     "mousemove",
     (ev) => {
       if (currentRuntimePlatform() !== "windows") return;
+      if (resizingDir) {
+        ev.preventDefault();
+        void windowControl("resize_step", null).catch(resizeFail);
+        return;
+      }
       if (overlayOpen()) return;
       const c = cursorFor(hit(ev.clientX, ev.clientY));
       if (document.body.style.cursor !== c) document.body.style.cursor = c;
     },
     true
   );
+  window.addEventListener("mouseup", () => endResize(), true);
+  window.addEventListener("pointercancel", () => endResize(), true);
   // v32.2: never leave a stuck resize cursor after leaving the window / losing focus.
   const clearEdgeCursor = () => {
     if (document.body.style.cursor && document.body.style.cursor.endsWith("-resize")) {
       document.body.style.cursor = "";
     }
   };
-  window.addEventListener("blur", clearEdgeCursor);
+  window.addEventListener("blur", () => {
+    endResize();
+    clearEdgeCursor();
+  });
   document.addEventListener("mouseleave", clearEdgeCursor);
 
   // Drag ANY empty chrome area: titlebar, pane headers, split bars, cue bar, sidebar header,
