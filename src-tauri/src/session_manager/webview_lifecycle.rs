@@ -2240,6 +2240,9 @@ impl SessionManager {
     alive_flag: &Arc<AtomicBool>,
     load_gen: &Arc<AtomicU64>,
   ) -> Result<(), String> {
+    // v32.2：attach 全程登记「在途」，ensure_fp_account_running 不会再提前重复拉起同账号内核。
+    #[cfg(windows)]
+    let _attach_guard = crate::fp_browser::AttachInFlightGuard::new(&key.uuid);
     let main_win = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
     let (init_pos, init_size) = Self::initial_hidden_child_rect(&main_win);
     let (proxy_url, timezone, provider_spec, desktop_bridge_js) = {
@@ -2777,14 +2780,22 @@ impl SessionManager {
         let _ = crate::fp_browser::sleep_account_sync(&uuid);
       }
     } else {
-      // v22：backend switch_account_internal 可能刚在后台冷启动该账号（attach 任务尚未拉起 chrome.exe）：
-      // 最多等 2.5 秒；如果它已拉起且 CDP 策略一致就直接复用并强制重贴，避免重复拉起互相 kill。
-      let mut appeared = false;
-      for _ in 0..25 {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if crate::fp_browser::is_running(&uuid) {
-          appeared = true;
-          break;
+      // v32.2（开网页太慢）：只有真正有 attach 任务在途（open_desktop_session / prewarm 正在创建视图
+      // 并拉起内核）时才短暂等待它把内核登记进运行表；否则立刻拉起 Chrome，不再无条件空等 2.5 秒。
+      // 保留 v22 的防重复拉起语义：attach 在途时以 35ms 粒度等待，最多 2.5 秒。
+      let mut appeared = crate::fp_browser::is_running(&uuid);
+      if !appeared && crate::fp_browser::attach_in_flight(&uuid) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
+        while tokio::time::Instant::now() < deadline {
+          if crate::fp_browser::is_running(&uuid) {
+            appeared = true;
+            break;
+          }
+          if !crate::fp_browser::attach_in_flight(&uuid) {
+            appeared = crate::fp_browser::is_running(&uuid);
+            break;
+          }
+          tokio::time::sleep(std::time::Duration::from_millis(35)).await;
         }
       }
       if appeared {
@@ -3030,6 +3041,9 @@ impl SessionManager {
       Self::apply_desktop_layout_locked(app, &locked);
       Self::snapshot_from_locked(&locked)
     };
+    // v32.2：快照发出前先登记 attach 在途，避免前端 ensure_fp_account_running 先于 attach 启动。
+    #[cfg(windows)]
+    crate::fp_browser::mark_attach_in_flight(&key.uuid);
     self.emit_snapshot(app, &loading_snap);
 
     let mgr_open = Arc::clone(self);
