@@ -1,6 +1,6 @@
 export const english = {
   "界面语言": "Language",
-  "跟随系统": "System default",
+  "跟随系统": "Follow system",
   "纽约": "New York",
   "洛杉矶": "Los Angeles",
   "伦敦": "London",
@@ -1946,4 +1946,9 @@ export const english = {
   "关闭标签": "Close tab",
   "已打开的 Agent / 群聊": "Open Agents / group chats",
   "切换到 {0}": "Switch to {0}",
+  "跟随代理": "Follow proxy",
+  "手填": "Manual",
+  "自动跟随当前代理出口的时区": "Automatically follow the current proxy exit's time zone",
+  "跟随本机系统时区：{0}": "Follow this device's system time zone: {0}",
+  "IANA 时区（例如 Asia/Shanghai、America/New_York）": "IANA time zone (e.g. Asia/Shanghai, America/New_York)",
 } as const;
