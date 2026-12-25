@@ -615,6 +615,81 @@ fn fmt_muse_amount(v: f64) -> String {
   }
 }
 
+/// v32.0：把 Muse 官方 topupRowValueLabel（如 "0% used (31B tokens left)"、"100% remaining"、
+/// "20% used"）翻译成中文展示值，例如「剩余 100%（310亿 tokens）」；同时返回已用百分比。
+fn localize_muse_topup_value_label(raw: &str) -> Option<(String, Option<u8>)> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() || trimmed.chars().any(|c| !c.is_ascii()) {
+    return None;
+  }
+  let percent_rem = parse_muse_percent_label(trimmed).map(|(pct, is_remaining)| {
+    if is_remaining {
+      pct
+    } else {
+      100u8.saturating_sub(pct)
+    }
+  });
+  let tokens = parse_muse_topup_tokens(trimmed);
+  let text = match (percent_rem, tokens) {
+    (Some(rem), Some(tok)) => format!("剩余 {rem}%（{tok} tokens）"),
+    (Some(rem), None) => format!("剩余 {rem}%"),
+    (None, Some(tok)) => format!("剩余 {tok} tokens"),
+    (None, None) => return None,
+  };
+  let used = percent_rem.map(|rem| 100u8.saturating_sub(rem));
+  Some((text, used))
+}
+
+/// 解析标签里的 token 数量（"31B tokens left" → "310亿"，"1.5B" → "15亿"，"500M" → "5亿"）。
+/// Muse 以 1B = 10 亿 tokens 计；极小数值回退为「万」。
+fn parse_muse_topup_tokens(raw: &str) -> Option<String> {
+  let lower = raw.to_ascii_lowercase();
+  let idx = lower.find("tokens")?;
+  let before = lower[..idx].trim();
+  let bytes = before.as_bytes();
+  let mut end = bytes.len();
+  while end > 0 && !(bytes[end - 1].is_ascii_digit() || bytes[end - 1] == b'.') {
+    end -= 1;
+  }
+  if end == 0 {
+    return None;
+  }
+  let mut start = end;
+  while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+    start -= 1;
+  }
+  let num: f64 = before[start..end].trim().parse().ok()?;
+  if !num.is_finite() || num <= 0.0 {
+    return None;
+  }
+  let unit = before[end..].trim().chars().next().unwrap_or(' ');
+  match unit {
+    'b' => Some(format_muse_token_yi(num * 10.0)),
+    'm' => Some(format_muse_token_yi(num / 100.0)),
+    'k' => Some(format_muse_token_yi(num / 100_000.0)),
+    _ => {
+      let yi = num / 100_000_000.0;
+      if yi >= 0.1 {
+        Some(format_muse_token_yi(yi))
+      } else {
+        Some(format!("{}万", fmt_muse_amount(num / 10_000.0)))
+      }
+    }
+  }
+}
+
+fn format_muse_token_yi(yi: f64) -> String {
+  if yi >= 0.1 {
+    if yi >= 10.0 {
+      format!("{}亿", fmt_muse_amount(yi.round()))
+    } else {
+      format!("{}亿", fmt_muse_amount(yi))
+    }
+  } else {
+    format!("{}万", fmt_muse_amount(yi * 10_000.0))
+  }
+}
+
 fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
   let s = if node.get("subscription").and_then(|sub| sub.get("usage")).is_some() {
     node.get("subscription")?
@@ -783,38 +858,48 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
         .or_else(|| s.get("topup_row_label"))
         .and_then(|v| v.as_str()),
     );
-    // v31.17：优先用 topupBalance / topupTotal 算出具体剩余数字与百分比：
-    // 「剩余 100% (30/100)」；只有余额则「剩余 30」；只有百分比则「剩余 X%」。
-    let (percent_used, percent_rem) = match (topup_tot, topup_bal) {
-      (Some(tot), Some(bal)) => {
-        let used = (((tot - bal) / tot) * 100.0).round().clamp(0.0, 100.0) as u8;
-        (Some(used), Some(100u8.saturating_sub(used)))
-      }
-      _ => {
-        match topup_val
-          .as_deref()
-          .and_then(parse_muse_percent_label)
-        {
+    // v32.0：优先直接读官方 topupRowValueLabel（如 "0% used (31B tokens left)" →
+    // 「剩余 100%（310亿 tokens）」）。topupBalance / topupTotal 是 Muse 内部的微美元
+    // 计数器（40,000,000 = 1B tokens），只有官方标签缺失时才回退到纯比例百分比，
+    // 绝不把它们当作 token 数或原始余额直接打印出来。
+    let from_label = topup_val
+      .as_deref()
+      .and_then(localize_muse_topup_value_label);
+    let (val, percent_used) = if let Some((text, used)) = from_label {
+      (Some(text), used)
+    } else if let Some(raw_cn) = topup_val
+      .as_deref()
+      .filter(|raw| raw.chars().any(|c| !c.is_ascii()))
+    {
+      // 官方标签已经是中文：沿用原文，只换算已用百分比。
+      let rem = parse_muse_percent_label(raw_cn).map(|(pct, is_remaining)| {
+        if is_remaining {
+          pct
+        } else {
+          100u8.saturating_sub(pct)
+        }
+      });
+      (Some(raw_cn.to_string()), rem.map(|r| 100u8.saturating_sub(r)))
+    } else {
+      let percent_rem = match (topup_tot, topup_bal) {
+        (Some(tot), Some(bal)) => {
+          let used = (((tot - bal) / tot) * 100.0).round().clamp(0.0, 100.0) as u8;
+          Some(100u8.saturating_sub(used))
+        }
+        _ => match topup_val.as_deref().and_then(parse_muse_percent_label) {
           Some((pct, is_remaining)) => {
             if is_remaining {
-              (Some(100u8.saturating_sub(pct)), Some(pct))
+              Some(pct)
             } else {
-              (Some(pct), Some(100u8.saturating_sub(pct)))
+              Some(100u8.saturating_sub(pct))
             }
           }
-          None => (None, None),
-        }
-      }
-    };
-    let val = match (topup_tot, topup_bal, percent_rem) {
-      (Some(tot), Some(bal), Some(rem)) => Some(format!(
-        "剩余 {rem}% ({}/{})",
-        fmt_muse_amount(bal),
-        fmt_muse_amount(tot)
-      )),
-      (None, Some(bal), _) => Some(format!("剩余 {}", fmt_muse_amount(bal))),
-      (_, _, Some(rem)) => Some(format!("剩余 {rem}%")),
-      _ => None,
+          None => None,
+        },
+      };
+      let used = percent_rem.map(|rem| 100u8.saturating_sub(rem));
+      let val = percent_rem.map(|rem| format!("剩余 {rem}%"));
+      (val, used)
     };
     (
       Some(label),
@@ -9392,7 +9477,7 @@ mod tests {
     assert_eq!(detail.plan_label, "高级版 · 每周");
     assert_eq!(detail.plan_used_percent, Some(42));
     assert_eq!(detail.extra_label.as_deref(), Some("额外额度"));
-    assert_eq!(detail.extra_value.as_deref(), Some("剩余 30% (30/100)"));
+    assert_eq!(detail.extra_value.as_deref(), Some("剩余 30%"));
     assert_eq!(detail.extra_used_percent, Some(70));
     assert_eq!(
       extract_muse_sub_action_id_from_script("createServerReference)(\"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\",\"x\",\"fetchSubscriptionAction\")").as_deref(),
@@ -9410,7 +9495,7 @@ mod tests {
     assert_eq!(detail.plan_label, "免费版 · 每周");
     assert_eq!(detail.plan_subtext.as_deref(), Some("12月26日"));
     assert_eq!(detail.extra_label.as_deref(), Some("额外额度"));
-    assert_eq!(detail.extra_value.as_deref(), Some("剩余 100% (100/100)"));
+    assert_eq!(detail.extra_value.as_deref(), Some("剩余 100%"));
     assert_eq!(detail.extra_subtext.as_deref(), Some("从不过期"));
     assert_eq!(detail.extra_used_percent, Some(0));
 
@@ -9427,9 +9512,10 @@ mod tests {
     let (_, rem2, d2) = map_muse_subscription_value(&with_ts).expect("should map");
     assert_eq!(rem2, Some(87));
     assert_eq!(d2.plan_subtext.as_deref(), Some("12月26日 08:00"));
-    assert_eq!(d2.extra_value.as_deref(), Some("剩余 45% (5.5/10)"));
+    assert_eq!(d2.extra_value.as_deref(), Some("剩余 55%"));
+    assert_eq!(d2.extra_used_percent, Some(45));
 
-    // 只有余额 → 剩余 30；只有百分比 → 剩余 80%。
+    // v32.0：只有 topupBalance（微美元计数器）而没有官方标签时，不再把它当 token 数直接打印。
     let bal_only = serde_json::json!({
       "subscription": {
         "usage": { "state": "ACTIVE", "percentUsed": 0 },
@@ -9437,9 +9523,38 @@ mod tests {
       }
     });
     assert_eq!(
-      map_muse_subscription_value(&bal_only).unwrap().2.extra_value.as_deref(),
-      Some("剩余 30")
+      map_muse_subscription_value(&bal_only).unwrap().2.extra_value,
+      None
     );
+
+    // v32.0 真机同款：topupRowValueLabel = "0% used (31B tokens left)"，计数器 1,240,000,000 是微美元。
+    let real_rsc = serde_json::json!({
+      "subscription": {
+        "subscriptionType": "FREE",
+        "usageRowLabel": "Free plan",
+        "usage": { "state": "ACTIVE", "percentUsed": 2 },
+        "topupRowLabel": "Additional tokens",
+        "topupRowValueLabel": "0% used (31B tokens left)",
+        "topupBalance": 1240000000.0,
+        "topupTotal": 1240000000.0
+      }
+    });
+    let d_real = map_muse_subscription_value(&real_rsc).unwrap().2;
+    assert_eq!(d_real.extra_label.as_deref(), Some("额外额度"));
+    assert_eq!(
+      d_real.extra_value.as_deref(),
+      Some("剩余 100%（310亿 tokens）")
+    );
+    assert_eq!(d_real.extra_used_percent, Some(0));
+    assert_eq!(
+      localize_muse_topup_value_label("10% used (1.5B tokens left)"),
+      Some(("剩余 90%（15亿 tokens）".to_string(), Some(10)))
+    );
+    assert_eq!(
+      localize_muse_topup_value_label("20% used (500M tokens left)"),
+      Some(("剩余 80%（5亿 tokens）".to_string(), Some(20)))
+    );
+    assert_eq!(localize_muse_topup_value_label("100% remaining"), Some(("剩余 100%".to_string(), Some(0))));
     let pct_only = serde_json::json!({
       "subscription": {
         "usage": { "state": "ACTIVE", "percentUsed": 0 },
