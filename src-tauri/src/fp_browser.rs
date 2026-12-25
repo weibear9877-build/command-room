@@ -45,6 +45,12 @@ pub const FP_KERNEL_PINNED_SHA256: &str = "799e664e9671748e2d330541fff82163e0901
 /// 新内核独立安装子目录名（不覆写、不删除旧的 `fingerprint-chromium`(148) 与 `apostate-155` 目录，便于回退/并存）。
 pub const FP_KERNEL_INSTALL_DIR_NAME: &str = "moltskin-159";
 
+/// v32.3 路线B：所有指纹网页账号一律以「独立原生浏览器窗口」运行（AdsPower / BitBrowser 风格）。
+/// 不再把 Chrome 窗口用 SetWindowRgn 裁剪贴靠进右侧舞台：不卸边框 / 不设 owner / 不隐藏启动 / 不裁剪 / 不摘任务栏，
+/// 关闭窗口即休眠（Cookie 已经 WM_CLOSE 正常落盘），点「打开 / 置顶浏览器窗口」随时以同一资料目录/FP# 种子/代理/时区重新拉起或置顶。
+/// 设为 false 仅作应急回退（恢复 v32.2 贴靠逻辑）。
+pub const NATIVE_STANDALONE_WINDOWS: bool = true;
+
 /// 指纹内核（fingerprint-chromium）状态，供前端按钮展示与提示。
 #[derive(Clone, serde::Serialize)]
 pub struct FpKernelStatus {
@@ -429,6 +435,20 @@ mod stub {
     Vec::new()
   }
   pub fn note_view_state(_uuid: &str, _visible: bool, _rect: Option<(i32, i32, i32, i32)>) {}
+  /// v32.3 路线B：非 Windows 无独立指纹浏览器窗口可置顶。
+  pub fn focus_account_window(_uuid: &str) -> bool {
+    false
+  }
+  /// v32.3：非 Windows 无主窗口无边框自定义缩放。
+  pub fn os_resize_begin(_hwnd: isize, _dir: &str) -> Result<(), String> {
+    Ok(())
+  }
+  pub fn os_resize_step() -> Result<(), String> {
+    Ok(())
+  }
+  pub fn os_resize_end() -> Result<(), String> {
+    Ok(())
+  }
   pub fn update_auto_approve(_enabled: bool) {}
   pub fn close_account(_uuid: &str) {}
   pub fn close_account_async(_uuid: &str) {}
@@ -706,6 +726,11 @@ mod imp {
     fn GetCursorPos(lp_point: *mut Point) -> Bool;
     fn ReleaseCapture() -> Bool;
     fn GetAsyncKeyState(v_key: i32) -> i16;
+    /// v32.3：独立原生浏览器窗口「打开 / 置顶」——取前台窗口、临时挂接输入队列抢前台、检查是否最大化。
+    fn GetForegroundWindow() -> Hwnd;
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: Bool) -> Bool;
+    fn BringWindowToTop(hwnd: Hwnd) -> Bool;
+    fn IsZoomed(hwnd: Hwnd) -> Bool;
   }
 
   type Hrgn = *mut c_void;
@@ -876,6 +901,7 @@ mod imp {
     fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
     fn CloseHandle(h_object: Handle) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThreadId() -> u32;
     fn ResumeThread(h_thread: Handle) -> u32;
   }
 
@@ -1034,6 +1060,9 @@ mod imp {
   const SW_HIDE: i32 = 0;
   const SW_SHOWNORMAL: i32 = 1;
   const SW_SHOWNOACTIVATE: i32 = 4;
+  /// v32.3：独立原生浏览器窗口「打开 / 置顶」用。
+  const SW_SHOW: i32 = 5;
+  const SW_RESTORE: i32 = 9;
   const SM_CXSCREEN: i32 = 0;
   const SM_CYSCREEN: i32 = 1;
   const SWP_NOSIZE: u32 = 0x0001;
@@ -1111,6 +1140,8 @@ mod imp {
     /// v31.2：当前实例是否为「100% 纯原生大窗」（弹出大窗优雅重拉）：
     /// 零 SetWindowRgn / 零 WS_POPUP / 零挂起隐藏 / 零 owner，轮询线程绝不碰它的窗口。
     native_window: bool,
+    /// v32.3 路线B：独立原生窗口首次发现时已做过一次「普通应用窗口 / 任务栏 / Alt+Tab」样式校正。
+    standalone_chrome_ready: bool,
     /// v11：下一轮询帧强制执行一次完整的重新贴靠（重新剥样式 + 重设裁剪区域 + SWP_FRAMECHANGED）。
     force_resync: bool,
     /// 拉起时使用的代理 URL 字符串（弹出大窗被关闭后自动收回贴靠重拉起时复用）。
@@ -2156,9 +2187,8 @@ mod imp {
 
   pub fn note_view_state(uuid: &str, visible: bool, rect: Option<(i32, i32, i32, i32)>) {
     let mut st = lock_state();
-    // 切号时（另一个账号变为可见）自动把处于「弹出大窗」的旧账号收回贴靠。
-    // 协议授权窗口（auth:<uuid>）由前端授权页面单独控制显隐，不在此处被连带收回。
-    if visible {
+    // v32.3 路线B：所有网页账号都是独立原生窗口，切号时绝不再把其他已打开的大窗收回贴靠。
+    if visible && !crate::fp_browser::NATIVE_STANDALONE_WINDOWS {
       for (other_uuid, other) in st.accounts.iter_mut() {
         if !other_uuid.starts_with("auth:") && other_uuid != uuid && other.detached {
           other.detached = false;
@@ -3155,7 +3185,8 @@ mod imp {
         .get(&key)
         .map(|inst| inst.native_window)
         .unwrap_or(false);
-      pending || existing_native
+      // v32.3 路线B：协议授权登录窗口同样以独立原生浏览器窗口打开（不再贴靠裁剪）。
+      crate::fp_browser::NATIVE_STANDALONE_WINDOWS || pending || existing_native
     };
     // 同一账号已有旧授权窗口时先关闭，避免同资料目录重复拉起冲突。
     close_account(&key);
@@ -3260,6 +3291,7 @@ mod imp {
           last_region_relog: None,
           detached: want_detached,
           native_window: want_native,
+          standalone_chrome_ready: false,
           force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
           entry_url: clean_url.to_string(),
@@ -3306,6 +3338,8 @@ mod imp {
     if clean.is_empty() {
       return Err("缺少账号 UUID".to_string());
     }
+    // v32.3 路线B：授权窗口也恒为独立原生窗口。
+    let native = crate::fp_browser::NATIVE_STANDALONE_WINDOWS || native;
     let key = crate::fp_browser::auth_instance_key(clean);
     let (running, is_native) = {
       let st = lock_state();
@@ -5270,24 +5304,191 @@ mod imp {
   }
 
   /// v32.2：拖动主窗口（系统原生移动循环，0 延迟跟手、拖拽跟随子类回调照常工作）。
+  /// v32.3：必须由 Win32 UI 主线程调用（ReleaseCapture 是线程局部的；tokio 工作线程上调用是 NO-OP，
+  /// WebView2 仍握鼠标捕获，拖动永远无效）。lib.rs 的 window_control 已改走 app.run_on_main_thread。
   pub fn os_begin_window_move(hwnd: isize) -> Result<(), String> {
     os_begin_window_nclbuttondown(hwnd, HTCAPTION)
   }
 
-  /// v32.2：四边/四角缩放主窗口（n/s/e/w/ne/nw/se/sw）。
+  /// v32.2/v32.3：四边/四角缩放（旧入口，保留兼容）。
   pub fn os_begin_window_resize(hwnd: isize, dir: &str) -> Result<(), String> {
-    let hit = match dir.trim().to_ascii_lowercase().as_str() {
-      "n" => HTTOP,
-      "s" => HTBOTTOM,
-      "e" => HTRIGHT,
-      "w" => HTLEFT,
-      "ne" => HTTOPRIGHT,
-      "nw" => HTTOPLEFT,
-      "se" => HTBOTTOMRIGHT,
-      "sw" => HTBOTTOMLEFT,
-      _ => return Ok(()),
+    os_resize_begin(hwnd, dir)
+  }
+
+  // ---------- v32.3：无边框主窗口自定义四边/四角缩放 ----------
+  // tao 在 Windows 上建无边框窗口时剥掉了 WS_CAPTION | WS_THICKFRAME，而 Win10/11 对没有
+  // WS_THICKFRAME 的窗口会直接忽略 WM_NCLBUTTONDOWN(HTLEFT..HTBOTTOMRIGHT) 的系统缩放请求
+  // （“箭头出来了但拖不动”）。为不改窗口样式/不破坏无边框圆角外观，这里改为按鼠标位移直接
+  // SetWindowPos：按住边缘 → 记下窗口矩形与起始光标；每次 mousemove → 按光标位移重算四条边
+  // （对边锚定、最小 760×520 逻辑尺寸）；松手 → 结束。SetWindowPos 可跨线程调用，无需主线程模态循环。
+  #[derive(Clone)]
+  struct ResizeDragState {
+    hwnd: isize,
+    dir: String,
+    start_x: i32,
+    start_y: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    min_w: i32,
+    min_h: i32,
+  }
+
+  static RESIZE_DRAG: OnceLock<Mutex<Option<ResizeDragState>>> = OnceLock::new();
+
+  fn resize_drag_slot() -> &'static Mutex<Option<ResizeDragState>> {
+    RESIZE_DRAG.get_or_init(|| Mutex::new(None))
+  }
+
+  pub fn os_resize_begin(hwnd: isize, dir: &str) -> Result<(), String> {
+    if hwnd == 0 {
+      return Err("主窗口句柄无效".to_string());
+    }
+    let dir_clean = dir.trim().to_ascii_lowercase();
+    if !matches!(dir_clean.as_str(), "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw") {
+      return Ok(());
+    }
+    unsafe {
+      // 最大化状态下不启动缩放（否则会把最大化矩形当基准改坏）。
+      if IsZoomed(hwnd as Hwnd) != 0 {
+        return Ok(());
+      }
+      let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      if GetWindowRect(hwnd as Hwnd, &mut rc) == 0 {
+        return Err("读取主窗口位置失败".to_string());
+      }
+      let mut pt = Point { x: 0, y: 0 };
+      let _ = GetCursorPos(&mut pt);
+      let dpi = GetDpiForWindow(hwnd as Hwnd).max(96) as f64 / 96.0;
+      let min_w = (760.0 * dpi).round().max(400.0) as i32;
+      let min_h = (520.0 * dpi).round().max(300.0) as i32;
+      if let Ok(mut slot) = resize_drag_slot().lock() {
+        *slot = Some(ResizeDragState {
+          hwnd,
+          dir: dir_clean,
+          start_x: pt.x,
+          start_y: pt.y,
+          left: rc.left,
+          top: rc.top,
+          right: rc.right,
+          bottom: rc.bottom,
+          min_w,
+          min_h,
+        });
+      }
+    }
+    Ok(())
+  }
+
+  pub fn os_resize_step() -> Result<(), String> {
+    let snap = match resize_drag_slot().lock() {
+      Ok(guard) => guard.clone(),
+      Err(_) => None,
     };
-    os_begin_window_nclbuttondown(hwnd, hit)
+    let Some(s) = snap else {
+      return Ok(());
+    };
+    if s.hwnd == 0 {
+      return Ok(());
+    }
+    unsafe {
+      if IsWindow(s.hwnd as Hwnd) == 0 {
+        return Ok(());
+      }
+      let mut pt = Point { x: 0, y: 0 };
+      if GetCursorPos(&mut pt) == 0 {
+        return Ok(());
+      }
+      let dx = pt.x - s.start_x;
+      let dy = pt.y - s.start_y;
+      let mut l = s.left;
+      let mut t = s.top;
+      let mut r = s.right;
+      let mut b = s.bottom;
+      if s.dir.contains('w') {
+        l = (s.left + dx).min(s.right - s.min_w);
+      }
+      if s.dir.contains('e') {
+        r = (s.right + dx).max(s.left + s.min_w);
+      }
+      if s.dir.contains('n') {
+        t = (s.top + dy).min(s.bottom - s.min_h);
+      }
+      if s.dir.contains('s') {
+        b = (s.bottom + dy).max(s.top + s.min_h);
+      }
+      let w = (r - l).max(s.min_w);
+      let h = (b - t).max(s.min_h);
+      SetWindowPos(
+        s.hwnd as Hwnd,
+        std::ptr::null_mut(),
+        l,
+        t,
+        w,
+        h,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+      );
+    }
+    Ok(())
+  }
+
+  pub fn os_resize_end() -> Result<(), String> {
+    if let Ok(mut slot) = resize_drag_slot().lock() {
+      *slot = None;
+    }
+    Ok(())
+  }
+
+  /// v32.3 路线B：「打开 / 置顶浏览器窗口」——把已在运行的独立原生 Chrome 窗口带到前台；
+  /// 最小化时先 SW_RESTORE；用 AttachThreadInput 绕过 Windows 前台锁定（成功率高）。
+  /// 找不到窗口（刚拉起还没出窗 / 已退出）返回 false。
+  pub fn focus_account_window(uuid: &str) -> bool {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return false;
+    }
+    let mut st = lock_state();
+    let Some(inst) = st.accounts.get_mut(clean) else {
+      return false;
+    };
+    let mut hwnd = inst.hwnd;
+    if hwnd == 0 || unsafe { IsWindow(hwnd as Hwnd) } == 0 {
+      hwnd = find_chrome_window(inst.pid);
+      if hwnd != 0 {
+        inst.hwnd = hwnd;
+      }
+    }
+    if hwnd == 0 {
+      return false;
+    }
+    unsafe {
+      if IsIconic(hwnd as Hwnd) != 0 {
+        ShowWindow(hwnd as Hwnd, SW_RESTORE);
+      } else {
+        ShowWindow(hwnd as Hwnd, SW_SHOW);
+      }
+      let fg = GetForegroundWindow();
+      let fg_tid = if fg.is_null() {
+        0
+      } else {
+        GetWindowThreadProcessId(fg, std::ptr::null_mut())
+      };
+      let cur_tid = GetCurrentThreadId();
+      let attached =
+        fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+      let _ = BringWindowToTop(hwnd as Hwnd);
+      let _ = SetForegroundWindow(hwnd as Hwnd);
+      if attached {
+        let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+      }
+    }
+    true
   }
 
   /// 恢复 DWM 默认属性（Win11 圆角、普通阴影渲染、默认窗口边）。
@@ -6003,6 +6204,66 @@ mod imp {
       if ex_style & WS_EX_LAYERED != 0 {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !WS_EX_LAYERED);
       }
+    }
+  }
+
+  /// v32.3 路线B：独立原生浏览器窗口必须像普通 Chrome 一样出现在 Windows 任务栏与 Alt+Tab 切换器：
+  /// - 去 WS_EX_TOOLWINDOW（v19 启动屏蔽阶段曾加过的隐藏工具窗样式）、补 WS_EX_APPWINDOW；
+  /// - 补齐 WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU（完整标题栏/缩放边框/最小化/最大化/关闭），
+  ///   并去掉 WS_CHILD / WS_POPUP；
+  /// - 取消 owner（GWLP_HWNDPARENT = 0）——owned 顶层窗口不会出现在任务栏；
+  /// - 只有在样式/owner 真有改动时才 SetWindowPos(SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)，
+  ///   让 Windows 立即刷新任务栏图标；最后 ITaskbarList::AddTab 再确认一次（幂等）。
+  /// 返回是否发生过改动（仅在首次发现独立原生窗口时由轮询线程调一次）。
+  fn normalize_standalone_chrome(hwnd: Hwnd) -> bool {
+    if hwnd.is_null() {
+      return false;
+    }
+    unsafe {
+      // 先剥掉启动屏蔽阶段可能残留的 0 透明度分层属性并清空任何裁剪区（正常原生拉起时两者本就不存在）。
+      strip_layered_exstyle(hwnd);
+      clear_dock_region(hwnd);
+      let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) as isize;
+      let framed = ((style & !(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN)) & !WS_POPUP)
+        | WS_CAPTION
+        | WS_THICKFRAME
+        | WS_MINIMIZEBOX
+        | WS_MAXIMIZEBOX
+        | WS_SYSMENU;
+      let style_changed = framed != style;
+      if style_changed {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, framed);
+      }
+      let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) as isize;
+      let restored_ex = (ex_style
+        & !(WS_EX_TOOLWINDOW
+          | WS_EX_WINDOWEDGE
+          | WS_EX_CLIENTEDGE
+          | WS_EX_DLGMODALFRAME
+          | WS_EX_STATICEDGE))
+        | WS_EX_APPWINDOW;
+      let ex_changed = restored_ex != ex_style;
+      if ex_changed {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restored_ex);
+      }
+      let owner_changed = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != 0;
+      if owner_changed {
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+      }
+      if style_changed || ex_changed || owner_changed {
+        SetWindowPos(
+          hwnd,
+          std::ptr::null_mut(),
+          0,
+          0,
+          0,
+          0,
+          SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+      }
+      // 再确认一次它已挂在任务栏（之前贴靠阶段可能被 ITaskbarList::DeleteTab 摘掉）。
+      let _ = taskbar_tab_action(hwnd, true);
+      style_changed || ex_changed || owner_changed
     }
   }
 
@@ -7181,6 +7442,28 @@ mod imp {
             // v32.1：窗口首次可见后 1.5s / 3.5s / 6.5s / 10s 最多检查 4 次、智能补推（后两次追加 Ctrl+R），标题一旦正常立刻停止。
             // 绝不动它的样式/位置/裁剪区/owner/任务栏，全程零 CDP。
             if inst.native_window {
+              // v32.3 路线B：独立原生窗口首次可见时显式校正一次普通 Chrome 应用窗口样式
+              // （去 WS_EX_TOOLWINDOW / 补 WS_EX_APPWINDOW / 补全标题栏与缩放边框 / 取消 owner / AddTab），
+              // 确保它 100% 出现在 Windows 任务栏与 Alt+Tab 中。
+              if !inst.standalone_chrome_ready {
+                if inst.hwnd == 0 || unsafe { IsWindow(inst.hwnd as Hwnd) } == 0 {
+                  let found = find_chrome_window(inst.pid);
+                  if found != 0 {
+                    inst.hwnd = found;
+                  }
+                }
+                if inst.hwnd != 0 && unsafe { IsWindowVisible(inst.hwnd as Hwnd) } != 0 {
+                  let changed = normalize_standalone_chrome(inst.hwnd as Hwnd);
+                  inst.standalone_chrome_ready = true;
+                  if changed {
+                    crate::observability::log_event(
+                      "INFO",
+                      "fp",
+                      &format!("独立原生窗口已校正为普通应用窗口（任务栏/Alt+Tab 可见）（{uuid}）"),
+                    );
+                  }
+                }
+              }
               if !inst.cold_nudge_sent && !inst.cookie_inject_cdp && !inst.hidden_rescue {
                 if inst.hwnd == 0 || unsafe { IsWindow(inst.hwnd as Hwnd) } == 0 {
                   let found = find_chrome_window(inst.pid);
@@ -7611,7 +7894,10 @@ mod imp {
               if uuid.starts_with("auth:") {
                 let acc_uuid = uuid.trim_start_matches("auth:").to_string();
                 st.auth_views.remove(&acc_uuid);
-                if inst.native_window && st.auth_launch_specs.contains_key(&acc_uuid) {
+                if !crate::fp_browser::NATIVE_STANDALONE_WINDOWS
+                  && inst.native_window
+                  && st.auth_launch_specs.contains_key(&acc_uuid)
+                {
                   st.pending_native.remove(&uuid);
                   st.pending_detached.insert(uuid.clone(), false);
                   auth_redock_relaunch.push(acc_uuid);
@@ -7620,7 +7906,9 @@ mod imp {
               }
               // detached=true 的账号被用户手动点大窗 × 关闭导致进程退出：自动收回贴靠并重新拉起。
               // （休眠释放 / close_all / close_account 都会先把实例从 accounts 移除，不会走到这里。）
-              if inst.detached {
+              // v32.3 路线B：独立原生窗口被用户手动 × 关闭 = 休眠该账号（Cookie 已由 WM_CLOSE 正常落盘），
+              // 绝不再自动重拉；下次点「打开 / 置顶浏览器窗口」或点该账号时再以同一资料/FP#/代理/时区拉起。
+              if inst.detached && !crate::fp_browser::NATIVE_STANDALONE_WINDOWS {
                 // v31.2：原生大窗被手动关闭——同步清掉 detached/native 状态（含来源记录），
                 // 只走下面的 relaunch_detached 重新贴靠，不让 watchdog_relaunch 重复拉起。
                 watchdog_suppress(&uuid);
@@ -9905,7 +10193,10 @@ mod imp {
     // 页面端看不到任何调试/自动化痕迹（真机实测：内核直接打开 Hark 登录页不跳 Cloudflare 人机验证）。
     // v31.2：「弹出大窗」纯原生重拉标记（由 set_fp_detached → prepare_native_detach 登记）：
     // 100% 原生大窗不开启任何 CDP（除非确实有待注入 Cookie），过人机最稳。
-    let want_native = lock_state().pending_native.contains(uuid);
+    // v32.3 路线B：所有普通指纹网页账号一律独立原生窗口（hidden_startup 的隐藏协议兑底内核除外）。
+    let want_native =
+      (crate::fp_browser::NATIVE_STANDALONE_WINDOWS && !hidden_startup)
+        || lock_state().pending_native.contains(uuid);
     let use_cdp = if want_native {
       need_cookie_inject
     } else {
@@ -10028,7 +10319,9 @@ mod imp {
       // 消费「弹出大窗/收回贴靠」目标模式：未运行时点击切换后会自动重新拉起，
       // 在这里把目标模式带入新实例，轮询首次找到窗口后即按该模式显示。
       // v31.2：want_native 为 true 时实例标记为 100% 纯原生大窗，轮询线程完全不碰它的窗口。
-      let want_native_now = st.pending_native.remove(uuid);
+      // v32.3 路线B：普通网页账号恒为独立原生窗口（detached=true, native_window=true）。
+      let want_native_now = st.pending_native.remove(uuid)
+        || (crate::fp_browser::NATIVE_STANDALONE_WINDOWS && !hidden_startup);
       let want_detached = st.pending_detached.remove(uuid).unwrap_or(false) || want_native_now;
       st.accounts.insert(
         uuid.to_string(),
@@ -10060,6 +10353,7 @@ mod imp {
           last_region_relog: None,
           detached: want_detached,
           native_window: want_native_now,
+          standalone_chrome_ready: false,
           force_resync: true,
           proxy_url: proxy_url.map(|p| p.to_string()),
           entry_url: entry_url.to_string(),

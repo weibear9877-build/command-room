@@ -4038,30 +4038,57 @@ async fn window_control(
     };
     match action.as_str() {
       "start_dragging" => {
-        // v32.2：Windows 上改为自投递 WM_NCLBUTTONDOWN（绕开 tao 0.37 的 dragging 门闸）：
-        // tao 的 drag_window / drag_resize_window 共用一个 dragging 标志，只有收到 WM_EXITSIZEMOVE
-        // 才清零；快速点击/卡顿/分屏格 pointer capture 下松手早于模态循环开始就永远卡在 true，
-        // 之后所有拖动/缩放都被静默忽略（“有用一会就没用了”）；且它传给 lParam 的是栈地址。
+        // v32.2：Windows 上改为自投递 WM_NCLBUTTONDOWN（绕开 tao 0.37 的 dragging 门闸）。
+        // v32.3（真因修复）：ReleaseCapture 是线程局部的——v32.2 在 tokio 工作线程上调用是 NO-OP，
+        // WebView2 仍握着鼠标捕获，拖动/缩放全部无效（“上下的缩放和拖动窗口还是没有用”）。
+        // 现改为 app.run_on_main_thread 把整个 ReleaseCapture + GetCursorPos/GetAsyncKeyState +
+        // PostMessageW 派发回拥有主窗口的 Win32 UI 主线程执行。
         #[cfg(target_os = "windows")]
         {
           let hwnd = win.hwnd().map_err(|e| format!("窗口拖拽失败: {e}"))?;
-          fp_browser::os_begin_window_move(hwnd.0 as isize)?;
+          let hwnd_raw = hwnd.0 as isize;
+          let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+          app
+            .run_on_main_thread(move || {
+              let _ = tx.send(fp_browser::os_begin_window_move(hwnd_raw));
+            })
+            .map_err(|e| format!("窗口拖拽失败: {e}"))?;
+          match rx.recv_timeout(std::time::Duration::from_millis(800)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {}
+          }
         }
         #[cfg(not(target_os = "windows"))]
         {
           win.start_dragging().map_err(|e| format!("窗口拖拽失败: {e}"))?;
         }
       }
-      "start_resize" => {
+      "start_resize" | "resize_begin" => {
+        // v32.3：tao 无边框窗口剥掉了 WS_THICKFRAME，Win10/11 会直接忽略 WM_NCLBUTTONDOWN(HT*)
+        // 的系统缩放请求（箭头出来但拖不动）。改为自定义缩放：begin 记下窗口矩形与起始光标，
+        // step 按光标位移直接 SetWindowPos（不改窗口样式/不加边框，保持无边框圆角外观）。
         #[cfg(target_os = "windows")]
         {
           let hwnd = win.hwnd().map_err(|e| format!("窗口缩放失败: {e}"))?;
-          fp_browser::os_begin_window_resize(hwnd.0 as isize, direction.as_deref().unwrap_or(""))?;
+          fp_browser::os_resize_begin(hwnd.0 as isize, direction.as_deref().unwrap_or(""))?;
         }
         #[cfg(not(target_os = "windows"))]
         {
           let _ = &win;
           let _ = &direction;
+        }
+      }
+      "resize_step" => {
+        #[cfg(target_os = "windows")]
+        {
+          fp_browser::os_resize_step()?;
+        }
+      }
+      "resize_end" => {
+        #[cfg(target_os = "windows")]
+        {
+          fp_browser::os_resize_end()?;
         }
       }
       "minimize" => {
