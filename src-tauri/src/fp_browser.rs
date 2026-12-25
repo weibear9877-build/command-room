@@ -3257,8 +3257,8 @@ mod imp {
           unshown_since: None,
           last_unshown_reheal_at: None,
           using_fallback_crop: false,
-          // 纯原生大窗授权窗口不做首启 F5 轻推（登录页重载无意义）。
-          cold_nudge_sent: want_native,
+          // v32.1：纯原生大窗（弹出大窗）同样启用首启 F5 轻推——冷启动停在「无标题」白页时自动重载。
+          cold_nudge_sent: false,
           cold_nudge_attempts: 0,
           first_title_check_at: None,
           cookie_inject_cdp: false,
@@ -6097,12 +6097,19 @@ mod imp {
   ///   `HandleKeyboardMessage` 转交父窗口事件目标，与真实按键走同一条「未处理键盘事件 → 浏览器重载」路径；
   ///   顶层 Chrome_WidgetWin_1 在非聚焦状态下直接投递常被忽略）；尚未创建渲染子窗口时退回顶层 hwnd；
   /// - lParam 带正确 F5 扫描码：WM_KEYDOWN = 0x003F0001，WM_KEYUP = 0xC03F0001（bit30/31 置位）。
+  /// - v32.1：第 3/4 次补推在 F5 之后追加一次 Ctrl+R（部分 Chromium 失焦时忽略纯 F5，但会响应 Ctrl+R）。
   fn post_cold_start_f5_nudge(hwnd: Hwnd, uuid: &str, title: &str, surface: &str, attempt: u8) {
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const VK_F5: usize = 0x74;
+    const VK_CONTROL: usize = 0x11;
+    const VK_R: usize = 0x52;
     const LPARAM_F5_DOWN: isize = 0x003F_0001;
     const LPARAM_F5_UP: isize = 0xC03F_0001u32 as isize;
+    const LPARAM_CTRL_DOWN: isize = 0x001D_0001;
+    const LPARAM_CTRL_UP: isize = 0xC01D_0001u32 as isize;
+    const LPARAM_R_DOWN: isize = 0x0013_0001;
+    const LPARAM_R_UP: isize = 0xC013_0001u32 as isize;
     let render_child = find_chrome_render_child(hwnd);
     let (target, target_label) = if render_child != 0 {
       (render_child as Hwnd, "Chrome_RenderWidgetHostHWND")
@@ -6115,24 +6122,47 @@ mod imp {
         PostMessageW(target, WM_KEYUP, VK_F5, LPARAM_F5_UP) != 0,
       )
     };
+    let try_ctrl_r = attempt >= 3;
+    let ctrl_r_ok = if try_ctrl_r {
+      unsafe {
+        let a = PostMessageW(target, WM_KEYDOWN, VK_CONTROL, LPARAM_CTRL_DOWN) != 0;
+        let b = PostMessageW(target, WM_KEYDOWN, VK_R, LPARAM_R_DOWN) != 0;
+        let c = PostMessageW(target, WM_KEYUP, VK_R, LPARAM_R_UP) != 0;
+        let d = PostMessageW(target, WM_KEYUP, VK_CONTROL, LPARAM_CTRL_UP) != 0;
+        a && b && c && d
+      }
+    } else {
+      false
+    };
+    let combo = if try_ctrl_r { "F5 + Ctrl+R" } else { "F5" };
+    let ctrl_note = if try_ctrl_r {
+      format!(
+        "，另 PostMessage 一次 Ctrl+R（{}）",
+        if ctrl_r_ok { "ok" } else { "fail" }
+      )
+    } else {
+      String::new()
+    };
     crate::observability::log_event(
       "INFO",
       "fp",
       &format!(
-        "首启轻推（v31.17，零 CDP 原生 F5，第 {attempt}/3 次）：{surface}窗口标题仍为「{title}」，已向 {target_label} PostMessage 一次 F5 刷新（{uuid}；keydown={} keyup={}）",
+        "首启轻推（v32.1，零 CDP 原生 {combo}，第 {attempt}/{} 次）：{surface}窗口标题仍为「{title}」，已向 {target_label} PostMessage 刷新（{uuid}；keydown={} keyup={}{ctrl_note}）",
+        COLD_NUDGE_DELAYS_MS.len(),
         if down_ok { "ok" } else { "fail" },
         if up_ok { "ok" } else { "fail" }
       ),
     );
   }
 
-  /// v31.17：首启零 CDP F5 智能补推时间表（窗口首次可见后 1.2s / 3.0s / 5.5s 最多 3 次）。
-  const COLD_NUDGE_DELAYS_MS: [u64; 3] = [1200, 3000, 5500];
+  /// v32.1：首启零 CDP F5 智能补推时间表（窗口首次可见后 1.5s / 3.5s / 6.5s / 10.0s 最多 4 次；
+  /// 第 3、4 次在 F5 之外追加 Ctrl+R）。贴靠窗口与纯原生大窗（弹出大窗）共用。
+  const COLD_NUDGE_DELAYS_MS: [u64; 4] = [1500, 3500, 6500, 10000];
 
-  /// v31.17：每次轮询调用；到点读一次 GetWindowTextW 标题：
+  /// v32.1：每次轮询调用；到点读一次 GetWindowTextW 标题：
   /// - 标题正常（非 is_blank_chrome_title）→ 立刻标记完成，停止后续补推；
-  /// - 仍为空白/无标题/Untitled/about:blank/新标签页/New Tab/Chromium → PostMessage 一次 F5；
-  /// - 3 次用完自动结束。全程 100% 零 CDP、零强杀重启、零改指纹。
+  /// - 仍为空白/无标题/Untitled/about:blank/新标签页/New Tab/Chromium → PostMessage 一次 F5（后两次追加 Ctrl+R）；
+  /// - 4 次用完自动结束。全程 100% 零 CDP、零强杀重启、零改指纹。
   fn step_cold_start_f5_nudge(inst: &mut AccountInstance, uuid: &str, now: Instant, surface: &str) {
     if inst.cold_nudge_sent || inst.hwnd == 0 {
       return;
@@ -6159,7 +6189,7 @@ mod imp {
         "INFO",
         "fp",
         &format!(
-          "首启标题检查（v31.17，{surface}）：第 {} 次检查标题已正常「{title}」，停止补推（{uuid}）",
+          "首启标题检查（v32.1，{surface}）：第 {} 次检查标题已正常「{title}」，停止补推（{uuid}）",
           attempt_idx + 1
         ),
       );
@@ -6942,8 +6972,8 @@ mod imp {
             // v31.2：100% 纯原生大窗（弹出大窗）——绝不枚举/隐藏/剥框/裁剪/移动它的窗口，也不从任务栏摘除；
             // Cookie 同步（上面）照常，进程退出由下一帧 try_wait 统一处理。
             // v31.4：仅做零 CDP、零侵入的 F5 首启轻推——窗口首次可见后读 GetWindowTextW 标题，
-            // 仍为「无标题 / Untitled / about:blank / 新标签页 / New Tab / Chromium」时 PostMessage 一次 F5；
-            // v31.17：改为窗口首次可见后 1.2s / 3.0s / 5.5s 最多检查 3 次、智能补推，标题一旦正常立刻停止。
+            // 仍为「无标题 / Untitled / about:blank / 新标签页 / New Tab / Chromium」时 PostMessage 刷新；
+            // v32.1：窗口首次可见后 1.5s / 3.5s / 6.5s / 10s 最多检查 4 次、智能补推（后两次追加 Ctrl+R），标题一旦正常立刻停止。
             // 绝不动它的样式/位置/裁剪区/owner/任务栏，全程零 CDP。
             if inst.native_window {
               if !inst.cold_nudge_sent && !inst.cookie_inject_cdp && !inst.hidden_rescue {
@@ -7039,7 +7069,7 @@ mod imp {
               continue;
             }
             // v31.4：零 CDP 原生 F5 首启轻推——窗口首次贴靠显示（shown = true）后读 Win32 GetWindowTextW 标题；
-            // v31.17：改为窗口首次显示后 1.2s / 3.0s / 5.5s 最多检查 3 次、智能补推（标题一旦正常立刻停止）。
+            // v32.1：改为窗口首次显示后 1.5s / 3.5s / 6.5s / 10s 最多检查 4 次、智能补推（后两次追加 Ctrl+R；标题一旦正常立刻停止）。
             // 若仍为空 / 无标题 / Untitled / about:blank / 新标签页 / New Tab / Chromium，则原生 PostMessage 一次 F5
             // 轻推（单屏宽屏仍 100% 零 CDP、零命令行/GPU 参数变化、不抢键盘焦点、不改窗口任何样式/位置/裁剪区/owner/任务栏）。
             // 跳过：走 CDP Page.navigate 注入 Cookie 的实例（避免打断注入）、隐藏协议兜底内核。
