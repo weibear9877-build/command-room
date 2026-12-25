@@ -3,12 +3,14 @@ import type { AccountRecord, ManagerSnapshot } from "../types";
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
+  accountDragActive,
   activateFpSplitAccount,
   clearSplitSlot,
   notifyInlineError,
   openAuthModal,
   parseSplitSlotKey,
   placeFpSplitAccount,
+  readAccountDragPayload,
   setModal,
   setState,
   swapFpSplitSlots,
@@ -28,7 +30,7 @@ import { shortRoutePillLabel } from "../lib/format";
 import { forceResyncCurrentFp } from "../lib/fp";
 import { DirectChatPane, useFpAccountState } from "./DirectChatPane";
 import { DetailDrawer } from "./DetailDrawer";
-import { IconButton, PresenceDot, ProviderLogo, Segmented, Spinner } from "./common";
+import { AccountAvatar, IconButton, PresenceDot, ProviderLogo, Segmented, Spinner } from "./common";
 import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
 
@@ -58,9 +60,29 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
   const routeText = acc ? fpAccountRouteLabel(snapshot, acc) : "";
   const poolSummary = acc ? resolveAccountPoolSummary(snapshot, acc) : null;
   const routeShort = acc ? shortRoutePillLabel(routeText, poolSummary?.pinnedNodeIndex ?? null) : "";
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"" | "open" | "sleep">("");
+  const [launching, setLaunching] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
   const dragRef = useRef<{ startX: number; startY: number; dragging: boolean; srcIdx: number } | null>(null);
   const suppressClickRef = useRef(0);
+
+  // Web accounts in a split slot: keep the live running status fresh while visible.
+  useEffect(() => {
+    if (!acc || native || snapshot.platform !== "windows") return;
+    const timer = window.setInterval(() => fp.reload(), 2000);
+    return () => window.clearInterval(timer);
+  }, [acc, native, snapshot.platform, fp.reload]);
+
+  useEffect(() => {
+    if (!launching) return;
+    if (fp.state?.running) {
+      setLaunching(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setLaunching(false), 6000);
+    return () => window.clearTimeout(timer);
+  }, [launching, fp.state?.running]);
 
   // v32.2: a window drag started from the cell header takes over — cancel the in-page slot-swap gesture.
   useEffect(() => {
@@ -84,30 +106,60 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
               : null
       : null;
 
-  const rotateSeed = async () => {
+  const openOrFocus = async () => {
     if (!acc || busy) return;
-    setBusy(true);
+    setBusy("open");
+    setLaunching(true);
     try {
-      await api.rotateFpSeed(acc.providerId, acc.uuid);
-      await api.ensureFpAccountRunning(acc.providerId, acc.uuid).catch(() => {});
+      await api.ensureFpAccountRunning(acc.providerId, acc.uuid, true);
       fp.reload();
     } catch (err) {
+      setLaunching(false);
       notifyInlineError(err);
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   };
-  const toggleDetached = async () => {
+
+  const sleepNow = async () => {
     if (!acc || busy) return;
-    setBusy(true);
+    setBusy("sleep");
     try {
-      await api.setFpDetached({ uuid: acc.uuid, providerId: acc.providerId, detached: !fp.state?.detached });
+      await api.sleepFpAccount(acc.uuid);
       fp.reload();
     } catch (err) {
       notifyInlineError(err);
     } finally {
-      setBusy(false);
+      setBusy("");
     }
+  };
+
+  // v32.3: drag an account row from the sidebar onto this slot to place it here.
+  const onCellDragEnter = (ev: React.DragEvent) => {
+    if (!accountDragActive(ev)) return;
+    ev.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+  const onCellDragOver = (ev: React.DragEvent) => {
+    if (!accountDragActive(ev)) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = "copy";
+    if (!dragOver) setDragOver(true);
+  };
+  const onCellDragLeave = (ev: React.DragEvent) => {
+    if (!accountDragActive(ev)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  };
+  const onCellDrop = (ev: React.DragEvent) => {
+    const payload = readAccountDragPayload(ev);
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    if (!payload) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    void placeFpSplitAccount(idx, payload.providerId, payload.uuid);
   };
 
   const onHeadPointerDown = (ev: React.PointerEvent) => {
@@ -141,12 +193,16 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
 
   return (
     <div
-      className={`split-cell ${isActive ? "active" : ""} ${isSelected ? "selected" : ""} ${acc ? "has-account" : "empty"}`}
+      className={`split-cell ${isActive ? "active" : ""} ${isSelected ? "selected" : ""} ${acc ? "has-account" : "empty"} ${dragOver ? "drag-over" : ""}`}
       data-fp-slot-index={idx}
       onMouseDown={() => {
         if (!acc) return;
         if (Date.now() - suppressClickRef.current < 200) return;
       }}
+      onDragEnter={onCellDragEnter}
+      onDragOver={onCellDragOver}
+      onDragLeave={onCellDragLeave}
+      onDrop={onCellDrop}
     >
       <div
         className="split-cell-bar wx-drag-region"
@@ -176,24 +232,12 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
             onChange={(v) => {
               const target = v === "proto";
               if (target === native) return;
-              // v32.1: UI switches immediately; push the new hole rect right away and run
-              // ensureFpAccountRunning in the background (never block the mode switch on Chrome).
-              void (async () => {
-                try {
-                  const snap = await api.setAccountLightweightChat(acc.providerId, acc.uuid, target);
-                  acceptSnapshot(snap);
-                  forceResyncCurrentFp();
-                  requestAnimationFrame(() => forceResyncCurrentFp());
-                  if (!target) {
-                    void api
-                      .ensureFpAccountRunning(acc.providerId, acc.uuid, !target)
-                      .catch(() => {})
-                      .finally(() => forceResyncCurrentFp());
-                  }
-                } catch (err) {
-                  notifyInlineError(err);
-                }
-              })();
+              // v32.3 Route B: switching mode only flips the slot UI (protocol chat ↔ web status card);
+              // opening a browser window is always an explicit click on 「打开 / 置顶窗口」.
+              void api
+                .setAccountLightweightChat(acc.providerId, acc.uuid, target)
+                .then((snap) => acceptSnapshot(snap))
+                .catch((err) => notifyInlineError(err));
             }}
             options={[
               { value: "proto", label: t("协议") },
@@ -224,26 +268,14 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
                   </button>
                 ) : null}
                 <IconButton name="more" size={14} title={t("查看该账号详情信息")} active={detailSlot === idx} onClick={() => setState({ splitDetailSlot: detailSlot === idx ? -1 : idx })} />
-                <IconButton name="close" size={14} danger title={t("关闭并释放后台内存（保留资料与 Cookie）")} onClick={() => clearSplitSlot(idx)} />
+                <IconButton name="close" size={14} danger title={t("清空本格")} onClick={() => clearSplitSlot(idx)} />
               </>
             ) : (
               <>
                 <button type="button" className="hdr-btn sm" onClick={() => setState({ splitPickerSlot: idx, splitDetailSlot: -1 })}>
                   {t("选号")}
                 </button>
-                {snapshot.platform === "windows" ? (
-                  <>
-                    <button type="button" className="hdr-btn sm" disabled={busy} onClick={() => void rotateSeed()} title={t("换新指纹")}>
-                      {t("换新指纹")}
-                    </button>
-                    <button type="button" className={`hdr-btn sm ${fp.state?.detached ? "active" : ""}`} disabled={busy} onClick={() => void toggleDetached()}>
-                      {fp.state?.detached ? t("收回贴靠") : t("弹出大窗")}
-                    </button>
-                  </>
-                ) : null}
-                <IconButton name="refresh" size={14} title={t("刷新网页")} onClick={() => void api.reloadAccount(acc.providerId, acc.uuid).then(acceptSnapshot).catch(notifyInlineError)} />
-                <IconButton name="more" size={14} title={t("查看该账号详情信息")} active={detailSlot === idx} onClick={() => setState({ splitDetailSlot: detailSlot === idx ? -1 : idx })} />
-                <IconButton name="close" size={14} danger title={t("关闭并释放后台内存（保留资料与 Cookie）")} onClick={() => clearSplitSlot(idx)} />
+                <IconButton name="close" size={14} danger title={t("清空本格")} onClick={() => clearSplitSlot(idx)} />
               </>
             )
           ) : (
@@ -266,7 +298,13 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
                     {t("授权选项")}
                   </button>
                 </div>
-                <div className="fp-auth-hole split-auth-hole" data-fp-auth-uuid={acc.uuid} />
+                <div className="split-native-auth-card">
+                  <div className="split-web-status">
+                    <i className="wsc-dot" />
+                    {t("授权窗口在独立原生浏览器中打开，完成登录后自动回传凭据。")}
+                  </div>
+                  <div className="split-web-sub">{t("授权登录的浏览器窗口独立运行；这里不再贴靠裁剪。")}</div>
+                </div>
               </div>
             ) : acc.authState !== "authenticated" ? (
               <div className="split-native-login">
@@ -282,23 +320,43 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
               </div>
             )
           ) : (
-            <div className="fp-hole" data-fp-slot-hole={idx}>
-              {fp.state?.detached ? (
-                <div className="fp-detached-ph">
-                  <div className="fp-detached-title">{t("已在新窗口中打开")}</div>
-                  <button type="button" className="btn primary sm" onClick={() => void toggleDetached()}>
-                    {t("收回贴靠")}
-                  </button>
-                </div>
-              ) : null}
+            <div className="split-web-card">
+              <AccountAvatar acc={acc} provider={provider} size={46} presence={presence?.state} />
+              <div className="split-web-title">{t("网页账号 · 独立原生浏览器窗口")}</div>
+              <div className="split-web-status">
+                <i className="wsc-dot" />
+                {launching ? t("启动中") : fp.state === null ? t("查询中…") : fp.state.running ? t("浏览器窗口运行中") : t("已休眠释放")}
+              </div>
+              <div className="split-web-meta">
+                <span className="pill-pill route" title={routeText}>{routeShort || t("代理")}</span>
+                <span className="pill-pill fp">FP #{fp.state ? fp.state.seed : "…"}</span>
+              </div>
+              <div className="split-web-actions">
+                <button type="button" className="btn primary sm" disabled={busy !== ""} onClick={() => void openOrFocus()}>
+                  <Icon name="globe" size={13} />
+                  {t("打开 / 置顶窗口")}
+                </button>
+                <button type="button" className="btn sm" disabled={busy !== "" || !fp.state?.running} onClick={() => void sleepNow()}>
+                  {t("休眠")}
+                </button>
+              </div>
+              <div className="split-web-sub">{t("点左侧账号行的地球按钮或这里，可随时打开 / 置顶它的独立浏览器窗口。")}</div>
             </div>
           )
         ) : (
-          <button type="button" className="split-empty" onClick={() => setState({ splitPickerSlot: idx })}>
+          <div
+            className="split-empty"
+            role="button"
+            tabIndex={0}
+            onClick={() => setState({ splitPickerSlot: idx })}
+            onKeyDown={(ev) => {
+              if (ev.key === "Enter" || ev.key === " ") setState({ splitPickerSlot: idx });
+            }}
+          >
             <div className="split-empty-title">{isActive ? t("第 {0} 格 · 当前激活格", idx + 1) : t("第 {0} 格 · 空位", idx + 1)}</div>
-            <div className="split-empty-desc">{t("点「＋ 选号」在格内选账号，或直接点左侧账号填入本格")}</div>
+            <div className="split-empty-desc">{dragOver ? t("松开鼠标：把该账号放入本格") : t("点「＋ 选号」或把左侧账号拖进本格")}</div>
             <span className="btn sm primary">{t("＋ 选号")}</span>
-          </button>
+          </div>
         )}
       </div>
 
@@ -321,7 +379,7 @@ function SplitPicker({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot
           <Icon name="close" size={12} />
         </button>
       </div>
-      <div className="split-picker-sub">{t("网页账号与 Cue 等协议账号都可以放入分屏格；也可以直接点左侧账号填入当前格")}</div>
+      <div className="split-picker-sub">{t("协议账号（Muse / Hark / Cue 等）在格内直接对话；网页账号在格内显示状态卡，点「打开 / 置顶窗口」打开独立浏览器窗口")}</div>
       <div className="split-picker-list">
         {candidates.length === 0 ? <div className="split-picker-empty">{t("没有可放入分屏的账号")}</div> : null}
         {candidates.map((acc) => {
@@ -362,21 +420,10 @@ export function SplitLayout() {
   const detailDrawerOpen = useStore((s) => s.detailDrawerOpen);
   const drawerOpen = detailDrawerOpen;
 
-  // ensure all occupied web slots are running when split layout appears / changes
+  // v32.3 Route B: entering/changing split layout never launches or docks web browser windows.
   useEffect(() => {
     if (!snapshot || snapshot.platform !== "windows") return;
-    // v32.1: grid holes just committed — push split rects immediately.
     forceResyncCurrentFp();
-    for (const key of slots) {
-      const parsed = parseSplitSlotKey(key);
-      if (!parsed) continue;
-      const acc = snapshot.accounts.find((a) => a.providerId === parsed.providerId && a.uuid === parsed.uuid);
-      if (!acc || usesNativeDirectStage(acc, snapshot.platform)) continue;
-      void api
-        .ensureFpAccountRunning(parsed.providerId, parsed.uuid)
-        .catch(() => {})
-        .finally(() => forceResyncCurrentFp());
-    }
   }, [snapshot, slots]);
 
   if (!snapshot) return null;

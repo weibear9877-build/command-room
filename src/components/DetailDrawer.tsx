@@ -350,19 +350,19 @@ export function DetailDrawer({
                     className="drawer-btn"
                     onClick={() =>
                       void api
-                        .setFpDetached({ uuid: account.uuid, providerId: account.providerId, detached: !fp?.detached })
+                        .ensureFpAccountRunning(account.providerId, account.uuid, true)
                         .then(() => reloadFp())
                         .catch(notifyInlineError)
                     }
                   >
-                    {fp?.detached ? t("收回贴靠") : t("弹出大窗")}
+                    {t("打开 / 置顶浏览器窗口")}
                   </button>
                   <button
                     type="button"
                     className="drawer-btn"
                     onClick={() =>
                       void api
-                        .sleepFpAccount(account.uuid, true)
+                        .sleepFpAccount(account.uuid)
                         .then(() => reloadFp())
                         .catch(() => {})
                     }

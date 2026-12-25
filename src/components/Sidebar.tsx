@@ -3,12 +3,17 @@ import type { AccountRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo } fr
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
+  accountDragActive,
   clearUnread,
   confirmAction,
+  getActiveAccountDrag,
+  HELM_ACCOUNT_MIME,
   notifyInlineError,
   openSettings,
   parseSplitSlotKey,
+  readAccountDragPayload,
   selectGroup,
+  setActiveAccountDrag,
   setModal,
   splitKeyOf,
   switchToAccount,
@@ -118,12 +123,23 @@ interface AccountRowProps {
   batchMode: boolean;
   checked: boolean;
   switching: boolean;
+  /** v32.3: sidebar drag & drop — this row is currently being dragged / is a drop target. */
+  dragging: boolean;
+  dragOver: boolean;
+  /** v32.3: windows web-capable provider — show the 1-click globe button (open / focus standalone browser window). */
+  canOpenWindow: boolean;
   onClick: (acc: AccountRecord) => void;
   onContextMenu: (ev: React.MouseEvent, acc: AccountRecord) => void;
   onToggleCheck: (key: string) => void;
   onTogglePin: (id: string) => void;
   onRemove: (acc: AccountRecord) => void;
   onHoverQuota: (acc: AccountRecord, el: HTMLElement | null) => void;
+  onOpenWindow: (acc: AccountRecord) => void;
+  onDragStart: (acc: AccountRecord, ev: React.DragEvent) => void;
+  onDragOver: (acc: AccountRecord, ev: React.DragEvent) => void;
+  onDragLeave: (acc: AccountRecord) => void;
+  onDrop: (acc: AccountRecord, ev: React.DragEvent) => void;
+  onDragEnd: () => void;
 }
 
 const AccountRow = React.memo(function AccountRow({
@@ -141,18 +157,44 @@ const AccountRow = React.memo(function AccountRow({
   batchMode,
   checked,
   switching,
+  dragging,
+  dragOver,
+  canOpenWindow,
   onClick,
   onContextMenu,
   onToggleCheck,
   onTogglePin,
   onRemove,
   onHoverQuota,
+  onOpenWindow,
+  onDragStart,
+  onDragOver,
+  onDragLeave,
+  onDrop,
+  onDragEnd,
 }: AccountRowProps) {
   const id = `acc:${acc.providerId}:${acc.uuid}`;
+  // v32.3: never start a row drag when the press began on the hover action buttons (globe / pin / trash).
+  const opsDownRef = useRef(false);
   return (
     <div
-      className={`sb-row ${openOnStage ? "open" : ""} ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""}`}
+      className={`sb-row ${openOnStage ? "open" : ""} ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${dragging ? "dragging" : ""} ${dragOver ? "drag-over" : ""}`}
       data-account-key={`${acc.providerId}:${acc.uuid}`}
+      draggable={!batchMode}
+      onMouseDown={(ev) => {
+        opsDownRef.current = Boolean((ev.target as HTMLElement).closest(".sb-row-ops"));
+      }}
+      onDragStart={(ev) => {
+        if (opsDownRef.current) {
+          ev.preventDefault();
+          return;
+        }
+        onDragStart(acc, ev);
+      }}
+      onDragOver={(ev) => onDragOver(acc, ev)}
+      onDragLeave={() => onDragLeave(acc)}
+      onDrop={(ev) => onDrop(acc, ev)}
+      onDragEnd={onDragEnd}
       onClick={() => onClick(acc)}
       onContextMenu={(ev) => onContextMenu(ev, acc)}
       role="button"
@@ -194,6 +236,11 @@ const AccountRow = React.memo(function AccountRow({
       {unread > 0 ? <span className="sb-unread">{unread > 99 ? "99+" : unread}</span> : null}
       {!batchMode ? (
         <span className="sb-row-ops" onClick={(ev) => ev.stopPropagation()}>
+          {canOpenWindow ? (
+            <button type="button" className="sb-op globe" title={t("打开 / 置顶浏览器窗口")} aria-label={t("打开 / 置顶浏览器窗口")} onClick={() => onOpenWindow(acc)}>
+              <Icon name="globe" size={13} />
+            </button>
+          ) : null}
           <button type="button" className={`sb-op ${pinned ? "active" : ""}`} title={pinned ? t("取消置顶") : t("置顶会话")} onClick={() => onTogglePin(id)}>
             <Icon name="pin" size={13} />
           </button>
@@ -242,6 +289,11 @@ const GroupRow = React.memo(function GroupRow({ snapshot, group, active, preview
   );
 });
 
+// v32.3 路线B：这些纯协议服务的账号没有可打开的网页窗口（其余 Windows 账号都可一键打开/置顶独立浏览器窗口）。
+function providerHasWebWindow(providerId: string): boolean {
+  return providerId !== "cue" && providerId !== "dot" && providerId !== "gemini";
+}
+
 // ---------- Context menu ----------
 interface CtxMenuState {
   x: number;
@@ -252,10 +304,12 @@ interface CtxMenuState {
 function AccountContextMenu({
   ctx,
   snapshot,
+  onOpenWindow,
   onClose,
 }: {
   ctx: CtxMenuState;
   snapshot: ManagerSnapshot;
+  onOpenWindow: (acc: AccountRecord) => void;
   onClose: () => void;
 }) {
   const acc = ctx.acc;
@@ -286,6 +340,14 @@ function AccountContextMenu({
       onMouseDown={(ev) => ev.stopPropagation()}
       role="menu"
     >
+      {isWindows && providerHasWebWindow(acc.providerId) ? (
+        <button type="button" className="ctx-item" onClick={() => {
+          onClose();
+          onOpenWindow(acc);
+        }}>
+          <Icon name="globe" size={13} /> {t("打开 / 置顶浏览器窗口")}
+        </button>
+      ) : null}
       <button type="button" className="ctx-item" onClick={() => run(async () => acceptSnapshot(await api.switchAccount(acc.providerId, acc.uuid)))}>
         {t("切换到该账号")}
       </button>
@@ -434,6 +496,76 @@ export function Sidebar() {
   const [quotaHover, setQuotaHover] = useState<QuotaHoverState | null>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
   const sidebarRef = useRef<HTMLElement | null>(null);
+  // v32.3: drag account row → another row (same group = swap order via backend reorder_accounts)
+  // or → split slot (SplitLayout accepts the drop).
+  const [draggingKey, setDraggingKey] = useState("");
+  const [dragOverKey, setDragOverKey] = useState("");
+
+  // v32.3: 1-click globe button / context menu — open or focus the account's standalone native browser window
+  // WITHOUT switching the right-side stage (so a current protocol chat stays where it is).
+  const handleOpenWindow = useCallback((acc: AccountRecord) => {
+    void api.ensureFpAccountRunning(acc.providerId, acc.uuid, true).catch((err) => notifyInlineError(err));
+  }, []);
+
+  const handleRowDragStart = useCallback((acc: AccountRecord, ev: React.DragEvent) => {
+    const payload = { providerId: acc.providerId, uuid: acc.uuid };
+    setActiveAccountDrag(payload);
+    try {
+      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.setData(HELM_ACCOUNT_MIME, JSON.stringify(payload));
+      ev.dataTransfer.setData("text/plain", `${acc.providerId}:${acc.uuid}`);
+    } catch {
+      // ignore
+    }
+    setDraggingKey(`${acc.providerId}:${acc.uuid}`);
+    setDragOverKey("");
+    setQuotaHover(null);
+  }, []);
+
+  const handleRowDragOver = useCallback(
+    (acc: AccountRecord, ev: React.DragEvent) => {
+      if (!accountDragActive(ev)) return;
+      const drag = getActiveAccountDrag();
+      const key = `${acc.providerId}:${acc.uuid}`;
+      if (drag && (drag.uuid === acc.uuid || drag.providerId !== acc.providerId)) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "move";
+      if (dragOverKey !== key) setDragOverKey(key);
+    },
+    [dragOverKey]
+  );
+
+  const handleRowDragLeave = useCallback((acc: AccountRecord) => {
+    const key = `${acc.providerId}:${acc.uuid}`;
+    setDragOverKey((cur) => (cur === key ? "" : cur));
+  }, []);
+
+  const handleRowDrop = useCallback(
+    (target: AccountRecord, ev: React.DragEvent) => {
+      const payload = readAccountDragPayload(ev);
+      setDragOverKey("");
+      if (!payload) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (payload.providerId !== target.providerId || payload.uuid === target.uuid) return;
+      const list = (snapshot?.accounts ?? [])
+        .filter((a) => a.providerId === target.providerId)
+        .map((a) => a.uuid);
+      const i = list.indexOf(payload.uuid);
+      const j = list.indexOf(target.uuid);
+      if (i < 0 || j < 0) return;
+      const next = [...list];
+      [next[i], next[j]] = [next[j], next[i]];
+      void api.reorderAccounts(target.providerId, next).then(acceptSnapshot).catch(notifyInlineError);
+    },
+    [snapshot?.accounts]
+  );
+
+  const handleRowDragEnd = useCallback(() => {
+    setActiveAccountDrag(null);
+    setDraggingKey("");
+    setDragOverKey("");
+  }, []);
 
   const togglePin = useCallback((id: string) => {
     setPins((prev) => {
@@ -632,6 +764,7 @@ export function Sidebar() {
     const latestTs = latestMessageTimestamp(dc?.messages);
     const key = splitKeyOf(acc);
     const switching = Boolean(switchingKey && switchingKey.providerId === acc.providerId && switchingKey.uuid === acc.uuid);
+    const canOpenWindow = snapshot.platform === "windows" && providerHasWebWindow(acc.providerId);
     return (
       <AccountRow
         key={`${acc.providerId}:${acc.uuid}`}
@@ -649,12 +782,21 @@ export function Sidebar() {
         batchMode={batchMode}
         checked={checked.has(id)}
         switching={switching}
+        dragging={draggingKey === key}
+        dragOver={dragOverKey === key}
+        canOpenWindow={canOpenWindow}
         onClick={handleAccountClick}
         onContextMenu={handleContextMenu}
         onToggleCheck={toggleChecked}
         onTogglePin={togglePin}
         onRemove={handleRemove}
         onHoverQuota={handleHoverQuota}
+        onOpenWindow={handleOpenWindow}
+        onDragStart={handleRowDragStart}
+        onDragOver={handleRowDragOver}
+        onDragLeave={handleRowDragLeave}
+        onDrop={handleRowDrop}
+        onDragEnd={handleRowDragEnd}
       />
     );
   };
@@ -910,7 +1052,7 @@ export function Sidebar() {
           <span>{t("设置")}</span>
         </button>
       ) : null}
-      {ctxMenu ? <AccountContextMenu ctx={ctxMenu} snapshot={snapshot} onClose={() => setCtxMenu(null)} /> : null}
+      {ctxMenu ? <AccountContextMenu ctx={ctxMenu} snapshot={snapshot} onOpenWindow={handleOpenWindow} onClose={() => setCtxMenu(null)} /> : null}
       {quickAdd ? <QuickAddMenu snapshot={snapshot} onClose={() => setQuickAdd(null)} /> : null}
       {hoverAcc ? (
         <div

@@ -9,7 +9,6 @@ import {
   toggleDetailDrawer,
   useStore,
 } from "../lib/store";
-import { forceResyncCurrentFp } from "../lib/fp";
 import {
   findBestAvailableAccount,
   fpAccountRouteLabel,
@@ -29,7 +28,8 @@ import { DirectChatPane, useFpAccountState } from "./DirectChatPane";
 import { GroupChatPane } from "./GroupChatPane";
 import { SplitLayout } from "./SplitLayout";
 import { DetailDrawer } from "./DetailDrawer";
-import { EmptyState, IconButton, PresenceDot, Segmented, Spinner } from "./common";
+import { AccountAvatar, EmptyState, IconButton, PresenceDot, Segmented, Spinner } from "./common";
+import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
 
 function quotaPillText(acc: AccountRecord): string {
@@ -59,6 +59,9 @@ function singleRouteShort(snapshot: ManagerSnapshot, acc: AccountRecord): { labe
 }
 
 // ---------- web (fingerprint browser) stage ----------
+// v32.3 路线B：指纹网页账号一律在「独立原生 Moltskin 159 浏览器窗口」里运行（AdsPower / BitBrowser 风格）。
+// 右侧舞台不再有被裁剪贴靠的空白洞（.fp-single-hole），改成一张清爽的状态与启动卡：
+// 账号 / 平台 / 实时运行状态 / 代理 / FP # / 时区 / 额度 + 主按钮「打开 / 置顶浏览器窗口」+ 休眠 / 换新指纹 / 编辑。
 function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: ProviderInfo; snapshot: ManagerSnapshot }) {
   const fp = useFpAccountState(acc.uuid);
   const platform = snapshot.platform;
@@ -68,57 +71,80 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
   const route = singleRouteShort(snapshot, acc);
   const pill = quotaPillText(acc);
   const supportsMode = supportsLightweightMode(acc, platform);
-  const detached = Boolean(fp.state?.detached);
-  const [busy, setBusy] = useState(false);
+  const running = Boolean(fp.state?.running);
+  const [busy, setBusy] = useState<"" | "open" | "sleep" | "rotate">("");
+  const [launching, setLaunching] = useState(false);
+  const status: "running" | "launching" | "sleeping" = launching || fp.state === null ? "launching" : running ? "running" : "sleeping";
+  const statusText = fp.state === null && !launching ? t("查询中…") : launching ? t("启动中") : running ? t("浏览器窗口运行中") : t("已休眠释放");
 
-  // Ensure the native fingerprint browser is attached when this account is the active single view.
-  // v32.1: push `.fp-single-hole` coordinates IMMEDIATELY on mount (e.g. 协议 → 网页 switch on the
-  // same account) instead of waiting for an unrelated ctx change, and again once ensure resolves.
-  useEffect(() => {
-    forceResyncCurrentFp();
-  }, [acc.providerId, acc.uuid]);
-
+  // v32.3：实时状态——每 2 秒（以及窗口重新聚焦时）查一次内核运行表：
+  // 手动点浏览器窗口 × 关闭 → 卡片立即变「已休眠释放」；打开成功 → 变「浏览器窗口运行中」。
   useEffect(() => {
     if (!isWindows) return;
-    if (fp.state && fp.state.running === false && !fp.state.detached) {
-      let cancelled = false;
-      void api
-        .ensureFpAccountRunning(acc.providerId, acc.uuid, true)
-        .catch(() => {})
-        .finally(() => {
-          if (!cancelled) forceResyncCurrentFp();
-        });
-      return () => {
-        cancelled = true;
-      };
-    }
-  }, [isWindows, fp.state, acc.providerId, acc.uuid]);
+    const timer = window.setInterval(() => fp.reload(), 2000);
+    const onFocus = () => fp.reload();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [isWindows, fp.reload]);
 
-  const rotateSeed = async () => {
+  // 「启动中」最多显示 6 秒，或等运行表确实返回 running。
+  useEffect(() => {
+    if (!launching) return;
+    if (running) {
+      setLaunching(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setLaunching(false), 6000);
+    return () => window.clearTimeout(timer);
+  }, [launching, running]);
+
+  const openOrFocus = async () => {
     if (busy) return;
-    setBusy(true);
+    setBusy("open");
+    setLaunching(true);
     try {
-      await api.rotateFpSeed(acc.providerId, acc.uuid);
-      await api.ensureFpAccountRunning(acc.providerId, acc.uuid, true).catch(() => {});
+      await api.ensureFpAccountRunning(acc.providerId, acc.uuid, true);
       fp.reload();
     } catch (err) {
+      setLaunching(false);
       notifyInlineError(err);
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   };
 
-  const toggleDetached = async () => {
+  const sleepNow = async () => {
     if (busy) return;
-    setBusy(true);
+    setBusy("sleep");
     try {
-      await api.setFpDetached({ uuid: acc.uuid, providerId: acc.providerId, detached: !detached });
+      // 不传 release_single：休眠后仍停在当前账号卡片（显示「已休眠释放」），随时一键重新打开。
+      await api.sleepFpAccount(acc.uuid);
       fp.reload();
     } catch (err) {
       notifyInlineError(err);
     } finally {
-      setBusy(false);
+      setBusy("");
     }
+  };
+
+  const rotateSeed = async () => {
+    if (busy) return;
+    setBusy("rotate");
+    try {
+      await api.rotateFpSeed(acc.providerId, acc.uuid);
+      fp.reload();
+    } catch (err) {
+      notifyInlineError(err);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const editAccount = () => {
+    void setModal({ kind: "account", mode: "rename", providerId: acc.providerId, account: acc });
   };
 
   const relogin = () => {
@@ -147,11 +173,7 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
                 if (v === "proto") {
                   void api
                     .setAccountLightweightChat(acc.providerId, acc.uuid, true)
-                    .then((snap) => {
-                      acceptSnapshot(snap);
-                      forceResyncCurrentFp();
-                      requestAnimationFrame(() => forceResyncCurrentFp());
-                    })
+                    .then((snap) => acceptSnapshot(snap))
                     .catch((err) => notifyInlineError(err));
                 }
               }}
@@ -195,56 +217,123 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
               {t("重新登录")}
             </button>
           ) : null}
-          {isWindows ? (
-            <>
-              <button type="button" className="hdr-btn" disabled={busy} onClick={() => void rotateSeed()} title={t("换新指纹：关闭该号指纹浏览器、清理缓存并用随机新种子重启")}>
-                {t("换新指纹")}
-              </button>
-              <button type="button" className={`hdr-btn ${detached ? "active" : ""}`} disabled={busy} onClick={() => void toggleDetached()} title={detached ? t("把指纹浏览器收回贴靠到右侧区域") : t("弹出为独立大窗口（恢复标准标题栏与边框）")}>
-                {detached ? t("收回贴靠") : t("弹出大窗")}
-              </button>
-              <IconButton
-                name="power"
-                danger
-                title={t("关闭并释放后台内存（保留资料与 Cookie）")}
-                onClick={() => void api.sleepFpAccount(acc.uuid, true).catch(() => {})}
-              />
-            </>
-          ) : null}
           <IconButton
             name="refresh"
-            title={t("刷新网页")}
+            title={t("重新加载网页窗口")}
             onClick={() => void api.reloadAccount(acc.providerId, acc.uuid).then(acceptSnapshot).catch(notifyInlineError)}
           />
           <IconButton name="more" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
         </div>
       </header>
-      <div className="fp-single-hole">
-        {detached ? (
-          <div className="fp-detached-ph">
-            <div className="fp-detached-title">{t("已在新窗口中打开 · 点『收回贴靠』回到主屏")}</div>
-            <button type="button" className="btn primary" disabled={busy} onClick={() => void toggleDetached()}>
-              {t("收回贴靠")}
-            </button>
+      <div className="web-stage-body">
+        <div className="web-stage-card">
+          <div className="wsc-head">
+            <AccountAvatar acc={acc} provider={provider} size={56} presence={presence.state} />
+            <div className="wsc-id">
+              <div className="wsc-name">{localizeAccountAlias(acc.alias)}</div>
+              <div className="wsc-sub">
+                <span className="tag">{provider?.shortName ?? acc.providerId}</span>
+                <span className={`wsc-status ${status}`}>
+                  <i className="wsc-dot" />
+                  {statusText}
+                </span>
+              </div>
+            </div>
           </div>
-        ) : null}
+
+          <div className="wsc-meta">
+            <div className="wsc-meta-item">
+              <span>{t("代理")}</span>
+              <strong title={route.label}>{route.label || t("跟随代理池")}</strong>
+            </div>
+            <div className="wsc-meta-item">
+              <span>{t("指纹")}</span>
+              <strong className="wsc-fp">
+                <span>
+                  FP #{fp.state ? fp.state.seed : "…"}
+                  {fp.state?.customSeed ? ` · ${t("自定义")}` : ""}
+                </span>
+                {fp.state ? (
+                  <button
+                    type="button"
+                    className="wsc-mini-btn"
+                    title={t("复制 FP # 种子号")}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(String(fp.state!.seed)).catch(() => {});
+                    }}
+                  >
+                    <Icon name="copy" size={12} />
+                  </button>
+                ) : null}
+              </strong>
+            </div>
+            <div className="wsc-meta-item">
+              <span>{t("时区")}</span>
+              <strong>{acc.timezone?.trim() || t("跟随系统 / 代理")}</strong>
+            </div>
+            {pill ? (
+              <div className="wsc-meta-item">
+                <span>{t("额度")}</span>
+                <strong title={pill}>{pill}</strong>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="wsc-actions">
+            <button type="button" className="btn primary wsc-open" disabled={busy !== ""} onClick={() => void openOrFocus()}>
+              {status === "launching" ? <Spinner size={13} /> : <Icon name="globe" size={15} />}
+              {t("打开 / 置顶浏览器窗口")}
+            </button>
+            <div className="wsc-sub-actions">
+              <button type="button" className="btn" disabled={busy !== "" || !running} onClick={() => void sleepNow()}>
+                {t("休眠释放内存")}
+              </button>
+              <button type="button" className="btn" disabled={busy !== ""} onClick={() => void rotateSeed()}>
+                {t("换新指纹")}
+              </button>
+              <button type="button" className="btn" onClick={editAccount}>
+                {t("编辑账号 / 代理")}
+              </button>
+              {supportsMode ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    void api
+                      .setAccountLightweightChat(acc.providerId, acc.uuid, true)
+                      .then((snap) => acceptSnapshot(snap))
+                      .catch((err) => notifyInlineError(err));
+                  }}
+                >
+                  {t("切到协议模式")}
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="wsc-note">
+            {t("独立原生浏览器窗口（Moltskin 159）：同一资料目录、FP # 种子、代理、时区完全隔离；分屏请用 Win11 自带贴靠（鼠标悬停窗口右上角 □ 或 Win + ← / →）。")}
+          </div>
+        </div>
       </div>
     </div>
   );
 }
 
-// ---------- auth-wait stage (embedded fingerprint browser waiting for login) ----------
+// ---------- auth-wait stage (standalone native fingerprint browser waiting for login) ----------
 function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; provider?: ProviderInfo; snapshot: ManagerSnapshot; kind: "cue" | "hark" | "dot" | "gemini" }) {
   const fp = useFpAccountState(acc.uuid, true);
   const route = singleRouteShort(snapshot, acc);
   const [busy, setBusy] = useState(false);
-  const detached = Boolean(fp.state?.detached);
+  const isWindows = snapshot.platform === "windows";
+  const running = Boolean(fp.state?.running);
 
-  // v32.1: push `.fp-auth-hole` coordinates immediately when the auth wait stage mounts
-  // (waiting state arrives via snapshot updates that may not change activeAccount).
   useEffect(() => {
-    forceResyncCurrentFp();
-  }, [acc.providerId, acc.uuid, kind]);
+    if (!isWindows) return;
+    const timer = window.setInterval(() => fp.reload(), 2000);
+    return () => window.clearInterval(timer);
+  }, [isWindows, fp.reload]);
+
   const cancelWaiting = async () => {
     try {
       if (kind === "cue") acceptSnapshot(await api.cancelCueBrowserWaiting(acc.uuid));
@@ -255,11 +344,14 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
       notifyInlineError(err);
     }
   };
-  const toggleDetached = async () => {
+  const reopen = async () => {
     if (busy) return;
     setBusy(true);
     try {
-      await api.setFpDetached({ uuid: acc.uuid, providerId: acc.providerId, detached: !detached, auth: true });
+      if (kind === "cue") acceptSnapshot(await api.startCueBrowserLogin(acc.uuid));
+      else if (kind === "hark") acceptSnapshot(await api.reopenHarkBrowserLogin(acc.uuid));
+      else if (kind === "dot") acceptSnapshot(await api.startDotBrowserLogin(acc.uuid));
+      else acceptSnapshot(await api.startGeminiBrowserLogin(acc.uuid));
       fp.reload();
     } catch (err) {
       notifyInlineError(err);
@@ -292,33 +384,69 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
               {route.short}
             </span>
           ) : null}
-          {snapshot.platform === "windows" ? (
+          {isWindows ? (
             <span className={`pill-pill fp ${fp.state?.customSeed ? "custom" : ""}`} title={t("当前指纹种子号")}>
               FP #{fp.state ? fp.state.seed : "…"}
             </span>
           ) : null}
         </div>
         <div className="pane-head-actions">
-          {snapshot.platform === "windows" ? (
-            <>
-              <button type="button" className="hdr-btn" disabled={busy} onClick={() => void rotateSeed()}>
-                {t("换新指纹")}
-              </button>
-              <button type="button" className={`hdr-btn ${detached ? "active" : ""}`} disabled={busy} onClick={() => void toggleDetached()}>
-                {detached ? t("收回贴靠") : t("弹出大窗")}
-              </button>
-            </>
-          ) : null}
           <button type="button" className="hdr-btn" onClick={() => void cancelWaiting()}>
             {t("取消等待")}
           </button>
         </div>
       </header>
       <div className="auth-stage-body">
-        <div className="auth-stage-hint">
-          {t("正在内嵌的独立指纹浏览器中等待 {0} 授权，完成后自动回传凭据。", provider?.shortName ?? acc.providerId)}
+        <div className="web-stage-card auth-card">
+          <div className="wsc-head">
+            <AccountAvatar acc={acc} provider={provider} size={56} />
+            <div className="wsc-id">
+              <div className="wsc-name">{localizeAccountAlias(acc.alias)}</div>
+              <div className="wsc-sub">
+                <span className="tag proto">{provider?.shortName ?? acc.providerId}</span>
+                <span className={`wsc-status ${running ? "running" : "sleeping"}`}>
+                  <i className="wsc-dot" />
+                  {running ? t("授权窗口运行中") : t("等待授权窗口")}
+                </span>
+              </div>
+            </div>
+          </div>
+          <div className="wsc-meta">
+            <div className="wsc-meta-item">
+              <span>{t("代理")}</span>
+              <strong title={route.label}>{route.label || t("跟随代理池")}</strong>
+            </div>
+            <div className="wsc-meta-item">
+              <span>{t("指纹")}</span>
+              <strong>
+                FP #{fp.state ? fp.state.seed : "…"}
+                {fp.state?.customSeed ? ` · ${t("自定义")}` : ""}
+              </strong>
+            </div>
+          </div>
+          <div className="wsc-hint">
+            {t("已在独立的指纹浏览器窗口中打开 {0} 授权页，完成登录后会自动回传凭据；窗口被关闭可点下方按钮重新打开。", provider?.shortName ?? acc.providerId)}
+          </div>
+          <div className="wsc-actions">
+            <button type="button" className="btn primary wsc-open" disabled={busy} onClick={() => void reopen()}>
+              <Icon name="globe" size={15} />
+              {running ? t("重新打开授权窗口") : t("打开授权窗口")}
+            </button>
+            <div className="wsc-sub-actions">
+              {isWindows ? (
+                <button type="button" className="btn" disabled={busy} onClick={() => void rotateSeed()}>
+                  {t("换新指纹")}
+                </button>
+              ) : null}
+              <button type="button" className="btn" onClick={() => void cancelWaiting()}>
+                {t("取消等待")}
+              </button>
+            </div>
+          </div>
+          <div className="wsc-note">
+            {t("授权窗口同样是独立原生浏览器窗口（同一 FP # 种子 / 代理 / 时区），不再贴靠裁剪进右侧舞台。")}
+          </div>
         </div>
-        <div className="fp-auth-hole" data-fp-auth-uuid={acc.uuid} />
       </div>
     </div>
   );
