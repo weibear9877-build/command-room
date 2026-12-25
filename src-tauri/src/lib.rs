@@ -4038,25 +4038,30 @@ async fn window_control(
     };
     match action.as_str() {
       "start_dragging" => {
-        win.start_dragging().map_err(|e| format!("窗口拖拽失败: {e}"))?;
+        // v32.2：Windows 上改为自投递 WM_NCLBUTTONDOWN（绕开 tao 0.37 的 dragging 门闸）：
+        // tao 的 drag_window / drag_resize_window 共用一个 dragging 标志，只有收到 WM_EXITSIZEMOVE
+        // 才清零；快速点击/卡顿/分屏格 pointer capture 下松手早于模态循环开始就永远卡在 true，
+        // 之后所有拖动/缩放都被静默忽略（“有用一会就没用了”）；且它传给 lParam 的是栈地址。
+        #[cfg(target_os = "windows")]
+        {
+          let hwnd = win.hwnd().map_err(|e| format!("窗口拖拽失败: {e}"))?;
+          fp_browser::os_begin_window_move(hwnd.0 as isize)?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+          win.start_dragging().map_err(|e| format!("窗口拖拽失败: {e}"))?;
+        }
       }
       "start_resize" => {
         #[cfg(target_os = "windows")]
         {
-          use tauri_runtime::ResizeDirection;
-          let dir = match direction.as_deref().unwrap_or("") {
-            "n" => ResizeDirection::North,
-            "s" => ResizeDirection::South,
-            "e" => ResizeDirection::East,
-            "w" => ResizeDirection::West,
-            "ne" => ResizeDirection::NorthEast,
-            "nw" => ResizeDirection::NorthWest,
-            "se" => ResizeDirection::SouthEast,
-            "sw" => ResizeDirection::SouthWest,
-            _ => return Ok(()),
-          };
-          win.start_resize_dragging(dir)
-            .map_err(|e| format!("窗口缩放失败: {e}"))?;
+          let hwnd = win.hwnd().map_err(|e| format!("窗口缩放失败: {e}"))?;
+          fp_browser::os_begin_window_resize(hwnd.0 as isize, direction.as_deref().unwrap_or(""))?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+          let _ = &win;
+          let _ = &direction;
         }
       }
       "minimize" => {

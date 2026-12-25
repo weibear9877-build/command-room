@@ -593,11 +593,33 @@ fn parse_muse_percent_label(raw: &str) -> Option<(u8, bool)> {
     .rev()
     .collect();
   let p = digits.parse::<f64>().ok()?.round().clamp(0.0, 100.0) as u8;
-  let is_remaining = lower.contains("remain")
+  // v32.2：先看紧跟在百分号后面的限定词，再退回全串判断。
+  // 例："0% used (31B tokens left)" 里的 "left" 修饰的是 tokens 不是百分比，
+  // 旧逻辑全串匹配 left 会误判成「剩余 0%」，真机上显示成「剩余 0%（310亿 tokens）」红字。
+  let after_pct: String = lower[pct_pos + 1..].chars().take(24).collect();
+  let qualifier = after_pct
+    .split(|c: char| c == '(' || c == '（' || c == ',' || c == ';' || c == '，' || c == '；')
+    .next()
+    .unwrap_or("");
+  let qualifier_used =
+    qualifier.contains("used") || qualifier.contains("已用") || qualifier.contains("已使用");
+  let qualifier_remaining = qualifier.contains("remain")
+    || qualifier.contains("left")
+    || qualifier.contains("剩余")
+    || qualifier.contains('余');
+  let is_remaining = if qualifier_used {
+    false
+  } else if qualifier_remaining {
+    true
+  } else if lower.contains("remain")
     || lower.contains("left")
     || raw.contains("剩余")
     || raw.contains('余')
-    || (!lower.contains("used") && !raw.contains("已用") && !raw.contains("已使用"));
+  {
+    true
+  } else {
+    !(lower.contains("used") || raw.contains("已用") || raw.contains("已使用"))
+  };
   Some((p, is_remaining))
 }
 

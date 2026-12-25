@@ -511,6 +511,17 @@ mod stub {
   }
   /// v22：让轮询线程强制重新贴靠/显示该账号窗口（非 Windows 无实现）。
   pub fn resync_account(_uuid: &str) {}
+  pub fn mark_attach_in_flight(_uuid: &str) {}
+  pub fn clear_attach_in_flight(_uuid: &str) {}
+  pub fn attach_in_flight(_uuid: &str) -> bool {
+    false
+  }
+  pub struct AttachInFlightGuard;
+  impl AttachInFlightGuard {
+    pub fn new(_uuid: &str) -> Self {
+      Self
+    }
+  }
   pub fn set_split_layout(
     _mode: u32,
     _view_w: f64,
@@ -691,6 +702,10 @@ mod imp {
     /// v31.1：弹出大窗居中用——取窗口所在显示器与工作区（避开任务栏）。
     fn MonitorFromWindow(hwnd: Hwnd, dw_flags: u32) -> isize;
     fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> Bool;
+    /// v32.2：主窗口原生拖动/缩放自实现——取当前鼠标屏幕坐标、释放捕获、读左键状态。
+    fn GetCursorPos(lp_point: *mut Point) -> Bool;
+    fn ReleaseCapture() -> Bool;
+    fn GetAsyncKeyState(v_key: i32) -> i16;
   }
 
   type Hrgn = *mut c_void;
@@ -1144,6 +1159,8 @@ mod imp {
     timezone: Option<String>,
     /// v28：实例拉起时间（新拉起账号给前端上报布局的宽限期，避免误回收）。
     launched_at: Instant,
+    /// v32.2：贴靠自愈节拍——每 ~500ms 复核一次裁剪区/DWM 属性/内容子窗口实际位置。
+    last_heal_at: Option<Instant>,
   }
 
   /// 右侧多开分屏中的一个格子（CSS 像素矩形，相对于前端视口左上角）。
@@ -2121,7 +2138,9 @@ mod imp {
     }
     let x0 = ((sx / view.0) * cw as f64).round() as i32;
     let x1 = (((sx + sw) / view.0) * cw as f64).round() as i32;
-    let y0 = ((sy / view.1) * ch as f64).round() as i32;
+    // v32.2：顶边向上取整（ceil）——确保贴靠网页内容严格从 hole 顶边以下开始，
+    // 绝不会因四舍五入多出半像素压到 .pane-header / .split-cell-bar 上。
+    let y0 = ((sy / view.1) * ch as f64).ceil() as i32;
     let y1 = (((sy + sh) / view.1) * ch as f64).round() as i32;
     if x0 < 0 || y0 < 0 || x0 >= cw || y0 >= ch {
       return None;
@@ -3264,6 +3283,7 @@ mod imp {
           cookie_inject_cdp: false,
           timezone: None,
           launched_at: Instant::now(),
+          last_heal_at: None,
         },
       );
     }
@@ -5120,8 +5140,13 @@ mod imp {
     data.hwnd
   }
 
-  /// 贴靠状态下的 DWM 属性：禁用 Win11 圆角、禁用非客户区阴影/渲染、去掉窗口细边，
+  /// 贴靠状态下的 DWM 属性：禁用 Win11 圆角、保证非客户区渲染开启、去掉窗口细边，
   /// 让外调 fingerprint-chromium 看起来就是主窗口内嵌的纯网页区域（四周无阴影、无圆角、无黑边）。
+  /// v32.2（Win11 实测）：**不再设 DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED**。
+  /// Windows 11 上关了 DWM 非客户区渲染后，DWM 会把贴靠窗口整窗（含被 SetWindowRgn 裁掉的
+  /// 88px 浏览器标签栏/地址栏白条）当作一整块合成，导致裁剪区“看似设置成功（GetWindowRgnBox
+  /// 一致）却不生效”：白条盖住顶栏/分屏格头，并抢走顶栏与分格头的鼠标，拖不动也拉不动。
+  /// WS_POPUP 本来就没有系统边框，保持默认非客户区渲染即可（显式写回 ENABLED 覆盖旧值）。
   fn apply_dwm_docked(hwnd: Hwnd) {
     unsafe {
       let corner: i32 = DWMWCP_DONOTROUND;
@@ -5131,7 +5156,7 @@ mod imp {
         &corner as *const i32 as *const c_void,
         std::mem::size_of::<i32>() as u32,
       );
-      let nc_policy: i32 = DWMNCRP_DISABLED;
+      let nc_policy: i32 = DWMNCRP_ENABLED;
       let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_NCRENDERING_POLICY,
@@ -5146,6 +5171,123 @@ mod imp {
         std::mem::size_of::<u32>() as u32,
       );
     }
+  }
+
+  /// v32.2：无条件重设贴靠裁剪区（即使 GetWindowRgnBox 看起来已一致）——
+  /// 用来打穿 Windows 11 上「区域已登记但 DWM 没按它合成」的假匹配，bRedraw=0 不引发闪烁。
+  fn reapply_dock_region_force(hwnd: Hwnd, crop: DockCrop, rw: i32, rh: i32) {
+    let trim = dock_right_bottom_trim(hwnd);
+    let (l, t, r, b) = dock_region_bounds(crop, rw, rh, trim);
+    unsafe {
+      let rgn = CreateRectRgn(l, t, r, b);
+      if rgn.is_null() {
+        return;
+      }
+      let ok = SetWindowRgn(hwnd, rgn, 0) != 0;
+      if !ok {
+        let _ = DeleteObject(rgn);
+      }
+    }
+  }
+
+  /// v32.2：找到 Chrome 网页内容子窗口（Chrome_RenderWidgetHostHWND，面积最大者）的句柄。
+  fn find_chrome_content_hwnd(hwnd: Hwnd) -> isize {
+    let mut data = ChildFindData {
+      hwnd: 0,
+      best_area: 0,
+    };
+    unsafe {
+      EnumChildWindows(
+        hwnd,
+        Some(enum_chrome_content_proc),
+        (&mut data as *mut ChildFindData) as isize,
+      );
+    }
+    data.hwnd
+  }
+
+  /// v32.2：网页内容子窗口左上角的屏幕物理坐标（用于把实际内容与目标 hole 做误差校正）。
+  fn chrome_content_screen_origin(hwnd: Hwnd) -> Option<(i32, i32)> {
+    let child = find_chrome_content_hwnd(hwnd);
+    if child == 0 {
+      return None;
+    }
+    let mut rc = Rect {
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+    };
+    unsafe {
+      if GetWindowRect(child as Hwnd, &mut rc) == 0 {
+        return None;
+      }
+    }
+    Some((rc.left, rc.top))
+  }
+
+  // ---------- v32.2：主窗口原生拖动 / 四边缩放（自实现，绕开 tao 的 dragging 门闸） ----------
+  // tao 0.37 的 drag_window / drag_resize_window 共用一个 window_state.dragging 标志：置 true 后只有在
+  // 收到 WM_EXITSIZEMOVE 时才清零；只要某一次快速点击/卡顿/分屏格 pointer capture 导致松手早于模态循环
+  // 开始，拖动或缩放循环压根没进（也就没有 WM_EXITSIZEMOVE），标志永远卡在 true，之后所有拖动/缩放
+  // 都被静默忽略（“有用一会就没用了”）。而且 tao 传给 WM_NCLBUTTONDOWN 的 lParam 是栈变量地址而不是
+  // MAKELPARAM(x, y)。这里直接自投递 WM_NCLBUTTONDOWN，不经过 tao 的标志位。
+  const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+  const HTCAPTION: usize = 2;
+  const HTLEFT: usize = 10;
+  const HTRIGHT: usize = 11;
+  const HTTOP: usize = 12;
+  const HTTOPLEFT: usize = 13;
+  const HTTOPRIGHT: usize = 14;
+  const HTBOTTOM: usize = 15;
+  const HTBOTTOMLEFT: usize = 16;
+  const HTBOTTOMRIGHT: usize = 17;
+
+  fn os_begin_window_nclbuttondown(hwnd: isize, hit: usize) -> Result<(), String> {
+    if hwnd == 0 {
+      return Err("主窗口句柄无效".to_string());
+    }
+    unsafe {
+      // 只在左键仍按住时投递：若松手早于消息处理，模态循环会等下一次松手而“粘”在鼠标上。
+      if (GetAsyncKeyState(0x01) as u16 & 0x8000) == 0 {
+        return Ok(());
+      }
+      let mut pt = Point { x: 0, y: 0 };
+      let got = GetCursorPos(&mut pt) != 0;
+      let lparam = if got {
+        (((pt.y as u16 as usize) << 16) | (pt.x as u16 as usize)) as isize
+      } else {
+        0
+      };
+      let _ = ReleaseCapture();
+      let ok = PostMessageW(hwnd as Hwnd, WM_NCLBUTTONDOWN, hit, lparam) != 0;
+      if ok {
+        Ok(())
+      } else {
+        Err("投递原生拖动/缩放消息失败".to_string())
+      }
+    }
+  }
+
+  /// v32.2：拖动主窗口（系统原生移动循环，0 延迟跟手、拖拽跟随子类回调照常工作）。
+  pub fn os_begin_window_move(hwnd: isize) -> Result<(), String> {
+    os_begin_window_nclbuttondown(hwnd, HTCAPTION)
+  }
+
+  /// v32.2：四边/四角缩放主窗口（n/s/e/w/ne/nw/se/sw）。
+  pub fn os_begin_window_resize(hwnd: isize, dir: &str) -> Result<(), String> {
+    let hit = match dir.trim().to_ascii_lowercase().as_str() {
+      "n" => HTTOP,
+      "s" => HTBOTTOM,
+      "e" => HTRIGHT,
+      "w" => HTLEFT,
+      "ne" => HTTOPRIGHT,
+      "nw" => HTTOPLEFT,
+      "se" => HTBOTTOMRIGHT,
+      "sw" => HTBOTTOMLEFT,
+      _ => return Ok(()),
+    };
+    os_begin_window_nclbuttondown(hwnd, hit)
   }
 
   /// 恢复 DWM 默认属性（Win11 圆角、普通阴影渲染、默认窗口边）。
@@ -6319,6 +6461,69 @@ mod imp {
     wake_poller();
   }
 
+  // ---------- v32.2：attach（打开网页账号的后台任务）在途标记 ----------
+  // open_desktop_session 在 emit 快照前登记、attach 结束时自动清除；ensure_fp_account_running
+  // 只有在确实有 attach 在途时才短暂等待它把内核登记进运行表，绝不再无条件空等 2.5 秒才启动 Chrome。
+  static ATTACH_IN_FLIGHT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+  fn attach_in_flight_map() -> &'static Mutex<HashMap<String, Instant>> {
+    ATTACH_IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+  }
+
+  pub fn mark_attach_in_flight(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    if let Ok(mut m) = attach_in_flight_map().lock() {
+      m.insert(clean.to_string(), Instant::now());
+    }
+  }
+
+  pub fn clear_attach_in_flight(uuid: &str) {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return;
+    }
+    if let Ok(mut m) = attach_in_flight_map().lock() {
+      m.remove(clean);
+    }
+  }
+
+  pub fn attach_in_flight(uuid: &str) -> bool {
+    let clean = uuid.trim();
+    if clean.is_empty() {
+      return false;
+    }
+    if let Ok(mut m) = attach_in_flight_map().lock() {
+      if let Some(t) = m.get(clean) {
+        if t.elapsed() < Duration::from_secs(12) {
+          return true;
+        }
+        m.remove(clean);
+      }
+    }
+    false
+  }
+
+  /// RAII：attach 任务全程保持「在途」，任何提前返回/报错都会自动清除。
+  pub struct AttachInFlightGuard {
+    uuid: String,
+  }
+  impl AttachInFlightGuard {
+    pub fn new(uuid: &str) -> Self {
+      mark_attach_in_flight(uuid);
+      Self {
+        uuid: uuid.trim().to_string(),
+      }
+    }
+  }
+  impl Drop for AttachInFlightGuard {
+    fn drop(&mut self) {
+      clear_attach_in_flight(&self.uuid);
+    }
+  }
+
   /// 「换新指纹」：关闭该账号运行中的 chrome.exe，清理缓存（保留 Cookie/登录资料），
   /// 生成并持久化新的随机指纹种子（`.fp_seed_override`），返回新种子。
   /// 调用方随后触发该账号页面重新加载即可用新指纹重启。
@@ -7270,6 +7475,10 @@ mod imp {
                           inst.shown = true;
                           inst.last_applied_rect = Some(target);
                           inst.force_resync = false;
+                          // v32.2：显示后再补一次 DWM 贴靠属性 + 强制重套裁剪区（Win11 上首帧合成容易绕过区域）。
+                          apply_dwm_docked(hwnd);
+                          reapply_dock_region_force(hwnd, crop, rw, rh);
+                          inst.last_heal_at = Some(Instant::now());
                           crate::observability::log_event(
                             "INFO",
                             "fp",
@@ -7311,6 +7520,54 @@ mod imp {
                     }
                   } else {
                     inst.clip_applied = Some(region_key);
+                  }
+                  // v32.2（Win11 实测）：贴靠自愈——每 ~750ms 复核一次，防 Windows 11 DWM 绕过 SetWindowRgn、
+                  // 或 Chromium 在 Win11 上把圆角偏好/工具栏布局改回去，导致被裁掉的浏览器白条重新露出
+                  // （盖住顶栏与分屏格头、抢走鼠标的根因），并自动把内容子窗口实际偏移误差写回 crop。
+                  let heal_due = inst
+                    .last_heal_at
+                    .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(750))
+                    .unwrap_or(true);
+                  if heal_due && inst.shown {
+                    inst.last_heal_at = Some(now);
+                    apply_dwm_docked(hwnd);
+                    reapply_dock_region_force(hwnd, crop, rw, rh);
+                    // 只在窗口已经按当前 target 摆好之后才量误差（位置刚变/被节流推迟时不量，防误校正）。
+                    if inst.last_applied_rect == Some(target) {
+                      if let Some((cx, cy)) = chrome_content_screen_origin(hwnd) {
+                      let dx = cx - (ox + rx);
+                      let dy = cy - (oy + ry);
+                      if dx.abs() > 2 || dy.abs() > 2 {
+                        let nl = (crop.l + dx).clamp(0, 200);
+                        let nt = (crop.t + dy).clamp(0, 400);
+                        if dx.abs() <= 120
+                          && dy.abs() <= 160
+                          && (nl != crop.l || nt != crop.t)
+                          && !inst.using_fallback_crop
+                        {
+                          let fixed = DockCrop {
+                            l: nl,
+                            t: nt,
+                            r: crop.r,
+                            b: crop.b,
+                          };
+                          inst.content_insets = Some(fixed);
+                          inst.force_resync = true;
+                          inst.last_applied_rect = None;
+                          inst.last_pos_attempt = None;
+                          fast_next = true;
+                          crate::observability::log_event(
+                            "INFO",
+                            "fp",
+                            &format!(
+                              "贴靠自愈：内容子窗口偏移 (dx={dx}, dy={dy})，校正 crop l{}→{nl} t{}→{nt}（{uuid}）",
+                              crop.l, crop.t
+                            ),
+                          );
+                        }
+                      }
+                      }
+                    }
                   }
                   // v17：确认从任务栏（含悬停缩略图）移除该窗口：仅首次目前置为“已移除”后调用。
                   if !inst.taskbar_removed {
@@ -9828,6 +10085,7 @@ mod imp {
             .filter(|s| !s.is_empty())
             .map(str::to_string),
           launched_at: Instant::now(),
+          last_heal_at: None,
         },
       );
     }
