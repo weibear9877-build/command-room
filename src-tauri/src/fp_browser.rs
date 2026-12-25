@@ -446,6 +446,8 @@ mod stub {
   pub fn os_resize_step() -> Result<(), String> {
     Ok(())
   }
+  /// v33.0：非 Windows 无主窗口 HTMAXBUTTON 子类化。
+  pub fn ensure_main_subclass(_hwnd: isize) {}
   pub fn os_resize_end() -> Result<(), String> {
     Ok(())
   }
@@ -708,6 +710,8 @@ mod imp {
     fn GetSystemMetrics(index: i32) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
     fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
+    /// v33.0：主窗口右上角最大化按钮命中测试（WM_NCHITTEST → HTMAXBUTTON → Win11 Snap Layouts）。
+    fn ScreenToClient(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn SetWindowRgn(hwnd: Hwnd, hrgn: Hrgn, b_redraw: Bool) -> i32;
     /// v14：直接读取窗口区域的外接矩形与区域类型（不创建 GDI 对象），用于每帧低成本核对裁剪区。
@@ -5923,9 +5927,78 @@ mod imp {
           sync_docked_targets_now(hwnd);
         }
       }
+      // v33.0：鼠标悬停右上角「□」最大化按钮时返回 HTMAXBUTTON(9) —— Win11 原生弹出 Snap Layouts 分屏布局框。
+      0x0084 /* WM_NCHITTEST */ => {
+        let x = (lparam & 0xFFFF) as i16 as i32;
+        let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+        if max_button_hit_test(hwnd, x, y) {
+          return 9;
+        }
+      }
+      // HTMAXBUTTON 的点击/抬起由本子类自己处理：单击切换最大化 / 还原，抬起/双击吞掉返回 0。
+      0x00A1 /* WM_NCLBUTTONDOWN */ if wparam == 9 => {
+        toggle_main_maximize(hwnd);
+        return 0;
+      }
+      0x00A2 /* WM_NCLBUTTONUP */ | 0x00A3 /* WM_NCLBUTTONDBLCLK */ if wparam == 9 => {
+        return 0;
+      }
       _ => {}
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
+  }
+
+  /// v33.0：Helm 无边框窗口右上角「□」最大化按钮命中测试（屏幕坐标 → 是否落在最大化按钮矩形内）。
+  /// 与 styles.css 保持一致：`.titlebar` 高 38px、右内边距 8px；`.win-controls` 间距 2px；三个 `.win-btn` 各 30×26px 垂直居中
+  /// （上下各 6px）。从右往左：关闭 [vw-38, vw-8]，最大化 [vw-70, vw-40]，最小化 [vw-102, vw-72]（CSS 像素）。
+  fn max_button_hit_test(hwnd: Hwnd, screen_x: i32, screen_y: i32) -> bool {
+    unsafe {
+      let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      };
+      if GetClientRect(hwnd, &mut rc) == 0 {
+        return false;
+      }
+      let cw = rc.right - rc.left;
+      let ch = rc.bottom - rc.top;
+      if cw < 360 || ch < 80 {
+        return false;
+      }
+      let mut pt = Point {
+        x: screen_x,
+        y: screen_y,
+      };
+      if ScreenToClient(hwnd, &mut pt) == 0 {
+        return false;
+      }
+      let dpi = GetDpiForWindow(hwnd);
+      let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+      let vw_css = cw as f64 / scale;
+      let x_css = pt.x as f64 / scale;
+      let y_css = pt.y as f64 / scale;
+      let left = vw_css - 71.0;
+      let right = vw_css - 39.0;
+      x_css >= left && x_css <= right && y_css >= 3.0 && y_css <= 35.0
+    }
+  }
+
+  /// v33.0：HTMAXBUTTON 点击 → 最大化 / 还原（与前端「最大化 / 还原」按钮同一效果）。
+  fn toggle_main_maximize(hwnd: Hwnd) {
+    unsafe {
+      if IsZoomed(hwnd) != 0 {
+        ShowWindow(hwnd, 9 /* SW_RESTORE */);
+      } else {
+        ShowWindow(hwnd, 3 /* SW_MAXIMIZE */);
+      }
+    }
+  }
+
+  /// v33.0：供 lib.rs 在启动时立即安装主窗口子类化（HTMAXBUTTON 悬停分屏布局不依赖先打开浏览器窗口）。
+  pub fn ensure_main_subclass(hwnd: isize) {
+    install_main_subclass(hwnd);
   }
 
   /// 在主窗口线程内安装窗口子类化（只装一次），拖动/缩放/尺寸变化时同步毫秒级跟随。
@@ -6405,6 +6478,92 @@ mod imp {
       let vis_h = (work_h_log * 0.82).clamp(min_h_log, max_h_log);
       (vis_w.round() as i32, vis_h.round() as i32)
     }
+  }
+
+  /// v33.0：该账号 fp-chromium 资料目录里，Chrome 是否已经保存过窗口位置（Default/Preferences → browser.window_placement）。
+  /// 有 → 后续启动不再传 --window-position / --window-size，完全沿用 Chrome 自己记住的位置与大小。
+  fn chrome_has_saved_window_placement(fp_profile: &Path) -> bool {
+    let prefs = fp_profile.join("Default").join("Preferences");
+    let Ok(raw) = std::fs::read_to_string(&prefs) else {
+      return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+      return false;
+    };
+    let Some(wp) = v.get("browser").and_then(|b| b.get("window_placement")) else {
+      return false;
+    };
+    if !wp.is_object() {
+      return false;
+    }
+    let l = wp.get("left").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let t = wp.get("top").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let r = wp.get("right").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let b = wp.get("bottom").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    r - l >= 300.0 && b - t >= 220.0
+  }
+
+  /// v33.0：首次全新打开的独立原生浏览器窗口：统一默认大小 1280×820（按显示器工作区收紧，绝不超出屏幕/任务栏），
+  /// 并且每新开一个窗口向右下阶梯错开（36 DIP 一步，越界自动回绕），绝不平铺叠在同一个位置。
+  /// 仅在该账号还没有 Chrome 自己保存过的窗口位置时生效；用户拖动并正常关闭后，Chrome 会记住位置，
+  /// 后续启动不再干预。返回 (x, y, w, h)，单位 DIP（与 Chromium --window-position / --window-size 一致）。
+  fn native_first_launch_placement(app: &AppHandle, fp_profile: &Path) -> Option<(i32, i32, i32, i32)> {
+    if chrome_has_saved_window_placement(fp_profile) {
+      return None;
+    }
+    let main = app
+      .get_window("main")
+      .and_then(|w| w.hwnd().ok())
+      .map(|h| h.0 as isize)
+      .unwrap_or(0);
+    let scale = if main != 0 {
+      unsafe {
+        let dpi = GetDpiForWindow(main as Hwnd);
+        if dpi == 0 {
+          1.0
+        } else {
+          dpi as f64 / 96.0
+        }
+      }
+    } else {
+      1.0
+    };
+    let (wl, wt, ww_px, wh_px) = if main != 0 {
+      monitor_work_area_for_window(main as Hwnd)
+    } else {
+      unsafe {
+        (
+          0,
+          0,
+          GetSystemMetrics(0).max(640),
+          (GetSystemMetrics(1) - 48).max(400),
+        )
+      }
+    };
+    let wl = wl as f64 / scale;
+    let wt = wt as f64 / scale;
+    let ww = ww_px as f64 / scale;
+    let wh = wh_px as f64 / scale;
+    // 默认 1280×820；工作区较小（如 1920×1080 @150% 缩放 ≈ 1280×672 DIP）时按 92% 收紧，给阶梯错开留出边距。
+    let w = 1280.0_f64.min(ww * 0.92).max(360.0).round();
+    let h = 820.0_f64.min(wh * 0.92).max(300.0).round();
+    let bx = wl + ((ww - w) / 2.0).max(8.0);
+    let by = wt + ((wh - h) / 2.0).max(8.0);
+    const EDGE_MARGIN: f64 = 8.0;
+    const STEP: f64 = 36.0;
+    let room_x = (wl + ww - EDGE_MARGIN - w - bx).max(0.0);
+    let room_y = (wt + wh - EDGE_MARGIN - h - by).max(0.0);
+    let slots = ((room_x.min(room_y) / STEP).floor() as usize) + 1;
+    let active_native = lock_state()
+      .accounts
+      .values()
+      .filter(|i| i.native_window && !i.hidden_rescue)
+      .count();
+    let k = if slots <= 1 { 0 } else { active_native % slots };
+    let off = (k as f64) * STEP;
+    let x = (bx + off).round() as i32;
+    let y = (by + off).round() as i32;
+    Some((x, y, w as i32, h as i32))
   }
 
   /// v31.2：读取 Chrome 顶层窗口标题（纯 Win32 GetWindowTextW，零 CDP、零侵入）。
@@ -7934,7 +8093,8 @@ mod imp {
           }
           // v30（问题 #2）：主屏应显示网页的账号（单窗 / 分屏可见格，前端已上报 hole 矩形）如果根本没有
           // 在运行的内核实例（首启崩溃或从未拉起），由轮询线程节流自动重新拉起，不再卡在白板等手动刷新。
-          {
+          // v33.0 路线B：关闭独立原生浏览器窗口 = 用户主动休眠 —— 绝不因「主屏账号没有运行实例」再自动重拉。
+          if !crate::fp_browser::NATIVE_STANDALONE_WINDOWS {
             let mut expected: Vec<(String, bool)> = Vec::new();
             if let Some((u, _)) = &single_phys {
               if !u.starts_with("auth:") {
@@ -10258,8 +10418,12 @@ mod imp {
     // 屏外坐标会被 Turnstile 读到 window.screenX=-30000，也会造成首次拉起时那一帧「跳窗」。
     // v31.2：纯原生大窗只用普通 --window-size（不传 --window-position），由 Chromium 以默认方式居中显示。
     if want_native {
-      let (nw, nh) = native_detached_window_size(app);
-      cmd.arg(format!("--window-size={nw},{nh}"));
+      // v33.0：首次全新打开 —— 统一 1280×820（按工作区收紧）+ 阶梯错开位置；
+      // 已有 Chrome 自带窗口位置记忆的账号不再传参，完全沿用用户拖动/关闭后的位置与大小。
+      if let Some((px, py, nw, nh)) = native_first_launch_placement(app, &fp_profile) {
+        cmd.arg(format!("--window-position={px},{py}"));
+        cmd.arg(format!("--window-size={nw},{nh}"));
+      }
     } else if let Some((wx, wy, ww, wh)) = launch_window_rect_hint(app, uuid) {
       cmd.arg(format!("--window-position={wx},{wy}"));
       cmd.arg(format!("--window-size={ww},{wh}"));

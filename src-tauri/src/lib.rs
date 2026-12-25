@@ -4319,6 +4319,12 @@ pub fn run() {
         #[cfg(windows)]
         let main_window_builder = main_window_builder.decorations(false);
         let main_window = main_window_builder.build()?;
+        // v33.0：启动即安装主窗口子类化 —— 鼠标悬停右上角「□」返回 HTMAXBUTTON，Win11 原生弹出 Snap Layouts 分屏布局框
+        // （不依赖先打开浏览器窗口）。
+        #[cfg(windows)]
+        if let Ok(main_hwnd) = main_window.hwnd() {
+          fp_browser::ensure_main_subclass(main_hwnd.0 as isize);
+        }
         let initial_zoom = session_mgr.ui_zoom_factor();
         #[cfg(target_os = "macos")]
         platform::position_macos_traffic_lights(
