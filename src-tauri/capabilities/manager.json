@@ -187,6 +187,8 @@
     "allow-clear-fp-browser-cache",
     "allow-scan-old-fp-kernels",
     "allow-remove-old-fp-kernels",
+    "allow-list-fp-kernels",
+    "allow-switch-fp-kernel",
     "allow-create-cue-remote-agent",
     "allow-get-cue-group-members",
     "allow-add-cue-group-members",
