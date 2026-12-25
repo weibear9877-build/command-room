@@ -17241,6 +17241,84 @@ body.fp-conv-drag-active {
   font-size: 11px;
   color: #166534;
 }
+/* v31.17：「切换 / 替换内核」区块（纯实底，无毛玻璃） */
+.fk-switch-box {
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 10px;
+  padding: 9px 11px;
+  background: #f8fafc;
+  font-size: 12px;
+}
+.fk-switch-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted, #6b7280);
+  margin-bottom: 6px;
+}
+.fk-switch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fk-switch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 8px;
+  background: #ffffff;
+}
+.fk-switch-item.active {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+.fk-switch-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fk-switch-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.fk-switch-label {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-main, #111827);
+}
+.fk-switch-meta {
+  font-size: 11px;
+  color: var(--text-muted, #6b7280);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fk-switch-item > button {
+  flex: 0 0 auto;
+  min-width: 104px;
+  white-space: nowrap;
+}
+.fk-kernel-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.fk-kernel-badge.active {
+  background: #dcfce7;
+  color: #166534;
+}
+.fk-kernel-badge.inuse {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
 .fp-clean-result-box {
   border: 1px solid #bbf7d0;
   background: #f0fdf4;

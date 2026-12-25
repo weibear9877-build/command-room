@@ -785,7 +785,7 @@ type ModalMode =
   | {
       kind: "fp-kernel";
       busy?: boolean;
-      busyAction?: "install" | "import" | "remove" | "cache" | "update" | null;
+      busyAction?: "install" | "import" | "remove" | "cache" | "update" | "switch" | null;
       status?: FpKernelStatusPayload | null;
       message?: string | null;
       error?: string | null;
@@ -796,6 +796,8 @@ type ModalMode =
       kernelUpdate?: FpKernelUpdateInfoPayload | null;
       kernelUpdateChecking?: boolean;
       kernelUpdateError?: string | null;
+      kernels?: InstalledKernelListPayload | null;
+      kernelsLoading?: boolean;
     }
   | {
       kind: "optimize-bg";
@@ -4958,6 +4960,25 @@ async function refreshOldKernelScanInModal(): Promise<void> {
   }
 }
 
+/** v31.17：在「指纹内核管理」弹窗内刷新「切换 / 替换内核」已安装内核列表。 */
+async function refreshInstalledKernelsInModal(): Promise<void> {
+  if (modal.kind !== "fp-kernel") return;
+  modal.kernelsLoading = true;
+  render();
+  try {
+    const list = await invoke<InstalledKernelListPayload>("list_fp_kernels");
+    if (modal.kind !== "fp-kernel") return;
+    modal.kernels = list;
+    modal.kernelsLoading = false;
+    render();
+  } catch (err) {
+    if (modal.kind !== "fp-kernel") return;
+    modal.kernelsLoading = false;
+    modal.error = String(err);
+    render();
+  }
+}
+
 function renderDesktopNoticeToast(state: ManagerSnapshot): string {
   // v30（问题 #4）：Will「顶条偶尔还会跳一些提示，我不需要任何提示」——
   // 彻底静音所有顶部悬浮提示条（state.notice 仍保留在快照/日志里，不再渲染 `#wx-top-toast`）；
@@ -5180,7 +5201,12 @@ function quotaRemainingLabel(
     const fb = fbRaw.replace(/^余\s*/, "剩余 ");
     return fb ? tBackend(fb) : "";
   }
-  if (opts?.extra && /额外的使用额度|额外额度|额外/.test(label ?? "")) {
+  if (opts?.extra && /额外的使用额度|额外额度|额外|additional|top-?up|extra/i.test(label ?? "")) {
+    const fb = (opts?.fallbackText ?? "").trim().replace(/^余\s*/, "剩余 ");
+    // v31.17：Muse 额外额度带具体数字（如「剩余 100% (100/100)」）直接直出。
+    if (/^剩余\s*\d+(?:\.\d+)?%/.test(fb)) {
+      return tBackend(fb);
+    }
     return t("额外剩余 {0}%", rem);
   }
   let unit = quotaCycleFromText(label);
@@ -5202,6 +5228,10 @@ function quotaResetLineText(raw: string | null | undefined, kind: "plan" | "extr
   if (/重置|reset/i.test(short)) {
     return t("重置：{0}", short);
   }
+  // v31.17：Muse 的具体重置时间（如「12月26日 08:00」）前面补「重置：」。
+  if (/^\d{1,2}\s*月\s*\d{1,2}\s*日/.test(short)) {
+    return t("重置：{0}", short);
+  }
   if (/有效期至/.test(short)) {
     return short;
   }
@@ -5209,6 +5239,13 @@ function quotaResetLineText(raw: string | null | undefined, kind: "plan" | "extr
     return t("有效期：{0}", short);
   }
   return short;
+}
+
+/** v31.17：Muse 的套餐标签（「免费版 · 每周」等）只用于内部推断周期，卡片/顶栏不显示套餐字样。 */
+function isMuseQuotaPlanLabel(label: string | null | undefined): boolean {
+  const s = (label ?? "").trim();
+  if (!s) return false;
+  return /^(免费版|专业版|高级版|基础版|标准版|团队版|旗舰版|订阅版|赠送版|基础额度)\s*·\s*(每周|每月|每日)$/.test(s);
 }
 
 /** Cue 每周/每日额度后面的精确数字，如 (4760/5000)。 */
@@ -5224,6 +5261,13 @@ function formatCompactSidebarReset(raw: string | null): string {
     return "";
   }
   if (/即将重置/.test(short)) return t("即将");
+  // v31.17：Muse 具体重置时间——带时分显示「12/26 08:00」，只有日期显示「12月26日」。
+  const cnDate = short.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2}:\d{2}))?/);
+  if (cnDate) {
+    const month = parseInt(cnDate[1], 10);
+    const day = parseInt(cnDate[2], 10);
+    return cnDate[3] ? `${month}/${day} ${cnDate[3]}` : `${month}月${day}日`;
+  }
   const day = short.match(/(\d+)\s*天/);
   const hour = short.match(/(\d+)\s*(?:小时|h\b)/i);
   const min = short.match(/(\d+)\s*(?:分钟|分|m\b)/i);
@@ -5554,11 +5598,10 @@ let fpKernelInstalled: boolean | null = null;
 let fpKernelBusy = false;
 let fpKernelVersion: string | null = null;
 let fpKernelAssetTag: string | null = null;
+let fpKernelDir: string | null = null;
 let fpKernelNeedsUpgrade = false;
-// 本版固定安装的指纹内核：Moltskin 159.0.8154.59（Chromium 159，Windows x64 v115 独立内核；v26 换核自 Apostate 155）。
-const FP_KERNEL_PINNED_VERSION = "159.0.8154.59";
-const FP_KERNEL_PINNED_LABEL = "Moltskin 159.0.8154.59";
-const FP_KERNEL_PINNED_WIN64_ZIP = "moltskin-kernel-159.0.8154.59-windows-x64-v115.zip";
+// v31.17：界面不再硬编码固定内核版本号（按实际已安装的 `.fp_kernel_tag` / 目录名动态显示）；
+// 下面仅保留「自动下载内核」默认直链地址。
 const FP_KERNEL_PINNED_DOWNLOAD_URL =
   "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.59-windows-x64-v115.zip";
 let fpKernelProgressHideTimer: number | undefined;
@@ -5593,12 +5636,39 @@ type FpKernelUpdateInfoPayload = {
   updateAvailable: boolean;
 };
 
-/** v31.5：当前内核显示文案（带资产小版本 tag，如 `Moltskin 159.0.8154.59 (v115)`）。 */
+/** v31.17：「切换 / 替换内核」列表条目。 */
+type InstalledKernelInfoPayload = {
+  name: string;
+  path: string;
+  exePath: string;
+  version?: string | null;
+  assetTag?: string | null;
+  label: string;
+  sizeBytes: number;
+  active: boolean;
+  inUse: boolean;
+  isMoltskin: boolean;
+};
+
+type InstalledKernelListPayload = {
+  activeName: string;
+  activePath: string;
+  activeVersion?: string | null;
+  activeLabel: string;
+  kernels: InstalledKernelInfoPayload[];
+};
+
+/** v31.5：当前内核显示文案（带资产小版本 tag，如 `Moltskin 159.0.8154.113 (v117)`）；
+ *  v31.17：不再硬编码固定版本号，未识别到版本号时回退到实际目录名。 */
 function formatFpKernelInstalledLabel(status: FpKernelStatusPayload | null | undefined): string {
   const version = status?.version?.trim() || "";
   const tag = status?.asset_tag?.trim() || "";
-  if (!version) return FP_KERNEL_PINNED_LABEL;
-  const base = version === FP_KERNEL_PINNED_VERSION ? FP_KERNEL_PINNED_LABEL : `Moltskin ${version}`;
+  if (!version) {
+    const dir = (status?.dir ?? "").replace(/[\\/]+$/, "");
+    const base = dir.split(/[\\/]/).filter(Boolean).pop() || "";
+    return base || t("已安装内核");
+  }
+  const base = `Moltskin ${version}`;
   return tag ? `${base} (${tag})` : base;
 }
 
@@ -5639,6 +5709,7 @@ function applyFpKernelStatus(status: FpKernelStatusPayload | null | undefined): 
   fpKernelInstalled = Boolean(status?.installed);
   fpKernelVersion = status?.version ?? null;
   fpKernelAssetTag = status?.asset_tag ?? null;
+  fpKernelDir = status?.dir ?? null;
   fpKernelNeedsUpgrade = Boolean(status?.installed && status?.needs_upgrade);
 }
 
@@ -5733,19 +5804,21 @@ function updateFpKernelButton(): void {
   btn.disabled = fpKernelBusy;
   if (needsUpgrade) {
     btn.title = t(
-      "指纹内核为旧版（{0}）；点击一键安装/升级为 {1}",
-      fpKernelVersion || t("无版本标记"),
-      FP_KERNEL_PINNED_LABEL
+      "指纹内核为旧版（{0}）；点击打开指纹内核管理重新安装或检查更新",
+      fpKernelVersion || t("无版本标记")
     );
   } else if (fpKernelInstalled === true) {
     btn.title = t(
       "指纹内核已安装（{0}）",
-      fpKernelVersion === FP_KERNEL_PINNED_VERSION || !fpKernelVersion
-        ? FP_KERNEL_PINNED_LABEL
-        : formatFpKernelInstalledLabel({ installed: true, version: fpKernelVersion, asset_tag: fpKernelAssetTag })
+      formatFpKernelInstalledLabel({
+        installed: true,
+        version: fpKernelVersion,
+        asset_tag: fpKernelAssetTag,
+        dir: fpKernelDir,
+      })
     );
   } else if (fpKernelInstalled === false) {
-    btn.title = t("未安装指纹内核 · 点击下载 {0}", FP_KERNEL_PINNED_LABEL);
+    btn.title = t("未安装指纹内核 · 点击打开指纹内核管理");
   } else {
     btn.title = t("指纹内核状态 / 下载");
   }
@@ -5762,7 +5835,7 @@ function fpKernelProgressLabel(evt: FpKernelProgressPayload): string {
   if (evt.stage === "done") return t("指纹内核安装完成");
   if (evt.stage === "error") return evt.message || t("指纹内核安装失败");
   if (evt.stage === "resolving" || evt.stage === "fetching") {
-    return t("正在获取指纹内核 {0}…", FP_KERNEL_PINNED_LABEL);
+    return evt.message || t("正在获取指纹内核…");
   }
   const total = Number(evt.total) || 0;
   const downloaded = Number(evt.downloaded) || 0;
@@ -5819,13 +5892,18 @@ function applyFpKernelProgress(evt: FpKernelProgressPayload): void {
   if (evt.stage === "done") {
     fpKernelInstalled = true;
     fpKernelNeedsUpgrade = false;
-    fpKernelVersion = FP_KERNEL_PINNED_VERSION;
     fpKernelBusy = false;
+    void invoke<FpKernelStatusPayload>("check_fp_kernel_status")
+      .then((status) => {
+        applyFpKernelStatus(status);
+        updateFpKernelButton();
+      })
+      .catch(() => {});
     updateFpKernelButton();
     const el = ensureFpKernelProgressEl();
     const textEl = el.querySelector<HTMLElement>(".fp-kernel-progress-text");
     const fillEl = el.querySelector<HTMLElement>(".fp-kernel-progress-fill");
-    const label = t("指纹内核 {0} 安装完成", FP_KERNEL_PINNED_LABEL);
+    const label = evt.message || t("指纹内核安装完成");
     if (textEl) textEl.textContent = label;
     if (fillEl) {
       fillEl.classList.remove("indeterminate");
@@ -9683,10 +9761,16 @@ function renderQuotaDetailPanel(
     </div>`
     : "";
 
+  // v31.17：Muse 卡片顶行不显示「免费版 / 每周」字样，只留进度条 +「周剩 XX%」+「重置：具体时间」。
+  const hideMusePlanLabel = isMuseQuotaPlanLabel(detail.planLabel);
+  const planLabelHtml = hideMusePlanLabel
+    ? ""
+    : `<span class="quota-plan-label ${status}">${escapeHtml(tBackend(detail.planLabel))}</span>`;
+
   return `
     <div class="quota-block quota-block-plan">
       <div class="quota-block-row">
-        <span class="quota-plan-label ${status}">${escapeHtml(tBackend(detail.planLabel))}</span>
+        ${planLabelHtml}
         ${buildBarHtml(planRem, status)}
         <span class="quota-val ${status}" title="${escapeHtml(planRight)}">${escapeHtml(planRight)}</span>
       </div>
@@ -10666,14 +10750,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const st = modal.status ?? null;
     const supported = st?.supported !== false;
     const installed = Boolean(st?.installed);
-    const pinned = st?.pinned_version || FP_KERNEL_PINNED_VERSION;
-    const versionLabel = installed
-      ? formatFpKernelInstalledLabel({
-          installed: true,
-          version: st?.version || pinned,
-          asset_tag: st?.asset_tag,
-        })
-      : t("未安装");
+    const versionLabel = installed ? formatFpKernelInstalledLabel(st) : t("未安装");
     const statusText = installed
       ? st?.needs_upgrade
         ? t("已安装（旧版）：{0}", versionLabel)
@@ -10690,28 +10767,58 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const kUpdate = modal.kernelUpdate ?? null;
     const kUpdateChecking = Boolean(modal.kernelUpdateChecking);
     const kUpdateError = modal.kernelUpdateError ?? null;
+    const kernels = modal.kernels ?? null;
+    const kernelsLoading = Boolean(modal.kernelsLoading);
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card fp-kernel-modal-card">
           <div class="modal-title">${tHtml("指纹内核管理")}</div>
-          <div class="modal-desc">${tHtml("管理指纹内核（{0}）：下载 / 导入 / 清缓存 / 清理旧内核 / 检查更新；所有操作都保留当前在用内核与全部指纹、Cookie、登录态与配置。", FP_KERNEL_PINNED_LABEL)}</div>
+          <div class="modal-desc">${tHtml("管理指纹内核（{0}）：下载 / 导入 / 切换 / 清缓存 / 清理旧内核 / 检查更新；所有操作都保留全部指纹、Cookie、登录态与配置。", versionLabel)}</div>
           <div class="fk-status-box">
             <div><strong>${tHtml("当前内核：")}</strong>${escapeHtml(statusText)}</div>
             ${st?.path || st?.dir ? `<div class="fk-path-line" title="${escapeHtml(st?.path || st?.dir || "")}">${escapeHtml(st?.path || st?.dir || "")}</div>` : ""}
             ${!supported ? `<div class="update-error-box" role="alert">${tHtml("当前系统不支持内核级指纹浏览器")}</div>` : ""}
           </div>
+          <div class="fk-switch-box">
+            <div class="fk-old-head">${tHtml("切换 / 替换内核")}</div>
+            <div class="fk-switch-desc">${tHtml("下面是本机已安装的全部内核（扫描 %LOCALAPPDATA%，列出含 chrome.exe 的目录）。点「切换到此内核」即可换用另一版本；只改当前内核选择，绝不动账号资料、Cookie、代理、时区与 FP # 种子，新打开或重新弹出的账号窗口生效。要新增或替换内核，请用上方「自动下载内核」或「手动导入 zip」，旧版本会自动保留为可切换备份。")}</div>
+            ${
+              kernelsLoading
+                ? `<div class="fk-old-empty">${tHtml("正在扫描已安装内核…")}</div>`
+                : kernels && kernels.kernels.length > 0
+                  ? `<div class="fk-switch-list">
+                      ${kernels.kernels
+                        .map(
+                          (k) => `
+                            <div class="fk-switch-item ${k.active ? "active" : ""}">
+                              <div class="fk-switch-info">
+                                <div class="fk-switch-title-line">
+                                  <span class="fk-switch-label">${escapeHtml(k.label)}</span>
+                                  ${k.active ? `<span class="fk-kernel-badge active">${tHtml("当前使用")}</span>` : ""}
+                                  ${k.inUse ? `<span class="fk-kernel-badge inuse">${tHtml("运行中")}</span>` : ""}
+                                </div>
+                                <div class="fk-switch-meta" title="${escapeHtml(k.exePath)}">${escapeHtml(k.name)} · ${escapeHtml(formatBytes(k.sizeBytes))}</div>
+                              </div>
+                              <button class="btn ${k.active ? "" : "primary"} fk-switch-btn" type="button" data-fk-switch-path="${escapeHtml(k.path)}" ${busy || k.active || !supported ? "disabled" : ""}>${busyAction === "switch" ? tHtml("切换中…") : k.active ? tHtml("当前使用") : tHtml("切换到此内核")}</button>
+                            </div>`
+                        )
+                        .join("")}
+                    </div>`
+                  : `<div class="fk-old-empty">${tHtml("未扫描到已安装的内核目录")}</div>`
+            }
+          </div>
           <div class="fk-action-list">
             <div class="fk-action-row">
               <div class="fk-action-info">
                 <div class="fk-action-title">${tHtml("自动下载内核")}</div>
-                <div class="fk-action-desc" title="${escapeHtml(FP_KERNEL_PINNED_DOWNLOAD_URL)}">${tHtml("从官方 Release 直链自动下载并安装当前内核（{0}）", FP_KERNEL_PINNED_LABEL)}</div>
+                <div class="fk-action-desc" title="${escapeHtml(FP_KERNEL_PINNED_DOWNLOAD_URL)}">${tHtml("从官方 Release 直链自动下载并安装默认内核（若已有旧内核，会自动改名保留为可切换备份）")}</div>
               </div>
               <button id="fk-install-btn" class="btn primary" type="button" ${busy || !supported ? "disabled" : ""}>${busyAction === "install" ? tHtml("下载安装中…") : installed && !st?.needs_upgrade ? tHtml("重新下载安装") : tHtml("自动下载内核")}</button>
             </div>
             <div class="fk-action-row">
               <div class="fk-action-info">
                 <div class="fk-action-title">${tHtml("手动导入 zip")}</div>
-                <div class="fk-action-desc">${tHtml("直接选择本地已下载好的内核 zip（{0}）导入安装", FP_KERNEL_PINNED_WIN64_ZIP)}</div>
+                <div class="fk-action-desc">${tHtml("直接选择本地已下载好的内核 zip 导入安装（自动识别版本；旧内核自动保留为可切换备份）")}</div>
               </div>
               <button id="fk-import-btn" class="btn" type="button" ${busy || !supported ? "disabled" : ""}>${busyAction === "import" ? tHtml("导入中…") : tHtml("手动导入 zip")}</button>
             </div>
@@ -12219,7 +12326,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   )
                   .join("")}
                 <div class="settings-nav-footer">
-                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.16</div>
+                  <div class="settings-version-label" title="${tHtml("当前程序版本")}">指挥室 v31.17</div>
                 </div>
               </aside>
               <div class="settings-content-col">
@@ -17208,9 +17315,11 @@ function renderDirectChatShell(
               const mediaItems = msg.media ?? [];
               const mediaHtml = renderMessageMediaHtml(mediaItems, { providerId: cfg.providerId, accountUuid: cfg.uuid });
               const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
-              const displayDirectContent = hasNoteActions
+              const rawDirectContent = hasNoteActions
                 ? stripNoteActionBlocksForDisplay(msg.content)
                 : msg.content;
+              const displayDirectContent =
+                cfg.providerId === "muse" ? stripInternalWidgetTags(rawDirectContent) : rawDirectContent;
               const noteActionsHtml = renderAiNoteActionsHtml(
                 state,
                 "direct",
@@ -17747,7 +17856,9 @@ function renderNativeDirectStageCard(
         quotaRemainingPercent(d.planUsedPercent) !== null && quotaValueNumbers(d.planValue)
           ? `${planLabelRem}${quotaValueNumbers(d.planValue)}`
           : planLabelRem;
-      const parts = [tBackend(d.planLabel), planRemPart];
+      const parts = isMuseQuotaPlanLabel(d.planLabel)
+        ? [planRemPart]
+        : [tBackend(d.planLabel), planRemPart];
       if (d.extraLabel || d.extraUsedPercent !== null || d.extraValue) {
         parts.push(
           quotaRemainingLabel(d.extraUsedPercent, d.extraLabel, d.extraSubtext, {
@@ -19026,8 +19137,33 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
   return out.join("");
 }
 
+/** v31.17：剥离 Muse 内部 UI 占位标签 [[hatch_widget:...]]（含换行收尾空行清理）；不误伤普通方括号内容。 */
+function stripInternalWidgetTags(text: string): string {
+  if (!text || !text.includes("[[hatch_widget:")) return text;
+  let out = "";
+  let rest = text;
+  while (true) {
+    const start = rest.indexOf("[[hatch_widget:");
+    if (start < 0) {
+      out += rest;
+      break;
+    }
+    out += rest.slice(0, start);
+    const after = rest.slice(start);
+    const end = after.indexOf("]]");
+    if (end < 0) {
+      rest = "";
+      break;
+    }
+    rest = after.slice(end + 2);
+    if (rest.startsWith("\r")) rest = rest.slice(1);
+    if (rest.startsWith("\n")) rest = rest.slice(1);
+  }
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
-  const normalized = content.replace(/\r\n/g, "\n");
+  const normalized = stripInternalWidgetTags(content).replace(/\r\n/g, "\n");
   const fenceRegex = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g;
   let out = "";
   let cursor = 0;
@@ -19572,9 +19708,11 @@ function renderGroupMessagesHtml(
             const mediaHtml = renderMessageMediaHtml(mediaItems, { providerId: senderKey?.providerId, accountUuid: senderKey?.uuid });
 
             const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
-            const displayGroupContent = hasNoteActions
+            const rawGroupContent = hasNoteActions
               ? stripNoteActionBlocksForDisplay(msg.content)
               : msg.content;
+            const displayGroupContent =
+              senderKey?.providerId === "muse" ? stripInternalWidgetTags(rawGroupContent) : rawGroupContent;
             const noteActionsHtml = renderAiNoteActionsHtml(
               state,
               "group",
@@ -22626,6 +22764,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       kernelUpdate: null,
       kernelUpdateChecking: false,
       kernelUpdateError: null,
+      kernels: null,
+      kernelsLoading: true,
     });
     try {
       const status = await invoke<FpKernelStatusPayload>("check_fp_kernel_status");
@@ -22643,7 +22783,50 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     }
+    await refreshInstalledKernelsInModal();
     await refreshOldKernelScanInModal();
+  });
+
+  // v31.17：「切换 / 替换内核」——点「切换到此内核」一键换用另一版本（不动账号数据/Cookie/代理/时区/FP #）。
+  document.querySelectorAll<HTMLElement>("[data-fk-switch-path]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "fp-kernel" || modal.busy) return;
+      const path = btn.dataset.fkSwitchPath || "";
+      if (!path) return;
+      modal.busy = true;
+      modal.busyAction = "switch";
+      modal.error = null;
+      modal.message = null;
+      modal.removeResult = null;
+      modal.cacheResult = null;
+      render();
+      try {
+        const list = await invoke<InstalledKernelListPayload>("switch_fp_kernel", { path });
+        const status = await invoke<FpKernelStatusPayload>("check_fp_kernel_status");
+        applyFpKernelStatus(status);
+        updateFpKernelButton();
+        if (modal.kind === "fp-kernel") {
+          modal.kernels = list;
+          modal.status = status;
+          modal.message = t(
+            "已切换到 {0}；新打开或重新弹出的账号窗口将使用该内核，账号资料、Cookie、代理、时区与 FP # 种子均未改动。",
+            list.activeLabel || formatFpKernelInstalledLabel(status)
+          );
+          modal.busy = false;
+          modal.busyAction = null;
+          render();
+        }
+        void refreshOldKernelScanInModal();
+      } catch (err) {
+        if (modal.kind === "fp-kernel") {
+          modal.error = t("切换内核失败：{0}", String(err));
+          modal.message = null;
+          modal.busy = false;
+          modal.busyAction = null;
+          render();
+        }
+      }
+    });
   });
 
   document.querySelector("#fk-clear-cache-btn")?.addEventListener("click", async () => {
@@ -22681,7 +22864,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.error = null;
     modal.removeResult = null;
     modal.cacheResult = null;
-    modal.message = t("正在下载并安装指纹内核 {0}，请稍候…", FP_KERNEL_PINNED_LABEL);
+    modal.message = t("正在下载并安装指纹内核，请稍候…");
     render();
     try {
       const out = await invoke<FpKernelStatusPayload>("install_fp_kernel");
@@ -22689,11 +22872,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       updateFpKernelButton();
       if (modal.kind === "fp-kernel") {
         modal.status = out;
-        modal.message = t("指纹内核 {0} 安装完成。", FP_KERNEL_PINNED_LABEL);
+        modal.message = t("指纹内核 {0} 安装完成。", formatFpKernelInstalledLabel(out));
         modal.busy = false;
         modal.busyAction = null;
         render();
       }
+      void refreshInstalledKernelsInModal();
+      void refreshOldKernelScanInModal();
     } catch (err) {
       if (modal.kind === "fp-kernel") {
         modal.error = t("安装指纹内核失败：{0}", String(err));
@@ -22713,7 +22898,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.error = null;
     modal.removeResult = null;
     modal.cacheResult = null;
-    modal.message = t("请选择本地的 {0} 压缩包…", FP_KERNEL_PINNED_WIN64_ZIP);
+    modal.message = t("请选择本地已下载好的内核 zip 压缩包…");
     render();
     try {
       const out = await invoke<FpKernelStatusPayload | null>("import_fp_kernel_zip");
@@ -22722,13 +22907,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           applyFpKernelStatus(out);
           updateFpKernelButton();
           modal.status = out;
-          modal.message = t("指纹内核 {0} 导入安装完成。", FP_KERNEL_PINNED_LABEL);
+          modal.message = t("指纹内核 {0} 导入安装完成。", formatFpKernelInstalledLabel(out));
         } else {
           modal.message = null;
         }
         modal.busy = false;
         modal.busyAction = null;
         render();
+      }
+      if (out) {
+        void refreshInstalledKernelsInModal();
+        void refreshOldKernelScanInModal();
       }
     } catch (err) {
       if (modal.kind === "fp-kernel") {
@@ -22785,13 +22974,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       updateFpKernelButton();
       if (modal.kind === "fp-kernel") {
         modal.status = out;
-        modal.message = t("内核更新安装完成：{0}", formatFpKernelInstalledLabel(out));
+        modal.message = t("内核更新安装完成：{0}（旧版本已保留为可切换备份）", formatFpKernelInstalledLabel(out));
         modal.kernelUpdate = null;
         modal.kernelUpdateError = null;
         modal.busy = false;
         modal.busyAction = null;
         render();
       }
+      void refreshInstalledKernelsInModal();
+      void refreshOldKernelScanInModal();
     } catch (err) {
       if (modal.kind === "fp-kernel") {
         modal.error = t("安装内核更新失败：{0}", String(err));
@@ -22824,7 +23015,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const confirmText = t(
       "确认一键清理以下旧内核残留？\n\n{0}\n\n当前保留：{1}\n并保留 com.commandroom.app 中全部指纹 / Cookie / 配置。",
       lines.join("\n"),
-      scan?.currentName || FP_KERNEL_PINNED_LABEL
+      scan?.currentName || t("当前内核")
     );
     const ok = typeof window.confirm === "function" ? window.confirm(confirmText) : true;
     if (!ok) return;
@@ -22845,6 +23036,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         modal.busyAction = null;
         render();
       }
+      void refreshInstalledKernelsInModal();
     } catch (err) {
       if (modal.kind === "fp-kernel") {
         modal.error = t("清理旧内核失败：{0}", String(err));
