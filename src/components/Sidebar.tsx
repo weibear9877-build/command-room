@@ -1,0 +1,911 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { AccountRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo } from "../types";
+import * as api from "../lib/ipc";
+import {
+  acceptSnapshot,
+  clearUnread,
+  confirmAction,
+  notifyInlineError,
+  openSettings,
+  parseSplitSlotKey,
+  selectGroup,
+  setModal,
+  splitKeyOf,
+  switchToAccount,
+  useStore,
+} from "../lib/store";
+import {
+  buildSidebarQuotaSummary,
+  localizeAccountAlias,
+  resolveAccountPresence,
+  resolveQuotaState,
+  supportsLightweightMode,
+  usesNativeDirectStage,
+  type AccountPresence,
+  type SidebarQuotaSummary,
+} from "../lib/quota";
+import { formatShortTime, latestMessageTimestamp } from "../lib/format";
+import { AccountAvatar, PresenceDot, ProviderLogo, QuotaCard, avatarText } from "./common";
+import { Icon } from "./Icons";
+import { t, tBackend } from "../i18n";
+
+const PINNED_KEY = "maam.desktop.pinnedIds";
+const COLLAPSED_KEY = "maam.desktop.collapsedGroups";
+
+function loadStringArray(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveStringArray(key: string, values: Iterable<string>): void {
+  try {
+    localStorage.setItem(key, JSON.stringify([...values]));
+  } catch {
+    // ignore
+  }
+}
+
+// ---------- Quota strip ----------
+function QuotaStrip({ acc, summary }: { acc: AccountRecord; summary: SidebarQuotaSummary | null }) {
+  if (!summary) return null;
+  const bar =
+    summary.barPct !== null ? (
+      <span className={`qs-track ${summary.tone}`}>
+        <i style={{ width: `${Math.max(0, Math.min(100, summary.barPct))}%` }} />
+      </span>
+    ) : null;
+  return (
+    <div className="qs-strip" data-quota-uuid={acc.uuid} data-quota-provider={acc.providerId}>
+      {bar}
+      <span className="qs-text">{summary.wideText}</span>
+      {summary.resetText ? <span className="qs-reset">· {summary.resetText}</span> : null}
+    </div>
+  );
+}
+
+// ---------- Group avatar grid ----------
+function GroupAvatarGrid({ snapshot, group, size = 38 }: { snapshot: ManagerSnapshot; group: GroupChatRecord; size?: number }) {
+  const members = group.members.slice(0, 4);
+  const cell = Math.floor((size - 4) / 2);
+  return (
+    <span className="group-avatar" style={{ width: size, height: size }}>
+      {members.map((m, i) => {
+        const acc = snapshot.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
+        const prov = snapshot.providers.find((p) => p.id === m.providerId);
+        return (
+          <span key={`${m.providerId}:${m.uuid}`} className="group-avatar-cell" style={{ width: cell, height: cell, order: i }}>
+            {acc?.avatarUrl ? (
+              <img src={acc.avatarUrl} alt="" className="avatar-img" draggable={false} />
+            ) : acc ? (
+              <span className="group-avatar-initial">{avatarText(acc)}</span>
+            ) : (
+              <ProviderLogo provider={prov} size={cell - 4} />
+            )}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+interface QuotaHoverState {
+  providerId: string;
+  uuid: string;
+  top: number;
+  left: number;
+  width: number;
+}
+
+// ---------- Account row ----------
+interface AccountRowProps {
+  acc: AccountRecord;
+  provider?: ProviderInfo;
+  active: boolean;
+  openOnStage: boolean;
+  presence: AccountPresence;
+  quota: SidebarQuotaSummary | null;
+  preview: string;
+  previewWarn: boolean;
+  timeText: string;
+  pinned: boolean;
+  unread: number;
+  batchMode: boolean;
+  checked: boolean;
+  switching: boolean;
+  onClick: (acc: AccountRecord) => void;
+  onContextMenu: (ev: React.MouseEvent, acc: AccountRecord) => void;
+  onToggleCheck: (key: string) => void;
+  onTogglePin: (id: string) => void;
+  onRemove: (acc: AccountRecord) => void;
+  onHoverQuota: (acc: AccountRecord, el: HTMLElement | null) => void;
+}
+
+const AccountRow = React.memo(function AccountRow({
+  acc,
+  provider,
+  active,
+  openOnStage,
+  presence,
+  quota,
+  preview,
+  previewWarn,
+  timeText,
+  pinned,
+  unread,
+  batchMode,
+  checked,
+  switching,
+  onClick,
+  onContextMenu,
+  onToggleCheck,
+  onTogglePin,
+  onRemove,
+  onHoverQuota,
+}: AccountRowProps) {
+  const id = `acc:${acc.providerId}:${acc.uuid}`;
+  return (
+    <div
+      className={`sb-row ${openOnStage ? "open" : ""} ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""}`}
+      data-account-key={`${acc.providerId}:${acc.uuid}`}
+      onClick={() => onClick(acc)}
+      onContextMenu={(ev) => onContextMenu(ev, acc)}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(ev) => {
+        if (ev.key === "Enter") onClick(acc);
+      }}
+    >
+      {batchMode ? (
+        <span
+          className={`sb-check ${checked ? "checked" : ""}`}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            onToggleCheck(id);
+          }}
+          role="checkbox"
+          aria-checked={checked}
+        >
+          {checked ? <Icon name="check" size={11} strokeWidth={2.6} /> : null}
+        </span>
+      ) : null}
+      <AccountAvatar acc={acc} provider={provider} presence={presence.state} />
+      <div className="sb-row-main">
+        <div className="sb-row-top">
+          <span className="sb-name">{localizeAccountAlias(acc.alias)}</span>
+          {timeText ? <span className="sb-time">{timeText}</span> : null}
+        </div>
+        {preview ? <div className={`sb-preview ${previewWarn ? "warn" : ""}`}>{preview}</div> : null}
+        {presence.state !== "offline" ? (
+          <div
+            className="qs-hover-zone"
+            onMouseEnter={(ev) => onHoverQuota(acc, ev.currentTarget)}
+            onMouseLeave={() => onHoverQuota(acc, null)}
+          >
+            <QuotaStrip acc={acc} summary={quota} />
+          </div>
+        ) : null}
+      </div>
+      {unread > 0 ? <span className="sb-unread">{unread > 99 ? "99+" : unread}</span> : null}
+      {!batchMode ? (
+        <span className="sb-row-ops" onClick={(ev) => ev.stopPropagation()}>
+          <button type="button" className={`sb-op ${pinned ? "active" : ""}`} title={pinned ? t("取消置顶") : t("置顶会话")} onClick={() => onTogglePin(id)}>
+            <Icon name="pin" size={13} />
+          </button>
+          <button type="button" className="sb-op danger" title={t("移除该账号")} onClick={() => onRemove(acc)}>
+            <Icon name="trash" size={13} />
+          </button>
+        </span>
+      ) : null}
+    </div>
+  );
+});
+
+// ---------- Group row ----------
+interface GroupRowProps {
+  snapshot: ManagerSnapshot;
+  group: GroupChatRecord;
+  active: boolean;
+  preview: string;
+  timeText: string;
+  pinned: boolean;
+  unread: number;
+  onClick: (id: string) => void;
+  onTogglePin: (id: string) => void;
+}
+
+const GroupRow = React.memo(function GroupRow({ snapshot, group, active, preview, timeText, pinned, unread, onClick, onTogglePin }: GroupRowProps) {
+  const id = `group:${group.id}`;
+  return (
+    <div className={`sb-row sb-group-row ${active ? "open active" : ""} ${pinned ? "pinned" : ""}`} onClick={() => onClick(group.id)} role="button" tabIndex={0}>
+      <GroupAvatarGrid snapshot={snapshot} group={group} />
+      <div className="sb-row-main">
+        <div className="sb-row-top">
+          <span className="sb-name">{group.name}</span>
+          {timeText ? <span className="sb-time">{timeText}</span> : null}
+        </div>
+        <div className="sb-preview">{preview}</div>
+        <div className="sb-group-meta">{t("{0} 个成员", group.members.length)}</div>
+      </div>
+      {unread > 0 ? <span className="sb-unread">{unread > 99 ? "99+" : unread}</span> : null}
+      <span className="sb-row-ops" onClick={(ev) => ev.stopPropagation()}>
+        <button type="button" className={`sb-op ${pinned ? "active" : ""}`} title={pinned ? t("取消置顶") : t("置顶会话")} onClick={() => onTogglePin(id)}>
+          <Icon name="pin" size={13} />
+        </button>
+      </span>
+    </div>
+  );
+});
+
+// ---------- Context menu ----------
+interface CtxMenuState {
+  x: number;
+  y: number;
+  acc: AccountRecord;
+}
+
+function AccountContextMenu({
+  ctx,
+  snapshot,
+  onClose,
+}: {
+  ctx: CtxMenuState;
+  snapshot: ManagerSnapshot;
+  onClose: () => void;
+}) {
+  const acc = ctx.acc;
+  const provider = snapshot.providers.find((p) => p.id === acc.providerId);
+  const native = usesNativeDirectStage(acc, snapshot.platform);
+  const canSwitchMode = supportsLightweightMode(acc, snapshot.platform);
+  const isWindows = snapshot.platform === "windows";
+
+  useEffect(() => {
+    const close = () => onClose();
+    window.addEventListener("mousedown", close);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("blur", close);
+    };
+  }, [onClose]);
+
+  const run = (fn: () => unknown) => {
+    onClose();
+    void Promise.resolve(fn()).catch((err) => notifyInlineError(err));
+  };
+
+  return (
+    <div
+      className="ctx-menu"
+      style={{ left: ctx.x, top: ctx.y }}
+      onMouseDown={(ev) => ev.stopPropagation()}
+      role="menu"
+    >
+      <button type="button" className="ctx-item" onClick={() => run(async () => acceptSnapshot(await api.switchAccount(acc.providerId, acc.uuid)))}>
+        {t("切换到该账号")}
+      </button>
+      <div className="ctx-sep" />
+      <button type="button" className="ctx-item" onClick={() => run(async () => acceptSnapshot(await api.reloadAccount(acc.providerId, acc.uuid)))}>
+        {t("刷新网页")}
+      </button>
+      {canSwitchMode ? (
+        <button
+          type="button"
+          className="ctx-item"
+          onClick={() => run(async () => acceptSnapshot(await api.setAccountLightweightChat(acc.providerId, acc.uuid, !native)))}
+        >
+          {native ? t("切回网页模式") : t("切到协议模式")}
+        </button>
+      ) : null}
+      {isWindows && !native ? (
+        <>
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() =>
+              run(async () => {
+                const seed = await api.rotateFpSeed(acc.providerId, acc.uuid);
+                notifyInlineError(`FP #${seed}`);
+              })
+            }
+          >
+            {t("换新指纹")}
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => run(async () => {
+              await api.sleepFpAccount(acc.uuid);
+            })}
+          >
+            {t("休眠释放")}
+          </button>
+        </>
+      ) : null}
+      <button
+        type="button"
+        className="ctx-item"
+        onClick={() =>
+          run(async () => {
+            await api.copyAccountCookie(acc.providerId, acc.uuid);
+          })
+        }
+      >
+        {t("复制 Cookie")}
+      </button>
+      <button
+        type="button"
+        className="ctx-item"
+        onClick={() => {
+          onClose();
+          void setModal({ kind: "account", mode: "rename", providerId: acc.providerId, account: acc });
+        }}
+      >
+        {t("编辑账号")}
+      </button>
+      <div className="ctx-sep" />
+      <button
+        type="button"
+        className="ctx-item danger"
+        onClick={() => {
+          onClose();
+          confirmAction(
+            t("移除账号"),
+            t("确定移除「{0}」吗？只会从指挥室移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
+            t("移除"),
+            true,
+            () => {
+              void api.removeAccount(acc.providerId, acc.uuid).then(acceptSnapshot).catch(notifyInlineError);
+            }
+          );
+        }}
+      >
+        {t("移除该账号")}
+      </button>
+      {provider ? <div className="ctx-brand">{provider.shortName}</div> : null}
+    </div>
+  );
+}
+
+// ---------- Quick add menu ----------
+function QuickAddMenu({ snapshot, onClose }: { snapshot: ManagerSnapshot; onClose: () => void }) {
+  useEffect(() => {
+    const close = () => onClose();
+    window.addEventListener("mousedown", close);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("blur", close);
+    };
+  }, [onClose]);
+  const providers = snapshot.providers.filter((p) => p.enabled);
+  return (
+    <div className="quick-add-menu" onMouseDown={(ev) => ev.stopPropagation()} role="menu">
+      <button
+        type="button"
+        className="ctx-item"
+        onClick={() => {
+          onClose();
+          void setModal({ kind: "group" });
+        }}
+      >
+        <Icon name="group" size={14} /> {t("发起多 AI 群聊")}
+      </button>
+      <div className="ctx-sep" />
+      {providers.map((p) => (
+        <button
+          key={p.id}
+          type="button"
+          className="ctx-item"
+          onClick={() => {
+            onClose();
+            void setModal({ kind: "account", mode: "add", providerId: p.id });
+          }}
+        >
+          <ProviderLogo provider={p} size={15} /> {t("新增 {0} 账号", p.shortName)}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// ---------- Sidebar ----------
+export function Sidebar() {
+  const snapshot = useStore((s) => s.snapshot);
+  const platformFilter = useStore((s) => s.platformFilter);
+  const splitMode = useStore((s) => s.splitMode);
+  const splitSlots = useStore((s) => s.splitSlots);
+  const switchingKey = useStore((s) => s.switchingKey);
+  const unread = useStore((s) => s.unread);
+  const showDock = useStore((s) => s.showDock);
+  const [query, setQuery] = useState("");
+  const [pins, setPins] = useState<Set<string>>(() => new Set(loadStringArray(PINNED_KEY)));
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(loadStringArray(COLLAPSED_KEY)));
+  const [batchMode, setBatchMode] = useState(false);
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null);
+  const [quickAdd, setQuickAdd] = useState<{ x: number; y: number } | null>(null);
+  const [quotaHover, setQuotaHover] = useState<QuotaHoverState | null>(null);
+  const hoverTimer = useRef<number | undefined>(undefined);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+
+  const togglePin = useCallback((id: string) => {
+    setPins((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      saveStringArray(PINNED_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const toggleCollapsed = useCallback((key: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      saveStringArray(COLLAPSED_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const toggleChecked = useCallback((id: string) => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const exitBatch = useCallback(() => {
+    setBatchMode(false);
+    setChecked(new Set());
+  }, []);
+
+  const handleHoverQuota = useCallback((acc: AccountRecord, el: HTMLElement | null) => {
+    if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+    if (!el) {
+      hoverTimer.current = window.setTimeout(() => setQuotaHover(null), 120);
+      return;
+    }
+    const sb = sidebarRef.current?.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    // Keep the hover card inside the sidebar column: native docked browser panes always paint over the stage.
+    const left = sb ? sb.left + 8 : Math.max(8, r.left);
+    const width = sb ? Math.max(200, sb.width - 16) : 262;
+    const top = Math.max(46, Math.min(window.innerHeight - 190, r.top - 16));
+    setQuotaHover({ providerId: acc.providerId, uuid: acc.uuid, top, left, width });
+  }, []);
+
+  const groupsView = Boolean(snapshot?.activeGroupId);
+  const openKeys = useMemo(() => {
+    const keys = new Set<string>();
+    if (!snapshot) return keys;
+    if (snapshot.platform === "windows" && splitMode > 1 && !groupsView) {
+      for (const s of splitSlots) {
+        const p = parseSplitSlotKey(s);
+        if (p) keys.add(splitKeyOf(p));
+      }
+    } else if (snapshot.activeAccount && !groupsView) {
+      keys.add(splitKeyOf(snapshot.activeAccount));
+    }
+    return keys;
+  }, [snapshot, splitMode, splitSlots, groupsView]);
+
+  const activeKey = snapshot?.activeAccount && !groupsView ? splitKeyOf(snapshot.activeAccount) : "";
+
+  const handleAccountClick = useCallback(
+    (acc: AccountRecord) => {
+      if (batchMode) {
+        toggleChecked(`acc:${acc.providerId}:${acc.uuid}`);
+        return;
+      }
+      void switchToAccount(acc.providerId, acc.uuid);
+    },
+    [batchMode, toggleChecked]
+  );
+
+  const handleGroupClick = useCallback((gid: string) => {
+    clearUnread("group", "", gid);
+    selectGroup(gid);
+  }, []);
+
+  const handleRemove = useCallback((acc: AccountRecord) => {
+    confirmAction(
+      t("移除账号"),
+      t("确定移除「{0}」吗？只会从指挥室移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
+      t("移除"),
+      true,
+      () => {
+        void api.removeAccount(acc.providerId, acc.uuid).then(acceptSnapshot).catch(notifyInlineError);
+      }
+    );
+  }, []);
+
+  const handleContextMenu = useCallback((ev: React.MouseEvent, acc: AccountRecord) => {
+    ev.preventDefault();
+    const sb = sidebarRef.current?.getBoundingClientRect();
+    const minX = sb ? sb.left + 6 : 6;
+    const maxX = sb ? Math.max(minX, sb.right - 206) : window.innerWidth - 206;
+    const x = Math.max(minX, Math.min(ev.clientX, maxX));
+    const y = Math.max(44, Math.min(ev.clientY, window.innerHeight - 340));
+    setCtxMenu({ x, y, acc });
+  }, []);
+
+  const q = query.trim().toLowerCase();
+  const enabledProviders = useMemo(() => (snapshot?.providers ?? []).filter((p) => p.enabled), [snapshot]);
+  const providerMap = useMemo(() => new Map((snapshot?.providers ?? []).map((p) => [p.id, p])), [snapshot]);
+
+  // Build visible account sections
+  const sections = useMemo(() => {
+    if (!snapshot) return [] as Array<{ provider: ProviderInfo; accounts: AccountRecord[] }>;
+    const out: Array<{ provider: ProviderInfo; accounts: AccountRecord[] }> = [];
+    for (const p of enabledProviders) {
+      if (platformFilter !== "all" && platformFilter !== "group" && platformFilter !== p.id) continue;
+      if (platformFilter === "group") continue;
+      let accs = snapshot.accounts.filter((a) => a.providerId === p.id);
+      if (q) {
+        accs = accs.filter(
+          (a) =>
+            a.alias.toLowerCase().includes(q) ||
+            p.name.toLowerCase().includes(q) ||
+            p.shortName.toLowerCase().includes(q) ||
+            (a.proxyUrl ?? "").toLowerCase().includes(q)
+        );
+      }
+      if (accs.length === 0) continue;
+      out.push({ provider: p, accounts: accs });
+    }
+    return out;
+  }, [snapshot, enabledProviders, platformFilter, q]);
+
+  const visibleGroups = useMemo(() => {
+    if (!snapshot) return [] as GroupChatRecord[];
+    let gs = snapshot.groupChats;
+    if (platformFilter !== "all" && platformFilter !== "group") return [];
+    if (q) gs = gs.filter((g) => g.name.toLowerCase().includes(q));
+    return gs.slice().sort((a, b) => latestMessageTimestamp(b.messages) - latestMessageTimestamp(a.messages));
+  }, [snapshot, platformFilter, q]);
+
+  const visibleAccounts = useMemo(() => sections.flatMap((s) => s.accounts), [sections]);
+  const checkedAccountKeys = useMemo(() => Array.from(checked).filter((k) => k.startsWith("acc:")).map((k) => k.slice(4)), [checked]);
+
+  if (!snapshot) return <aside className="sidebar" ref={sidebarRef} />;
+
+  const renderAccountRow = (acc: AccountRecord, provider: ProviderInfo) => {
+    const id = `acc:${acc.providerId}:${acc.uuid}`;
+    const dc = (snapshot.cueDirectChats ?? []).find((c) => (c.providerId ?? "cue") === acc.providerId && c.accountUuid === acc.uuid);
+    const lastDirect = dc?.messages[dc.messages.length - 1];
+    const presence = resolveAccountPresence(snapshot, acc);
+    const quotaState = resolveQuotaState(acc);
+    const quota = buildSidebarQuotaSummary(acc, presence, quotaState);
+    const pageErr = (snapshot.accountErrors ?? []).find((e) => e.providerId === acc.providerId && e.uuid === acc.uuid)?.message;
+    let preview = "";
+    let previewWarn = false;
+    if (presence.state === "offline") {
+      preview = pageErr ? tBackend(pageErr) : t("登录态失效，请重登");
+      previewWarn = true;
+    } else if (lastDirect) {
+      preview = lastDirect.content.trim().replace(/\s+/g, " ").slice(0, 80) || (lastDirect.media?.length ? t("[附件]") : "");
+      if (lastDirect.role === "user") preview = `${t("我")}: ${preview}`;
+    }
+    const latestTs = latestMessageTimestamp(dc?.messages);
+    const key = splitKeyOf(acc);
+    const switching = Boolean(switchingKey && switchingKey.providerId === acc.providerId && switchingKey.uuid === acc.uuid);
+    return (
+      <AccountRow
+        key={`${acc.providerId}:${acc.uuid}`}
+        acc={acc}
+        provider={provider}
+        active={activeKey === key}
+        openOnStage={openKeys.has(key)}
+        presence={presence}
+        quota={quota}
+        preview={preview}
+        previewWarn={previewWarn}
+        timeText={latestTs ? formatShortTime(latestTs) : ""}
+        pinned={pins.has(id)}
+        unread={unread[`acc:${acc.providerId}:${acc.uuid}`] ?? 0}
+        batchMode={batchMode}
+        checked={checked.has(id)}
+        switching={switching}
+        onClick={handleAccountClick}
+        onContextMenu={handleContextMenu}
+        onToggleCheck={toggleChecked}
+        onTogglePin={togglePin}
+        onRemove={handleRemove}
+        onHoverQuota={handleHoverQuota}
+      />
+    );
+  };
+
+  const renderGroupRow = (g: GroupChatRecord) => {
+    const last = g.messages[g.messages.length - 1];
+    const preview = last
+      ? last.content.trim()
+        ? `${last.senderName || (last.role === "user" ? t("我") : "AI")}: ${last.content.trim().replace(/\s+/g, " ").slice(0, 70)}`
+        : last.media && last.media.length > 0
+          ? t("{0}: [附件 {1}]", last.senderName || "AI", last.media.length)
+          : t("{0} 位成员协同", g.members.length)
+      : t("{0} 个 AI 成员 · 点击进入协同", g.members.length);
+    const ts = latestMessageTimestamp(g.messages) || g.createdAtMs;
+    return (
+      <GroupRow
+        key={g.id}
+        snapshot={snapshot}
+        group={g}
+        active={snapshot.activeGroupId === g.id}
+        preview={preview}
+        timeText={ts ? formatShortTime(ts) : ""}
+        pinned={pins.has(`group:${g.id}`)}
+        unread={unread[`group:${g.id}`] ?? 0}
+        onClick={handleGroupClick}
+        onTogglePin={togglePin}
+      />
+    );
+  };
+
+  const pinnedAccounts = visibleAccounts.filter((a) => pins.has(`acc:${a.providerId}:${a.uuid}`));
+  const pinnedGroups = visibleGroups.filter((g) => pins.has(`group:${g.id}`));
+  const hasPinned = platformFilter === "all" && !q && (pinnedAccounts.length > 0 || pinnedGroups.length > 0);
+  const groupsCollapsed = collapsed.has("groups:all");
+
+  const runBatch = async (label: string, fn: (accs: AccountRecord[]) => Promise<void>) => {
+    if (batchBusy) return;
+    const accs = visibleAccounts.filter((a) => checked.has(`acc:${a.providerId}:${a.uuid}`));
+    if (accs.length === 0) return;
+    setBatchBusy(true);
+    try {
+      await fn(accs);
+      exitBatch();
+    } catch (err) {
+      notifyInlineError(err);
+    } finally {
+      setBatchBusy(false);
+    }
+    void label;
+  };
+
+  const hoverAcc = quotaHover ? snapshot.accounts.find((a) => a.providerId === quotaHover.providerId && a.uuid === quotaHover.uuid) : undefined;
+  const hoverProv = hoverAcc ? providerMap.get(hoverAcc.providerId) : undefined;
+
+  return (
+    <aside className="sidebar" ref={sidebarRef}>
+      <div className="sb-header">
+        <div className="sb-search">
+          <Icon name="search" size={14} />
+          <input
+            type="text"
+            value={query}
+            placeholder={t("搜索会话、AI 或群聊…")}
+            onChange={(ev) => setQuery(ev.target.value)}
+            autoComplete="off"
+          />
+          {query ? (
+            <button type="button" className="sb-search-clear" onClick={() => setQuery("")} title={t("清除搜索")}>
+              <Icon name="close" size={11} strokeWidth={2.4} />
+            </button>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          className={`sb-tool-btn ${batchMode ? "active" : ""}`}
+          title={batchMode ? t("退出批量") : t("批量管理")}
+          onClick={() => (batchMode ? exitBatch() : setBatchMode(true))}
+        >
+          <Icon name="check" size={15} strokeWidth={2.2} />
+        </button>
+        <button
+          type="button"
+          className={`sb-tool-btn ${quickAdd ? "active" : ""}`}
+          title={t("快速新建")}
+          onClick={(ev) => {
+            const r = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+            const sb = sidebarRef.current?.getBoundingClientRect();
+            const x = sb ? Math.max(sb.left + 6, sb.right - 206) : r.right - 206;
+            setQuickAdd({ x, y: r.bottom + 6 });
+          }}
+        >
+          <Icon name="plus" size={17} strokeWidth={2.1} />
+        </button>
+      </div>
+
+      <div className="sb-list">
+        {hasPinned ? (
+          <div className="sb-section">
+            <button type="button" className="sb-section-head" onClick={() => toggleCollapsed("__pinned__")}>
+              <Icon name={collapsed.has("__pinned__") ? "chevron-right" : "chevron-down"} size={11} strokeWidth={2.4} />
+              <span className="sb-section-title">{t("置顶")}</span>
+              <span className="sb-section-count">{pinnedAccounts.length + pinnedGroups.length}</span>
+            </button>
+            {!collapsed.has("__pinned__") ? (
+              <div className="sb-section-rows">
+                {pinnedGroups.map(renderGroupRow)}
+                {pinnedAccounts.map((a) => {
+                  const p = providerMap.get(a.providerId);
+                  return p ? renderAccountRow(a, p) : null;
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {visibleGroups.length > 0 ? (
+          <div className="sb-section">
+            {platformFilter === "all" && !q ? (
+              <button type="button" className="sb-section-head" onClick={() => toggleCollapsed("groups:all")}>
+                <Icon name={groupsCollapsed ? "chevron-right" : "chevron-down"} size={11} strokeWidth={2.4} />
+                <span className="sb-section-title">{t("群聊")}</span>
+                <span className="sb-section-count">{visibleGroups.length}</span>
+              </button>
+            ) : null}
+            {!groupsCollapsed || q || platformFilter !== "all" ? (
+              <div className="sb-section-rows">{visibleGroups.map(renderGroupRow)}</div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {sections.map(({ provider, accounts }) => {
+          const ckey = `provider:${provider.id}`;
+          const isCollapsed = !q && collapsed.has(ckey);
+          return (
+            <div className="sb-section" key={provider.id}>
+              <button type="button" className="sb-section-head" onClick={() => toggleCollapsed(ckey)}>
+                <Icon name={isCollapsed ? "chevron-right" : "chevron-down"} size={11} strokeWidth={2.4} />
+                <span className="sb-section-title">{provider.shortName}</span>
+                <span className="sb-section-count">{accounts.length}</span>
+              </button>
+              {!isCollapsed ? <div className="sb-section-rows">{accounts.map((a) => renderAccountRow(a, provider))}</div> : null}
+            </div>
+          );
+        })}
+
+        {sections.length === 0 && visibleGroups.length === 0 ? (
+          <div className="sb-empty">
+            <div>{q ? t("未找到匹配的会话") : t("暂无账号或群聊")}</div>
+            {!q && platformFilter !== "all" && platformFilter !== "group" ? (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void setModal({ kind: "account", mode: "add", providerId: platformFilter })}
+              >
+                {t("新增账号")}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {batchMode ? (
+        <div className="sb-batch-bar">
+          <div className="sb-batch-top">
+            <span className="sb-batch-count">{t("已选 {0} 个", checkedAccountKeys.length)}</span>
+            <div className="sb-batch-links">
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => setChecked(new Set(visibleAccounts.map((a) => `acc:${a.providerId}:${a.uuid}`)))}
+              >
+                {t("全选")}
+              </button>
+              <button type="button" className="link-btn" onClick={() => setChecked(new Set())}>
+                {t("取消")}
+              </button>
+            </div>
+          </div>
+          <div className="sb-batch-actions">
+            <button
+              type="button"
+              className="btn sm"
+              disabled={batchBusy || checkedAccountKeys.length === 0}
+              onClick={() =>
+                void runBatch("proto", async (accs) => {
+                  for (const a of accs) {
+                    if (supportsLightweightMode(a, snapshot.platform) && !usesNativeDirectStage(a, snapshot.platform)) {
+                      const snap = await api.setAccountLightweightChat(a.providerId, a.uuid, true);
+                      acceptSnapshot(snap);
+                    }
+                  }
+                })
+              }
+            >
+              {t("批量转协议")}
+            </button>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={batchBusy || checkedAccountKeys.length === 0}
+              onClick={() =>
+                void runBatch("sleep", async (accs) => {
+                  for (const a of accs) {
+                    if (!usesNativeDirectStage(a, snapshot.platform)) {
+                      await api.sleepFpAccount(a.uuid).catch(() => {});
+                    }
+                  }
+                })
+              }
+            >
+              {t("批量休眠")}
+            </button>
+            <button
+              type="button"
+              className="btn sm danger"
+              disabled={batchBusy || checkedAccountKeys.length === 0}
+              onClick={() => {
+                const accs = visibleAccounts.filter((a) => checked.has(`acc:${a.providerId}:${a.uuid}`));
+                if (accs.length === 0) return;
+                confirmAction(
+                  t("批量移除账号"),
+                  t("确定移除选中的 {0} 个账号吗？只会从指挥室移除，不会删除远端平台账号，且无法撤销。", accs.length),
+                  t("移除 {0} 个账号", accs.length),
+                  true,
+                  () => {
+                    void (async () => {
+                      setBatchBusy(true);
+                      try {
+                        for (const a of accs) {
+                          const snap = await api.removeAccount(a.providerId, a.uuid);
+                          acceptSnapshot(snap);
+                        }
+                        exitBatch();
+                      } catch (err) {
+                        notifyInlineError(err);
+                      } finally {
+                        setBatchBusy(false);
+                      }
+                    })();
+                  }
+                );
+              }}
+            >
+              {t("批量删除")}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {!showDock ? (
+        <button type="button" className="sb-gear-btn" onClick={() => openSettings("general")} title={t("设置")}>
+          <Icon name="settings" size={15} />
+          <span>{t("设置")}</span>
+        </button>
+      ) : null}
+      {ctxMenu ? <AccountContextMenu ctx={ctxMenu} snapshot={snapshot} onClose={() => setCtxMenu(null)} /> : null}
+      {quickAdd ? <QuickAddMenu snapshot={snapshot} onClose={() => setQuickAdd(null)} /> : null}
+      {hoverAcc ? (
+        <div
+          className="quota-hover-card"
+          style={{ top: quotaHover!.top, left: quotaHover!.left, width: quotaHover!.width }}
+          onMouseEnter={() => {
+            if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+          }}
+          onMouseLeave={() => {
+            hoverTimer.current = window.setTimeout(() => setQuotaHover(null), 120);
+          }}
+        >
+          <div className="quota-hover-head">
+            <span className="quota-hover-name">{localizeAccountAlias(hoverAcc.alias)}</span>
+            <span className="quota-hover-sub">{hoverProv?.shortName ?? hoverAcc.providerId}</span>
+            <PresenceDot state={resolveAccountPresence(snapshot, hoverAcc).state} />
+          </div>
+          {hoverAcc.quotaDetail ? (
+            <QuotaCard
+              detail={hoverAcc.quotaDetail}
+              status={resolveQuotaState(hoverAcc).status}
+              extraDepleted={resolveQuotaState(hoverAcc).extraDepleted}
+            />
+          ) : (
+            <div className="quota-hover-fallback">{tBackend(hoverAcc.quotaText ?? "")}</div>
+          )}
+        </div>
+      ) : null}
+    </aside>
+  );
+}

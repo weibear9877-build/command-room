@@ -1,0 +1,520 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { AccountRecord, CueAgentProfile, DirectUploadAttachment, GroupChatMessage, ProviderInfo } from "../types";
+import * as api from "../lib/ipc";
+import {
+  acceptSnapshot,
+  confirmAction,
+  notifyInlineError,
+  switchToAccount,
+  toggleDetailDrawer,
+  useStore,
+} from "../lib/store";
+import {
+  formatCompactSidebarReset,
+  fpAccountRouteLabel,
+  localizeAccountAlias,
+  quotaRemainingLabel,
+  quotaRemainingPercent,
+  quotaValueNumbers,
+  resolveAccountPresence,
+  resolveQuotaState,
+  splitQuotaValue,
+  supportsLightweightMode,
+  resolveAccountPoolSummary,
+  findBestAvailableAccount,
+} from "../lib/quota";
+import { shortRoutePillLabel as shortRoute } from "../lib/format";
+import { formatChatDividerTime } from "../lib/format";
+import { CueAgentAvatar, CueHeaderBar } from "./CueHeaderBar";
+import { MessageList } from "./MessageList";
+import { Composer, clearDraft } from "./Composer";
+import { IconButton, PresenceDot, ProviderLogo, Segmented, Spinner } from "./common";
+import { Icon } from "./Icons";
+import { t, tBackend } from "../i18n";
+
+export function useFpAccountState(uuid: string, auth = false) {
+  const [st, setSt] = useState<{ seed: number; customSeed: boolean; detached: boolean; running: boolean } | null>(null);
+  const load = useCallback(() => {
+    if (!uuid) return;
+    void api
+      .getFpAccountState(uuid, auth)
+      .then((r) => setSt({ seed: r.seed, customSeed: r.customSeed, detached: r.detached, running: r.running }))
+      .catch(() => {});
+  }, [uuid, auth]);
+  useEffect(() => {
+    setSt(null);
+    load();
+    const onResync = () => load();
+    window.addEventListener("commandroom:fp-resync", onResync);
+    return () => window.removeEventListener("commandroom:fp-resync", onResync);
+  }, [load]);
+  return { state: st, reload: load };
+}
+
+export function buildConversationMarkdown(title: string, messages: GroupChatMessage[]): string {
+  const lines = [`# ${title}`, ""];
+  for (const m of messages) {
+    const who = m.role === "user" ? t("我") : m.senderName || "AI";
+    lines.push(`## ${who} · ${formatChatDividerTime(m.createdAtMs)}`, "", m.content.trim(), "");
+    for (const media of m.media ?? []) {
+      lines.push(`- [${media.kind}] ${media.name ?? media.url}`);
+    }
+    if ((m.media?.length ?? 0) > 0) lines.push("");
+  }
+  return lines.join("\n");
+}
+
+export function directChatView(acc: AccountRecord, snapshot: import("../types").ManagerSnapshot) {
+  const pid = acc.providerId;
+  const chat = (snapshot.cueDirectChats ?? []).find((c) => (c.providerId ?? "cue") === pid && c.accountUuid === acc.uuid);
+  const allMessages = chat?.messages ?? [];
+  const activeTopicId = chat?.activeTopicId ?? "";
+  const owner = `direct:${pid}:${acc.uuid}:${activeTopicId}`;
+  const historyStart = snapshot.historyStarts?.[owner] ?? 0;
+  const cueAgents = pid === "cue" ? acc.cueAgents ?? [] : [];
+  const topicAgentUid = activeTopicId.startsWith("cue-agent-") ? activeTopicId.slice("cue-agent-".length) : "";
+  const activeCueAgent: CueAgentProfile | undefined =
+    (topicAgentUid ? cueAgents.find((a) => a.agentUid === topicAgentUid) : undefined) ??
+    cueAgents.find((a) => a.agentUid === acc.activeCueAgentUid) ??
+    cueAgents.find((a) => !a.isChannel) ??
+    cueAgents[0];
+  const typingRaw = pid === "cue" ? snapshot.cueStreamTyping?.[acc.uuid] : undefined;
+  const typing = typingRaw && allMessages.some((m) => m.id === typingRaw.anchorMsgId) ? typingRaw : undefined;
+  return { chat, allMessages, owner, historyStart, cueAgents, activeCueAgent, typing };
+}
+
+export function DirectChatPane({
+  acc,
+  provider,
+  snapshot,
+  compact = false,
+}: {
+  acc: AccountRecord;
+  provider?: ProviderInfo;
+  snapshot: import("../types").ManagerSnapshot;
+  compact?: boolean;
+}) {
+  const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
+  const { chat, allMessages, owner, historyStart, cueAgents, activeCueAgent, typing } = directChatView(acc, snapshot);
+  const isCue = acc.providerId === "cue";
+  const displayName = localizeAccountAlias(acc.alias);
+  const presence = resolveAccountPresence(snapshot, acc);
+  const quotaState = resolveQuotaState(acc);
+  const fpState = useFpAccountState(acc.uuid);
+  const platform = snapshot.platform;
+  const supportsMode = supportsLightweightMode(acc, platform);
+
+  const [sending, setSending] = useState(false);
+  const [stageError, setStageError] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [topicsOpen, setTopicsOpen] = useState(false);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const topicsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setStageError("");
+    setSearchOpen(false);
+    setSearchQuery("");
+    setTopicsOpen(false);
+  }, [acc.uuid, acc.providerId]);
+
+  useEffect(() => {
+    if (!topicsOpen) return;
+    const close = (ev: MouseEvent) => {
+      const el = topicsRef.current;
+      if (el && ev.target instanceof Node && el.contains(ev.target)) return;
+      setTopicsOpen(false);
+    };
+    window.addEventListener("mousedown", close);
+    return () => window.removeEventListener("mousedown", close);
+  }, [topicsOpen]);
+
+  const quotaPill = useMemo(() => {
+    const d = acc.quotaDetail;
+    if (d) {
+      const planRem = quotaRemainingLabel(d.planUsedPercent, d.planLabel, d.planSubtext, {
+        fallbackText: splitQuotaValue(d.planValue).main,
+      });
+      const planPart =
+        quotaRemainingPercent(d.planUsedPercent) !== null && quotaValueNumbers(d.planValue)
+          ? `${planRem}${quotaValueNumbers(d.planValue)}`
+          : planRem;
+      const parts = [planPart];
+      if (d.extraLabel || d.extraUsedPercent !== null || d.extraValue) {
+        parts.push(
+          quotaRemainingLabel(d.extraUsedPercent, d.extraLabel, d.extraSubtext, { extra: true, fallbackText: d.extraValue ?? "" })
+        );
+      }
+      return parts.filter(Boolean).join(" · ");
+    }
+    if (acc.quotaText && acc.quotaText !== "协议已连接") return tBackend(acc.quotaText.replace(/^余\s*/, "剩余 "));
+    return "";
+  }, [acc]);
+
+  const routeLabel = fpAccountRouteLabel(snapshot, acc);
+  const poolSummary = resolveAccountPoolSummary(snapshot, acc);
+  const routeShort = shortRoute(routeLabel, poolSummary?.pinnedNodeIndex ?? null);
+  const resetShort = formatCompactSidebarReset(acc.quotaDetail?.planSubtext ?? null);
+
+  const doSend = async (text: string, attachments: DirectUploadAttachment[]) => {
+    setSending(true);
+    setStageError("");
+    try {
+      const snap = await api.sendDirectMessage({
+        providerId: acc.providerId,
+        uuid: acc.uuid,
+        content: text,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      });
+      acceptSnapshot(snap);
+    } catch (err) {
+      setStageError(String(err));
+      notifyInlineError(err);
+      throw err;
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const cancel = async (msgId: string) => {
+    if (!msgId) return;
+    try {
+      acceptSnapshot(await api.cancelDirectMessage(acc.providerId, acc.uuid, msgId));
+    } catch (err) {
+      notifyInlineError(err);
+    }
+  };
+  const retry = async (msgId: string) => {
+    try {
+      acceptSnapshot(await api.retryDirectMessage(acc.providerId, acc.uuid, msgId));
+    } catch (err) {
+      notifyInlineError(err);
+    }
+  };
+  const approve = async (msgId: string, decision: string) => {
+    if (approvalBusy) return;
+    setApprovalBusy(true);
+    try {
+      acceptSnapshot(await api.resolveDirectApproval(acc.providerId, acc.uuid, msgId, decision));
+    } catch (err) {
+      notifyInlineError(err);
+    } finally {
+      setApprovalBusy(false);
+    }
+  };
+  const resend = (msg: GroupChatMessage) => {
+    void doSend(msg.content, []).catch(() => {});
+  };
+
+  const exportMd = async () => {
+    if (allMessages.length === 0) return;
+    try {
+      const content = buildConversationMarkdown(t("{0} 单聊记录", displayName), allMessages);
+      await api.exportChatMarkdown(t("{0}-对话记录.md", displayName), content);
+    } catch (err) {
+      setStageError(String(err));
+    }
+  };
+
+  const newTopic = () => {
+    setTopicsOpen(false);
+    const go = () => {
+      void api
+        .clearDirectChat(acc.providerId, acc.uuid)
+        .then(acceptSnapshot)
+        .catch((err) => setStageError(String(err)));
+    };
+    if (allMessages.length === 0) {
+      go();
+      return;
+    }
+    confirmAction(
+      t("新对话"),
+      isCue ? t("开始新对话后，当前对话会归档为历史话题，可随时切回。确定继续？") : t("开始新对话会清空当前对话记录，确定继续？"),
+      t("新对话"),
+      false,
+      go
+    );
+  };
+
+  const switchTopic = async (topicId: string) => {
+    setTopicsOpen(false);
+    try {
+      acceptSnapshot(await api.switchDirectChatTopic(acc.providerId, acc.uuid, topicId));
+    } catch (err) {
+      notifyInlineError(err);
+    }
+  };
+  const clearOrDeleteTopic = (topicId: string) => {
+    setTopicsOpen(false);
+    confirmAction(
+      t("删除话题"),
+      topicId === "__current__" ? t("清空当前对话记录？此操作不可恢复。") : t("删除这个历史话题？此操作不可恢复。"),
+      t("删除"),
+      true,
+      () => {
+        void api.deleteDirectChatTopic(acc.providerId, acc.uuid, topicId).then(acceptSnapshot).catch(notifyInlineError);
+      }
+    );
+  };
+
+  const switchToWeb = async () => {
+    try {
+      const snap = await api.setAccountLightweightChat(acc.providerId, acc.uuid, false);
+      acceptSnapshot(snap);
+      await api.ensureFpAccountRunning(acc.providerId, acc.uuid, true);
+    } catch (err) {
+      setStageError(String(err));
+    }
+  };
+
+  const archivedTopics = chat?.archivedTopics ?? [];
+  const hasTopics = archivedTopics.length > 0;
+  const activeTopicTitle = chat?.activeTopicTitle?.trim() || t("当前对话");
+  const canNewTopic = allMessages.length > 0 || Boolean(chat?.threadUrl);
+
+  const bubbleAvatar: React.ReactNode = isCue ? (
+    (() => {
+      const av = activeCueAgent;
+      return (
+        <CueAgentAvatar
+          prefs={cueAvatarPrefs}
+          uid={av?.agentUid}
+          name={av?.name ?? displayName}
+          isManus={av?.isManus}
+          official={{ iconType: av?.iconType, icon: av?.icon, avatarUrl: av?.avatarUrl }}
+          size={28}
+        />
+      );
+    })()
+  ) : acc.avatarUrl ? (
+    <img src={acc.avatarUrl} alt="" className="msg-avatar-img" />
+  ) : (
+    <ProviderLogo provider={provider} size={22} />
+  );
+
+  const typingRow = typing ? (
+    <div className="cue-typing-row">
+      <span className="typing-dots" aria-hidden="true">
+        <i />
+        <i />
+        <i />
+      </span>
+      <span>{t("{0} 输入中…", typing.names.join("、"))}</span>
+      <button type="button" className="mini-link" onClick={() => void cancel(typing.anchorMsgId)}>
+        {t("停止")}
+      </button>
+    </div>
+  ) : null;
+
+  const messages = allMessages;
+
+  const body = (
+    <>
+      {stageError ? (
+        <div className="inline-error chat-error" role="alert">
+          {tBackend(stageError)}
+        </div>
+      ) : null}
+      <MessageList
+        snapshot={snapshot}
+        owner={owner}
+        messages={messages}
+        historyStart={historyStart}
+        providerId={acc.providerId}
+        accountUuid={acc.uuid}
+        variant="direct"
+        displayName={displayName}
+        avatar={bubbleAvatar}
+        cueAgents={isCue ? cueAgents : undefined}
+        cueActiveAgent={isCue ? activeCueAgent : undefined}
+        searchQuery={searchQuery}
+        typingRow={typingRow}
+        compact={compact}
+        emptyTitle={
+          isCue
+            ? t("{0} 原生单聊已就绪", provider?.shortName ?? "Cue")
+            : t("{0} 原生轻量单聊已就绪", provider?.shortName ?? acc.providerId)
+        }
+        emptyDesc={
+          acc.providerId === "muse"
+            ? t("已直连 Muse 协议，支持实时流式回复与图片/文件附件。")
+            : acc.providerId === "hark"
+              ? t("已直连 Hark 协议，支持实时流式回复。")
+              : acc.providerId === "dot"
+                ? t("已通过 OpenAI 官方 OAuth 授权直连 ChatGPT Dot，支持实时流式单聊与多 AI 群聊协同。")
+                : acc.providerId === "gemini"
+                  ? t("已接入 Gemini 原生协议，支持流式对话与附件上传。")
+                  : acc.providerId === "xiaodou"
+                    ? t("已直连小豆 App 原生协议，支持实时流式单聊。")
+                    : t("直接发送消息即可一对一对话，支持流式协议回复。")
+        }
+        onCancel={(id) => void cancel(id)}
+        onRetry={(id) => void retry(id)}
+        onApproval={(id, decision) => void approve(id, decision)}
+        onResend={resend}
+        approvalBusy={approvalBusy}
+      />
+      <Composer
+        draftKey={`${acc.providerId}:${acc.uuid}`}
+        providerId={acc.providerId}
+        placeholder={compact ? t("给 {0} 发消息…", displayName) : t("给 {0} 发消息（支持图片/文件粘贴，Enter 发送，Shift+Enter 换行）", displayName)}
+        sending={sending}
+        compact={compact}
+        onSend={doSend}
+        onError={(m) => setStageError(m)}
+      />
+    </>
+  );
+
+  if (compact) {
+    return (
+      <div className="direct-pane compact" data-direct-provider={acc.providerId} data-cue-uuid={acc.uuid}>
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <div className="direct-pane" data-direct-provider={acc.providerId} data-cue-uuid={acc.uuid}>
+      <header className="pane-header wx-drag-region">
+        <div className="pane-head-left">
+          <PresenceDot state={presence.state} title={presence.label} />
+          <span className="pane-title">{displayName}</span>
+          <span className={`tag ${isCue || acc.providerId === "dot" || acc.providerId === "gemini" ? "proto" : "web"}`}>
+            {provider?.shortName ?? acc.providerId}
+          </span>
+          {supportsMode ? (
+            <Segmented
+              ariaLabel={t("对话模式切换")}
+              options={[
+                { value: "proto", label: t("协议") },
+                { value: "web", label: t("网页") },
+              ]}
+              value="proto"
+              onChange={(v) => {
+                if (v === "web") void switchToWeb();
+              }}
+            />
+          ) : isCue || acc.providerId === "dot" || acc.providerId === "gemini" ? (
+            <span className="tag proto">{t("原生协议")}</span>
+          ) : null}
+          {presence.state === "limited" ? (
+            <button
+              type="button"
+              className="pill-pill critical"
+              title={t("当前账号已达限额，点击智能切到有余量的账号")}
+              onClick={() => {
+                const best = findBestAvailableAccount(snapshot, acc.providerId, acc.uuid);
+                if (best) void switchToAccount(best.providerId, best.uuid);
+              }}
+            >
+              {t("已限额{0} · 智能切号", resetShort ? ` · ${resetShort}` : "")}
+            </button>
+          ) : quotaPill ? (
+            <span className={`pill-pill ${quotaState.status}`} title={quotaPill}>
+              {quotaPill}
+            </span>
+          ) : null}
+          {routeLabel ? (
+            <span className="pill-pill route" title={routeLabel}>
+              {routeShort}
+            </span>
+          ) : null}
+          {platform === "windows" ? (
+            <span className={`pill-pill fp ${fpState.state?.customSeed ? "custom" : ""}`} title={t("当前指纹种子号")}>
+              FP #{fpState.state ? fpState.state.seed : "…"}
+            </span>
+          ) : null}
+        </div>
+        <div className="pane-head-actions">
+          <IconButton name="search" title={t("搜索当前对话")} active={searchOpen} onClick={() => setSearchOpen((v) => !v)} />
+          <IconButton name="download" title={t("导出为 Markdown")} disabled={allMessages.length === 0} onClick={() => void exportMd()} />
+          {hasTopics ? (
+            <div className="topics-wrap" ref={topicsRef}>
+              <button type="button" className={`hdr-btn ${topicsOpen ? "active" : ""}`} onClick={() => setTopicsOpen((v) => !v)} title={t("切换历史话题")}>
+                <Icon name="history" size={14} />
+                <span>{t("话题({0})", archivedTopics.length)}</span>
+              </button>
+              {topicsOpen ? (
+                <div className="topics-popover" role="menu">
+                  <div className="topics-head">
+                    <span>{t("历史话题 ({0})", archivedTopics.length)}</span>
+                    <button type="button" className="mini-link" onClick={() => setTopicsOpen(false)}>
+                      {t("关闭")}
+                    </button>
+                  </div>
+                  <div className="topic-item active">
+                    <div className="topic-main">
+                      <div className="topic-title">{activeTopicTitle}</div>
+                      <div className="topic-meta">{t("进行中 · {0} 条消息", allMessages.length + historyStart)}</div>
+                    </div>
+                    {allMessages.length > 0 ? (
+                      <button type="button" className="mini-link danger" onClick={() => clearOrDeleteTopic("__current__")}>
+                        {t("清空")}
+                      </button>
+                    ) : null}
+                  </div>
+                  {archivedTopics.map((tp) => (
+                    <div key={tp.id} className="topic-item">
+                      <button type="button" className="topic-pick" onClick={() => void switchTopic(tp.id)}>
+                        <div className="topic-title">{tp.title}</div>
+                        <div className="topic-meta">
+                          {t("{0} · {1} 条消息", formatChatDividerTime(tp.updatedAtMs), tp.messages.length)}
+                        </div>
+                      </button>
+                      <button type="button" className="mini-link danger" title={t("删除话题")} onClick={() => clearOrDeleteTopic(tp.id)}>
+                        <Icon name="close" size={11} strokeWidth={2.4} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          <button type="button" className="hdr-btn" disabled={!canNewTopic} onClick={newTopic} title={t("新对话")}>
+            {t("新对话")}
+          </button>
+          <IconButton
+            name="refresh"
+            title={t("刷新额度与连接状态")}
+            onClick={() => {
+              void api
+                .refreshCueAccountStatus(acc.uuid)
+                .then(acceptSnapshot)
+                .catch((err) => notifyInlineError(err));
+            }}
+          />
+          <IconButton name="more" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
+        </div>
+      </header>
+
+      {isCue ? <CueHeaderBar acc={acc} snapshot={snapshot} /> : null}
+
+      {searchOpen ? (
+        <div className="chat-search-bar">
+          <Icon name="search" size={13} />
+          <input
+            className="chat-search-input"
+            placeholder={t("搜索当前对话消息内容…")}
+            value={searchQuery}
+            onChange={(ev) => setSearchQuery(ev.target.value)}
+            autoFocus
+          />
+          <button type="button" className="mini-link" onClick={() => { setSearchOpen(false); setSearchQuery(""); }}>
+            {t("关闭")}
+          </button>
+        </div>
+      ) : null}
+
+      {body}
+    </div>
+  );
+}
+
+export function clearComposerDraft(providerId: string, uuid: string): void {
+  clearDraft(`${providerId}:${uuid}`);
+}
+
+export { Spinner, IconButton };
