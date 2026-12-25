@@ -4,6 +4,12 @@ import {
   setFpSplitLayout,
   windowControl,
 } from "./ipc";
+import { getState, type AppState } from "./store";
+import { usesNativeDirectStage } from "./quota";
+import type { AccountRecord, ManagerSnapshot } from "../types";
+
+/** v32.1: which kind of stage the right side is currently showing (drives native pane attach). */
+export type FpStageKind = "web" | "proto" | "auth" | "group" | "split" | "empty";
 
 export interface FpSyncContext {
   platform: string;
@@ -13,8 +19,93 @@ export interface FpSyncContext {
   splitSlots: string[];
   groupsView: boolean;
   activeAccount: { providerId: string; uuid: string } | null;
+  /** v32.1: web / proto / auth / group / split / empty — switching 协议 ↔ 网页 on the same account changes this. */
+  stageKind: FpStageKind;
+  /** v32.1: which provider's auth wait is showing (cue / hark / dot / gemini), null otherwise. */
+  waitingKind: string | null;
+  /** v32.1: detail drawer width changes .fp-single-hole geometry without resizing .workspace. */
+  detailDrawerOpen: boolean;
+  /** v32.1: active group chat id (null when viewing an account). */
+  activeGroupId: string | null;
   pickerSlot: number;
   showDock: boolean;
+}
+
+function fpWaitingKindOf(snap: ManagerSnapshot, acc: AccountRecord): string | null {
+  if (snap.platform !== "windows") return null;
+  if (acc.providerId === "cue" && snap.cueBrowserWaitingUuid === acc.uuid) return "cue";
+  if (acc.providerId === "hark" && snap.harkBrowserWaitingUuid === acc.uuid) return "hark";
+  if (acc.providerId === "dot" && snap.dotBrowserWaitingUuid === acc.uuid) return "dot";
+  if (acc.providerId === "gemini" && snap.geminiBrowserWaitingUuid === acc.uuid) return "gemini";
+  return null;
+}
+
+export function fpStageKindOf(snap: ManagerSnapshot | null, splitMode: number): FpStageKind {
+  if (!snap) return "empty";
+  if (snap.platform === "windows" && splitMode > 1 && !snap.activeGroupId) return "split";
+  if (snap.activeGroupId) return "group";
+  const active = snap.activeAccount;
+  const acc = active ? snap.accounts.find((a) => a.providerId === active.providerId && a.uuid === active.uuid) : undefined;
+  if (!acc) return "empty";
+  if (fpWaitingKindOf(snap, acc)) return "auth";
+  if (usesNativeDirectStage(acc, snap.platform)) return "proto";
+  return "web";
+}
+
+export function buildFpSyncContext(s: AppState): FpSyncContext {
+  const snap = s.snapshot;
+  const active = snap?.activeAccount ?? null;
+  const acc = snap && active ? snap.accounts.find((a) => a.providerId === active.providerId && a.uuid === active.uuid) : undefined;
+  const stageKind = fpStageKindOf(snap, s.splitMode);
+  return {
+    platform: snap?.platform ?? "",
+    modalActive: s.modal.kind !== "none",
+    view: "chats",
+    splitMode: s.splitMode,
+    splitSlots: s.splitSlots,
+    groupsView: Boolean(snap?.activeGroupId),
+    activeAccount: active ? { providerId: active.providerId, uuid: active.uuid } : null,
+    stageKind,
+    waitingKind: snap && acc && stageKind === "auth" ? fpWaitingKindOf(snap, acc) : null,
+    detailDrawerOpen: s.detailDrawerOpen,
+    activeGroupId: snap?.activeGroupId ?? null,
+    pickerSlot: s.splitPickerSlot,
+    showDock: s.showDock,
+  };
+}
+
+export function fpCtxEqual(a: FpSyncContext, b: FpSyncContext): boolean {
+  return (
+    a.platform === b.platform &&
+    a.modalActive === b.modalActive &&
+    a.view === b.view &&
+    a.splitMode === b.splitMode &&
+    a.groupsView === b.groupsView &&
+    a.pickerSlot === b.pickerSlot &&
+    a.showDock === b.showDock &&
+    a.stageKind === b.stageKind &&
+    a.waitingKind === b.waitingKind &&
+    a.detailDrawerOpen === b.detailDrawerOpen &&
+    a.activeGroupId === b.activeGroupId &&
+    a.splitSlots.join("|") === b.splitSlots.join("|") &&
+    a.activeAccount?.providerId === b.activeAccount?.providerId &&
+    a.activeAccount?.uuid === b.activeAccount?.uuid
+  );
+}
+
+/** v32.1: build a context from the latest store state (for components that mounted/resized). */
+export function currentFpSyncContext(): FpSyncContext {
+  return buildFpSyncContext(getState());
+}
+
+/** v32.1: rAF-throttled resync using the latest store state. */
+export function resyncCurrentFp(): void {
+  syncFpLayoutNow(currentFpSyncContext());
+}
+
+/** v32.1: clear dedupe keys and re-measure / re-push every hole rect immediately. */
+export function forceResyncCurrentFp(): void {
+  forceFpLayoutResync(currentFpSyncContext());
 }
 
 let lastSplitKey = "";
@@ -83,7 +174,7 @@ function pushSplit(ctx: FpSyncContext): void {
   const singlePart = singleSlot
     ? `${singleSlot.uuid}:${singleSlot.x},${singleSlot.y},${singleSlot.width},${singleSlot.height}`
     : "none";
-  const key = `${ctx.splitMode}|${blocked ? "blocked" : "open"}|${ctx.groupsView ? "g" : "a"}|${pickerSlot}|${ctx.showDock ? "dock" : "nodock"}|${r(vw)}|${r(vh)}|${singlePart}|${pinnedUuids.join(",")}|${rectParts.join(";")}`;
+  const key = `${ctx.splitMode}|${ctx.stageKind}|${ctx.detailDrawerOpen ? "drawer" : "nodrawer"}|${ctx.activeGroupId ?? ""}|${blocked ? "blocked" : "open"}|${ctx.groupsView ? "g" : "a"}|${pickerSlot}|${ctx.showDock ? "dock" : "nodock"}|${r(vw)}|${r(vh)}|${singlePart}|${pinnedUuids.join(",")}|${rectParts.join(";")}`;
   if (lastSplitKey === key) return;
   lastSplitKey = key;
   void setFpSplitLayout({
@@ -113,7 +204,7 @@ function pushPane(ctx: FpSyncContext): void {
   const topOffset = measured ? r(holeRect!.top) : stageRect ? r(stageRect.top) : 0;
   const rightInset = measured ? r(vw - holeRect!.right) : stageRect ? r(vw - stageRect.right + 1) : 0;
   const bottomInset = measured ? r(vh - holeRect!.bottom) : stageRect ? r(vh - stageRect.bottom + 1) : 0;
-  const key = `${measured ? "hole" : "stage"}|${width}|${topOffset}|${rightInset}|${bottomInset}|${r(vw)}|${r(vh)}`;
+  const key = `${ctx.stageKind}|${ctx.detailDrawerOpen ? "drawer" : "nodrawer"}|${measured ? "hole" : "stage"}|${width}|${topOffset}|${rightInset}|${bottomInset}|${r(vw)}|${r(vh)}`;
   if (lastPaneKey === key) return;
   lastPaneKey = key;
   void setDesktopLeftPaneWidth({
@@ -140,7 +231,7 @@ function pushAuth(ctx: FpSyncContext): void {
     const r2 = hole.getBoundingClientRect();
     seen.add(uuid);
     if (r2.width <= 1 || r2.height <= 1 || vw <= 1 || vh <= 1) continue;
-    const key = `${r(r2.left)},${r(r2.top)},${r(r2.width)},${r(r2.height)}|${r(vw)}x${r(vh)}`;
+    const key = `${ctx.stageKind}|${ctx.waitingKind ?? ""}|${r(r2.left)},${r(r2.top)},${r(r2.width)},${r(r2.height)}|${r(vw)}x${r(vh)}`;
     if (lastAuthKeys.get(uuid) === key) continue;
     lastAuthKeys.set(uuid, key);
     void setFpAuthView({
@@ -207,10 +298,60 @@ export function forceFpLayoutResync(ctx: FpSyncContext): void {
 // ---------- window edge resize + drag region (frameless Windows window) ----------
 let windowRuntimeInstalled = false;
 
+/** v32.1: live platform (store snapshot first — same source as v31.17 — with dataset fallback). */
+function currentRuntimePlatform(): string {
+  return getState().snapshot?.platform || document.documentElement.dataset.platform || "";
+}
+
+/** v32.1: any interactive / text area — never start a window drag from these. */
+const NO_DRAG_SELECTOR = [
+  "button",
+  "a",
+  "input",
+  "textarea",
+  "select",
+  "option",
+  "label",
+  "[role='button']",
+  "[role='menu']",
+  "[role='group']",
+  "[role='tab']",
+  "[role='tablist']",
+  "[role='switch']",
+  "[role='dialog']",
+  "[contenteditable='true']",
+  ".mac-seg",
+  ".dock-item",
+  ".dock-more-menu",
+  ".app-toast",
+  ".sb-row",
+  ".account-row",
+  ".msg-bubble",
+  ".composer",
+  ".topics-popover",
+  ".split-picker",
+  ".chat-scroll",
+  ".drawer-body",
+].join(", ");
+
+/** v32.1: empty chrome areas that can grab & move the whole window. */
+const DRAG_REGION_SELECTOR = [
+  ".wx-drag-region",
+  "[data-wx-drag]",
+  ".titlebar",
+  ".pane-header",
+  ".cue-bar",
+  ".split-cell-bar",
+  ".sb-header",
+  ".stage-empty",
+  ".dock",
+  ".workspace",
+].join(", ");
+
 export function installWindowRuntime(): void {
   if (windowRuntimeInstalled) return;
   windowRuntimeInstalled = true;
-  const EDGE = 6;
+  const EDGE = 8;
   const hit = (x: number, y: number): string => {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -247,50 +388,56 @@ export function installWindowRuntime(): void {
         return "";
     }
   };
+  const overlayOpen = (): boolean => getState().modal.kind !== "none" || Boolean(document.querySelector(".modal-scrim"));
+  const resizeFail = (err: unknown) => console.warn("[helm] window resize failed:", err);
+  const dragFail = (err: unknown) => console.warn("[helm] window drag failed:", err);
+
+  // 4-edge + corner resize (capture phase so buttons / text underneath never swallow the edge press).
   window.addEventListener(
     "mousedown",
     (ev) => {
-      if (document.documentElement.dataset.platform !== "windows") return;
+      if (currentRuntimePlatform() !== "windows") return;
       if (ev.button !== 0) return;
-      if (document.querySelector(".modal-scrim")) return;
+      if (overlayOpen()) return;
       const dir = hit(ev.clientX, ev.clientY);
       if (!dir) return;
       ev.preventDefault();
       ev.stopPropagation();
       ev.stopImmediatePropagation();
-      void windowControl("start_resize", dir).catch(() => {});
+      void windowControl("start_resize", dir).catch(resizeFail);
     },
     true
   );
   window.addEventListener(
     "mousemove",
     (ev) => {
-      if (document.documentElement.dataset.platform !== "windows") return;
-      if (document.querySelector(".modal-scrim")) return;
+      if (currentRuntimePlatform() !== "windows") return;
+      if (overlayOpen()) return;
       const c = cursorFor(hit(ev.clientX, ev.clientY));
       if (document.body.style.cursor !== c) document.body.style.cursor = c;
     },
     true
   );
 
-  const INTERACTIVE =
-    "button, a, input, textarea, select, option, [role='button'], [role='menu'], [role='group'], [contenteditable='true']";
+  // Drag ANY empty chrome area: titlebar, pane headers, split bars, cue bar, sidebar header,
+  // blank stage canvas, dock gaps / bottom strip. Interactive controls & text areas are excluded.
   document.addEventListener("mousedown", (ev) => {
-    const platform = document.documentElement.dataset.platform;
+    const platform = currentRuntimePlatform();
     if (platform !== "windows" && platform !== "macos" && platform !== "linux") return;
     if (ev.button !== 0) return;
-    if (document.querySelector(".modal-scrim")) return;
-    const target = ev.target as HTMLElement | null;
+    if (overlayOpen()) return;
+    const target = ev.target as Element | null;
     if (!target) return;
-    if (target.closest(INTERACTIVE)) return;
-    const region = target.closest<HTMLElement>(".wx-drag-region");
+    if (target.closest(NO_DRAG_SELECTOR)) return;
+    const region = target.closest(DRAG_REGION_SELECTOR);
     if (!region) return;
+    // Top 6px is the resize strip (natively handled by tao WM_NCHITTEST on Windows).
     if (ev.clientY <= 6) return;
     ev.preventDefault();
     if (ev.detail === 2) {
-      void windowControl("toggle_maximize", null).catch(() => {});
+      void windowControl("toggle_maximize", null).catch(dragFail);
     } else {
-      void windowControl("start_dragging", null).catch(() => {});
+      void windowControl("start_dragging", null).catch(dragFail);
     }
   });
 }
