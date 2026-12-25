@@ -334,6 +334,7 @@ select {
   font-size: 11px;
   font-weight: 650;
   letter-spacing: 0.2px;
+  user-select: none;
 }
 
 .sb-section-head:hover {
@@ -355,6 +356,10 @@ select {
   border-radius: 10px;
   margin-bottom: 2px;
   outline: none;
+  /* v32.2: rows are buttons — pointer hand, not the text I-beam; never select text while clicking. */
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .sb-row:hover {
@@ -781,6 +786,9 @@ select {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* v32.2：悬停额度卡只做展示，绝不拦截下方账号行/按钮的鼠标点击 */
+  pointer-events: none;
+  user-select: none;
 }
 
 .quota-hover-head {
@@ -998,6 +1006,7 @@ select {
   height: 42px;
   border-radius: 12px;
   border: none;
+  user-select: none;
   background: transparent;
   display: inline-flex;
   align-items: center;
@@ -4696,4 +4705,24 @@ select {
   justify-content: center;
   padding: 0;
   flex: 0 0 auto;
+}
+
+/* v32.2: pointer hand on every role=button control (account rows / group rows / tiles), never the
+   text I-beam; rows and split bars never select text on click. */
+[role="button"] {
+  cursor: pointer;
+}
+.sb-row,
+.sb-row *,
+.split-cell-bar,
+.split-cell-bar *,
+.split-pick-item,
+.split-pick-item *,
+.dock-item,
+.dock-item * {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.sb-row:focus-visible {
+  box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.35);
 }

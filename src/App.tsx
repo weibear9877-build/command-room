@@ -52,9 +52,9 @@ export function App() {
     window.addEventListener("commandroom:fp-resync", onResync);
     window.addEventListener("commandroom:fp-force-resync", onForce);
     window.addEventListener("resize", onResync);
-    // v32.1: observe .workspace AND .stage (and stage sub-regions that mount/unmount with the
-    // stage kind: proto ↔ web, auth wait, split grid). Gracefully re-attach whenever the DOM changes.
-    const OBSERVE_SELECTORS = [".workspace", ".stage", ".stage-primary", ".split-grid", ".auth-stage-body"];
+    // v32.2: observe the layout containers AND the actual holes (.fp-single-hole / .web-stage) so any
+    // hole geometry change (header height, drawer, dock, DPI/zoom change) re-pushes immediately.
+    const OBSERVE_SELECTORS = [".workspace", ".stage", ".stage-primary", ".split-grid", ".auth-stage-body", ".web-stage", ".fp-single-hole"];
     const observed = new Set<Element>();
     let ro: ResizeObserver | null = null;
     const syncObserved = () => {
@@ -62,8 +62,7 @@ export function App() {
       if (!ro) ro = new ResizeObserver(() => syncFpLayoutNow(ctxRef.current));
       const current = new Set<Element>();
       for (const sel of OBSERVE_SELECTORS) {
-        const el = document.querySelector(sel);
-        if (el) current.add(el);
+        document.querySelectorAll(sel).forEach((el) => current.add(el));
       }
       for (const el of Array.from(observed)) {
         if (!current.has(el)) {
@@ -79,27 +78,36 @@ export function App() {
       }
     };
     syncObserved();
-    let attachRaf: number | null = null;
-    const mo =
-      typeof MutationObserver !== "undefined"
-        ? new MutationObserver(() => {
-            if (attachRaf !== null) return;
-            attachRaf = requestAnimationFrame(() => {
-              attachRaf = null;
-              syncObserved();
-            });
-          })
-        : null;
-    mo?.observe(document.body, { childList: true, subtree: true });
+    // v32.2: no document.body MutationObserver any more (it fired on every streamed message token
+    // and kept the renderer busy). A lightweight 800ms re-attach check is enough when React swaps
+    // stage containers; ctx changes and explicit resync events re-attach immediately too.
+    const reattachTimer = window.setInterval(syncObserved, 800);
+    // v32.2: DPI / display scale changes (125% ↔ 150% ↔ 100%, moving between monitors).
+    let dprQuery: MediaQueryList | null = null;
+    const onDprChange = () => {
+      bindDpr();
+      forceFpLayoutResync(ctxRef.current);
+    };
+    const bindDpr = () => {
+      if (dprQuery) dprQuery.removeEventListener("change", onDprChange);
+      dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      dprQuery.addEventListener("change", onDprChange);
+    };
+    bindDpr();
     return () => {
       window.removeEventListener("commandroom:fp-resync", onResync);
       window.removeEventListener("commandroom:fp-force-resync", onForce);
       window.removeEventListener("resize", onResync);
-      if (attachRaf !== null) cancelAnimationFrame(attachRaf);
-      mo?.disconnect();
+      window.clearInterval(reattachTimer);
+      if (dprQuery) dprQuery.removeEventListener("change", onDprChange);
       ro?.disconnect();
     };
   }, []);
+
+  // v32.2: stage changes (protocol ↔ web, split ↔ single, account switch) re-attach observers too.
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("commandroom:fp-force-resync"));
+  }, [ctx.stageKind, ctx.splitMode, ctx.activeAccount?.uuid]);
 
   const platform = snapshot?.platform ?? "";
   const modal = useStore((s) => s.modal);
