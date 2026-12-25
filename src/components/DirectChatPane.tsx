@@ -25,6 +25,7 @@ import {
 } from "../lib/quota";
 import { shortRoutePillLabel as shortRoute } from "../lib/format";
 import { formatChatDividerTime } from "../lib/format";
+import { forceResyncCurrentFp } from "../lib/fp";
 import { CueAgentAvatar, CueHeaderBar } from "./CueHeaderBar";
 import { MessageList } from "./MessageList";
 import { Composer, clearDraft } from "./Composer";
@@ -263,7 +264,14 @@ export function DirectChatPane({
     try {
       const snap = await api.setAccountLightweightChat(acc.providerId, acc.uuid, false);
       acceptSnapshot(snap);
-      await api.ensureFpAccountRunning(acc.providerId, acc.uuid, true);
+      // v32.1: UI switches immediately; push the new .fp-single-hole rect right away and run
+      // ensureFpAccountRunning in the background (never block the mode switch on Chrome launch).
+      forceResyncCurrentFp();
+      requestAnimationFrame(() => forceResyncCurrentFp());
+      void api
+        .ensureFpAccountRunning(acc.providerId, acc.uuid, true)
+        .catch(() => {})
+        .finally(() => forceResyncCurrentFp());
     } catch (err) {
       setStageError(String(err));
     }

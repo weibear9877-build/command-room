@@ -552,7 +552,7 @@ export function CueHeaderBar({ acc, snapshot }: { acc: AccountRecord; snapshot: 
   const agentByUid = useMemo(() => new Map(cueAgents.map((a) => [a.agentUid, a])), [cueAgents]);
 
   return (
-    <div className="cue-bar" ref={menuRef}>
+    <div className="cue-bar wx-drag-region" ref={menuRef}>
       <div className="cue-tabs" role="tablist" aria-label={t("已打开的 Agent / 群聊")}>
         {tabs.map((tab) => {
           const tabActive = tab.uid === activeCueUid;

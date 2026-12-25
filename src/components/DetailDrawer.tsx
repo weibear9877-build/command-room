@@ -18,6 +18,7 @@ import {
   usesNativeDirectStage,
 } from "../lib/quota";
 import { formatLocalDateTime } from "../lib/format";
+import { forceResyncCurrentFp } from "../lib/fp";
 import { QuotaCard, PresenceDot } from "./common";
 import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
@@ -268,12 +269,26 @@ export function DetailDrawer({
             <button
               type="button"
               className="drawer-btn"
-              onClick={() =>
-                void api
-                  .setAccountLightweightChat(account.providerId, account.uuid, !native)
-                  .then(acceptSnapshot)
-                  .catch(notifyInlineError)
-              }
+              onClick={() => {
+                const next = !native;
+                void (async () => {
+                  try {
+                    const snap = await api.setAccountLightweightChat(account.providerId, account.uuid, next);
+                    acceptSnapshot(snap);
+                    // v32.1: push the new stage geometry immediately; attach Chrome in background.
+                    forceResyncCurrentFp();
+                    requestAnimationFrame(() => forceResyncCurrentFp());
+                    if (!next) {
+                      void api
+                        .ensureFpAccountRunning(account.providerId, account.uuid, true)
+                        .catch(() => {})
+                        .finally(() => forceResyncCurrentFp());
+                    }
+                  } catch (err) {
+                    notifyInlineError(err);
+                  }
+                })();
+              }}
             >
               {native ? t("切回网页模式") : t("切到协议模式")}
             </button>
@@ -384,21 +399,6 @@ export function DetailDrawer({
             }
           >
             {t("清除该账号数据")}
-          </button>
-          <button
-            type="button"
-            className="drawer-btn danger"
-            onClick={() =>
-              confirmAction(
-                t("移除账号"),
-                t("确定移除「{0}」吗？只会从指挥室移除该账号，不会删除远端平台账号。", localizeAccountAlias(account.alias)),
-                t("移除"),
-                true,
-                () => void api.removeAccount(account.providerId, account.uuid).then(acceptSnapshot).catch(notifyInlineError)
-              )
-            }
-          >
-            {t("移除该账号")}
           </button>
         </div>
       </div>

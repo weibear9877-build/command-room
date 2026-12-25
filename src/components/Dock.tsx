@@ -56,7 +56,7 @@ export function Dock() {
 
   return (
     <div className="dock-wrap" role="navigation" aria-label={t("底部 Dock")}>
-      <div className="dock">
+      <div className="dock wx-drag-region">
         <div className="dock-group">
           <button
             type="button"
@@ -64,8 +64,8 @@ export function Dock() {
             title={t("全部会话与群聊")}
             onClick={() => setPlatformFilter("all")}
           >
-            <span className="dock-icon dock-icon-all">
-              <Icon name="chat" size={19} />
+            <span className="dock-icon dock-icon-glyph dock-icon-all">
+              <Icon name="chat" size={20} />
             </span>
             {hasAnyUnread ? <span className="dock-unread" /> : null}
             <span className="dock-dot" />
@@ -80,8 +80,8 @@ export function Dock() {
                 title={`${p.shortName}${(countByProvider.get(p.id) ?? 0) > 0 ? ` (${countByProvider.get(p.id)})` : ""}`}
                 onClick={() => setPlatformFilter(active ? "all" : p.id)}
               >
-                <span className="dock-icon">
-                  <ProviderLogo provider={p} size={22} />
+                <span className="dock-icon dock-icon-provider">
+                  <ProviderLogo provider={p} size={32} className="dock-logo" />
                 </span>
                 {hasUnreadForProvider(p.id) ? <span className="dock-unread" /> : null}
                 <span className="dock-dot" />
@@ -90,8 +90,8 @@ export function Dock() {
           })}
           <div className="dock-more-wrap" ref={moreRef}>
             <button type="button" className={`dock-item dock-more-btn ${moreOpen ? "active" : ""}`} title={t("更多平台与快捷操作")} onClick={() => setMoreOpen((v) => !v)}>
-              <span className="dock-icon">
-                <Icon name="plus" size={18} strokeWidth={2} />
+              <span className="dock-icon dock-icon-glyph">
+                <Icon name="plus" size={20} strokeWidth={2} />
               </span>
               <span className="dock-dot" />
             </button>
@@ -151,8 +151,8 @@ export function Dock() {
         <div className="dock-sep" aria-hidden="true" />
         <div className="dock-group">
           <button type="button" className="dock-item" title={t("设置")} onClick={() => openSettings("general")}>
-            <span className="dock-icon">
-              <Icon name="settings" size={19} />
+            <span className="dock-icon dock-icon-glyph">
+              <Icon name="settings" size={20} />
             </span>
             <span className="dock-dot" />
           </button>

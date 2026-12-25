@@ -25,6 +25,7 @@ import {
   usesNativeDirectStage,
 } from "../lib/quota";
 import { shortRoutePillLabel } from "../lib/format";
+import { forceResyncCurrentFp } from "../lib/fp";
 import { DirectChatPane, useFpAccountState } from "./DirectChatPane";
 import { DetailDrawer } from "./DetailDrawer";
 import { IconButton, PresenceDot, ProviderLogo, Segmented, Spinner } from "./common";
@@ -166,14 +167,24 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
             onChange={(v) => {
               const target = v === "proto";
               if (target === native) return;
-              void api
-                .setAccountLightweightChat(acc.providerId, acc.uuid, target)
-                .then(acceptSnapshot)
-                .then(() => {
-                  if (!target) return api.ensureFpAccountRunning(acc.providerId, acc.uuid);
-                  return undefined;
-                })
-                .catch((err) => notifyInlineError(err));
+              // v32.1: UI switches immediately; push the new hole rect right away and run
+              // ensureFpAccountRunning in the background (never block the mode switch on Chrome).
+              void (async () => {
+                try {
+                  const snap = await api.setAccountLightweightChat(acc.providerId, acc.uuid, target);
+                  acceptSnapshot(snap);
+                  forceResyncCurrentFp();
+                  requestAnimationFrame(() => forceResyncCurrentFp());
+                  if (!target) {
+                    void api
+                      .ensureFpAccountRunning(acc.providerId, acc.uuid, !target)
+                      .catch(() => {})
+                      .finally(() => forceResyncCurrentFp());
+                  }
+                } catch (err) {
+                  notifyInlineError(err);
+                }
+              })();
             }}
             options={[
               { value: "proto", label: t("协议") },
@@ -345,12 +356,17 @@ export function SplitLayout() {
   // ensure all occupied web slots are running when split layout appears / changes
   useEffect(() => {
     if (!snapshot || snapshot.platform !== "windows") return;
+    // v32.1: grid holes just committed — push split rects immediately.
+    forceResyncCurrentFp();
     for (const key of slots) {
       const parsed = parseSplitSlotKey(key);
       if (!parsed) continue;
       const acc = snapshot.accounts.find((a) => a.providerId === parsed.providerId && a.uuid === parsed.uuid);
       if (!acc || usesNativeDirectStage(acc, snapshot.platform)) continue;
-      void api.ensureFpAccountRunning(parsed.providerId, parsed.uuid).catch(() => {});
+      void api
+        .ensureFpAccountRunning(parsed.providerId, parsed.uuid)
+        .catch(() => {})
+        .finally(() => forceResyncCurrentFp());
     }
   }, [snapshot, slots]);
 

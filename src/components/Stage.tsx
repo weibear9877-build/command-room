@@ -3,13 +3,13 @@ import type { AccountRecord, ManagerSnapshot, ProviderInfo } from "../types";
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
-  confirmAction,
   notifyInlineError,
   setModal,
   switchToAccount,
   toggleDetailDrawer,
   useStore,
 } from "../lib/store";
+import { forceResyncCurrentFp } from "../lib/fp";
 import {
   findBestAvailableAccount,
   fpAccountRouteLabel,
@@ -72,10 +72,25 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
   const [busy, setBusy] = useState(false);
 
   // Ensure the native fingerprint browser is attached when this account is the active single view.
+  // v32.1: push `.fp-single-hole` coordinates IMMEDIATELY on mount (e.g. 协议 → 网页 switch on the
+  // same account) instead of waiting for an unrelated ctx change, and again once ensure resolves.
+  useEffect(() => {
+    forceResyncCurrentFp();
+  }, [acc.providerId, acc.uuid]);
+
   useEffect(() => {
     if (!isWindows) return;
     if (fp.state && fp.state.running === false && !fp.state.detached) {
-      void api.ensureFpAccountRunning(acc.providerId, acc.uuid, true).catch(() => {});
+      let cancelled = false;
+      void api
+        .ensureFpAccountRunning(acc.providerId, acc.uuid, true)
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) forceResyncCurrentFp();
+        });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [isWindows, fp.state, acc.providerId, acc.uuid]);
 
@@ -132,7 +147,11 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
                 if (v === "proto") {
                   void api
                     .setAccountLightweightChat(acc.providerId, acc.uuid, true)
-                    .then(acceptSnapshot)
+                    .then((snap) => {
+                      acceptSnapshot(snap);
+                      forceResyncCurrentFp();
+                      requestAnimationFrame(() => forceResyncCurrentFp());
+                    })
                     .catch((err) => notifyInlineError(err));
                 }
               }}
@@ -172,25 +191,9 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
         </div>
         <div className="pane-head-actions">
           {presence.state === "offline" ? (
-            <>
-              <button type="button" className="hdr-btn primary" onClick={relogin}>
-                {t("重新登录")}
-              </button>
-              <IconButton
-                name="trash"
-                danger
-                title={t("移除该账号")}
-                onClick={() =>
-                  confirmAction(
-                    t("移除账号"),
-                    t("确定移除「{0}」吗？只会从指挥室移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
-                    t("移除"),
-                    true,
-                    () => void api.removeAccount(acc.providerId, acc.uuid).then(acceptSnapshot).catch(notifyInlineError)
-                  )
-                }
-              />
-            </>
+            <button type="button" className="hdr-btn primary" onClick={relogin}>
+              {t("重新登录")}
+            </button>
           ) : null}
           {isWindows ? (
             <>
@@ -236,6 +239,12 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
   const route = singleRouteShort(snapshot, acc);
   const [busy, setBusy] = useState(false);
   const detached = Boolean(fp.state?.detached);
+
+  // v32.1: push `.fp-auth-hole` coordinates immediately when the auth wait stage mounts
+  // (waiting state arrives via snapshot updates that may not change activeAccount).
+  useEffect(() => {
+    forceResyncCurrentFp();
+  }, [acc.providerId, acc.uuid, kind]);
   const cancelWaiting = async () => {
     try {
       if (kind === "cue") acceptSnapshot(await api.cancelCueBrowserWaiting(acc.uuid));
@@ -362,7 +371,7 @@ export function Stage() {
     }
   } else {
     content = (
-      <div className="stage-empty">
+      <div className="stage-empty wx-drag-region">
         <EmptyState title={t("选择左侧账号开始对话")} desc={t("支持 Muse / Hark / Cue / Dot / Gemini / 小豆 等协议与指纹网页多开。")}>
           <button
             type="button"

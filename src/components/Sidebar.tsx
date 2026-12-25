@@ -678,7 +678,7 @@ export function Sidebar() {
 
   return (
     <aside className="sidebar" ref={sidebarRef}>
-      <div className="sb-header">
+      <div className="sb-header wx-drag-region">
         <div className="sb-search">
           <Icon name="search" size={14} />
           <input

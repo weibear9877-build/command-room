@@ -2,10 +2,41 @@ import { useEffect, useMemo, useState } from "react";
 import type { AccountRecord, ProxyTestResult } from "../types";
 import * as api from "../lib/ipc";
 import { acceptSnapshot, closeModal, confirmAction, useStore } from "../lib/store";
+import { forceResyncCurrentFp } from "../lib/fp";
 import { Modal, Segmented } from "./common";
 import { t, tBackend } from "../i18n";
 
 type ProxyMode = "direct" | "manual" | "pool";
+type TimezoneMode = "proxy" | "system" | "manual";
+
+const SYSTEM_TIMEZONE: string = (() => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+})();
+
+const TIMEZONE_PRESETS = ["Asia/Shanghai", "Asia/Tokyo", "America/New_York", "America/Los_Angeles", "Europe/London", "UTC"];
+
+function isFollowProxyLiteral(raw: string): boolean {
+  const s = raw.trim().toLowerCase();
+  return s === "跟随代理" || s === "follow proxy" || s === "follow-proxy" || s === "proxy";
+}
+
+/** v32.1: treat literal 跟随代理 / follow proxy as empty (auto-follow proxy) before calling IPC. */
+function sanitizeTimezone(raw: string | undefined | null): string {
+  const v = (raw ?? "").trim();
+  if (!v || isFollowProxyLiteral(v)) return "";
+  return v;
+}
+
+function detectTimezoneMode(stored: string | undefined | null): TimezoneMode {
+  const v = (stored ?? "").trim();
+  if (!v || isFollowProxyLiteral(v)) return "proxy";
+  if (SYSTEM_TIMEZONE && v.toLowerCase() === SYSTEM_TIMEZONE.toLowerCase()) return "system";
+  return "manual";
+}
 
 export function AccountModal({ mode, providerId, account }: { mode: "add" | "rename"; providerId: string; account?: AccountRecord }) {
   const snapshot = useStore((s) => s.snapshot);
@@ -18,7 +49,11 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
   const [proxyUrl, setProxyUrl] = useState(account?.proxyUrl ?? "");
   const [poolId, setPoolId] = useState(account?.proxyPoolId ?? "");
   const [poolNodeId, setPoolNodeId] = useState(account?.proxyPoolNodeId ?? "");
-  const [timezone, setTimezone] = useState(account?.timezone ?? "");
+  const [timezoneMode, setTimezoneMode] = useState<TimezoneMode>(() => detectTimezoneMode(account?.timezone));
+  const [timezone, setTimezone] = useState(() => {
+    const mode = detectTimezoneMode(account?.timezone);
+    return mode === "manual" ? sanitizeTimezone(account?.timezone) : "";
+  });
   const [rawCookies, setRawCookies] = useState("");
   const [importCookies, setImportCookies] = useState("");
   const [saving, setSaving] = useState(false);
@@ -37,7 +72,9 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
       setProxyUrl(acc.proxyUrl ?? "");
       setPoolId(acc.proxyPoolId ?? "");
       setPoolNodeId(acc.proxyPoolNodeId ?? "");
-      setTimezone(acc.timezone ?? "");
+      const tzMode = detectTimezoneMode(acc.timezone);
+      setTimezoneMode(tzMode);
+      setTimezone(tzMode === "manual" ? sanitizeTimezone(acc.timezone) : "");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modal.kind]);
@@ -85,10 +122,12 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
     setSaving(true);
     setError("");
     try {
+      const resolvedTimezone =
+        timezoneMode === "proxy" ? "" : timezoneMode === "system" ? SYSTEM_TIMEZONE : sanitizeTimezone(timezone);
       const common = {
         alias: alias.trim(),
         proxyUrl: proxyMode === "manual" ? proxyUrl.trim() : "",
-        timezone: timezone.trim(),
+        timezone: resolvedTimezone,
         proxyPoolId: proxyMode === "pool" ? poolId || undefined : undefined,
         proxyPoolNodeId: proxyMode === "pool" ? poolNodeId || undefined : undefined,
       };
@@ -116,6 +155,10 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
         acceptSnapshot(snap);
       }
       closeModal();
+      // v32.1: new web account / edited account — push the .fp-single-hole geometry immediately
+      // (modalActive just became false; rAF re-measures after React commits the new stage).
+      forceResyncCurrentFp();
+      requestAnimationFrame(() => forceResyncCurrentFp());
     } catch (err) {
       setError(String(err));
     } finally {
@@ -240,10 +283,53 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           </div>
         ) : null}
 
-        <label className="field">
-          <span className="field-label">{t("时区（选填，如 Asia/Shanghai）")}</span>
-          <input className="input" placeholder={t("跟随代理或系统时区")} value={timezone} disabled={saving} onChange={(ev) => setTimezone(ev.target.value)} />
-        </label>
+        <div className="field">
+          <span className="field-label">{t("时区")}</span>
+          <Segmented<TimezoneMode>
+            ariaLabel={t("时区")}
+            value={timezoneMode}
+            onChange={(mode) => {
+              setTimezoneMode(mode);
+              if (mode === "manual" && !timezone.trim()) setTimezone(SYSTEM_TIMEZONE);
+            }}
+            options={[
+              { value: "proxy", label: t("跟随代理") },
+              { value: "system", label: t("跟随系统") },
+              { value: "manual", label: t("手填") },
+            ]}
+          />
+          {timezoneMode === "manual" ? (
+            <div className="tz-manual">
+              <input
+                className="input"
+                placeholder="Asia/Shanghai"
+                value={timezone}
+                disabled={saving}
+                onChange={(ev) => setTimezone(ev.target.value)}
+              />
+              <div className="tz-presets">
+                {TIMEZONE_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={`tz-chip ${timezone.trim() === preset ? "active" : ""}`}
+                    disabled={saving}
+                    onClick={() => setTimezone(preset)}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <span className="field-hint">{t("IANA 时区（例如 Asia/Shanghai、America/New_York）")}</span>
+            </div>
+          ) : (
+            <span className="field-hint">
+              {timezoneMode === "proxy"
+                ? t("自动跟随当前代理出口的时区")
+                : t("跟随本机系统时区：{0}", SYSTEM_TIMEZONE || "—")}
+            </span>
+          )}
+        </div>
 
         {proxyMode !== "direct" ? (
           <div className="proxy-test-row">
