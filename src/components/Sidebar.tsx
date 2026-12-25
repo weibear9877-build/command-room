@@ -469,20 +469,53 @@ export function Sidebar() {
     setChecked(new Set());
   }, []);
 
-  const handleHoverQuota = useCallback((acc: AccountRecord, el: HTMLElement | null) => {
-    if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
-    if (!el) {
-      hoverTimer.current = window.setTimeout(() => setQuotaHover(null), 120);
-      return;
-    }
-    const sb = sidebarRef.current?.getBoundingClientRect();
-    const r = el.getBoundingClientRect();
-    // Keep the hover card inside the sidebar column: native docked browser panes always paint over the stage.
-    const left = sb ? sb.left + 8 : Math.max(8, r.left);
-    const width = sb ? Math.max(200, sb.width - 16) : 262;
-    const top = Math.max(46, Math.min(window.innerHeight - 190, r.top - 16));
-    setQuotaHover({ providerId: acc.providerId, uuid: acc.uuid, top, left, width });
-  }, []);
+  const handleHoverQuota = useCallback(
+    (acc: AccountRecord, el: HTMLElement | null) => {
+      if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+      if (!el) {
+        hoverTimer.current = window.setTimeout(() => setQuotaHover(null), 120);
+        return;
+      }
+      const sb = sidebarRef.current?.getBoundingClientRect();
+      const r = el.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const estH = 190;
+      // v32.2：优先把额度卡贴在侧栏右侧（left = sidebar.right + 8），绝不直接盖住账号行；
+      // 只有窗口太窄放不下，或右侧舞台正被 Windows 原生指纹窗口（贴靠的 chrome.exe）占据时
+      // 才退回侧栏内、放在悬停行下方/上方（卡片本身 pointer-events:none，不拦鼠标点击）。
+      const rightLeft = sb ? Math.round(sb.right + 8) : Math.round(r.right + 8);
+      const rightWidth = 280;
+      const minWidth = 220;
+      const fitsRight = rightLeft + minWidth <= vw - 8;
+      let nativeCoversRight = false;
+      if (snapshot?.platform === "windows" && fitsRight) {
+        const holes = document.querySelectorAll<HTMLElement>(".fp-single-hole, [data-fp-slot-hole]");
+        holes.forEach((h) => {
+          const hr = h.getBoundingClientRect();
+          if (hr.width > 1 && hr.height > 1 && rightLeft < hr.right && rightLeft + rightWidth > hr.left) {
+            nativeCoversRight = true;
+          }
+        });
+      }
+      if (fitsRight && !nativeCoversRight) {
+        const width = Math.min(rightWidth, Math.max(minWidth, vw - rightLeft - 8));
+        const top = Math.max(44, Math.min(vh - estH - 8, Math.round(r.top - 10)));
+        setQuotaHover({ providerId: acc.providerId, uuid: acc.uuid, top, left: rightLeft, width });
+        return;
+      }
+      const left = sb ? Math.round(sb.left + 8) : Math.max(8, Math.round(r.left));
+      const width = sb ? Math.max(200, Math.round(sb.width - 16)) : 262;
+      const row = el.closest<HTMLElement>(".sb-row");
+      const rowRect = row ? row.getBoundingClientRect() : r;
+      const below = Math.round(rowRect.bottom + 6);
+      const above = Math.round(rowRect.top - estH - 6);
+      const top =
+        below + estH <= vh - 8 ? below : Math.max(44, Math.min(vh - estH - 8, above >= 44 ? above : below));
+      setQuotaHover({ providerId: acc.providerId, uuid: acc.uuid, top, left, width });
+    },
+    [snapshot?.platform]
+  );
 
   const groupsView = Boolean(snapshot?.activeGroupId);
   const openKeys = useMemo(() => {

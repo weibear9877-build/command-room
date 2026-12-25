@@ -62,6 +62,15 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
   const dragRef = useRef<{ startX: number; startY: number; dragging: boolean; srcIdx: number } | null>(null);
   const suppressClickRef = useRef(0);
 
+  // v32.2: a window drag started from the cell header takes over — cancel the in-page slot-swap gesture.
+  useEffect(() => {
+    const onWindowDrag = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener("commandroom:window-drag-start", onWindowDrag);
+    return () => window.removeEventListener("commandroom:window-drag-start", onWindowDrag);
+  }, []);
+
   const waitingKind =
     acc && snapshot.platform === "windows"
       ? acc.providerId === "cue" && snapshot.cueBrowserWaitingUuid === acc.uuid
