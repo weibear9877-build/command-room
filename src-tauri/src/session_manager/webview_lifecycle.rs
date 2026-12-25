@@ -2697,25 +2697,23 @@ impl SessionManager {
   }
 
   /// 分屏多开 / 切回网页模式：确保指定账号的 fingerprint-chromium 正在运行且已显示。
-  /// - `single_screen = false`（分屏格）：保持 v16/v21 行为——始终带 CDP（自适应缩放需要），
-  ///   已有无 CDP 实例时先休眠再重启；
-  /// - `single_screen = true`（单屏切回网页模式）：宽屏单屏保持零 CDP（避开 Cloudflare Turnstile），
-  ///   仅窗宽 < 1000 或已认证且开启自动审批时带 CDP；策略不符的旧实例先干净重启；
-  ///   v22 会在后台冷启动进行中时先短暂等待避免重复拉起互相 kill，并在复用已有实例时强制重贴显示。
+  /// v32.3 路线B：「打开 / 置顶浏览器窗口」——所有指纹网页账号都以「独立原生（带完整标题栏/边框）
+  /// Moltskin 159 窗口」运行（AdsPower / BitBrowser 风格，零贴靠裁剪 / 零 SetWindowRgn / 零 owner / 零 CDP）。
+  /// - 已在运行：把现有窗口 SW_RESTORE / SetForegroundWindow 带到前台，不重建、不动样式与隔离参数；
+  /// - 未运行：用同一资料目录 / FP# 种子 / 代理 / TZ 时区 零 CDP 直接拉起独立原生窗口；
+  /// - 有 attach 在途（switch_account / open_desktop_session 正在拉起同一账号）时短暂等待，防重复拉起。
   #[cfg(windows)]
   pub async fn ensure_fp_account_running(
     self: &Arc<Self>,
     app: &AppHandle,
     raw_provider: &str,
     raw_uuid: &str,
-    single_screen: bool,
+    _single_screen: bool,
   ) -> Result<bool, String> {
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    let split_now = crate::fp_browser::split_mode() > 1;
-    let single_mode = single_screen && !split_now;
-    let (profile_dir, entry_url, proxy_url, auto_approve_setting, is_authed, timezone) = {
+    let (profile_dir, entry_url, proxy_url, timezone) = {
       let locked = self.inner.lock().await;
       let Some(acc) = locked
         .store
@@ -2731,8 +2729,10 @@ impl SessionManager {
       if !spec.info.enabled {
         return Err("该服务尚未开放应用内嵌".to_string());
       }
-      if Self::uses_native_direct_stage(acc) {
-        return Err("该账号当前处于原生协议对话模式，无需打开网页窗口".to_string());
+      // v32.3 路线B：Cue / Dot / Gemini 只有协议登录、没有可打开的网页窗口；
+      // Hark / Muse / 小豆 即使当前在协议模式，也允许一键打开（或置顶）它的独立网页窗口。
+      if acc.provider_id.is_cue() || acc.provider_id.is_dot() || acc.provider_id.is_gemini() {
+        return Err("该账号只有协议模式，没有可打开的网页窗口".to_string());
       }
       let proxy = Self::resolve_account_effective_proxy(&locked.store, acc)
         .ok()
@@ -2741,76 +2741,31 @@ impl SessionManager {
         locked.app_data_dir.join("profiles").join(&uuid),
         spec.info.entry_url.clone(),
         proxy,
-        self.auto_approve.load(Ordering::SeqCst),
-        acc.auth_state == AuthState::Authenticated,
         acc.timezone.clone(),
       )
     };
-    let auto_approve_for_page = if single_mode {
-      auto_approve_setting && is_authed
-    } else {
-      auto_approve_setting
-    };
-    let single_narrow = app
-      .get_window("main")
-      .and_then(|w| {
-        let size = w.inner_size().ok()?;
-        let scale = w.scale_factor().unwrap_or(1.0);
-        Some((size.width as f64 / scale.max(0.5)) < 1000.0)
-      })
-      .unwrap_or(false);
-    let want_enable_cdp = if single_mode { single_narrow } else { true };
-    let want_use_cdp = want_enable_cdp || auto_approve_for_page;
+    // 已在运行：直接把独立原生窗口带到前台（最小化则恢复）。
     if crate::fp_browser::is_running(&uuid) {
-      let has_cdp = crate::fp_browser::has_cdp(&uuid);
-      if single_mode {
-        if has_cdp == want_use_cdp {
-          crate::fp_browser::resync_account(&uuid);
-          self.recompute_desktop_bounds(app).await;
+      crate::fp_browser::focus_account_window(&uuid);
+      return Ok(true);
+    }
+    // v32.2：只有真正有 attach 任务在途时才短暂等待它把内核登记进运行表（35ms 粒度，最多 2.5 秒），
+    // 否则立即拉起 Chrome，绝不空等。
+    if crate::fp_browser::attach_in_flight(&uuid) {
+      let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
+      while tokio::time::Instant::now() < deadline {
+        if crate::fp_browser::is_running(&uuid) {
+          crate::fp_browser::focus_account_window(&uuid);
           return Ok(true);
         }
-        // CDP 策略不符（例如宽屏单屏旧实例带 CDP）：干净重启。
-        let _ = crate::fp_browser::sleep_account_sync(&uuid);
-      } else if has_cdp {
-        // 分屏格已带 CDP：直接复用并强制重贴显示。
-        crate::fp_browser::resync_account(&uuid);
-        self.recompute_desktop_bounds(app).await;
+        if !crate::fp_browser::attach_in_flight(&uuid) {
+          break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+      }
+      if crate::fp_browser::is_running(&uuid) {
+        crate::fp_browser::focus_account_window(&uuid);
         return Ok(true);
-      } else {
-        let _ = crate::fp_browser::sleep_account_sync(&uuid);
-      }
-    } else {
-      // v32.2（开网页太慢）：只有真正有 attach 任务在途（open_desktop_session / prewarm 正在创建视图
-      // 并拉起内核）时才短暂等待它把内核登记进运行表；否则立刻拉起 Chrome，不再无条件空等 2.5 秒。
-      // 保留 v22 的防重复拉起语义：attach 在途时以 35ms 粒度等待，最多 2.5 秒。
-      let mut appeared = crate::fp_browser::is_running(&uuid);
-      if !appeared && crate::fp_browser::attach_in_flight(&uuid) {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
-        while tokio::time::Instant::now() < deadline {
-          if crate::fp_browser::is_running(&uuid) {
-            appeared = true;
-            break;
-          }
-          if !crate::fp_browser::attach_in_flight(&uuid) {
-            appeared = crate::fp_browser::is_running(&uuid);
-            break;
-          }
-          tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-        }
-      }
-      if appeared {
-        let has_cdp = crate::fp_browser::has_cdp(&uuid);
-        let compatible = if single_mode {
-          has_cdp == want_use_cdp
-        } else {
-          has_cdp
-        };
-        if compatible {
-          crate::fp_browser::resync_account(&uuid);
-          self.recompute_desktop_bounds(app).await;
-          return Ok(true);
-        }
-        let _ = crate::fp_browser::sleep_account_sync(&uuid);
       }
     }
     let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) else {
@@ -2819,6 +2774,7 @@ impl SessionManager {
     let Ok(url) = Url::parse(&entry_url) else {
       return Err("服务入口地址无效".to_string());
     };
+    // v32.3：独立原生窗口恒为零 CDP（登录/人机最稳），除非有待注入 Cookie（由 launch_account_page 自行判定）。
     crate::fp_browser::launch_account_page(
       app,
       &uuid,
@@ -2828,8 +2784,8 @@ impl SessionManager {
       url.as_str(),
       &[],
       &chrome,
-      auto_approve_for_page,
-      want_enable_cdp,
+      false,
+      false,
       false,
       timezone.as_deref(),
     )
