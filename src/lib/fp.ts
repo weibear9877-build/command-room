@@ -117,6 +117,19 @@ let pendingCtx: FpSyncContext | null = null;
 let lastCtx: FpSyncContext | null = null;
 const r = (v: number) => Math.round(v);
 
+/** v32.2: clamp a DOM rect into the current viewport (CSS px, integer) — never report negative/overflowing rects. */
+function clampRectToViewport(rect: DOMRect, vw: number, vh: number): { x: number; y: number; width: number; height: number } | null {
+  if (!(vw > 1) || !(vh > 1) || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)) return null;
+  const x0 = Math.max(0, Math.min(vw, r(rect.left)));
+  const y0 = Math.max(0, Math.min(vh, r(rect.top)));
+  const x1 = Math.max(0, Math.min(vw, r(rect.right)));
+  const y1 = Math.max(0, Math.min(vh, r(rect.bottom)));
+  const width = x1 - x0;
+  const height = y1 - y0;
+  if (width <= 1 || height <= 1) return null;
+  return { x: x0, y: y0, width, height };
+}
+
 function parseSlotKey(key: string): { providerId: string; uuid: string } | null {
   const idx = key.indexOf(":");
   if (idx <= 0) return null;
@@ -155,8 +168,19 @@ function pushSplit(ctx: FpSyncContext): void {
         const parsed = parseSlotKey(ctx.splitSlots[idx] || "");
         if (!parsed) return;
         const r2 = el.getBoundingClientRect();
-        if (r2.width > 1 && r2.height > 1) {
-          const rr = { x: r(r2.left), y: r(r2.top), width: r(r2.width), height: r(r2.height) };
+        // v32.2：把上报矩形夹进当前视口，绝不把越界坐标/尺寸交给后端贴靠。
+        const rr = clampRectToViewport(r2, vw, vh);
+        if (rr) {
+          // v32.2 防御：分屏格网页区必须严格位于本格 .split-cell-bar 之下（绝不盖住格头）。
+          const bar = el.closest(".split-cell")?.querySelector<HTMLElement>(":scope > .split-cell-bar");
+          const barBottom = bar ? Math.ceil(bar.getBoundingClientRect().bottom) : 0;
+          if (barBottom > rr.y) {
+            const bottom = rr.y + rr.height;
+            if (bottom - barBottom > 1) {
+              rr.y = barBottom;
+              rr.height = bottom - barBottom;
+            }
+          }
           slots.push({ uuid: parsed.uuid, ...rr });
           rectParts.push(`${parsed.uuid}:${rr.x},${rr.y},${rr.width},${rr.height}`);
         }
@@ -165,8 +189,19 @@ function pushSplit(ctx: FpSyncContext): void {
       const holeEl = document.querySelector<HTMLElement>(".fp-single-hole");
       if (holeEl) {
         const r2 = holeEl.getBoundingClientRect();
-        if (r2.width > 1 && r2.height > 1) {
-          singleSlot = { uuid: ctx.activeAccount.uuid, x: r(r2.left), y: r(r2.top), width: r(r2.width), height: r(r2.height) };
+        const rr = clampRectToViewport(r2, vw, vh);
+        if (rr) {
+          // v32.2 防御：单窗网页区必须严格从 .pane-header 底边以下开始（绝不盖住顶栏）。
+          const hdr = holeEl.parentElement?.querySelector<HTMLElement>(":scope > .pane-header");
+          const hdrBottom = hdr ? Math.ceil(hdr.getBoundingClientRect().bottom) : 0;
+          if (hdrBottom > rr.y) {
+            const bottom = rr.y + rr.height;
+            if (bottom - hdrBottom > 1) {
+              rr.y = hdrBottom;
+              rr.height = bottom - hdrBottom;
+            }
+          }
+          singleSlot = { uuid: ctx.activeAccount.uuid, ...rr };
         }
       }
     }
@@ -200,10 +235,12 @@ function pushPane(ctx: FpSyncContext): void {
   const holeRect = holeEl ? holeEl.getBoundingClientRect() : null;
   const measured = Boolean(holeRect && holeRect.width > 1 && holeRect.height > 1 && vw > 0 && vh > 0);
   const stageRect = document.querySelector<HTMLElement>(".stage")?.getBoundingClientRect() ?? null;
-  const width = measured ? r(holeRect!.left) : stageRect ? r(stageRect.left + 1) : 0;
-  const topOffset = measured ? r(holeRect!.top) : stageRect ? r(stageRect.top) : 0;
-  const rightInset = measured ? r(vw - holeRect!.right) : stageRect ? r(vw - stageRect.right + 1) : 0;
-  const bottomInset = measured ? r(vh - holeRect!.bottom) : stageRect ? r(vh - stageRect.bottom + 1) : 0;
+  const clamp01 = (v: number, max: number) => Math.max(0, Math.min(Math.max(0, max), v));
+  // v32.2：左/上取 ceil、右/下内缩取 ceil，保证原生面板始终严格落在 hole 内（绝不向顶栏/边框外溢）。
+  const width = measured ? clamp01(Math.ceil(holeRect!.left), vw) : stageRect ? Math.max(0, Math.min(vw, r(stageRect.left + 1))) : 0;
+  const topOffset = measured ? clamp01(Math.ceil(holeRect!.top), vh) : stageRect ? Math.max(0, Math.min(vh, r(stageRect.top))) : 0;
+  const rightInset = measured ? clamp01(Math.ceil(vw - holeRect!.right), vw) : stageRect ? clamp01(r(vw - stageRect.right + 1), vw) : 0;
+  const bottomInset = measured ? clamp01(Math.ceil(vh - holeRect!.bottom), vh) : stageRect ? clamp01(r(vh - stageRect.bottom + 1), vh) : 0;
   const key = `${ctx.stageKind}|${ctx.detailDrawerOpen ? "drawer" : "nodrawer"}|${measured ? "hole" : "stage"}|${width}|${topOffset}|${rightInset}|${bottomInset}|${r(vw)}|${r(vh)}`;
   if (lastPaneKey === key) return;
   lastPaneKey = key;
@@ -418,6 +455,14 @@ export function installWindowRuntime(): void {
     },
     true
   );
+  // v32.2: never leave a stuck resize cursor after leaving the window / losing focus.
+  const clearEdgeCursor = () => {
+    if (document.body.style.cursor && document.body.style.cursor.endsWith("-resize")) {
+      document.body.style.cursor = "";
+    }
+  };
+  window.addEventListener("blur", clearEdgeCursor);
+  document.addEventListener("mouseleave", clearEdgeCursor);
 
   // Drag ANY empty chrome area: titlebar, pane headers, split bars, cue bar, sidebar header,
   // blank stage canvas, dock gaps / bottom strip. Interactive controls & text areas are excluded.
@@ -437,6 +482,9 @@ export function installWindowRuntime(): void {
     if (ev.detail === 2) {
       void windowControl("toggle_maximize", null).catch(dragFail);
     } else {
+      // v32.2: tell in-page drag gesture handlers (e.g. split-cell header slot swap) to cancel —
+      // the OS move loop takes over from here and no reliable pointerup will arrive.
+      window.dispatchEvent(new CustomEvent("commandroom:window-drag-start"));
       void windowControl("start_dragging", null).catch(dragFail);
     }
   });

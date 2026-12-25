@@ -759,11 +759,42 @@ export function initApp(): Promise<void> {
 }
 
 let listenersPrimed = false;
+// v32.2 memory/perf: `manager-state-changed` carries the FULL snapshot (all chat histories). During
+// streaming / quota sync / cookie sync the backend can emit several per second; instead of parsing
+// and re-rendering for each one, coalesce them into a ~100ms window (always keeping the NEWEST
+// stateVersion — nothing newer is ever dropped, and explicit flushes accept immediately).
+let pendingEventSnap: ManagerSnapshot | null = null;
+let eventSnapTimer: number | null = null;
+const SNAPSHOT_COALESCE_MS = 100;
+
+function flushPendingEventSnapshot(): void {
+  eventSnapTimer = null;
+  const pending = pendingEventSnap;
+  pendingEventSnap = null;
+  if (pending) acceptSnapshot(pending);
+}
+
+function queueEventSnapshot(snap: ManagerSnapshot | null | undefined): void {
+  if (!snap) return;
+  if (
+    pendingEventSnap &&
+    typeof pendingEventSnap.stateVersion === "number" &&
+    typeof snap.stateVersion === "number" &&
+    snap.stateVersion < pendingEventSnap.stateVersion
+  ) {
+    return; // older than what is already queued — never let it overwrite newer state
+  }
+  pendingEventSnap = snap;
+  if (eventSnapTimer === null) {
+    eventSnapTimer = window.setTimeout(flushPendingEventSnapshot, SNAPSHOT_COALESCE_MS);
+  }
+}
+
 function installPrimedListeners(): void {
   if (listenersPrimed) return;
   listenersPrimed = true;
   void onEvent("manager-state-changed", (snap) => {
-    acceptSnapshot(snap);
+    queueEventSnapshot(snap);
   }).catch(() => {});
   void onEvent("manager-stream-text", ([key, id, content]) => {
     handleStreamText(key, id, content);
