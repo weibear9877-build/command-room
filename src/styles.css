@@ -4973,3 +4973,159 @@ select {
   color: var(--text-2);
   background: var(--bg-hover);
 }
+
+/* ================= v33.0 Helm：十项大打磨与分屏交互完全体 ================= */
+/* 左侧账号行极简模式小徽标：协议（淡绿）/ 网页（淡蓝灰） */
+.sb-mode-badge {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1;
+  padding: 2.5px 4px;
+  border-radius: 4px;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+}
+.sb-mode-badge.proto {
+  color: #248a3d;
+  background: rgba(52, 199, 89, 0.16);
+}
+.sb-mode-badge.web {
+  color: #5b6b82;
+  background: rgba(120, 140, 170, 0.15);
+}
+:root[data-theme="dark"] .sb-mode-badge.proto {
+  color: #30d158;
+  background: rgba(48, 209, 88, 0.18);
+}
+:root[data-theme="dark"] .sb-mode-badge.web {
+  color: #9db1cc;
+  background: rgba(140, 165, 200, 0.18);
+}
+/* 侧栏悬停操作条：协议聊天（绿）/ 网页浏览器（蓝） */
+.sb-op.proto-chat {
+  color: #2f9e57;
+}
+.sb-op.proto-chat:hover {
+  color: #1f7f44;
+}
+:root[data-theme="dark"] .sb-op.proto-chat {
+  color: #3fcf70;
+}
+
+/* 分屏格头：悬停 grab / 拖动 grabbing；格头拖动换位（拖到目标格蓝色高亮） */
+.split-cell-bar {
+  cursor: grab;
+  touch-action: none;
+}
+.split-cell-bar.grabbing,
+.split-cell.swapping .split-cell-bar,
+.split-cell.swapping .split-cell-bar * {
+  cursor: grabbing !important;
+}
+.split-cell.swapping {
+  opacity: 0.88;
+}
+.split-cell.swap-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.28);
+}
+.split-cell.swap-over .split-cell-body {
+  background: rgba(0, 122, 255, 0.06);
+}
+/* 分屏格选择小圆点（4 选 2 → 转入 2 分屏 / 2 选 1 → 进入单屏） */
+.split-pick-pill {
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid rgba(120, 132, 148, 0.55);
+  background: transparent;
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.split-pick-pill:hover {
+  border-color: var(--accent);
+}
+.split-pick-pill.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+/* 顶栏「转入 2 分屏 / 进入单屏」确认按钮 */
+.split-confirm-btn {
+  height: 26px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.split-confirm-btn:hover {
+  filter: brightness(1.05);
+}
+.split-confirm-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  filter: none;
+}
+/* 单屏顶栏 × 之后的极简空白画布：钦银信标图标 + Helm */
+.helm-rest {
+  flex-direction: column;
+  background: var(--bg-canvas);
+}
+.helm-rest-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.helm-rest-logo {
+  width: 64px;
+  height: 64px;
+  border-radius: 16px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.1);
+  user-select: none;
+}
+.helm-rest-name {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: 0.5px;
+  color: var(--text-2);
+  user-select: none;
+}
+
+/* 选号列表（1-4 号空位通用）：长代理池字符串干净截断省略，不裁在右边缘 */
+.split-pick-item {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+}
+.split-pick-name {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.split-pick-route {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
