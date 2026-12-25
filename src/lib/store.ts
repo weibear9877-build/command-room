@@ -1,0 +1,788 @@
+import { useRef, useSyncExternalStore } from "react";
+import type {
+  AccountKey,
+  AccountRecord,
+  AiReplyNotificationPayload,
+  GroupChatMessage,
+  GroupChatRecord,
+  ManagerSnapshot,
+  NotificationClickTarget,
+  AccountProxyHealthResult,
+} from "../types";
+import * as api from "./ipc";
+import { applyTheme, loadSavedTheme, type ThemeMode } from "./theme";
+import {
+  isCustomProviderId,
+  usesNativeDirectStage,
+} from "./quota";
+import { loadCueAgentAvatarPrefs } from "./cue";
+import { onEvent } from "./ipc";
+import { tBackend } from "../i18n";
+
+export type PlatformFilter = string;
+
+export type SettingsSection = "general" | "appearance" | "kernel" | "proxy" | "optimize";
+
+export type ModalState =
+  | { kind: "none" }
+  | { kind: "account"; mode: "add" | "rename"; providerId: string; account?: AccountRecord }
+  | { kind: "group"; group?: GroupChatRecord }
+  | { kind: "settings"; section: SettingsSection }
+  | { kind: "auth"; providerId: string; uuid: string }
+  | {
+      kind: "confirm";
+      title: string;
+      message: string;
+      confirmLabel: string;
+      danger?: boolean;
+      onConfirm: () => void;
+    };
+
+export interface AppState {
+  snapshot: ManagerSnapshot | null;
+  bootError: string | null;
+  platformFilter: PlatformFilter;
+  modal: ModalState;
+  splitMode: 1 | 2 | 4;
+  splitSlots: string[];
+  splitActiveSlot: number;
+  splitSelectedSlots: number[];
+  splitPickerSlot: number;
+  splitDetailSlot: number;
+  detailDrawerOpen: boolean;
+  sidebarSearch: string;
+  theme: ThemeMode;
+  cueAvatarPrefs: Record<string, string>;
+  proxyHealth: Record<string, AccountProxyHealthResult>;
+  unread: Record<string, number>;
+  authNotice: string | null;
+  switchingKey: AccountKey | null;
+  showDock: boolean;
+}
+
+const FP_SPLIT_LAYOUT_KEY = "maam_fp_split_layout_v1";
+const UNREAD_STORAGE_KEY = "maam_unread_counts_v2";
+
+function loadSplitLayout(): { mode: 1 | 2 | 4; slots: string[]; active: number } {
+  try {
+    const raw = localStorage.getItem(FP_SPLIT_LAYOUT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { mode?: number; slots?: unknown; active?: number };
+      const mode: 1 | 2 | 4 = parsed.mode === 2 ? 2 : parsed.mode === 4 ? 4 : 1;
+      const slotsRaw = Array.isArray(parsed.slots) ? parsed.slots.filter((x): x is string => typeof x === "string") : [];
+      const slots = Array.from({ length: mode }, (_, i) => slotsRaw[i] || "");
+      const active = typeof parsed.active === "number" && parsed.active >= 0 && parsed.active < mode ? parsed.active : 0;
+      return { mode, slots, active };
+    }
+  } catch {
+    // ignore
+  }
+  return { mode: 1, slots: [""], active: 0 };
+}
+
+function loadUnread(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(UNREAD_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const out: Record<string, number> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "number" && v > 0) out[k] = Math.floor(v);
+        }
+        return out;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function saveUnread(unread: Record<string, number>): void {
+  try {
+    localStorage.setItem(UNREAD_STORAGE_KEY, JSON.stringify(unread));
+  } catch {
+    // ignore
+  }
+}
+
+const initialSplit = loadSplitLayout();
+
+function loadShowDock(): boolean {
+  try {
+    return localStorage.getItem("commandroom.showDock.v1") !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function setShowDock(show: boolean): void {
+  try {
+    localStorage.setItem("commandroom.showDock.v1", show ? "1" : "0");
+  } catch {
+    // ignore
+  }
+  setState({ showDock: show });
+}
+
+let state: AppState = {
+  snapshot: null,
+  bootError: null,
+  platformFilter: "all",
+  modal: { kind: "none" },
+  splitMode: initialSplit.mode,
+  splitSlots: initialSplit.slots,
+  splitActiveSlot: initialSplit.active,
+  splitSelectedSlots: [],
+  splitPickerSlot: -1,
+  splitDetailSlot: -1,
+  detailDrawerOpen: false,
+  sidebarSearch: "",
+  theme: loadSavedTheme(),
+  cueAvatarPrefs: loadCueAgentAvatarPrefs(),
+  proxyHealth: {},
+  unread: loadUnread(),
+  authNotice: null,
+  switchingKey: null,
+  showDock: loadShowDock(),
+};
+
+const listeners = new Set<() => void>();
+
+export function getState(): AppState {
+  return state;
+}
+
+export function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function emit(): void {
+  for (const l of Array.from(listeners)) l();
+}
+
+export function setState(patch: Partial<AppState>): void {
+  state = { ...state, ...patch };
+  emit();
+}
+
+/** Selector hook with referential stability for computed values. */
+export function useStore<T>(selector: (s: AppState) => T, isEqual: (a: T, b: T) => boolean = Object.is): T {
+  const cache = useRef<{ state: AppState; value: T } | null>(null);
+  const get = () => {
+    const s = getState();
+    if (cache.current && cache.current.state === s) return cache.current.value;
+    const next = selector(s);
+    if (cache.current && isEqual(cache.current.value, next)) {
+      cache.current.state = s;
+      return cache.current.value;
+    }
+    cache.current = { state: s, value: next };
+    return next;
+  };
+  return useSyncExternalStore(subscribe, get, get);
+}
+
+// ---------- split layout persistence ----------
+function saveSplitLayout(): void {
+  try {
+    localStorage.setItem(
+      FP_SPLIT_LAYOUT_KEY,
+      JSON.stringify({ mode: state.splitMode, slots: state.splitSlots, active: state.splitActiveSlot })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export function splitKeyOf(acc: { providerId: string; uuid: string }): string {
+  return `${acc.providerId}:${acc.uuid}`;
+}
+
+export function parseSplitSlotKey(key: string): { providerId: string; uuid: string } | null {
+  const idx = key.indexOf(":");
+  if (idx <= 0) return null;
+  const providerId = key.slice(0, idx).trim();
+  const uuid = key.slice(idx + 1).trim();
+  if (!providerId || !uuid) return null;
+  return { providerId, uuid };
+}
+
+// ---------- unread tracking ----------
+const lastSeenMessageTs = new Map<string, number>();
+let unreadInitialized = false;
+
+function ownerKeyForDirect(providerId: string, uuid: string): string {
+  return `acc:${providerId}:${uuid}`;
+}
+function ownerKeyForGroup(groupId: string): string {
+  return `group:${groupId}`;
+}
+function chatOwnerKeyForDirect(providerId: string, uuid: string): string {
+  return `direct:${providerId}:${uuid}`;
+}
+function chatOwnerKeyForGroup(groupId: string): string {
+  return `group:${groupId}`;
+}
+
+function activeChatOwner(): string | null {
+  const snap = state.snapshot;
+  if (!snap) return null;
+  if (snap.activeGroupId) return chatOwnerKeyForGroup(snap.activeGroupId);
+  if (snap.activeAccount) return chatOwnerKeyForDirect(snap.activeAccount.providerId, snap.activeAccount.uuid);
+  return null;
+}
+
+function collectAssistantTs(messages: GroupChatMessage[]): number {
+  let ts = 0;
+  for (const m of messages) {
+    if (m.role === "assistant" && m.createdAtMs > ts) ts = m.createdAtMs;
+  }
+  return ts;
+}
+
+function reconcileUnreadFromSnapshot(next: ManagerSnapshot): void {
+  const prevUnread = { ...state.unread };
+  let changed = false;
+  const active = activeChatOwner();
+  const entries: Array<{ ownerKey: string; unreadKey: string; chatOwner: string; messages: GroupChatMessage[] }> = [];
+  for (const g of next.groupChats) {
+    entries.push({
+      ownerKey: ownerKeyForGroup(g.id),
+      unreadKey: ownerKeyForGroup(g.id),
+      chatOwner: chatOwnerKeyForGroup(g.id),
+      messages: g.messages,
+    });
+  }
+  for (const dc of next.cueDirectChats ?? []) {
+    const pid = dc.providerId ?? "cue";
+    entries.push({
+      ownerKey: ownerKeyForDirect(pid, dc.accountUuid),
+      unreadKey: ownerKeyForDirect(pid, dc.accountUuid),
+      chatOwner: chatOwnerKeyForDirect(pid, dc.accountUuid),
+      messages: dc.messages,
+    });
+  }
+  for (const e of entries) {
+    const ts = collectAssistantTs(e.messages);
+    const prevTs = lastSeenMessageTs.get(e.ownerKey);
+    if (!unreadInitialized) {
+      lastSeenMessageTs.set(e.ownerKey, ts);
+      continue;
+    }
+    if (e.chatOwner === active && ts > 0) {
+      lastSeenMessageTs.set(e.ownerKey, ts);
+      if (prevUnread[e.unreadKey]) {
+        delete prevUnread[e.unreadKey];
+        changed = true;
+      }
+      continue;
+    }
+    if (ts > (prevTs ?? 0)) {
+      lastSeenMessageTs.set(e.ownerKey, ts);
+      if (prevTs !== undefined) {
+        prevUnread[e.unreadKey] = (prevUnread[e.unreadKey] ?? 0) + 1;
+        changed = true;
+      }
+    } else if (prevTs === undefined) {
+      lastSeenMessageTs.set(e.ownerKey, ts);
+    }
+  }
+  if (changed) {
+    saveUnread(prevUnread);
+    state = { ...state, unread: prevUnread };
+  }
+  unreadInitialized = true;
+}
+
+export function clearUnread(target: "group" | "acc", providerId: string, uuid: string): void {
+  const key = target === "group" ? ownerKeyForGroup(uuid) : ownerKeyForDirect(providerId, uuid);
+  if (!state.unread[key]) return;
+  const next = { ...state.unread };
+  delete next[key];
+  saveUnread(next);
+  setState({ unread: next });
+}
+
+// ---------- snapshot acceptance ----------
+export function acceptSnapshot(next: ManagerSnapshot | null | undefined, force = false): boolean {
+  if (!next) return false;
+  const cur = state.snapshot;
+  if (
+    !force &&
+    cur &&
+    typeof cur.stateVersion === "number" &&
+    typeof next.stateVersion === "number" &&
+    next.stateVersion < cur.stateVersion
+  ) {
+    return false;
+  }
+  document.documentElement.dataset.platform = next.platform;
+  state = { ...state, snapshot: next, bootError: null };
+  // Clear filters that point at providers that no longer exist.
+  if (state.platformFilter !== "all" && state.platformFilter !== "group") {
+    const exists = next.providers.some((p) => p.id === state.platformFilter);
+    if (!exists) state = { ...state, platformFilter: "all" };
+  }
+  reconcileUnreadFromSnapshot(next);
+  emit();
+  return true;
+}
+
+// ---------- modal ----------
+let modalActiveSynced = false;
+
+export async function setModal(next: ModalState): Promise<void> {
+  const wasActive = state.modal.kind !== "none";
+  const isActive = next.kind !== "none";
+  // Hide docked native fingerprint panes BEFORE the modal paints so they never flash over the overlay.
+  if (isActive && !wasActive) {
+    void import("./fp").then((m) => m.hideFpForOverlayNow());
+  }
+  setState({ modal: next });
+  if (wasActive !== isActive || modalActiveSynced !== isActive) {
+    modalActiveSynced = isActive;
+    try {
+      const snap = await api.setModalActive(isActive);
+      acceptSnapshot(snap);
+    } catch {
+      // ignore — native windows stay hidden only while modal is open
+    }
+    if (!isActive) {
+      // Re-measure and re-attach docked panes as soon as the overlay is gone.
+      window.dispatchEvent(new CustomEvent("commandroom:fp-force-resync"));
+    }
+  }
+}
+
+export function closeModal(): void {
+  void setModal({ kind: "none" });
+}
+
+export function openSettings(section: SettingsSection = "general"): void {
+  void setModal({ kind: "settings", section });
+}
+
+export function openAuthModal(providerId: string, uuid: string): void {
+  setState({ authNotice: null });
+  void setModal({ kind: "auth", providerId, uuid });
+}
+
+export function confirmAction(title: string, message: string, confirmLabel: string, danger: boolean, onConfirm: () => void): void {
+  void setModal({ kind: "confirm", title, message, confirmLabel, danger, onConfirm });
+}
+
+// ---------- navigation ----------
+export function setPlatformFilter(filter: PlatformFilter): void {
+  setState({ platformFilter: filter });
+}
+
+export function selectGroup(groupId: string): void {
+  clearUnread("group", "", groupId);
+  setState({ switchingKey: null });
+  void (async () => {
+    try {
+      const snap = await api.selectGroupChat(groupId);
+      acceptSnapshot(snap);
+    } catch (err) {
+      notifyInlineError(err);
+    }
+  })();
+}
+
+export async function switchToAccount(providerId: string, uuid: string): Promise<void> {
+  clearUnread("acc", providerId, uuid);
+  const snapNow = state.snapshot;
+  const acc = snapNow?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+  if (snapNow?.platform === "windows" && state.splitMode > 1) {
+    await activateFpSplitAccount(providerId, uuid);
+    return;
+  }
+  setState({ switchingKey: { providerId, uuid } });
+  try {
+    const snap = await api.switchAccount(providerId, uuid);
+    acceptSnapshot(snap);
+  } catch (err) {
+    notifyInlineError(err);
+  } finally {
+    setState({ switchingKey: null });
+  }
+  // Web-mode accounts: ask the backend to start / show the native fingerprint browser.
+  if (acc && snapNow && !usesNativeDirectStage(acc, snapNow.platform)) {
+    try {
+      await api.ensureFpAccountRunning(providerId, uuid, true);
+    } catch (err) {
+      notifyInlineError(err);
+    }
+  }
+}
+
+export function notifyInlineError(err: unknown): void {
+  const message = tBackend(String(err));
+  setState({ authNotice: message });
+  window.setTimeout(() => {
+    if (state.authNotice === message) setState({ authNotice: null });
+  }, 6000);
+}
+
+// ---------- split layout ----------
+function ensureSlotRunning(slotKey: string): void {
+  const parsed = parseSplitSlotKey(slotKey);
+  const snap = state.snapshot;
+  if (!parsed || !snap || snap.platform !== "windows") return;
+  const acc = snap.accounts.find((a) => a.providerId === parsed.providerId && a.uuid === parsed.uuid);
+  if (acc && usesNativeDirectStage(acc, snap.platform)) return;
+  void api.ensureFpAccountRunning(parsed.providerId, parsed.uuid).catch(() => {});
+}
+
+export function setSplitMode(nextMode: 1 | 2 | 4): void {
+  const snap = state.snapshot;
+  if (state.splitMode === nextMode) return;
+  const prevMode = state.splitMode;
+  if (prevMode === 1 && nextMode > 1) {
+    // entering split: place current account in first empty slot
+    const slots = Array.from({ length: nextMode }, () => "");
+    const active = snap?.activeAccount;
+    if (active && !snap?.activeGroupId) {
+      slots[0] = splitKeyOf(active);
+    }
+    setState({
+      splitMode: nextMode,
+      splitSlots: slots,
+      splitActiveSlot: 0,
+      splitSelectedSlots: [],
+      splitPickerSlot: -1,
+      splitDetailSlot: -1,
+    });
+    saveSplitLayout();
+    for (const s of slots) if (s) ensureSlotRunning(s);
+    return;
+  }
+  if (prevMode > 1 && nextMode === 1) {
+    // leaving split: carry over selected / active slot account to single view
+    const order = [...state.splitSelectedSlots];
+    const candidates = [
+      order.length ? state.splitSlots[order[0]] || "" : "",
+      state.splitSlots[state.splitActiveSlot] || "",
+      ...state.splitSlots,
+    ];
+    let carry: { providerId: string; uuid: string } | null = null;
+    for (const k of candidates) {
+      const parsed = parseSplitSlotKey(k);
+      if (!parsed) continue;
+      if (snap?.accounts.some((a) => a.providerId === parsed.providerId && a.uuid === parsed.uuid)) {
+        carry = parsed;
+        break;
+      }
+    }
+    setState({
+      splitMode: 1,
+      splitSlots: [""],
+      splitActiveSlot: 0,
+      splitSelectedSlots: [],
+      splitPickerSlot: -1,
+      splitDetailSlot: -1,
+    });
+    saveSplitLayout();
+    if (carry) {
+      void (async () => {
+        setState({ switchingKey: carry });
+        try {
+          const next = await api.switchAccount(carry!.providerId, carry!.uuid);
+          acceptSnapshot(next);
+          const acc = next.accounts.find((a) => a.providerId === carry!.providerId && a.uuid === carry!.uuid);
+          if (acc && next.platform === "windows" && !usesNativeDirectStage(acc, next.platform)) {
+            await api.ensureFpAccountRunning(carry!.providerId, carry!.uuid, true);
+          }
+        } catch (err) {
+          notifyInlineError(err);
+        } finally {
+          setState({ switchingKey: null });
+        }
+      })();
+    }
+    return;
+  }
+  // 4 -> 2 or 2 -> 4
+  const selectedKeys = [...state.splitSelectedSlots]
+    .map((i) => state.splitSlots[i] || "")
+    .filter(Boolean);
+  let nextSlots: string[];
+  if (nextMode === 2 && prevMode === 4 && selectedKeys.length > 0) {
+    nextSlots = [selectedKeys[0] || "", selectedKeys[1] || ""];
+  } else {
+    const prev = state.splitSlots.filter(Boolean);
+    nextSlots = Array.from({ length: nextMode }, (_, i) => prev[i] || "");
+  }
+  const activeSlot = Math.min(state.splitActiveSlot, nextMode - 1);
+  setState({
+    splitMode: nextMode,
+    splitSlots: nextSlots,
+    splitActiveSlot: activeSlot,
+    splitSelectedSlots: [],
+    splitPickerSlot: -1,
+    splitDetailSlot: -1,
+  });
+  saveSplitLayout();
+  for (const s of nextSlots) if (s) ensureSlotRunning(s);
+}
+
+export async function placeFpSplitAccount(slotIdx: number, providerId: string, uuid: string): Promise<void> {
+  const slots = [...state.splitSlots];
+  if (slotIdx < 0 || slotIdx >= slots.length) return;
+  const key = `${providerId}:${uuid}`;
+  const existingIdx = slots.indexOf(key);
+  if (existingIdx === slotIdx) {
+    setState({ splitActiveSlot: slotIdx, splitPickerSlot: -1 });
+    saveSplitLayout();
+    return;
+  }
+  if (existingIdx >= 0) {
+    const prev = slots[slotIdx] || "";
+    slots[existingIdx] = prev;
+  }
+  slots[slotIdx] = key;
+  if (state.splitDetailSlot === slotIdx || state.splitDetailSlot === existingIdx) {
+    setState({ splitDetailSlot: -1 });
+  }
+  const nextEmpty = slots.findIndex((s, i) => !s && i !== slotIdx);
+  setState({
+    splitSlots: slots,
+    splitActiveSlot: nextEmpty >= 0 ? nextEmpty : slotIdx,
+    splitPickerSlot: -1,
+  });
+  saveSplitLayout();
+  const snap = state.snapshot;
+  const acc = snap?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+  if (acc && snap && !usesNativeDirectStage(acc, snap.platform)) {
+    try {
+      await api.ensureFpAccountRunning(providerId, uuid);
+    } catch (err) {
+      notifyInlineError(err);
+    }
+  }
+}
+
+export function swapFpSplitSlots(srcIdx: number, dstIdx: number): void {
+  const slots = [...state.splitSlots];
+  if (srcIdx === dstIdx || srcIdx < 0 || dstIdx < 0 || srcIdx >= slots.length || dstIdx >= slots.length) return;
+  const tmp = slots[srcIdx] || "";
+  slots[srcIdx] = slots[dstIdx] || "";
+  slots[dstIdx] = tmp;
+  const selected = state.splitSelectedSlots.map((s) => (s === srcIdx ? dstIdx : s === dstIdx ? srcIdx : s));
+  let activeSlot = state.splitActiveSlot;
+  if (activeSlot === srcIdx) activeSlot = dstIdx;
+  else if (activeSlot === dstIdx) activeSlot = srcIdx;
+  let detailSlot = state.splitDetailSlot;
+  if (detailSlot === srcIdx) detailSlot = dstIdx;
+  else if (detailSlot === dstIdx) detailSlot = srcIdx;
+  setState({ splitSlots: slots, splitSelectedSlots: selected, splitActiveSlot: activeSlot, splitDetailSlot: detailSlot, splitPickerSlot: -1 });
+  saveSplitLayout();
+  for (const idx of [srcIdx, dstIdx]) {
+    const k = slots[idx] || "";
+    if (k) ensureSlotRunning(k);
+  }
+}
+
+export function clearSplitSlot(idx: number): void {
+  const slots = [...state.splitSlots];
+  const key = slots[idx] || "";
+  slots[idx] = "";
+  const parsed = parseSplitSlotKey(key);
+  setState({
+    splitSlots: slots,
+    splitSelectedSlots: state.splitSelectedSlots.filter((s) => s !== idx),
+    splitPickerSlot: -1,
+    splitDetailSlot: state.splitDetailSlot === idx ? -1 : state.splitDetailSlot,
+  });
+  saveSplitLayout();
+  if (parsed) void api.sleepFpAccount(parsed.uuid).catch(() => {});
+}
+
+export async function activateFpSplitAccount(providerId: string, uuid: string): Promise<void> {
+  if (state.splitMode <= 1) return;
+  const key = `${providerId}:${uuid}`;
+  const slots = state.splitSlots;
+  const existingIdx = slots.indexOf(key);
+  if (existingIdx >= 0) {
+    setState({ splitActiveSlot: existingIdx, splitPickerSlot: -1 });
+    saveSplitLayout();
+    ensureSlotRunning(key);
+    return;
+  }
+  const emptyIdx = slots.findIndex((s) => !s);
+  const target = emptyIdx >= 0 ? emptyIdx : Math.max(0, Math.min(state.splitActiveSlot, slots.length - 1));
+  await placeFpSplitAccount(target, providerId, uuid);
+}
+
+export function toggleSplitSelect(idx: number): void {
+  const cur = state.splitSelectedSlots;
+  if (cur.includes(idx)) {
+    setState({ splitSelectedSlots: cur.filter((s) => s !== idx) });
+    return;
+  }
+  if (state.splitMode === 2) {
+    setState({ splitSelectedSlots: [idx] });
+    return;
+  }
+  const next = [...cur, idx];
+  while (next.length > 2) next.shift();
+  setState({ splitSelectedSlots: next });
+}
+
+export function toggleDetailDrawer(): void {
+  const next = !state.detailDrawerOpen;
+  setState({ detailDrawerOpen: next });
+  void api.setDesktopDrawerOpen(next).catch(() => {});
+}
+
+// ---------- cue avatar prefs ----------
+export function setCueAvatarPref(uid: string | null, name: string | null, value: string): void {
+  const prefs = { ...state.cueAvatarPrefs };
+  const u = (uid ?? "").trim();
+  const n = (name ?? "").trim();
+  if (u) prefs[u] = value;
+  if (n) prefs[`name:${n}`] = value;
+  setState({ cueAvatarPrefs: prefs });
+  void import("./cue").then((m) => m.persistCueAgentAvatarPrefs(prefs));
+}
+
+// ---------- streaming text (throttled to animation frames) ----------
+const pendingStreams = new Map<string, { key: string; id: string; content: string }>();
+let streamRaf: number | null = null;
+
+function flushStreams(): void {
+  streamRaf = null;
+  const snap = state.snapshot;
+  if (!snap || pendingStreams.size === 0) return;
+  const updates = Array.from(pendingStreams.values());
+  pendingStreams.clear();
+  let nextSnap = snap;
+  let changed = false;
+  for (const upd of updates) {
+    const isGroup = upd.key.startsWith("group:");
+    if (isGroup) {
+      const groupId = upd.key.slice("group:".length);
+      const groups = nextSnap.groupChats.map((g) => {
+        if (g.id !== groupId) return g;
+        const messages = g.messages.map((m) => {
+          if (m.id !== upd.id) return m;
+          if (!["streaming", "queued", "sending"].includes(m.status)) return m;
+          changed = true;
+          return { ...m, status: "streaming" as const, content: upd.content };
+        });
+        return messages === g.messages ? g : { ...g, messages };
+      });
+      if (groups !== nextSnap.groupChats) nextSnap = { ...nextSnap, groupChats: groups };
+    } else {
+      const chats = (nextSnap.cueDirectChats ?? []).map((chat) => {
+        const ck = `direct:${chat.providerId ?? "cue"}:${chat.accountUuid}`;
+        if (ck !== upd.key) return chat;
+        const messages = chat.messages.map((m) => {
+          if (m.id !== upd.id) return m;
+          if (!["streaming", "queued", "sending"].includes(m.status)) return m;
+          changed = true;
+          return { ...m, status: "streaming" as const, content: upd.content };
+        });
+        return messages === chat.messages ? chat : { ...chat, messages };
+      });
+      if (chats !== nextSnap.cueDirectChats) nextSnap = { ...nextSnap, cueDirectChats: chats };
+    }
+  }
+  if (changed) {
+    state = { ...state, snapshot: nextSnap };
+    emit();
+  }
+}
+
+function handleStreamText(key: string, id: string, content: string): void {
+  pendingStreams.set(`${key}#${id}`, { key, id, content });
+  if (streamRaf === null) streamRaf = requestAnimationFrame(flushStreams);
+}
+
+// ---------- notifications (reply sounds / open target) ----------
+function playReplyChime(): void {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.value = 880;
+    gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.08, ctx.currentTime + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.5);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.55);
+    window.setTimeout(() => void ctx.close().catch(() => {}), 800);
+  } catch {
+    // ignore
+  }
+}
+
+function handleNotificationOpenTarget(target: NotificationClickTarget): void {
+  if (!target) return;
+  if (state.modal.kind !== "none") void setModal({ kind: "none" });
+  if (target.kind === "group" && target.groupId) {
+    selectGroup(target.groupId);
+    return;
+  }
+  if ((target.kind === "direct" || target.kind === "alert") && target.providerId && target.accountUuid) {
+    void switchToAccount(target.providerId, target.accountUuid);
+  }
+}
+
+// ---------- init ----------
+let initialized = false;
+let initPromise: Promise<void> | null = null;
+
+export function initApp(): Promise<void> {
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    if (initialized) return;
+    initialized = true;
+    applyTheme(state.theme, true);
+    installPrimedListeners();
+    try {
+      const snap = await api.getManagerState();
+      acceptSnapshot(snap, true);
+    } catch (err) {
+      setState({ bootError: String(err) });
+    }
+  })();
+  return initPromise;
+}
+
+let listenersPrimed = false;
+function installPrimedListeners(): void {
+  if (listenersPrimed) return;
+  listenersPrimed = true;
+  void onEvent("manager-state-changed", (snap) => {
+    acceptSnapshot(snap);
+  }).catch(() => {});
+  void onEvent("manager-stream-text", ([key, id, content]) => {
+    handleStreamText(key, id, content);
+  }).catch(() => {});
+  void onEvent("fp-layout-resync", () => {
+    window.dispatchEvent(new CustomEvent("commandroom:fp-resync"));
+  }).catch(() => {});
+  void onEvent("notification-open-target", (t) => handleNotificationOpenTarget(t)).catch(() => {});
+  void onEvent("ai-reply-notify", (payload: AiReplyNotificationPayload) => {
+    const snap = state.snapshot;
+    if (!snap?.settings.replyNotificationEnabled) return;
+    if (payload.playSound !== false && snap.settings.replySoundEnabled) playReplyChime();
+  }).catch(() => {});
+}
+
+export function isSameAccountKey(a: AccountKey | null | undefined, providerId: string, uuid: string): boolean {
+  return Boolean(a && a.providerId === providerId && a.uuid === uuid);
+}
+
+export function providerSupportsAccountProxy(providerId: string, state?: ManagerSnapshot | null): boolean {
+  return !isCustomProviderId(providerId, state);
+}

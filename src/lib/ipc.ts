@@ -1,0 +1,403 @@
+/**
+ * v32.0 light shell — typed wrappers over the existing Tauri `invoke` commands.
+ * Every command name here MUST exist in src-tauri/build.rs APP_COMMANDS,
+ * capabilities/manager.json and lib.rs generate_handler! (ACL 4-table parity).
+ */
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AccountKey,
+  AiReplyNotificationPayload,
+  AccountProxyHealthResult,
+  BrowserBridgeUpdateResponse,
+  CachedMediaPayload,
+  CueGroupMembersView,
+  DirectUploadAttachment,
+  DownloadNoticeEvent,
+  FpAccountState,
+  FpCacheClearResult,
+  FpKernelProgressPayload,
+  FpKernelStatus,
+  FpKernelUpdateInfo,
+  GroupChatMessage,
+  InstalledKernelList,
+  ManagerSnapshot,
+  OldKernelRemoveResult,
+  OldKernelScan,
+  OptimizeBackgroundResult,
+  PickedLocalAttachment,
+  ProxyPoolNodeTestProgressPayload,
+  ProxyPoolNodeTestResult,
+  ProxyTestResult,
+  SelfHostedDeviceInfo,
+  SubscriptionNode,
+  UpdateProgressEvent,
+  XiaodouQrPollResult,
+  XiaodouQrStartResult,
+} from "../types";
+
+const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
+
+// ---------- snapshot / state ----------
+export const getManagerState = () => call<ManagerSnapshot>("get_manager_state");
+export const setModalActive = (active: boolean) => call<ManagerSnapshot>("set_modal_active", { active });
+export const setDesktopDrawerOpen = (open: boolean) => call<void>("set_desktop_drawer_open", { open });
+export const setDesktopLeftPaneWidth = (args: {
+  width: number;
+  topOffset?: number;
+  rightInset?: number;
+  bottomInset?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  measuredViewport?: boolean;
+}) => call<void>("set_desktop_left_pane_width", args);
+export const setUiZoom = (zoomPercent: number, persist: boolean) =>
+  call<ManagerSnapshot>("set_ui_zoom", { zoomPercent, persist });
+export const setAppTheme = (mode: string, effectiveDark: boolean) =>
+  call<void>("set_app_theme", { mode, effectiveDark });
+export const setAppLanguage = (language: string) => call<void>("set_app_language", { language });
+export const dismissNotice = () => call<void>("dismiss_notice");
+export const windowControl = (action: string, direction: string | null = null) =>
+  call<void>("window_control", { action, direction });
+export const openExternalUrl = (url: string) => call<void>("open_external_url", { url });
+
+// ---------- providers / accounts ----------
+export const selectProvider = (providerId: string) => call<ManagerSnapshot>("select_provider", { providerId });
+export const addAccount = (args: {
+  providerId: string;
+  alias: string;
+  proxyUrl?: string;
+  timezone?: string;
+  rawCookies?: string;
+  proxyPoolId?: string;
+  proxyPoolNodeId?: string;
+  proxyViaRelay?: boolean;
+}) => call<ManagerSnapshot>("add_account", args);
+export const renameAccount = (args: {
+  providerId: string;
+  uuid: string;
+  alias: string;
+  proxyUrl?: string;
+  timezone?: string;
+  proxyPoolId?: string;
+  proxyPoolNodeId?: string;
+  proxyViaRelay?: boolean;
+}) => call<ManagerSnapshot>("rename_account", args);
+export const removeAccount = (providerId: string, uuid: string) =>
+  call<ManagerSnapshot>("remove_account", { providerId, uuid });
+export const reloadAccount = (providerId: string, uuid: string) =>
+  call<ManagerSnapshot>("reload_account", { providerId, uuid });
+export const clearAccountData = (providerId: string, uuid: string) =>
+  call<ManagerSnapshot>("clear_account_data", { providerId, uuid });
+export const switchAccount = (providerId: string, uuid: string) =>
+  call<ManagerSnapshot>("switch_account", { providerId, uuid });
+export const reorderAccounts = (providerId: string, orderedUuids: string[]) =>
+  call<ManagerSnapshot>("reorder_accounts", { providerId, orderedUuids });
+export const copyAccountCookie = (providerId: string, uuid: string) =>
+  call<void>("copy_account_cookie", { providerId, uuid });
+export const importAccountCookies = (providerId: string, uuid: string, rawCookies: string) =>
+  call<ManagerSnapshot>("import_account_cookies", { providerId, uuid, rawCookies });
+export const setAccountLightweightChat = (providerId: string, uuid: string, enabled: boolean) =>
+  call<ManagerSnapshot>("set_account_lightweight_chat", { providerId, uuid, enabled });
+export const prewarmAccount = (providerId: string, uuid: string) =>
+  call<void>("prewarm_account", { providerId, uuid }).catch(() => {});
+export const triggerQuotaSync = () => call<void>("trigger_quota_sync");
+export const resolveUuidConflict = (keepProviderId: string, uuid: string) =>
+  call<ManagerSnapshot>("resolve_uuid_conflict", { keepProviderId, uuid });
+export const testAccountProxy = (args: {
+  providerId: string;
+  proxyUrl: string;
+  accountUuid?: string | null;
+  proxyPoolId?: string | null;
+  proxyPoolNodeId?: string | null;
+  proxyViaRelay?: boolean;
+}) => call<ProxyTestResult>("test_account_proxy", args);
+export const checkAccountsProxyHealth = (providerId: string) =>
+  call<AccountProxyHealthResult[]>("check_accounts_proxy_health", { providerId });
+export const rotateAccountProxySession = (providerId: string, uuid: string) =>
+  call<ManagerSnapshot>("rotate_account_proxy_session", { providerId, uuid });
+export const pickDownloadDirectory = (currentDirectory: string | null) =>
+  call<string | null>("pick_download_directory", { currentDirectory });
+
+// ---------- protocol login flows ----------
+export const startCueBrowserLogin = (uuid: string) => call<ManagerSnapshot>("start_cue_browser_login", { uuid });
+export const cancelCueBrowserWaiting = (uuid: string) =>
+  call<ManagerSnapshot>("cancel_cue_browser_waiting", { uuid });
+export const importCueTokenOrCookies = (uuid: string, rawInput: string) =>
+  call<ManagerSnapshot>("import_cue_token_or_cookies", { uuid, rawInput });
+export const refreshCueAccountStatus = (uuid: string) =>
+  call<ManagerSnapshot>("refresh_cue_account_status", { uuid });
+export const logoutCueAccount = (uuid: string) => call<ManagerSnapshot>("logout_cue_account", { uuid });
+export const syncCueAgents = (uuid: string) => call<ManagerSnapshot>("sync_cue_agents", { uuid });
+export const selectCueAgent = (uuid: string, agentUid: string) =>
+  call<ManagerSnapshot>("select_cue_agent", { uuid, agentUid });
+export const createCueRemoteAgent = (uuid: string, name: string, instruction?: string | null) =>
+  call<ManagerSnapshot>("create_cue_remote_agent", { uuid, name, instruction: instruction ?? null });
+export const deleteCueCustomRole = (uuid: string, roleId: string) =>
+  call<ManagerSnapshot>("delete_cue_custom_role", { uuid, roleId });
+export const getCueGroupMembers = (uuid: string, groupId: string) =>
+  call<CueGroupMembersView>("get_cue_group_members", { uuid, groupId });
+export const addCueGroupMembers = (uuid: string, groupId: string, agentIds: string[]) =>
+  call<ManagerSnapshot>("add_cue_group_members", { uuid, groupId, agentIds });
+export const removeCueGroupMember = (uuid: string, groupId: string, agentId: string) =>
+  call<ManagerSnapshot>("remove_cue_group_member", { uuid, groupId, agentId });
+export const renameCueAgentGroup = (uuid: string, groupId: string, name: string) =>
+  call<ManagerSnapshot>("rename_cue_agent_group", { uuid, groupId, name });
+
+export const reopenHarkBrowserLogin = (uuid: string) =>
+  call<ManagerSnapshot>("reopen_hark_browser_login", { uuid });
+export const cancelHarkBrowserWaiting = (uuid: string) =>
+  call<ManagerSnapshot>("cancel_hark_browser_waiting", { uuid });
+
+export const startDotBrowserLogin = (uuid: string) => call<ManagerSnapshot>("start_dot_browser_login", { uuid });
+export const cancelDotBrowserLogin = (uuid: string) => call<ManagerSnapshot>("cancel_dot_browser_login", { uuid });
+export const completeDotOauthCallback = (uuid: string, input: string) =>
+  call<ManagerSnapshot>("complete_dot_oauth_callback", { uuid, input });
+export const logoutDotAccount = (uuid: string) => call<ManagerSnapshot>("logout_dot_account", { uuid });
+
+export const startGeminiBrowserLogin = (uuid: string) =>
+  call<ManagerSnapshot>("start_gemini_browser_login", { uuid });
+export const cancelGeminiBrowserLogin = (uuid: string) =>
+  call<ManagerSnapshot>("cancel_gemini_browser_login", { uuid });
+
+export const startXiaodouQrLogin = (uuid: string) => call<XiaodouQrStartResult>("start_xiaodou_qr_login", { uuid });
+export const pollXiaodouQrLogin = (uuid: string, token: string) =>
+  call<XiaodouQrPollResult>("poll_xiaodou_qr_login", { uuid, token });
+export const sendXiaodouSmsCode = (uuid: string, mobile: string) =>
+  call<{ ok?: boolean; message?: string | null; [k: string]: unknown }>("send_xiaodou_sms_code", { uuid, mobile });
+export const loginXiaodouSmsCode = (uuid: string, mobile: string, code: string) =>
+  call<ManagerSnapshot>("login_xiaodou_sms_code", { uuid, mobile, code });
+export const openXiaodouSsoLogin = (uuid: string) => call<ManagerSnapshot>("open_xiaodou_sso_login", { uuid });
+export const checkXiaodouLoginStatus = (uuid: string) =>
+  call<ManagerSnapshot>("check_xiaodou_login_status", { uuid });
+export const logoutXiaodouAccount = (uuid: string) => call<ManagerSnapshot>("logout_xiaodou_account", { uuid });
+
+// ---------- direct chat ----------
+export const sendDirectMessage = (args: {
+  providerId: string;
+  uuid: string;
+  content: string;
+  attachments?: DirectUploadAttachment[];
+}) => call<ManagerSnapshot>("send_direct_message", args);
+export const cancelDirectMessage = (providerId: string, uuid: string, msgId: string) =>
+  call<ManagerSnapshot>("cancel_direct_message", { providerId, uuid, msgId });
+export const retryDirectMessage = (providerId: string, uuid: string, msgId: string) =>
+  call<ManagerSnapshot>("retry_direct_message", { providerId, uuid, msgId });
+export const resolveDirectApproval = (providerId: string, uuid: string, msgId: string, decision: string) =>
+  call<ManagerSnapshot>("resolve_direct_approval", { providerId, uuid, msgId, decision });
+export const clearDirectChat = (providerId: string, uuid: string) =>
+  call<ManagerSnapshot>("clear_direct_chat", { providerId, uuid });
+export const switchDirectChatTopic = (providerId: string, uuid: string, topicId: string) =>
+  call<ManagerSnapshot>("switch_direct_chat_topic", { providerId, uuid, topicId });
+export const deleteDirectChatTopic = (providerId: string, uuid: string, topicId: string) =>
+  call<ManagerSnapshot>("delete_direct_chat_topic", { providerId, uuid, topicId });
+export const exportChatMarkdown = (filename: string, content: string) =>
+  call<{ filename: string; savedPath: string | null; downloadId: number | null }>("export_chat_markdown", {
+    filename,
+    content,
+  });
+
+// ---------- group chat ----------
+export const selectGroupChat = (groupId: string) => call<ManagerSnapshot>("select_group_chat", { groupId });
+export const createGroupChat = (name: string, members: AccountKey[]) =>
+  call<ManagerSnapshot>("create_group_chat", { name, members });
+export const updateGroupChat = (groupId: string, name: string, members: AccountKey[]) =>
+  call<ManagerSnapshot>("update_group_chat", { groupId, name, members });
+export const deleteGroupChat = (groupId: string) => call<ManagerSnapshot>("delete_group_chat", { groupId });
+export const sendGroupMessage = (args: {
+  groupId: string;
+  content: string;
+  targetMembers: AccountKey[] | null;
+  autoChannels: string[] | null;
+  attachments?: DirectUploadAttachment[];
+  replyToId?: string | null;
+}) => call<ManagerSnapshot>("send_group_message", args);
+export const retryGroupMessage = (groupId: string, msgId: string, resumeCommander = false, forceRetry = false) =>
+  call<ManagerSnapshot>("retry_group_message", { groupId, msgId, resumeCommander, forceRetry });
+export const resolveGroupApproval = (groupId: string, msgId: string, decision: string, inputText?: string | null) =>
+  call<ManagerSnapshot>("resolve_group_approval", { groupId, msgId, decision, inputText: inputText ?? null });
+export const clearGroupMessages = (groupId: string) => call<ManagerSnapshot>("clear_group_messages", { groupId });
+export const startGroupNewTopic = (groupId: string, keepSharedContext: boolean) =>
+  call<ManagerSnapshot>("start_group_new_topic", { groupId, keepSharedContext });
+export const stopGroupRelay = (groupId: string) => call<ManagerSnapshot>("stop_group_relay", { groupId });
+export const syncGroupMessageReply = (groupId: string, msgId: string) =>
+  call<ManagerSnapshot>("sync_group_message_reply", { groupId, msgId });
+export const updateGroupWorkflow = (args: {
+  groupId: string;
+  workflowMode: string;
+  maxRelayHops: number;
+  commander: AccountKey | null;
+  crossMemberContext?: boolean;
+  allowRelayReturn?: boolean;
+}) => call<ManagerSnapshot>("update_group_workflow", args);
+
+// ---------- history / media / attachments ----------
+export const loadChatHistory = (owner: string, before: number) =>
+  call<GroupChatMessage[]>("load_chat_history", { owner, before });
+export const loadCachedMedia = (cacheFile: string) => call<CachedMediaPayload>("load_cached_media", { cacheFile });
+export const saveCachedMediaToDownloads = (cacheFile: string, suggestedName: string) =>
+  call<string>("save_cached_media_to_downloads", { cacheFile, suggestedName });
+export const downloadMediaUrlToDownloads = (args: {
+  url: string;
+  suggestedName: string;
+  providerId: string | null;
+  accountUuid: string | null;
+}) => call<string>("download_media_url_to_downloads", args);
+export const pickLocalAttachmentFiles = (maxCount: number) =>
+  call<PickedLocalAttachment[]>("pick_local_attachment_files", { maxCount });
+export const readClipboardImage = () => call<PickedLocalAttachment | null>("read_clipboard_image");
+export const convertHeicToJpeg = (name: string, dataBase64: string) =>
+  call<PickedLocalAttachment | null>("convert_heic_to_jpeg", { name, dataBase64 });
+
+// ---------- notes ----------
+export const upsertNote = (args: {
+  id: string | null;
+  title: string;
+  content: string;
+  tags: string[];
+  pinned: boolean;
+  sourceLabel?: string | null;
+}) => call<ManagerSnapshot>("upsert_note", args);
+export const deleteNote = (noteId: string) => call<ManagerSnapshot>("delete_note", { noteId });
+export const exportNoteMarkdown = (noteId: string) =>
+  call<{ savedPath: string | null }>("export_note_markdown", { noteId });
+export const setAiNoteAccess = (enabled: boolean) => call<ManagerSnapshot>("set_ai_note_access", { enabled });
+export const resolveAiNoteAction = (
+  scope: "direct" | "group",
+  targetId: string,
+  msgId: string,
+  actionId: string,
+  approve: boolean
+) => call<ManagerSnapshot>("resolve_ai_note_action", { scope, targetId, msgId, actionId, approve });
+export const undoAiNoteAction = (scope: "direct" | "group", targetId: string, msgId: string, actionId: string) =>
+  call<ManagerSnapshot>("undo_ai_note_action", { scope, targetId, msgId, actionId });
+
+// ---------- proxy pools ----------
+export const saveProxyPool = (args: {
+  id: string | null;
+  name: string;
+  rawProxies: string[];
+  timezone: string | null;
+  accountKeys: AccountKey[];
+  subscriptionUrl: string | null;
+  nodeFilter: string | null;
+  subscriptionNodes: SubscriptionNode[] | null;
+  bypassTun: boolean;
+  dynamicRotating: boolean;
+  enableIpv6: boolean;
+}) => call<ManagerSnapshot>("save_proxy_pool", args);
+export const deleteProxyPool = (poolId: string) => call<ManagerSnapshot>("delete_proxy_pool", { poolId });
+export const testProxyPool = (args: {
+  providerId: string;
+  rawProxies: string[];
+  subscriptionNodes: SubscriptionNode[] | null;
+  bypassTun: boolean;
+  enableIpv6: boolean;
+}) => call<ProxyPoolNodeTestResult[]>("test_proxy_pool", args);
+export const fetchSubscriptionNodes = (source: string) =>
+  call<SubscriptionNode[]>("fetch_subscription_nodes", { source });
+export const importProxyPoolNodesFile = () =>
+  call<SubscriptionNode[] | null>("import_proxy_pool_nodes_file");
+
+// ---------- fingerprint kernel ----------
+export const checkFpKernelStatus = () => call<FpKernelStatus>("check_fp_kernel_status");
+export const installFpKernel = () => call<FpKernelStatus>("install_fp_kernel");
+export const importFpKernelZip = () => call<FpKernelStatus | null>("import_fp_kernel_zip");
+export const checkFpKernelUpdate = () => call<FpKernelUpdateInfo>("check_fp_kernel_update");
+export const installFpKernelUpdate = (args: { downloadUrl: string; assetName: string; sha256?: string | null }) =>
+  call<FpKernelStatus>("install_fp_kernel_update", args);
+export const clearFpBrowserCache = () => call<FpCacheClearResult>("clear_fp_browser_cache");
+export const scanOldFpKernels = () => call<OldKernelScan>("scan_old_fp_kernels");
+export const removeOldFpKernels = () => call<OldKernelRemoveResult>("remove_old_fp_kernels");
+export const listFpKernels = () => call<InstalledKernelList>("list_fp_kernels");
+export const switchFpKernel = (path: string) => call<InstalledKernelList>("switch_fp_kernel", { path });
+
+// ---------- fingerprint browser windows ----------
+export const getFpAccountState = (uuid: string, auth = false) =>
+  call<FpAccountState>("get_fp_account_state", { uuid, auth: auth ? true : undefined });
+export const rotateFpSeed = (providerId: string, uuid: string, authOnly = false) =>
+  call<number>("rotate_fp_seed", { providerId, uuid, authOnly: authOnly ? true : undefined });
+export const setFpDetached = (args: {
+  uuid: string;
+  providerId?: string;
+  detached: boolean;
+  auth?: boolean;
+}) => call<boolean>("set_fp_detached", args);
+export const setFpSplitLayout = (args: {
+  mode: number;
+  viewW: number;
+  viewH: number;
+  slots: Array<{ uuid: string; x: number; y: number; width: number; height: number }>;
+  pinnedUuids: string[];
+  singleUuid: string | null;
+  singleX: number | null;
+  singleY: number | null;
+  singleWidth: number | null;
+  singleHeight: number | null;
+}) => call<void>("set_fp_split_layout", args);
+export const setFpAuthView = (args: {
+  uuid: string;
+  visible: boolean;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  viewW?: number;
+  viewH?: number;
+}) => call<void>("set_fp_auth_view", args);
+export const ensureFpAccountRunning = (providerId: string, uuid: string, singleScreen = false) =>
+  call<boolean>("ensure_fp_account_running", {
+    providerId,
+    uuid,
+    singleScreen: singleScreen ? true : undefined,
+  });
+export const sleepFpAccount = (uuid: string, releaseSingle = false) =>
+  call<boolean>("sleep_fp_account", { uuid, releaseSingle: releaseSingle ? true : undefined });
+
+// ---------- settings / misc ----------
+export const updateAppSettings = (args: Record<string, unknown>) =>
+  call<ManagerSnapshot>("update_app_settings", args as never);
+export const updateBrowserBridgeConfig = (args: {
+  enabled: boolean;
+  port: number;
+  maxAgentSteps: number;
+  requireApprovalForSensitive: boolean;
+  regenerateToken: boolean;
+}) => call<BrowserBridgeUpdateResponse>("update_browser_bridge_config", args);
+export const testReplyNotification = (enablePopup: boolean) =>
+  call<void>("test_reply_notification", { enablePopup, enableSound: false });
+export const optimizeBackgroundChromium = (args: { providerId?: string; providerIds?: string[] }) =>
+  call<OptimizeBackgroundResult>("optimize_background_chromium", args);
+export const accountListDevices = () =>
+  call<{ username: string; devices: SelfHostedDeviceInfo[] }>("account_list_devices");
+export const accountRevokeDevice = (deviceId: string) =>
+  call<SelfHostedDeviceInfo[]>("account_revoke_device", { deviceId });
+export const accountLogout = () => call<ManagerSnapshot>("account_logout");
+export const revealDownloadedFile = (downloadId: number) =>
+  call<void>("reveal_downloaded_file", { downloadId });
+
+// ---------- events ----------
+type EventMap = {
+  "manager-state-changed": ManagerSnapshot;
+  "manager-stream-text": [string, string, string];
+  "download-event": DownloadNoticeEvent;
+  "fp-layout-resync": { uuid: string };
+  "fp-auth-redocked": { uuid: string };
+  "fp-kernel-progress": FpKernelProgressPayload;
+  "proxy-pool-node-test": ProxyPoolNodeTestProgressPayload;
+  "update-progress": UpdateProgressEvent;
+  "ai-reply-notify": AiReplyNotificationPayload;
+  "notification-open-target": {
+    kind: string;
+    providerId: string | null;
+    accountUuid: string | null;
+    groupId: string | null;
+  };
+};
+
+export function onEvent<K extends keyof EventMap>(
+  name: K,
+  handler: (payload: EventMap[K]) => void
+): Promise<UnlistenFn> {
+  return listen<EventMap[K]>(name, (ev) => handler(ev.payload));
+}
