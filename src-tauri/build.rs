@@ -179,6 +179,8 @@ const APP_COMMANDS: &[&str] = &[
   "clear_fp_browser_cache",
   "scan_old_fp_kernels",
   "remove_old_fp_kernels",
+  "list_fp_kernels",
+  "switch_fp_kernel",
   "create_cue_remote_agent",
   "get_cue_group_members",
   "add_cue_group_members",
