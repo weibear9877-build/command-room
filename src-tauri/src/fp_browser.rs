@@ -139,6 +139,42 @@ pub struct OldKernelRemoveResult {
   pub scan: OldKernelScan,
 }
 
+/// v31.17：「切换 / 替换内核」列表里的一个已安装内核。
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledKernelInfo {
+  /// 内核目录名（如 moltskin-159 / moltskin-159-v115-backup / apostate-155）。
+  pub name: String,
+  /// 内核目录完整路径。
+  pub path: String,
+  /// chrome.exe 完整路径。
+  pub exe_path: String,
+  /// 识别出的内核版本（`.fp_kernel_tag` 或同目录 `<version>.manifest`）。
+  pub version: Option<String>,
+  /// 资产小版本 tag（如 v115 / v117）。
+  pub asset_tag: Option<String>,
+  /// 界面显示名，例如 `Moltskin 159.0.8154.113 (v117)`；无版本信息时回退目录名。
+  pub label: String,
+  pub size_bytes: u64,
+  /// 是否为当前正在使用的内核（resolve_chrome 实际返回的那个）。
+  pub active: bool,
+  /// 是否有运行中的 chrome.exe 进程占用该内核目录。
+  pub in_use: bool,
+  /// 是否 Moltskin 内核（支持 `--moltskin-*` 指纹参数）。
+  pub is_moltskin: bool,
+}
+
+/// v31.17：已安装内核列表（供「切换 / 替换内核」展示与一键切换）。
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledKernelList {
+  pub active_name: String,
+  pub active_path: String,
+  pub active_version: Option<String>,
+  pub active_label: String,
+  pub kernels: Vec<InstalledKernelInfo>,
+}
+
 /// 自定义指纹种子覆盖文件路径：`<profiles>/<uuid>/fp-chromium/.fp_seed_override`。
 pub fn fp_seed_override_path(profile_dir: &std::path::Path) -> std::path::PathBuf {
   profile_dir.join("fp-chromium").join(".fp_seed_override")
@@ -406,6 +442,14 @@ mod stub {
   }
   pub fn remove_old_fp_kernels(_app_data_dir: &Path) -> crate::fp_browser::OldKernelRemoveResult {
     crate::fp_browser::OldKernelRemoveResult::default()
+  }
+  /// v31.17：非 Windows 无本地指纹内核可列。
+  pub fn list_installed_fp_kernels() -> crate::fp_browser::InstalledKernelList {
+    crate::fp_browser::InstalledKernelList::default()
+  }
+  /// v31.17：非 Windows 不支持切换内核。
+  pub fn switch_fp_kernel(_path: &str) -> Result<crate::fp_browser::InstalledKernelList, String> {
+    Err("仅 Windows 支持切换指纹内核".to_string())
   }
   /// v29（问题 #7）：非 Windows 无贴靠轮询线程，空实现。
   pub fn wake_poller() {}
@@ -1086,12 +1130,12 @@ mod imp {
     last_unshown_reheal_at: Option<Instant>,
     /// v31.1：当前帧是否用估算兜底 crop 显示（只用于日志，绝不写入 content_insets）。
     using_fallback_crop: bool,
-    /// v31.4：零 CDP 原生 F5 首启轻推——每个实例最多检查/轻推 1 次（检查过即置 true，不再重复）。
+    /// v31.4：零 CDP 原生 F5 首启轻推——置 true 表示已完成（标题正常或 3 次补推用完）。
     cold_nudge_sent: bool,
-    /// v31.4：窗口首次可见（贴靠 shown = true / 纯原生大窗首次可见）后约 1.0 秒的首次标题检查时刻。
-    /// 到点读取一次 Win32 GetWindowTextW 标题；若仍为空 / 无标题 / Untitled / about:blank /
-    /// 新标签页 / New Tab / Chromium，则原生 PostMessage 一次 F5 轻推（零 CDP、不抢焦点、
-    /// 不改窗口任何样式/位置/裁剪区/owner/任务栏）。
+    /// v31.17：已发出的 F5 补推次数（最多 3 次，对应 1.2s / 3.0s / 5.5s 三个时间点）。
+    cold_nudge_attempts: u8,
+    /// v31.4：窗口首次可见（贴靠 shown = true / 纯原生大窗首次可见）后开始计时的起点；
+    /// v31.17：在 1.2s / 3.0s / 5.5s 最多检查 3 次，标题一旦正常立刻停止补推。
     first_title_check_at: Option<Instant>,
     /// v31.4：本实例拉起时是否走「CDP about:blank → 写 Cookie → Page.navigate」注入流程；
     /// 为 true 时跳过 F5 首启轻推，避免打断 Cookie 注入。
@@ -1367,12 +1411,58 @@ mod imp {
   /// 5. `C:\Program Files\moltskin-159\chrome.exe` 与 `C:\moltskin-159\chrome.exe`
   /// 旧 `fingerprint-chromium`(148) / `apostate-155` 内核不认识 `--moltskin-*` 参数，这里**绝不回退**
   /// 到旧核，避免用未隔离的旧核打开账号页面；旧核目录原样保留供回退/并存。
+  /// v31.17：用户在「切换 / 替换内核」里选定内核的持久化文件（仅存 chrome.exe 完整路径，
+  /// 绝不动任何账号资料 / Cookie / 代理 / 时区 / FP # 种子）。
+  fn active_kernel_pref_path() -> Option<PathBuf> {
+    if let Ok(roaming) = std::env::var("APPDATA") {
+      let t = roaming.trim();
+      if !t.is_empty() {
+        return Some(
+          PathBuf::from(t)
+            .join("com.commandroom.app")
+            .join(".fp_active_kernel"),
+        );
+      }
+    }
+    None
+  }
+
+  fn read_active_kernel_pref_exe() -> Option<PathBuf> {
+    let p = active_kernel_pref_path()?;
+    let raw = std::fs::read_to_string(p).ok()?;
+    let s = raw.trim().trim_matches('"');
+    if s.is_empty() {
+      return None;
+    }
+    let exe = PathBuf::from(s);
+    if exe.is_file() {
+      Some(exe)
+    } else {
+      None
+    }
+  }
+
+  fn write_active_kernel_pref_exe(exe: &Path) -> Result<(), String> {
+    let Some(p) = active_kernel_pref_path() else {
+      return Err("无法定位配置目录（APPDATA 未设置）".to_string());
+    };
+    if let Some(parent) = p.parent() {
+      std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+    std::fs::write(&p, format!("{}\n", exe.to_string_lossy()))
+      .map_err(|e| format!("写入当前内核配置失败: {e}"))
+  }
+
   pub fn resolve_chrome(profile_dir: &Path) -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("COMMAND_ROOM_FP_CHROMIUM") {
       let p = PathBuf::from(raw.trim().trim_matches('"'));
       if p.is_file() {
         return Some(p);
       }
+    }
+    // v31.17：优先使用用户在「切换 / 替换内核」中选定的内核；未选过时保持原有自动发现顺序。
+    if let Some(active_exe) = read_active_kernel_pref_exe() {
+      return Some(active_exe);
     }
     let new_dir = crate::fp_browser::FP_KERNEL_INSTALL_DIR_NAME;
     let mut cands: Vec<PathBuf> = Vec::new();
@@ -2481,12 +2571,13 @@ mod imp {
       .as_ref()
       .map(|l| l.join(super::FP_KERNEL_INSTALL_DIR_NAME));
     let current_path = current_from_exe.clone().or_else(|| default_current.clone());
-    // 硬红线保护集：当前内核目录（两种候选）+ 当前应用数据目录 + %APPDATA%\com.commandroom.app
+    // 硬红线保护集：当前在用内核目录 + 当前应用数据目录 + %APPDATA%\com.commandroom.app
+    // v31.17：只保护实际在用的那个内核目录（切换内核后，其他内核可作为旧内核清理），
+    // 不再无条件保护 moltskin-159（否则切换后它仍会被隐藏且无法清理）。
     let mut protected_lower: Vec<String> = Vec::new();
-    if let Some(d) = &default_current {
-      protected_lower.push(lower_path_str(d));
-    }
     if let Some(d) = &current_path {
+      protected_lower.push(lower_path_str(d));
+    } else if let Some(d) = &default_current {
       protected_lower.push(lower_path_str(d));
     }
     protected_lower.push(lower_path_str(app_data_dir));
@@ -2624,6 +2715,193 @@ mod imp {
     );
     result.scan = scan_old_fp_kernels(app_data_dir);
     result
+  }
+
+  /// v31.17：在给定目录里找 chrome.exe（支持平铺在根目录或 Browser/ 子目录）。
+  fn kernel_exe_in_dir(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("chrome.exe");
+    if direct.is_file() {
+      return Some(direct);
+    }
+    let browser = dir.join("Browser").join("chrome.exe");
+    if browser.is_file() {
+      return Some(browser);
+    }
+    find_chrome_exe_recursive(dir, 1)
+  }
+
+  /// v31.17：从目录里的 `<version>.manifest`（Moltskin 官方 SxS 清单）识别版本号。
+  fn read_kernel_version_from_manifest(dir: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+      let name = entry.file_name().to_string_lossy().to_string();
+      if let Some(stem) = name.strip_suffix(".manifest") {
+        if stem.contains('.') && is_safe_release_tag(stem) {
+          return Some(stem.to_string());
+        }
+      }
+    }
+    None
+  }
+
+  fn format_installed_kernel_label(
+    version: Option<&str>,
+    asset_tag: Option<&str>,
+    name: &str,
+  ) -> String {
+    match (version, asset_tag) {
+      (Some(v), Some(tag)) => format!("Moltskin {v} ({tag})"),
+      (Some(v), None) => format!("Moltskin {v}"),
+      _ => name.to_string(),
+    }
+  }
+
+  /// v31.17：「切换 / 替换内核」——扫描 %LOCALAPPDATA% 下所有已安装内核（moltskin-* /
+  /// apostate-* / fingerprint-chromium* 以及任何直接包含 chrome.exe（或 Browser\chrome.exe）的目录），
+  /// 并附带版本号、资产 tag、当前使用 / 运行中状态。
+  pub fn list_installed_fp_kernels() -> super::InstalledKernelList {
+    let mut list = super::InstalledKernelList::default();
+    let running_dirs = running_chrome_dirs_lowercase();
+    let active_exe = resolve_chrome(Path::new(""));
+    let active_exe_lower = active_exe
+      .as_ref()
+      .map(|p| lower_path_str(p))
+      .unwrap_or_default();
+    let pinned_ver = crate::fp_browser::FP_KERNEL_PINNED_TAG;
+    let pinned_asset = parse_kernel_asset_meta(crate::fp_browser::FP_KERNEL_PINNED_WIN64_ZIP).1;
+
+    let mut found: Vec<super::InstalledKernelInfo> = Vec::new();
+    let mut seen_exe_lower: Vec<String> = Vec::new();
+    let push_entry = |dir: PathBuf, exe: PathBuf, found: &mut Vec<super::InstalledKernelInfo>, seen_exe_lower: &mut Vec<String>| {
+      let exe_lower = lower_path_str(&exe);
+      if seen_exe_lower.iter().any(|s| s == &exe_lower) {
+        return;
+      }
+      seen_exe_lower.push(exe_lower.clone());
+      let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+      let version = read_kernel_tag(&dir).or_else(|| read_kernel_version_from_manifest(&dir));
+      let asset_tag = read_kernel_asset_tag(&dir).or_else(|| {
+        if version.as_deref() == Some(pinned_ver) {
+          pinned_asset.clone()
+        } else {
+          None
+        }
+      });
+      let working_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dir.clone());
+      let working_lower = lower_path_str(&working_dir);
+      let is_moltskin = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("moltskin-") || version.is_some())
+        .unwrap_or(false);
+      let label = format_installed_kernel_label(
+        version.as_deref(),
+        asset_tag.as_deref(),
+        &name,
+      );
+      found.push(super::InstalledKernelInfo {
+        name,
+        path: dir.to_string_lossy().to_string(),
+        exe_path: exe.to_string_lossy().to_string(),
+        version,
+        asset_tag,
+        label,
+        size_bytes: fp_path_size_bytes(&dir),
+        active: exe_lower == active_exe_lower,
+        in_use: running_dirs.iter().any(|rd| rd == &working_lower),
+        is_moltskin,
+      });
+    };
+
+    if let Some(local_root) = env_dir("LOCALAPPDATA") {
+      if let Ok(entries) = std::fs::read_dir(&local_root) {
+        let mut candidates: Vec<PathBuf> = entries
+          .flatten()
+          .map(|e| e.path())
+          .filter(|p| p.is_dir())
+          .collect();
+        candidates.sort();
+        for p in candidates {
+          if let Some(exe) = kernel_exe_in_dir(&p) {
+            // 命名符合内核前缀，或任意直接包含 chrome.exe 的 %LOCALAPPDATA% 一级目录均列出。
+            push_entry(p, exe, &mut found, &mut seen_exe_lower);
+          }
+        }
+      }
+    }
+    // 当前在用内核若位于 %LOCALAPPDATA% 之外（如程序目录），也一并列出并标记为当前使用。
+    if let Some(exe) = &active_exe {
+      let exe_lower = lower_path_str(exe);
+      if !seen_exe_lower.iter().any(|s| s == &exe_lower) {
+        let dir = exe
+          .parent()
+          .map(|p| p.to_path_buf())
+          .unwrap_or_else(|| PathBuf::from(""));
+        push_entry(dir, exe.clone(), &mut found, &mut seen_exe_lower);
+      }
+    }
+    found.sort_by(|a, b| {
+      b.active
+        .cmp(&a.active)
+        .then_with(|| b.is_moltskin.cmp(&a.is_moltskin))
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    if let Some(active) = found.iter().find(|k| k.active) {
+      list.active_name = active.name.clone();
+      list.active_path = active.path.clone();
+      list.active_version = active.version.clone();
+      list.active_label = active.label.clone();
+    } else if let Some(exe) = &active_exe {
+      let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+      list.active_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+      list.active_path = dir.to_string_lossy().to_string();
+      list.active_label = list.active_name.clone();
+    }
+    list.kernels = found;
+    list
+  }
+
+  /// v31.17：一键切换当前使用的内核（仅持久化选择，绝不动账号资料 / Cookie / 代理 / 时区 / FP # 种子）。
+  pub fn switch_fp_kernel(target_path: &str) -> Result<super::InstalledKernelList, String> {
+    let want = target_path.trim().trim_matches('"');
+    if want.is_empty() {
+      return Err("未指定要切换的内核目录".to_string());
+    }
+    let before = list_installed_fp_kernels();
+    let want_canon = std::fs::canonicalize(want).unwrap_or_else(|_| PathBuf::from(want));
+    let want_lower = lower_path_str(&want_canon);
+    let target = before.kernels.iter().find(|k| {
+      let kp = PathBuf::from(&k.path);
+      let kc = std::fs::canonicalize(&kp).unwrap_or(kp);
+      lower_path_str(&kc) == want_lower
+        || lower_path_str(&PathBuf::from(&k.exe_path)) == want_lower
+        || k.exe_path.eq_ignore_ascii_case(want)
+    });
+    let Some(target) = target else {
+      return Err("未找到该内核目录（需位于 %LOCALAPPDATA% 且包含 chrome.exe）".to_string());
+    };
+    let exe = PathBuf::from(&target.exe_path);
+    if !exe.is_file() {
+      return Err("该内核目录缺少 chrome.exe".to_string());
+    }
+    write_active_kernel_pref_exe(&exe)?;
+    crate::observability::log_event(
+      "INFO",
+      "fp",
+      &format!(
+        "已切换指纹内核：{} → {}（仅改当前内核选择，账号资料/Cookie/代理/时区/FP # 种子均未改动）",
+        target.label, target.exe_path
+      ),
+    );
+    Ok(list_installed_fp_kernels())
   }
 
   fn take_account_for_close(uuid: &str) -> Option<AccountInstance> {
@@ -2981,6 +3259,7 @@ mod imp {
           using_fallback_crop: false,
           // 纯原生大窗授权窗口不做首启 F5 轻推（登录页重载无意义）。
           cold_nudge_sent: want_native,
+          cold_nudge_attempts: 0,
           first_title_check_at: None,
           cookie_inject_cdp: false,
           timezone: None,
@@ -3082,6 +3361,58 @@ mod imp {
       .ok()
       .and_then(|p| p.parent().map(|d| d.join(new_dir)))
       .unwrap_or_else(|| PathBuf::from(new_dir))
+  }
+
+  /// v31.17：升级/重装前把旧内核目录改名保留为可切换备份（如 moltskin-159-v115-backup），
+  /// 绝不直接删除旧版本；改名失败时保持原状，由安装流程自行处理。
+  fn backup_existing_kernel_dir(
+    target_dir: &Path,
+    old_version: Option<&str>,
+    old_asset: Option<&str>,
+  ) -> Option<PathBuf> {
+    let parent = target_dir.parent()?;
+    let base_name = target_dir.file_name()?.to_string_lossy().to_string();
+    let suffix = old_asset
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .or_else(|| {
+        old_version
+          .map(|v| v.trim().to_string())
+          .filter(|s| !s.is_empty())
+      })
+      .unwrap_or_else(|| "old".to_string());
+    let mut backup_name = format!("{base_name}-{suffix}-backup");
+    let mut backup = parent.join(&backup_name);
+    let mut idx = 2;
+    while backup.exists() {
+      backup_name = format!("{base_name}-{suffix}-backup-{idx}");
+      backup = parent.join(&backup_name);
+      idx += 1;
+    }
+    if !kernel_dir_name_matches(&backup_name) {
+      return None;
+    }
+    for _attempt in 0..8 {
+      match std::fs::rename(target_dir, &backup) {
+        Ok(()) => {
+          crate::observability::log_event(
+            "INFO",
+            "fp",
+            &format!(
+              "已保留旧内核为可切换备份：{} → {}",
+              target_dir.display(),
+              backup.display()
+            ),
+          );
+          return Some(backup);
+        }
+        Err(_) => {
+          let _ = kill_chrome_processes_in_dirs(std::slice::from_ref(target_dir));
+          std::thread::sleep(Duration::from_millis(400));
+        }
+      }
+    }
+    None
   }
 
   /// v26：内核安装目标目录。
@@ -3572,6 +3903,16 @@ mod imp {
       );
       tokio::time::sleep(Duration::from_millis(700)).await;
     }
+    // v31.17：安装/升级前把目标目录里已有的旧内核改名保留为可切换备份（不删除旧版本）。
+    if target_dir.join("chrome.exe").is_file() || target_dir.join("Browser").join("chrome.exe").is_file() {
+      let old_version = read_kernel_tag(&target_dir).or_else(|| read_kernel_version_from_manifest(&target_dir));
+      let old_asset = read_kernel_asset_tag(&target_dir);
+      let _ = backup_existing_kernel_dir(
+        &target_dir,
+        old_version.as_deref(),
+        old_asset.as_deref(),
+      );
+    }
     let finalize = (|| -> Result<(), String> {
       let file = std::fs::File::open(zip_path)
         .map_err(|e| format!("打开 {asset_name} 内核压缩包失败: {e}"))?;
@@ -3630,6 +3971,9 @@ mod imp {
       emit_kernel_progress(app, "error", downloaded, downloaded, &err);
       return Err(err);
     }
+    // v31.17：新安装/升级完成后，把当前使用的内核指向新版本（旧内核已在上方改名为可切换备份）。
+    let installed_exe = kernel_exe_in_dir(&target_dir).unwrap_or_else(|| target_dir.join("chrome.exe"));
+    let _ = write_active_kernel_pref_exe(&installed_exe);
     emit_kernel_progress(
       app,
       "done",
@@ -5752,7 +6096,7 @@ mod imp {
   ///   `HandleKeyboardMessage` 转交父窗口事件目标，与真实按键走同一条「未处理键盘事件 → 浏览器重载」路径；
   ///   顶层 Chrome_WidgetWin_1 在非聚焦状态下直接投递常被忽略）；尚未创建渲染子窗口时退回顶层 hwnd；
   /// - lParam 带正确 F5 扫描码：WM_KEYDOWN = 0x003F0001，WM_KEYUP = 0xC03F0001（bit30/31 置位）。
-  fn post_cold_start_f5_nudge(hwnd: Hwnd, uuid: &str, title: &str, surface: &str) {
+  fn post_cold_start_f5_nudge(hwnd: Hwnd, uuid: &str, title: &str, surface: &str, attempt: u8) {
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const VK_F5: usize = 0x74;
@@ -5774,11 +6118,52 @@ mod imp {
       "INFO",
       "fp",
       &format!(
-        "首启轻推（v31.4，零 CDP 原生 F5）：{surface}窗口标题仍为「{title}」，已向 {target_label} PostMessage 一次 F5 刷新（{uuid}；keydown={} keyup={}）",
+        "首启轻推（v31.17，零 CDP 原生 F5，第 {attempt}/3 次）：{surface}窗口标题仍为「{title}」，已向 {target_label} PostMessage 一次 F5 刷新（{uuid}；keydown={} keyup={}）",
         if down_ok { "ok" } else { "fail" },
         if up_ok { "ok" } else { "fail" }
       ),
     );
+  }
+
+  /// v31.17：首启零 CDP F5 智能补推时间表（窗口首次可见后 1.2s / 3.0s / 5.5s 最多 3 次）。
+  const COLD_NUDGE_DELAYS_MS: [u64; 3] = [1200, 3000, 5500];
+
+  /// v31.17：每次轮询调用；到点读一次 GetWindowTextW 标题：
+  /// - 标题正常（非 is_blank_chrome_title）→ 立刻标记完成，停止后续补推；
+  /// - 仍为空白/无标题/Untitled/about:blank/新标签页/New Tab/Chromium → PostMessage 一次 F5；
+  /// - 3 次用完自动结束。全程 100% 零 CDP、零强杀重启、零改指纹。
+  fn step_cold_start_f5_nudge(inst: &mut AccountInstance, uuid: &str, now: Instant, surface: &str) {
+    if inst.cold_nudge_sent || inst.hwnd == 0 {
+      return;
+    }
+    let start = *inst.first_title_check_at.get_or_insert(now);
+    let attempt_idx = inst.cold_nudge_attempts as usize;
+    if attempt_idx >= COLD_NUDGE_DELAYS_MS.len() {
+      inst.cold_nudge_sent = true;
+      return;
+    }
+    let due = start + Duration::from_millis(COLD_NUDGE_DELAYS_MS[attempt_idx]);
+    if now < due {
+      return;
+    }
+    let title = chrome_window_title(inst.hwnd as Hwnd);
+    if is_blank_chrome_title(&title) {
+      post_cold_start_f5_nudge(inst.hwnd as Hwnd, uuid, &title, surface, (attempt_idx + 1) as u8);
+      inst.cold_nudge_attempts = (attempt_idx + 1) as u8;
+      if inst.cold_nudge_attempts as usize >= COLD_NUDGE_DELAYS_MS.len() {
+        inst.cold_nudge_sent = true;
+      }
+    } else {
+      crate::observability::log_event(
+        "INFO",
+        "fp",
+        &format!(
+          "首启标题检查（v31.17，{surface}）：第 {} 次检查标题已正常「{title}」，停止补推（{uuid}）",
+          attempt_idx + 1
+        ),
+      );
+      inst.cold_nudge_sent = true;
+    }
   }
 
   /// 切换「弹出独立大窗 / 收回贴靠」：
@@ -6555,9 +6940,10 @@ mod imp {
             }
             // v31.2：100% 纯原生大窗（弹出大窗）——绝不枚举/隐藏/剥框/裁剪/移动它的窗口，也不从任务栏摘除；
             // Cookie 同步（上面）照常，进程退出由下一帧 try_wait 统一处理。
-            // v31.4：仅做零 CDP、零侵入的 F5 首启轻推——窗口首次可见后约 1.0 秒读一次 GetWindowTextW 标题，
+            // v31.4：仅做零 CDP、零侵入的 F5 首启轻推——窗口首次可见后读 GetWindowTextW 标题，
             // 仍为「无标题 / Untitled / about:blank / 新标签页 / New Tab / Chromium」时 PostMessage 一次 F5；
-            // 绝不动它的样式/位置/裁剪区/owner/任务栏，全程零 CDP；每个实例最多 1 次。
+            // v31.17：改为窗口首次可见后 1.2s / 3.0s / 5.5s 最多检查 3 次、智能补推，标题一旦正常立刻停止。
+            // 绝不动它的样式/位置/裁剪区/owner/任务栏，全程零 CDP。
             if inst.native_window {
               if !inst.cold_nudge_sent && !inst.cookie_inject_cdp && !inst.hidden_rescue {
                 if inst.hwnd == 0 || unsafe { IsWindow(inst.hwnd as Hwnd) } == 0 {
@@ -6567,24 +6953,7 @@ mod imp {
                   }
                 }
                 if inst.hwnd != 0 {
-                  let check_at = *inst
-                    .first_title_check_at
-                    .get_or_insert(now + Duration::from_millis(1000));
-                  if now >= check_at {
-                    let title = chrome_window_title(inst.hwnd as Hwnd);
-                    if is_blank_chrome_title(&title) {
-                      post_cold_start_f5_nudge(inst.hwnd as Hwnd, uuid, &title, "纯原生大窗");
-                    } else {
-                      crate::observability::log_event(
-                        "INFO",
-                        "fp",
-                        &format!(
-                          "首启标题检查（v31.4，纯原生大窗）：标题已正常「{title}」，无需轻推（{uuid}）"
-                        ),
-                      );
-                    }
-                    inst.cold_nudge_sent = true;
-                  }
+                  step_cold_start_f5_nudge(inst, uuid, now, "纯原生大窗");
                 }
               }
               continue;
@@ -6668,14 +7037,14 @@ mod imp {
               }
               continue;
             }
-            // v31.4：零 CDP 原生 F5 首启轻推——窗口首次贴靠显示（shown = true）后约 1.0 秒读一次
-            // Win32 GetWindowTextW 标题；若仍为空 / 无标题 / Untitled / about:blank / 新标签页 /
-            // New Tab / Chromium，则原生 PostMessage 一次 F5 轻推（单屏宽屏仍 100% 零 CDP、
-            // 零命令行/GPU 参数变化、不抢键盘焦点、不改窗口任何样式/位置/裁剪区/owner/任务栏）。
+            // v31.4：零 CDP 原生 F5 首启轻推——窗口首次贴靠显示（shown = true）后读 Win32 GetWindowTextW 标题；
+            // v31.17：改为窗口首次显示后 1.2s / 3.0s / 5.5s 最多检查 3 次、智能补推（标题一旦正常立刻停止）。
+            // 若仍为空 / 无标题 / Untitled / about:blank / 新标签页 / New Tab / Chromium，则原生 PostMessage 一次 F5
+            // 轻推（单屏宽屏仍 100% 零 CDP、零命令行/GPU 参数变化、不抢键盘焦点、不改窗口任何样式/位置/裁剪区/owner/任务栏）。
             // 跳过：走 CDP Page.navigate 注入 Cookie 的实例（避免打断注入）、隐藏协议兜底内核。
             // v31.6：贴靠的协议授权窗口（auth:<uuid>）也纳入同一套零 CDP 首启标题检查 + F5 轻推，
             // 防止 Cue / Hark / Dot 授权窗口冷启动时停在「无标题」白页。
-            // 每个实例最多检查/轻推 1 次；v31.4 已按用户要求去掉针对「无标题」的整进程强杀/重启兜底。
+            // v31.4 已按用户要求去掉针对「无标题」的整进程强杀/重启兜底。
             if !inst.cold_nudge_sent
               && !inst.cookie_inject_cdp
               && !inst.hidden_rescue
@@ -6683,24 +7052,7 @@ mod imp {
               && inst.shown
               && !inst.detached
             {
-              let check_at = *inst
-                .first_title_check_at
-                .get_or_insert(now + Duration::from_millis(1000));
-              if now >= check_at {
-                let title = chrome_window_title(inst.hwnd as Hwnd);
-                if is_blank_chrome_title(&title) {
-                  post_cold_start_f5_nudge(inst.hwnd as Hwnd, uuid, &title, "贴靠");
-                } else {
-                  crate::observability::log_event(
-                    "INFO",
-                    "fp",
-                    &format!(
-                      "首启标题检查（v31.4，贴靠）：标题已正常「{title}」，无需轻推（{uuid}）"
-                    ),
-                  );
-                }
-                inst.cold_nudge_sent = true;
-              }
+              step_cold_start_f5_nudge(inst, uuid, now, "贴靠");
             }
             if should_show {
               if let Some((rx, ry, rw, rh)) = effective_rect {
@@ -9437,6 +9789,7 @@ mod imp {
           last_unshown_reheal_at: None,
           using_fallback_crop: false,
           cold_nudge_sent: false,
+          cold_nudge_attempts: 0,
           first_title_check_at: None,
           cookie_inject_cdp: need_cookie_inject,
           timezone: timezone

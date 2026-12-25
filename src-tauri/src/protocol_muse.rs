@@ -359,8 +359,35 @@ pub async fn auth_check(
   ProtocolOutcome::FallbackWebView("Muse 鉴权响应解析失败".to_string())
 }
 
+/// v31.17：公历天数转 (年, 月, 日)（Howard Hinnant 算法，无时区依赖）。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+  let z = z + 719_468;
+  let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+  let doe = z - era * 146_097;
+  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+  let y = yoe + era * 400;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+  let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+  (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+/// v31.17：Unix 秒 → 北京时间（Asia/Shanghai，固定 UTC+8，无夏令时）「M月D日 HH:mm」。
+fn format_muse_shanghai_datetime(secs: i64) -> String {
+  let local = secs + 8 * 3600;
+  let days = local.div_euclid(86_400);
+  let rem = local.rem_euclid(86_400);
+  let (_, month, day) = civil_from_days(days);
+  let hh = rem / 3600;
+  let mm = (rem % 3600) / 60;
+  format!("{month}月{day}日 {hh:02}:{mm:02}")
+}
+
+/// v31.17：Muse 重置时间统一成中文具体时间（如「12月26日 08:00」），
+/// 物理对应具体时刻，不再显示英文或模糊的「约 N 小时后重置」。
 fn format_muse_reset_epoch(raw_ts: f64) -> Option<String> {
-  if raw_ts <= 1_000_000_000.0 {
+  if !raw_ts.is_finite() || raw_ts <= 1_000_000_000.0 {
     return None;
   }
   let secs = if raw_ts > 100_000_000_000.0 {
@@ -376,16 +403,216 @@ fn format_muse_reset_epoch(raw_ts: f64) -> Option<String> {
   if diff <= 60 {
     return Some("即将重置".to_string());
   }
-  let mins = (diff + 59) / 60;
-  if mins < 60 {
-    return Some(format!("约 {mins} 分钟后重置"));
+  Some(format_muse_shanghai_datetime(secs))
+}
+
+/// v31.17：英文月份（全称或缩写）在前/在后的日期解析，如 "Dec 26" / "December 26, 2026" / "26 Dec"。
+fn parse_en_month_day(text: &str) -> Option<(u32, u32)> {
+  const MONTHS: [(&str, u32); 12] = [
+    ("january", 1),
+    ("february", 2),
+    ("march", 3),
+    ("april", 4),
+    ("may", 5),
+    ("june", 6),
+    ("july", 7),
+    ("august", 8),
+    ("september", 9),
+    ("october", 10),
+    ("november", 11),
+    ("december", 12),
+  ];
+  const ABBRS: [(&str, u32); 12] = [
+    ("jan", 1),
+    ("feb", 2),
+    ("mar", 3),
+    ("apr", 4),
+    ("may", 5),
+    ("jun", 6),
+    ("jul", 7),
+    ("aug", 8),
+    ("sep", 9),
+    ("oct", 10),
+    ("nov", 11),
+    ("dec", 12),
+  ];
+  let lower = text.trim().to_ascii_lowercase();
+  let lower = lower.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+  for &(name, m) in MONTHS.iter().chain(ABBRS.iter()) {
+    if let Some(rest) = lower.strip_prefix(name) {
+      if rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        continue;
+      }
+      let digits: String = rest
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+      if let Ok(day) = digits.parse::<u32>() {
+        if (1..=31).contains(&day) {
+          return Some((m, day));
+        }
+      }
+    }
   }
-  let hours = mins / 60;
-  if hours < 24 {
-    return Some(format!("约 {hours} 小时后重置"));
+  let digits: String = lower.chars().take_while(|c| c.is_ascii_digit()).collect();
+  if let Ok(day) = digits.parse::<u32>() {
+    let after = lower[digits.len()..].trim_start();
+    for &(name, m) in MONTHS.iter().chain(ABBRS.iter()) {
+      if after.starts_with(name) && (1..=31).contains(&day) {
+        return Some((m, day));
+      }
+    }
   }
-  let days = (hours + 11) / 24;
-  Some(format!("约 {days} 天后重置"))
+  None
+}
+
+/// v31.17：把 Muse 英文重置文案（如 "Weekly limit resets on Dec 26"）翻译成中文具体日期
+/// （「12月26日」）；已是中文或无法识别的英文则原样返回。
+fn localize_muse_reset_text(raw: &str) -> String {
+  let s = raw.trim();
+  if s.is_empty() {
+    return String::new();
+  }
+  if s.chars().any(|c| !c.is_ascii()) {
+    return s.to_string();
+  }
+  let lower = s.to_ascii_lowercase();
+  if let Some(idx) = lower.find(" in ") {
+    let tail = lower[idx + 4..].trim();
+    let mut parts = tail.split_whitespace();
+    if let (Some(num), Some(unit)) = (parts.next(), parts.next()) {
+      if let Ok(n) = num.parse::<i64>() {
+        if unit.starts_with("day") {
+          return format!("约 {n} 天后重置");
+        }
+        if unit.starts_with("hour") {
+          return format!("约 {n} 小时后重置");
+        }
+        if unit.starts_with("min") {
+          return format!("约 {n} 分钟后重置");
+        }
+        if unit.starts_with("week") {
+          return format!("约 {} 天后重置", n * 7);
+        }
+      }
+    }
+  }
+  let date_part = if let Some(pos) = lower.find(" on ") {
+    s[pos + 4..].trim()
+  } else if let Some(pos) = lower.find("resets ") {
+    s[pos + 7..].trim()
+  } else {
+    s
+  };
+  if let Some((m, d)) = parse_en_month_day(date_part) {
+    return format!("{m}月{d}日");
+  }
+  s.to_string()
+}
+
+/// v31.17：Muse 套餐名映射中文（Free plan → 免费版、Pro → 专业版、Plus → 高级版 等）。
+fn localize_muse_plan_base(raw: &str) -> String {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return "免费版".to_string();
+  }
+  let lower = trimmed.to_ascii_lowercase();
+  if lower.contains("free") || trimmed.contains("免费") {
+    "免费版".to_string()
+  } else if lower.contains("enterprise")
+    || lower.contains("ultra")
+    || lower.contains("max")
+    || trimmed.contains("旗舰")
+    || trimmed.contains("企业")
+  {
+    "旗舰版".to_string()
+  } else if lower.contains("team") || lower.contains("business") || trimmed.contains("团队") {
+    "团队版".to_string()
+  } else if lower.contains("pro") || trimmed.contains("专业") {
+    "专业版".to_string()
+  } else if lower.contains("plus") || lower.contains("premium") || trimmed.contains("高级") {
+    "高级版".to_string()
+  } else if lower.contains("starter")
+    || lower.contains("basic")
+    || trimmed.contains("基础")
+    || trimmed.contains("入门")
+  {
+    "基础版".to_string()
+  } else if lower.contains("standard") || trimmed.contains("标准") {
+    "标准版".to_string()
+  } else {
+    trimmed.to_string()
+  }
+}
+
+/// v31.17：按重置文案判断周期单位（Muse 默认周额度）。
+fn localize_muse_cycle_unit(text: &str) -> &'static str {
+  let lower = text.to_ascii_lowercase();
+  if text.contains('月') || lower.contains("month") {
+    "每月"
+  } else if text.contains('日') || text.contains('天') || lower.contains("daily") || lower.contains("day") {
+    "每日"
+  } else {
+    "每周"
+  }
+}
+
+/// v31.17：Muse 额外额度标签中文化（Additional tokens → 额外额度）。
+fn localize_muse_extra_label(raw: Option<&str>) -> String {
+  let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    return "额外额度".to_string();
+  };
+  let lower = t.to_ascii_lowercase();
+  if lower.contains("additional")
+    || lower.contains("top-up")
+    || lower.contains("topup")
+    || lower.contains("top up")
+    || lower.contains("extra")
+    || lower.contains("bonus")
+    || t.contains("额外")
+    || t.contains("附加")
+  {
+    "额外额度".to_string()
+  } else {
+    t.to_string()
+  }
+}
+
+/// v31.17：解析形如 "70% used" / "100% remaining" / "剩余 100%" 的百分比文案，
+/// 返回 (百分比, 是否表示剩余)。
+fn parse_muse_percent_label(raw: &str) -> Option<(u8, bool)> {
+  let lower = raw.to_ascii_lowercase();
+  let pct_pos = lower.find('%')?;
+  let digits: String = lower[..pct_pos]
+    .chars()
+    .rev()
+    .take_while(|c| c.is_ascii_digit() || *c == '.')
+    .collect::<String>()
+    .chars()
+    .rev()
+    .collect();
+  let p = digits.parse::<f64>().ok()?.round().clamp(0.0, 100.0) as u8;
+  let is_remaining = lower.contains("remain")
+    || lower.contains("left")
+    || raw.contains("剩余")
+    || raw.contains('余')
+    || (!lower.contains("used") && !raw.contains("已用") && !raw.contains("已使用"));
+  Some((p, is_remaining))
+}
+
+/// v31.17：额度数字格式化——整数去掉 ".0"，小数最多保留两位并去掉尾随零。
+fn fmt_muse_amount(v: f64) -> String {
+  if !v.is_finite() {
+    return "0".to_string();
+  }
+  let rounded = (v * 100.0).round() / 100.0;
+  if rounded.fract().abs() < 0.0001 {
+    format!("{}", rounded.round() as i64)
+  } else {
+    let s = format!("{rounded:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+  }
 }
 
 fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
@@ -412,7 +639,8 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     .and_then(|v| v.as_str())
     .map(str::trim)
     .filter(|t| !t.is_empty());
-  let plan_label = s
+  // v31.17：套餐名与重置文案全部中文化，例如 Free plan →「免费版 · 每周」。
+  let raw_plan_label = s
     .get("usageRowLabel")
     .or_else(|| s.get("usage_row_label"))
     .and_then(|v| v.as_str())
@@ -426,6 +654,34 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
       _ => "基础额度",
     })
     .to_string();
+  let raw_status_text = s
+    .get("statusSubtitle")
+    .or_else(|| s.get("status_subtitle"))
+    .or_else(|| s.get("usageRowFooter"))
+    .or_else(|| s.get("usage_row_footer"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|t| !t.is_empty())
+    .map(ToString::to_string);
+  let cycle_hint = format!(
+    "{} {}",
+    raw_plan_label,
+    raw_status_text.as_deref().unwrap_or("")
+  );
+  let plan_base = localize_muse_plan_base(&raw_plan_label);
+  let plan_cycle_already = plan_base.contains('周')
+    || plan_base.contains('月')
+    || plan_base.contains('日')
+    || plan_base.contains('天');
+  let plan_label = if plan_cycle_already {
+    plan_base
+  } else {
+    format!(
+      "{} · {}",
+      plan_base,
+      localize_muse_cycle_unit(&cycle_hint)
+    )
+  };
 
   let state_str = u.get("state").and_then(|v| v.as_str()).unwrap_or("");
   let q_status = u
@@ -456,38 +712,49 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     .map(str::trim)
     .filter(|t| !t.is_empty())
     .map(ToString::to_string);
-  let plan_value = raw_val.unwrap_or_else(|| {
-    if state_str == "UNLIMITED" {
-      "无限额度".to_string()
-    } else if let Some(up) = plan_used_percent {
-      format!("已使用 {up}%")
-    } else if q_status == "DEPLETED" {
+  let fallback_status_value = || {
+    if q_status == "DEPLETED" {
       "已用尽".to_string()
     } else if q_status == "LOW" {
       "额度偏低".to_string()
     } else {
       "额度充足".to_string()
     }
-  });
-
-  let mut plan_subtext = s
-    .get("statusSubtitle")
-    .or_else(|| s.get("status_subtitle"))
-    .or_else(|| s.get("usageRowFooter"))
-    .or_else(|| s.get("usage_row_footer"))
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|t| !t.is_empty())
-    .map(ToString::to_string);
-  if plan_subtext.is_none() {
-    if let Some(ts) = u
-      .get("resetsAt")
-      .or_else(|| u.get("resets_at"))
-      .and_then(|v| v.as_f64())
-    {
-      plan_subtext = format_muse_reset_epoch(ts);
+  };
+  let plan_value = if state_str == "UNLIMITED" {
+    "无限额度".to_string()
+  } else if let Some(up) = plan_used_percent {
+    format!("已使用 {up}%")
+  } else if let Some(rv) = raw_val.as_deref() {
+    if rv.chars().any(|c| !c.is_ascii()) {
+      rv.to_string()
+    } else if let Some((pct, is_remaining)) = parse_muse_percent_label(rv) {
+      if is_remaining {
+        format!("剩余 {pct}%")
+      } else {
+        format!("已使用 {pct}%")
+      }
+    } else {
+      fallback_status_value()
     }
-  }
+  } else {
+    fallback_status_value()
+  };
+
+  // v31.17：优先用 resetsAt 时间戳转成北京时间具体时刻（12月26日 08:00）；
+  // 没有时间戳时把英文 "Weekly limit resets on Dec 26" 翻成「12月26日」。
+  let resets_at_ts = u
+    .get("resetsAt")
+    .or_else(|| u.get("resets_at"))
+    .or_else(|| s.get("resetsAt"))
+    .or_else(|| s.get("resets_at"))
+    .and_then(|v| v.as_f64());
+  let plan_subtext = resets_at_ts.and_then(format_muse_reset_epoch).or_else(|| {
+    raw_status_text
+      .as_deref()
+      .map(localize_muse_reset_text)
+      .filter(|t| !t.is_empty())
+  });
 
   let topup_val = s
     .get("topupRowValueLabel")
@@ -499,31 +766,65 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
   let topup_bal = s
     .get("topupBalance")
     .or_else(|| s.get("topup_balance"))
-    .and_then(|v| v.as_f64());
+    .and_then(|v| v.as_f64())
+    .filter(|b| b.is_finite());
   let topup_tot = s
     .get("topupTotal")
     .or_else(|| s.get("topup_total"))
-    .and_then(|v| v.as_f64());
+    .and_then(|v| v.as_f64())
+    .filter(|t| t.is_finite() && *t > 0.0);
 
-  let (extra_label, extra_value, extra_subtext, extra_used_percent) =
-    if topup_val.is_some() || topup_tot.is_some_and(|t| t > 0.0) {
-      let label = s
-        .get("topupRowLabel")
+  let (extra_label, extra_value, extra_subtext, extra_used_percent) = if topup_val.is_some()
+    || topup_bal.is_some()
+    || topup_tot.is_some()
+  {
+    let label = localize_muse_extra_label(
+      s.get("topupRowLabel")
         .or_else(|| s.get("topup_row_label"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .unwrap_or("额外的使用额度")
-        .to_string();
-      let used_pct = topup_tot
-        .filter(|t| *t > 0.0)
-        .zip(topup_bal)
-        .map(|(t, b)| (((t - b) / t) * 100.0).round().clamp(0.0, 100.0) as u8);
-      let val = topup_val.or_else(|| used_pct.map(|p| format!("已使用 {p}%")));
-      (Some(label), val, Some("从不过期".to_string()), used_pct)
-    } else {
-      (None, None, None, None)
+        .and_then(|v| v.as_str()),
+    );
+    // v31.17：优先用 topupBalance / topupTotal 算出具体剩余数字与百分比：
+    // 「剩余 100% (30/100)」；只有余额则「剩余 30」；只有百分比则「剩余 X%」。
+    let (percent_used, percent_rem) = match (topup_tot, topup_bal) {
+      (Some(tot), Some(bal)) => {
+        let used = (((tot - bal) / tot) * 100.0).round().clamp(0.0, 100.0) as u8;
+        (Some(used), Some(100u8.saturating_sub(used)))
+      }
+      _ => {
+        match topup_val
+          .as_deref()
+          .and_then(parse_muse_percent_label)
+        {
+          Some((pct, is_remaining)) => {
+            if is_remaining {
+              (Some(100u8.saturating_sub(pct)), Some(pct))
+            } else {
+              (Some(pct), Some(100u8.saturating_sub(pct)))
+            }
+          }
+          None => (None, None),
+        }
+      }
     };
+    let val = match (topup_tot, topup_bal, percent_rem) {
+      (Some(tot), Some(bal), Some(rem)) => Some(format!(
+        "剩余 {rem}% ({}/{})",
+        fmt_muse_amount(bal),
+        fmt_muse_amount(tot)
+      )),
+      (None, Some(bal), _) => Some(format!("剩余 {}", fmt_muse_amount(bal))),
+      (_, _, Some(rem)) => Some(format!("剩余 {rem}%")),
+      _ => None,
+    };
+    (
+      Some(label),
+      val,
+      Some("从不过期".to_string()),
+      percent_used,
+    )
+  } else {
+    (None, None, None, None)
+  };
 
   let rem_pct = plan_used_percent.map(|p| 100u8.saturating_sub(p));
   let detail = QuotaDetail {
@@ -4523,7 +4824,8 @@ fn extract_muse_reply_text_from_entries(entries: &[&Value]) -> String {
       }
     }
   }
-  chunks.join("\n\n")
+  // v31.17：历史解析同样剥离 [[hatch_widget:...]]，避免旧消息/恢复消息把占位标签带进气泡。
+  crate::protocol_client::strip_internal_widget_tags(&chunks.join("\n\n"))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -5014,7 +5316,9 @@ fn append_muse_bubble_text(
   raw_text: &str,
   progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> bool {
-  let clean = raw_text.trim();
+  // v31.17：流式气泡写入前同样剥离内部占位标签 [[hatch_widget:...]]。
+  let stripped = crate::protocol_client::strip_internal_widget_tags(raw_text);
+  let clean = stripped.trim();
   if clean.is_empty() {
     return false;
   }
@@ -9085,15 +9389,75 @@ mod tests {
     let (qt, rem, detail) = parse_muse_subscription_response(rsc).expect("should parse rsc");
     assert_eq!(qt.as_deref(), Some("已使用 42%"));
     assert_eq!(rem, Some(58));
-    assert_eq!(detail.plan_label, "Plus");
+    assert_eq!(detail.plan_label, "高级版 · 每周");
     assert_eq!(detail.plan_used_percent, Some(42));
-    assert_eq!(detail.extra_label.as_deref(), Some("额外的使用额度"));
-    assert_eq!(detail.extra_value.as_deref(), Some("已使用 70%"));
+    assert_eq!(detail.extra_label.as_deref(), Some("额外额度"));
+    assert_eq!(detail.extra_value.as_deref(), Some("剩余 30% (30/100)"));
     assert_eq!(detail.extra_used_percent, Some(70));
     assert_eq!(
       extract_muse_sub_action_id_from_script("createServerReference)(\"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\",\"x\",\"fetchSubscriptionAction\")").as_deref(),
       Some("40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63")
     );
+  }
+
+  #[test]
+  fn muse_quota_is_localized_with_concrete_reset_and_topup_numbers() {
+    // 12-25 真机截图同款：Free plan / Weekly limit resets on Dec 26 / Additional tokens 100%。
+    let rsc = "0:[\"$\",\"$L1\",null,{}]\n1:{\"subscription\":{\"subscriptionType\":\"FREE\",\"tier\":{\"name\":\"Free plan\"},\"usageRowLabel\":\"Free plan\",\"statusSubtitle\":\"Weekly limit resets on Dec 26\",\"usage\":{\"state\":\"ACTIVE\",\"percentUsed\":2,\"quotaStatus\":\"NORMAL\"},\"topupRowLabel\":\"Additional tokens\",\"topupRowValueLabel\":\"100% remaining\",\"topupBalance\":100,\"topupTotal\":100}}\n";
+    let (qt, rem, detail) = parse_muse_subscription_response(rsc).expect("should parse rsc");
+    assert_eq!(qt.as_deref(), Some("已使用 2%"));
+    assert_eq!(rem, Some(98));
+    assert_eq!(detail.plan_label, "免费版 · 每周");
+    assert_eq!(detail.plan_subtext.as_deref(), Some("12月26日"));
+    assert_eq!(detail.extra_label.as_deref(), Some("额外额度"));
+    assert_eq!(detail.extra_value.as_deref(), Some("剩余 100% (100/100)"));
+    assert_eq!(detail.extra_subtext.as_deref(), Some("从不过期"));
+    assert_eq!(detail.extra_used_percent, Some(0));
+
+    // resetsAt 时间戳优先 → 北京时间具体到分钟（2026-12-26 00:00 UTC = 12月26日 08:00）。
+    let with_ts = serde_json::json!({
+      "subscription": {
+        "subscriptionType": "FREE",
+        "usageRowLabel": "Free plan",
+        "usage": { "state": "ACTIVE", "percentUsed": 12.5, "quotaStatus": "NORMAL", "resetsAt": 1798243200.0 },
+        "topupBalance": 5.5,
+        "topupTotal": 10.0
+      }
+    });
+    let (_, rem2, d2) = map_muse_subscription_value(&with_ts).expect("should map");
+    assert_eq!(rem2, Some(87));
+    assert_eq!(d2.plan_subtext.as_deref(), Some("12月26日 08:00"));
+    assert_eq!(d2.extra_value.as_deref(), Some("剩余 45% (5.5/10)"));
+
+    // 只有余额 → 剩余 30；只有百分比 → 剩余 80%。
+    let bal_only = serde_json::json!({
+      "subscription": {
+        "usage": { "state": "ACTIVE", "percentUsed": 0 },
+        "topupBalance": 30
+      }
+    });
+    assert_eq!(
+      map_muse_subscription_value(&bal_only).unwrap().2.extra_value.as_deref(),
+      Some("剩余 30")
+    );
+    let pct_only = serde_json::json!({
+      "subscription": {
+        "usage": { "state": "ACTIVE", "percentUsed": 0 },
+        "topupRowLabel": "Additional tokens",
+        "topupRowValueLabel": "20% used"
+      }
+    });
+    let d3 = map_muse_subscription_value(&pct_only).unwrap().2;
+    assert_eq!(d3.extra_value.as_deref(), Some("剩余 80%"));
+    assert_eq!(d3.extra_used_percent, Some(20));
+
+    assert_eq!(localize_muse_plan_base("Free plan"), "免费版");
+    assert_eq!(localize_muse_plan_base("Pro plan"), "专业版");
+    assert_eq!(localize_muse_reset_text("Weekly limit resets on Dec 26"), "12月26日");
+    assert_eq!(localize_muse_reset_text("Resets on December 26"), "12月26日");
+    assert_eq!(localize_muse_extra_label(Some("Additional tokens")), "额外额度");
+    assert_eq!(fmt_muse_amount(100.0), "100");
+    assert_eq!(fmt_muse_amount(12.50), "12.5");
   }
 
   #[test]

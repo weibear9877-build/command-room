@@ -3667,7 +3667,7 @@ async fn import_fp_kernel_zip(
       .dialog()
       .file()
       .set_parent(&webview.window())
-      .add_filter("Moltskin 159.0.8154.59 zip", &["zip"])
+      .add_filter("指纹内核 zip", &["zip"])
       .pick_file(move |path| {
         let _ = sender.send(path);
       });
@@ -3998,6 +3998,27 @@ async fn remove_old_fp_kernels(
   }
   let app_data_dir = mgr.app_data_dir().await;
   Ok(fp_browser::remove_old_fp_kernels(&app_data_dir))
+}
+
+/// v31.17：「切换 / 替换内核」——列出本机已安装的全部指纹内核（版本、当前使用/运行中状态）。
+#[tauri::command]
+async fn list_fp_kernels(webview: tauri::Webview) -> Result<fp_browser::InstalledKernelList, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看已安装内核".to_string());
+  }
+  Ok(fp_browser::list_installed_fp_kernels())
+}
+
+/// v31.17：一键切换当前使用的指纹内核（只持久化选择，绝不动账号资料/Cookie/代理/时区/FP # 种子）。
+#[tauri::command]
+async fn switch_fp_kernel(
+  webview: tauri::Webview,
+  path: String,
+) -> Result<fp_browser::InstalledKernelList, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换指纹内核".to_string());
+  }
+  fp_browser::switch_fp_kernel(&path)
 }
 
 #[tauri::command]
@@ -4770,6 +4791,8 @@ pub fn run() {
       clear_fp_browser_cache,
       scan_old_fp_kernels,
       remove_old_fp_kernels,
+      list_fp_kernels,
+      switch_fp_kernel,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
