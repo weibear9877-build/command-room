@@ -399,6 +399,8 @@ export interface AppSettings {
   domesticDirectRules?: string;
   /** v35：Cloudflare Worker 实时同步配置。 */
   cfSync?: CfSyncConfig;
+  /** v35.3：每个平台的「浏览器启动语言」（providerId → "en" | "system"）。未设置的平台走默认：AI 协议平台英文，其他跟随系统。 */
+  providerLaunchLang?: Record<string, string>;
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
@@ -1334,4 +1336,11 @@ export interface OptimizeBackgroundResult {
   closedChrome: number;
   closedWarmViews: number;
   snapshot: ManagerSnapshot;
+}
+
+/** v35.3：「我已登录，同步 Cookie / 切协议」结果（登录成功自动切协议；未登录返回内联提示）。 */
+export interface LoginCookieSyncResult {
+  snapshot: ManagerSnapshot;
+  loggedIn: boolean;
+  message: string;
 }
