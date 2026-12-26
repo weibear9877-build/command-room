@@ -98,7 +98,7 @@ impl SessionManager {
 
   pub(super) async fn read_cue_cookie_header_for_key(&self, app: &AppHandle, key: &AccountKey) -> Result<String, String> {
     let base_key = base_account_key(key);
-    self
+    let res = self
       .read_multi_host_cookie_header(
         app,
         &base_key,
@@ -108,7 +108,12 @@ impl SessionManager {
           "api.manus.im".to_string(),
         ],
       )
-      .await
+      .await;
+    if let Ok(ref header) = res {
+      // v34：登记「Cue 会话 token → 账号 uuid」，协议端据此按 uuid + FP # 派生该账号唯一的固定 x-client-id
+      crate::protocol_cue::register_cue_cookie_account(header, &base_key.uuid);
+    }
+    res
   }
 
   pub(super) async fn read_xiaodou_cookie_header_for_key(&self, app: &AppHandle, key: &AccountKey) -> Result<String, String> {
@@ -235,6 +240,8 @@ impl SessionManager {
     };
 
     let cookie_header = format!("cue_session_id={clean_tok}; session_id={clean_tok}");
+    // v34：先把「本次登录 token → 账号 uuid」登记好，check_session 里的 x-client-id 才能按 uuid + FP # 派生
+    crate::protocol_cue::register_cue_cookie_account(&cookie_header, &uuid);
     let identity = match crate::protocol_cue::check_session(proxy_url.as_ref(), &cookie_header).await {
       crate::protocol_client::ProtocolOutcome::Ok(id) => id,
       crate::protocol_client::ProtocolOutcome::NeedsAuth(msg)
@@ -2065,9 +2072,11 @@ impl SessionManager {
           crate::protocol_cue::CueListenerOutcome::Disconnected(_) => {
             let secs = backoffs[fail_idx.min(backoffs.len() - 1)];
             fail_idx = fail_idx.saturating_add(1);
+            // v34：重连退避改为带随机浮动的间隔（±25%），避免固定重连节拍
+            let wait_ms = crate::protocol_client::jitter_around_ms(secs * 1000, secs * 250);
             let mut rx_wait = cancel_rx.clone();
             tokio::select! {
-              _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
+              _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
               _ = rx_wait.changed() => {
                 if *rx_wait.borrow() {
                   break;
@@ -3294,7 +3303,11 @@ impl SessionManager {
       let key_bg = key.clone();
       tauri::async_runtime::spawn(async move {
         for _ in 0..500 {
-          tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+          // v34：小豆浏览器登录轮询间隔由固定 1200ms 改为带随机浮动的 850–1550ms
+          tokio::time::sleep(std::time::Duration::from_millis(
+            crate::protocol_client::jitter_around_ms(1200, 350),
+          ))
+          .await;
           if app_bg.get_webview_window(&label_bg).is_none() {
             break;
           }
@@ -3396,7 +3409,11 @@ impl SessionManager {
       let key_bg = key.clone();
       tauri::async_runtime::spawn(async move {
         for _ in 0..400 {
-          tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+          // v34：小豆移动端认证轮询间隔由固定 1500ms 改为带随机浮动的 1100–1900ms
+          tokio::time::sleep(std::time::Duration::from_millis(
+            crate::protocol_client::jitter_around_ms(1500, 400),
+          ))
+          .await;
           let still_active = {
             let locked = mgr.inner.lock().await;
             locked.active_slot.as_ref().is_some_and(|s| {
@@ -3502,7 +3519,7 @@ impl SessionManager {
     };
 
     crate::protocol_dot::save_oauth_credentials(&profile_dir, &creds)?;
-    let sess = creds.to_session_info();
+    let sess = creds.to_session_info().with_profile_dir(&profile_dir);
     let (dot_avatar, dot_quota) = tokio::join!(
       crate::protocol_dot::fetch_dot_avatar_data_url(
         proxy_url.as_ref(),
@@ -4128,7 +4145,10 @@ impl SessionManager {
                 && wait_psidts_rounds < 2
               {
                 wait_psidts_rounds = wait_psidts_rounds.saturating_add(1);
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(
+                  crate::protocol_client::jitter_around_ms(1500, 350),
+                ))
+                .await;
                 continue;
               }
 

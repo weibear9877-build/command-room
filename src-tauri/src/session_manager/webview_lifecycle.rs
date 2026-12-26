@@ -565,17 +565,20 @@ impl SessionManager {
           .collect();
         (cues, lws)
       };
-      for uuid in cue_uuids {
+      // v34：多协议账号同时初始化/刷新时错开 60–220ms 随机微延迟，避免同一毫秒并发打到同一平台
+      for (idx, uuid) in cue_uuids.into_iter().enumerate() {
         let mgr_cue = Arc::clone(self);
         let app_cue = app.clone();
         tauri::async_runtime::spawn(async move {
+          crate::protocol_client::stagger_account_delay(idx).await;
           let _ = mgr_cue.refresh_cue_account_status(&app_cue, &uuid).await;
         });
       }
-      for key in lw_keys {
+      for (idx, key) in lw_keys.into_iter().enumerate() {
         let mgr_lw = Arc::clone(self);
         let app_lw = app.clone();
         tauri::async_runtime::spawn(async move {
+          crate::protocol_client::stagger_account_delay(idx + 1).await;
           let _ = mgr_lw.refresh_lightweight_account_status(&app_lw, key, false).await;
         });
       }
@@ -4747,8 +4750,12 @@ impl SessionManager {
         return;
       }
       for attempt in 0..16 {
-        tokio::time::sleep(std::time::Duration::from_millis(if attempt == 0 { 800 } else { 600 }))
-          .await;
+        // v34：资料探测轮询间隔加入随机浮动（首次 ~650–1050ms，其后 ~480–780ms）
+        let base = if attempt == 0 { 800 } else { 600 };
+        tokio::time::sleep(std::time::Duration::from_millis(
+          crate::protocol_client::jitter_around_ms(base, base / 4),
+        ))
+        .await;
         let still_needed = {
           let locked = self.inner.lock().await;
           Self::is_view_instance_valid(&locked, &key, view_instance_id)
@@ -4810,6 +4817,8 @@ impl SessionManager {
       let mut next_delay_ms: Option<u64> = None;
       loop {
         if let Some(delay_ms) = next_delay_ms.take() {
+          // v34：登录态探测轮询间隔带 ±20% 随机浮动，不再固定节拍
+          let delay_ms = crate::protocol_client::jitter_around_ms(delay_ms, (delay_ms / 5).max(30));
           if consecutive_logged_out == 1 || consecutive_page_error == 1 {
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
           } else {

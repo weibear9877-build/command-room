@@ -1205,6 +1205,8 @@ impl Drop for MuseInFlightGuard<'_> {
 
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
+    // v34：登记数据目录，供协议端按账号 uuid + FP # 确定性派生固定的设备号（x-client-id / oai-did）。
+    crate::protocol_identity::set_app_data_dir(&app_data_dir);
     crate::observability::init(app_data_dir.clone());
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
     // v31.7：删除「匿名使用统计」后永久停用遥测（旧配置里存着的 true 也强制关闭，不再上传）。
@@ -3156,7 +3158,9 @@ impl SessionManager {
           })
           .collect()
       };
-      for key in lw_keys {
+      for (idx, key) in lw_keys.into_iter().enumerate() {
+        // v34：多协议账号批量刷新时按序号错开 60–220ms 随机微延迟，避免同一毫秒并发打到同一平台
+        crate::protocol_client::stagger_account_delay(idx).await;
         if key.provider_id.is_cue() {
           let _ = mgr_periodic.refresh_cue_account_status(&app_periodic, &key.uuid).await;
         } else {
@@ -4259,7 +4263,9 @@ impl SessionManager {
 
     for (idx, (key, proxy_url, profile_dir)) in targets.into_iter().enumerate() {
       if idx > 0 {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // v34：Gemini keepalive 多账号轮转间隔由固定 2s 改为带随机浮动的 1.3–2.7s
+        let wait_ms = crate::protocol_client::jitter_around_ms(2000, 700);
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
       }
       let Ok(cookie_header) = self.read_protocol_cookie_header_for_key(app, &key).await else {
         continue;

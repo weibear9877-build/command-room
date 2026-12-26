@@ -511,7 +511,11 @@ impl SessionManager {
         };
       if should_retry_pre_send {
         crate::protocol_client::evict_protocol_http_client(proxy_url.as_ref());
-        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        // v34：发送失败重试等待由固定 900ms 改为带随机浮动的 680–1250ms
+        tokio::time::sleep(std::time::Duration::from_millis(
+          crate::protocol_client::jitter_around_ms(900, 230),
+        ))
+        .await;
         continue;
       }
       initial_outcome = attempt_outcome;
@@ -1599,7 +1603,7 @@ impl SessionManager {
       .unwrap_or(false)
     {
       for _ in 0..18 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        crate::protocol_client::jitter_sleep(380, 680).await;
         let still = Self::eval_json_callback(wv, wake_js)
           .await
           .and_then(|v| v.get("connecting").and_then(|b| b.as_bool()))
@@ -1793,11 +1797,11 @@ impl SessionManager {
           }
         }
       }
-      tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+      crate::protocol_client::jitter_sleep(260, 470).await;
     }
 
     let _ = Self::eval_json_callback(wv, &build_hark_close_expanded_js()).await;
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    crate::protocol_client::jitter_sleep(260, 470).await;
 
     if best_expanded.chars().count() <= card_preview.chars().count() + 24 {
       return preview_text.to_string();
@@ -1958,7 +1962,7 @@ impl SessionManager {
           send_res_opt = Some(send_res);
           break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        crate::protocol_client::jitter_sleep(380, 680).await;
       }
       {
         let should_refocus_manager = {
@@ -2326,7 +2330,7 @@ impl SessionManager {
                     false,
                   )
                   .await;
-                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                crate::protocol_client::jitter_sleep(520, 920).await;
                 continue;
               }
               _ => {
@@ -3718,7 +3722,9 @@ impl SessionManager {
           let prompt = &raw_user_content;
         async move {
           if idx > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 150)).await;
+            // v34：群聊多成员接力错峰（原固定 idx*150）叠加 40–200ms 随机抖动
+            let wait_ms = (idx as u64) * 150 + crate::protocol_client::jitter_ms(40, 200);
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
           }
           manager
             .run_group_member_turn_with_failover(

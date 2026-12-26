@@ -460,7 +460,10 @@ impl SessionManager {
         .await
         .map(|(header, _)| header);
       if res.as_ref().map_or(true, |h| h.trim().is_empty()) {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(
+          crate::protocol_client::jitter_around_ms(250, 90),
+        ))
+        .await;
         res = self
           .read_windows_cookies_for_url(app, key, url)
           .await
@@ -509,7 +512,10 @@ impl SessionManager {
           .join("; ")
       });
       if res.as_ref().map_or(true, |h| h.trim().is_empty()) {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(
+          crate::protocol_client::jitter_around_ms(250, 90),
+        ))
+        .await;
         res = platform::mobile::export_profile_cookies(
           app,
           &key.uuid,
@@ -657,7 +663,9 @@ impl SessionManager {
       if authed {
         break;
       }
-      tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
+      // v34：刷新重试等待由固定 1200ms 改为带随机浮动的 950–1650ms
+      let wait_ms = crate::protocol_client::jitter_around_ms(1200, 350);
+      tokio::time::sleep(tokio::time::Duration::from_millis(wait_ms)).await;
       snap = self
         .refresh_lightweight_account_status_inner(app, key.clone(), false, true)
         .await?;
@@ -713,7 +721,10 @@ impl SessionManager {
     };
     if cookie_header.trim().is_empty() && from_cookie_sync {
       // v24：刚写入 WebView2 的 Cookie 可能尚未就绪，短暂重读一次；仍为空则保持现状，绝不误标登出。
-      tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+      tokio::time::sleep(tokio::time::Duration::from_millis(
+        crate::protocol_client::jitter_around_ms(300, 90),
+      ))
+      .await;
       if let Ok(hdr) = self.read_protocol_cookie_header_for_key(app, &key).await {
         cookie_header = hdr;
       }

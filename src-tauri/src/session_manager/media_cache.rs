@@ -1904,9 +1904,13 @@ impl SessionManager {
         if now >= hard_deadline || now >= idle_deadline {
           break;
         }
-        let sleep_until = (now + std::time::Duration::from_millis(2500))
-          .min(idle_deadline)
-          .min(hard_deadline);
+        // v34：Dot 跟随轮询间隔由固定 2500ms 改为带随机浮动的 1950–3050ms
+        let sleep_until = (now
+          + std::time::Duration::from_millis(
+            crate::protocol_client::jitter_around_ms(2500, 550),
+          ))
+        .min(idle_deadline)
+        .min(hard_deadline);
         tokio::select! {
           _ = tokio::time::sleep_until(sleep_until) => {}
           _ = cancel_rx.changed() => {
@@ -2220,9 +2224,13 @@ impl SessionManager {
         if now >= hard_deadline || now >= idle_deadline {
           break;
         }
-        let sleep_until = (now + std::time::Duration::from_millis(2500))
-          .min(idle_deadline)
-          .min(hard_deadline);
+        // v34：Dot 跟随轮询间隔由固定 2500ms 改为带随机浮动的 1950–3050ms
+        let sleep_until = (now
+          + std::time::Duration::from_millis(
+            crate::protocol_client::jitter_around_ms(2500, 550),
+          ))
+        .min(idle_deadline)
+        .min(hard_deadline);
         tokio::select! {
           _ = tokio::time::sleep_until(sleep_until) => {}
           _ = cancel_rx.changed() => {

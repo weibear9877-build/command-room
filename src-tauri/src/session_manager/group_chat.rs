@@ -2136,8 +2136,10 @@ impl SessionManager {
             let raw_content = effective_raw_content.clone();
             tauri::async_runtime::spawn(async move {
               if order_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 150))
-                  .await;
+                // v34：群聊多成员接力错峰叠加 40–200ms 随机抖动
+                let wait_ms =
+                  (order_idx as u64) * 150 + crate::protocol_client::jitter_ms(40, 200);
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
               }
               mgr
                 .run_group_a2a_chain(
@@ -2163,8 +2165,10 @@ impl SessionManager {
             let raw_content = effective_raw_content.clone();
             tauri::async_runtime::spawn(async move {
               if order_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 150))
-                  .await;
+                // v34：群聊多成员接力错峰叠加 40–200ms 随机抖动
+                let wait_ms =
+                  (order_idx as u64) * 150 + crate::protocol_client::jitter_ms(40, 200);
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
               }
               let _ = mgr
                 .run_group_member_turn_with_failover(
@@ -3536,7 +3540,8 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub(super) async fn wait_webview_settled(wv: &tauri::Webview, max_ticks: usize) {
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // v34：等待 WebView 就绪的轮询间隔加随机浮动（600→450–800ms，300→220–420ms）
+    crate::protocol_client::jitter_sleep(450, 800).await;
     for _ in 0..max_ticks {
       #[cfg(target_os = "macos")]
       let loading = platform::is_macos_webview_loading(wv).await;
@@ -3549,7 +3554,7 @@ impl SessionManager {
           }
         }
       }
-      tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+      crate::protocol_client::jitter_sleep(220, 420).await;
     }
   }
 
