@@ -17,6 +17,8 @@ import { t, tBackend } from "../i18n";
 
 type EditingDraft = {
   providerId: string;
+  /** v35.4：内置平台只能只读查看站点信息，仅「浏览器启动语言」可改；自定义平台保持可编辑。 */
+  builtin: boolean;
   name: string;
   shortName: string;
   entryUrl: string;
@@ -68,7 +70,6 @@ export function ManageModal() {
   const [error, setError] = useState("");
   const [editing, setEditing] = useState<EditingDraft | null>(null);
   const [editBusy, setEditBusy] = useState(false);
-  const [langBusy, setLangBusy] = useState<string>("");
   // 弹窗内确认条（替代全局 confirmAction：确认后仍留在「管理账号与平台」里，方便连续清理多个账号 / 平台）
   const [confirm, setConfirm] = useState<{
     title: string;
@@ -207,6 +208,7 @@ export function ManageModal() {
     setError("");
     setEditing({
       providerId: rec.id,
+      builtin: false,
       name: rec.name,
       shortName: rec.shortName ?? "",
       entryUrl: rec.entryUrl,
@@ -215,40 +217,45 @@ export function ManageModal() {
     });
   };
 
+  // v35.4：内置平台也提供「编辑」——站点名称 / 短名称 / 入口地址 / 允许域名只读展示，仅可改「浏览器启动语言」。
+  const startEditBuiltin = (p: ProviderInfo) => {
+    setError("");
+    setEditing({
+      providerId: p.id,
+      builtin: true,
+      name: p.name,
+      shortName: p.shortName ?? "",
+      entryUrl: p.entryUrl ?? "",
+      allowedHosts: (p.allowedHosts ?? []).join(", "),
+      launchLang: effectiveLaunchLang(p.id, false, snapshot?.settings.providerLaunchLang),
+    });
+  };
+
   const saveEdit = async () => {
     if (!editing || editBusy) return;
     setEditBusy(true);
     setError("");
     try {
-      const snap = await api.updateCustomProvider({
-        providerId: editing.providerId,
-        name: editing.name.trim(),
-        shortName: editing.shortName.trim() || null,
-        entryUrl: editing.entryUrl.trim(),
-        allowedHosts: splitHosts(editing.allowedHosts),
-        launchLang: editing.launchLang,
-      });
-      acceptSnapshot(snap);
+      if (editing.builtin) {
+        // 内置平台只保存「浏览器启动语言」，站点信息只读不改。
+        const snap = await api.setProviderLaunchLang(editing.providerId, editing.launchLang);
+        acceptSnapshot(snap);
+      } else {
+        const snap = await api.updateCustomProvider({
+          providerId: editing.providerId,
+          name: editing.name.trim(),
+          shortName: editing.shortName.trim() || null,
+          entryUrl: editing.entryUrl.trim(),
+          allowedHosts: splitHosts(editing.allowedHosts),
+          launchLang: editing.launchLang,
+        });
+        acceptSnapshot(snap);
+      }
       setEditing(null);
     } catch (err) {
       setError(String(err));
     } finally {
       setEditBusy(false);
-    }
-  };
-
-  // v35.3：一键切换某平台的「浏览器启动语言」（内置平台行右侧 / 折叠态自定义平台行右侧）。
-  const setLaunchLang = async (providerId: string, lang: "en" | "system") => {
-    if (busy || langBusy) return;
-    setLangBusy(providerId);
-    setError("");
-    try {
-      acceptSnapshot(await api.setProviderLaunchLang(providerId, lang));
-    } catch (err) {
-      setError(String(err));
-      notifyInlineError(err);
-    } finally {
-      setLangBusy("");
     }
   };
 
@@ -355,8 +362,6 @@ export function ManageModal() {
             const platformAllOn = keys.length > 0 && keys.every((k) => checked.has(k));
             const platformSomeOn = keys.some((k) => checked.has(k));
             const isEditing = editing?.providerId === p.id;
-            const launchLang = effectiveLaunchLang(p.id, custom, snapshot.settings.providerLaunchLang);
-            const showInlineLang = !(custom && isEditing);
             return (
               <div key={p.id} className={`manage-platform ${hidden ? "is-hidden" : ""}`}>
                 <div className="manage-platform-head">
@@ -379,21 +384,6 @@ export function ManageModal() {
                   {custom ? <span className="tag">{t("自定义平台")}</span> : null}
                   {hidden ? <span className="pill-pill warn">{t("已隐藏")}</span> : null}
                   <span className="manage-platform-count">{t("{0} 个账号", accs.length)}</span>
-                  {showInlineLang ? (
-                    <span className="manage-lang" title={t("该平台拉起 Moltskin 指纹浏览器时的启动语言（英文 = 追加 --lang=en-US；跟随系统 = 不追加参数）")}>
-                      <span className="manage-lang-label">{t("启动语言")}</span>
-                      <Segmented<"en" | "system">
-                        ariaLabel={t("浏览器启动语言")}
-                        value={launchLang}
-                        onChange={(v) => void setLaunchLang(p.id, v)}
-                        options={[
-                          { value: "system", label: t("跟随系统") },
-                          { value: "en", label: t("英文") },
-                        ]}
-                      />
-                      {langBusy === p.id ? <span className="manage-lang-busy">{t("保存中…")}</span> : null}
-                    </span>
-                  ) : null}
                   <span className="manage-platform-ops">
                     {custom ? (
                       <>
@@ -401,7 +391,7 @@ export function ManageModal() {
                           type="button"
                           className="btn sm"
                           disabled={busy || editBusy}
-                          onClick={() => (rec ? startEdit(rec) : undefined)}
+                          onClick={() => (isEditing ? setEditing(null) : rec ? startEdit(rec) : undefined)}
                         >
                           <Icon name="edit" size={12} /> {t("编辑")}
                         </button>
@@ -415,25 +405,44 @@ export function ManageModal() {
                         </button>
                       </>
                     ) : (
-                      <button
-                        type="button"
-                        className="btn sm"
-                        disabled={busy}
-                        onClick={() => setProviderHidden(p.id, !hidden)}
-                      >
-                        {hidden ? t("恢复显示") : t("隐藏平台")}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={busy || editBusy}
+                          onClick={() => (isEditing ? setEditing(null) : startEditBuiltin(p))}
+                        >
+                          <Icon name="edit" size={12} /> {t("编辑")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={busy}
+                          onClick={() => setProviderHidden(p.id, !hidden)}
+                        >
+                          {hidden ? t("恢复显示") : t("隐藏平台")}
+                        </button>
+                      </>
                     )}
                   </span>
                 </div>
 
                 {isEditing && editing ? (
-                  <div className="manage-edit">
+                  <div className={`manage-edit ${editing.builtin ? "is-readonly" : ""}`}>
+                    {editing.builtin ? (
+                      <div className="manage-edit-hint">
+                        <span className="tag">{t("内置只读")}</span>
+                        <span>
+                          {t("内置平台的站点名称、短名称、入口地址与允许域名仅只读展示，不能修改（避免误改协议接口与 Cookie 规则）；可修改下方的浏览器启动语言。")}
+                        </span>
+                      </div>
+                    ) : null}
                     <label className="field">
                       <span className="field-label">{t("站点名称")}</span>
                       <input
                         className="input"
                         value={editing.name}
+                        readOnly={editing.builtin}
                         disabled={editBusy}
                         onChange={(ev) => setEditing({ ...editing, name: ev.target.value })}
                       />
@@ -444,6 +453,7 @@ export function ManageModal() {
                         <input
                           className="input"
                           value={editing.shortName}
+                          readOnly={editing.builtin}
                           disabled={editBusy}
                           onChange={(ev) => setEditing({ ...editing, shortName: ev.target.value })}
                         />
@@ -453,6 +463,7 @@ export function ManageModal() {
                         <input
                           className="input"
                           value={editing.entryUrl}
+                          readOnly={editing.builtin}
                           disabled={editBusy}
                           onChange={(ev) => setEditing({ ...editing, entryUrl: ev.target.value })}
                         />
@@ -463,6 +474,7 @@ export function ManageModal() {
                       <input
                         className="input"
                         value={editing.allowedHosts}
+                        readOnly={editing.builtin}
                         disabled={editBusy}
                         onChange={(ev) => setEditing({ ...editing, allowedHosts: ev.target.value })}
                       />
@@ -490,7 +502,7 @@ export function ManageModal() {
                       <button
                         type="button"
                         className="btn sm primary"
-                        disabled={editBusy || !editing.name.trim() || !editing.entryUrl.trim()}
+                        disabled={editBusy || (!editing.builtin && (!editing.name.trim() || !editing.entryUrl.trim()))}
                         onClick={() => void saveEdit()}
                       >
                         {editBusy ? t("保存中…") : t("保存修改")}

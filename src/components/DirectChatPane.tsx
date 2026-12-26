@@ -355,8 +355,37 @@ export function DirectChatPane({
     </div>
   ) : null;
 
+  // v35.4（M11）：渲染乐观气泡时，若 allMessages 末尾已有同内容的正式用户气泡（例如快照先于 sendDirectMessage
+  // 返回到达），把对应乐观气泡去重隐藏并随快照清理，避免同一句话显示两遍。
+  const visibleOptimistic = useMemo(() => {
+    if (optimistic.length === 0) return optimistic;
+    const tail = allMessages.slice(-(optimistic.length + 2));
+    const usedFormal = new Set<string>();
+    const kept: GroupChatMessage[] = [];
+    for (const om of optimistic) {
+      const content = (om.content ?? "").trim();
+      const dup = [...tail]
+        .reverse()
+        .find(
+          (m) =>
+            m.role === "user" &&
+            !usedFormal.has(m.id) &&
+            (m.content ?? "").trim() === content
+        );
+      if (dup) {
+        usedFormal.add(dup.id);
+        continue;
+      }
+      kept.push(om);
+    }
+    return kept.length === optimistic.length ? optimistic : kept;
+  }, [allMessages, optimistic]);
+  useEffect(() => {
+    if (visibleOptimistic !== optimistic) setOptimistic(visibleOptimistic);
+  }, [visibleOptimistic, optimistic]);
+
   // v35.2：把尚未落库的乐观用户气泡接在真实消息末尾（按时间顺序）。
-  const messages = optimistic.length > 0 ? [...allMessages, ...optimistic] : allMessages;
+  const messages = visibleOptimistic.length > 0 ? [...allMessages, ...visibleOptimistic] : allMessages;
 
   const body = (
     <>

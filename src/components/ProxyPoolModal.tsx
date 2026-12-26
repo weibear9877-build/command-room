@@ -308,6 +308,8 @@ export function ProxyPoolModal() {
               <>
                 <div className="row-actions">
                   <span className="field-hint">{t("共 {0} 个节点，已启用 {1} 个", draft.subNodes.length, subEnabled)}</span>
+                  {/* v35.4（M10）：明确提示运行时上限，避免用户误以为启用数量不受限 */}
+                  <span className="field-hint pool-cap-hint">{t("单池运行时最多同时启用前 64 个节点")}</span>
                   {/* v35.3：统计文字紧右边新增「全选 / 全不选」一键按钮 */}
                   <button
                     type="button"

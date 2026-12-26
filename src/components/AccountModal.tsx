@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AccountRecord, ProxyTestResult } from "../types";
 import * as api from "../lib/ipc";
 import { acceptSnapshot, closeModal, confirmAction, useStore } from "../lib/store";
@@ -67,11 +67,23 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
   const [fpRotating, setFpRotating] = useState(false);
   const [fpMsg, setFpMsg] = useState("");
   const [fpErr, setFpErr] = useState("");
+  // v35.4（M7）：始终拿到当前最新账号 / 快照的 ref，避免异步返回时把旧账号的指纹写到另一个账号上。
+  const accountUuid = account?.uuid ?? "";
+  const accountProviderId = account?.providerId ?? "";
+  const platform = snapshot?.platform;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const accountKeyRef = useRef(accountUuid);
+  accountKeyRef.current = accountUuid;
 
   useEffect(() => {
     if (modal.kind !== "account") return;
+    let alive = true;
     // refresh from latest snapshot when opening
-    const acc = account ? snapshot?.accounts.find((a) => a.providerId === account.providerId && a.uuid === account.uuid) : undefined;
+    const snap = snapshotRef.current;
+    const acc = accountUuid
+      ? snap?.accounts.find((a) => a.providerId === accountProviderId && a.uuid === accountUuid)
+      : undefined;
     if (acc) {
       setAlias(acc.alias);
       setProxyMode(acc.proxyPoolId ? "pool" : acc.proxyUrl ? "manual" : "direct");
@@ -87,30 +99,42 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
     setFpCustomSeed(false);
     setFpMsg("");
     setFpErr("");
-    if (!creating && account && snapshot?.platform === "windows") {
+    if (!creating && accountUuid && platform === "windows") {
+      const targetUuid = accountUuid;
       void api
-        .getFpAccountState(account.uuid)
+        .getFpAccountState(targetUuid)
         .then((st) => {
+          if (!alive || accountKeyRef.current !== targetUuid) return;
           setFpSeed(st.seed);
           setFpCustomSeed(st.customSeed);
         })
-        .catch((err) => setFpErr(String(err)));
+        .catch((err) => {
+          if (!alive || accountKeyRef.current !== targetUuid) return;
+          setFpErr(String(err));
+        });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modal.kind]);
+    return () => {
+      alive = false;
+    };
+  }, [modal.kind, creating, accountUuid, accountProviderId, platform]);
 
   const rotateSeedInModal = async () => {
     if (!account || fpRotating) return;
+    const targetUuid = account.uuid;
     setFpRotating(true);
     setFpMsg("");
     setFpErr("");
     try {
-      const next = await api.rotateFpSeed(account.providerId, account.uuid);
+      // v35.4（H1）：只换种子并刷新弹窗内 FP #，传入 authOnly=true——绝不在弹窗上方自动弹浏览器窗口抢焦点。
+      const next = await api.rotateFpSeed(account.providerId, targetUuid, true);
+      // v35.4（M7）：异步返回后校验账号没被切走，避免把结果写到另一个账号的弹窗上。
+      if (accountKeyRef.current !== targetUuid) return;
       setFpSeed(next);
       setFpCustomSeed(false);
       setFpMsg(t("已换新指纹：FP #{0}", next));
       window.dispatchEvent(new Event("commandroom:fp-resync"));
     } catch (err) {
+      if (accountKeyRef.current !== targetUuid) return;
       setFpErr(String(err));
     } finally {
       setFpRotating(false);
