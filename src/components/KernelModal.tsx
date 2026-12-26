@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
+  FpBrowserUiPrefsState,
   FpCacheClearResult,
   FpKernelProgressPayload,
   FpKernelStatus,
   FpKernelUpdateInfo,
+  FpRejectedUiKey,
+  FpUiStyleAccount,
+  FpWindowLayoutPref,
   InstalledKernelList,
   OldKernelRemoveResult,
   OldKernelScan,
@@ -12,7 +16,70 @@ import * as api from "../lib/ipc";
 import { onEvent } from "../lib/ipc";
 import { formatFileBytes } from "../lib/format";
 import { t, tBackend } from "../i18n";
-import { Spinner } from "./common";
+import { Segmented, Spinner, Switch } from "./common";
+
+// v33.1：默认窗口位置与大小（DIP）。
+const DEFAULT_WINDOW_LAYOUT: FpWindowLayoutPref = {
+  forceLayout: true,
+  width: 1280,
+  height: 820,
+  positionMode: "center",
+  x: 80,
+  y: 60,
+  stagger: true,
+  step: 36,
+};
+
+const WINDOW_SIZE_PRESETS: Array<{ w: number; h: number; label: string }> = [
+  { w: 1280, h: 820, label: "1280×820" },
+  { w: 1440, h: 900, label: "1440×900" },
+  { w: 1024, h: 720, label: "1024×720" },
+];
+
+// v33.1：常用快捷开关 ↔ Chromium 原生点路径键（与下方高级编辑器共用同一份 overrides）。
+const QUICK_UI_KEYS = {
+  hideTabSearch: "tab_search.pinned_to_tabstrip",
+  showBookmarkBar: "bookmark_bar.show_on_all_tabs",
+  showHomeButton: "browser.show_home_button",
+  showForwardButton: "browser.show_forward_button",
+} as const;
+
+type UiValueRow = { id: number; key: string; text: string };
+let uiRowSeq = 0;
+
+function formatUiValue(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function parseUiValueText(raw: string): { ok: true; value: unknown } | { ok: false; error: string } {
+  const s = raw.trim();
+  if (!s) return { ok: false, error: t("值不能为空") };
+  if (s === "true") return { ok: true, value: true };
+  if (s === "false") return { ok: true, value: false };
+  if (s === "null") return { ok: false, error: t("值不能为 null；要取消请删除这一行") };
+  if (/^-?\d+(\.\d+)?$/.test(s)) return { ok: true, value: Number(s) };
+  if (s.startsWith("[") || s.startsWith("{") || s.startsWith('"')) {
+    try {
+      const v = JSON.parse(s);
+      if (v === null) return { ok: false, error: t("值不能为 null；要取消请删除这一行") };
+      return { ok: true, value: v };
+    } catch (err) {
+      return { ok: false, error: t("JSON 格式错误：{0}", String(err)) };
+    }
+  }
+  return { ok: true, value: s };
+}
+
+function overridesToRows(overrides: Record<string, unknown>): UiValueRow[] {
+  return Object.keys(overrides)
+    .sort()
+    .map((key) => ({ id: ++uiRowSeq, key, text: formatUiValue(overrides[key]) }));
+}
 
 function kernelLabel(st: FpKernelStatus | null): string {
   if (!st) return t("未安装");
@@ -64,6 +131,29 @@ export function KernelModal() {
   const [error, setError] = useState("");
   const [progress, setProgress] = useState<FpKernelProgressPayload | null>(null);
 
+  // v33.1：默认窗口位置与大小
+  const [layoutDraft, setLayoutDraft] = useState<FpWindowLayoutPref | null>(null);
+  const [layoutSaving, setLayoutSaving] = useState(false);
+  const [layoutMsg, setLayoutMsg] = useState("");
+  const [layoutErr, setLayoutErr] = useState("");
+
+  // v33.1：统一浏览器界面样式（快捷开关 + 从账号读取模板 + 默认折叠的高级自定义键值编辑器）
+  const [uiOverrides, setUiOverrides] = useState<Record<string, unknown>>({});
+  const [uiRows, setUiRows] = useState<UiValueRow[]>([]);
+  const [uiAccounts, setUiAccounts] = useState<FpUiStyleAccount[]>([]);
+  const [uiLoaded, setUiLoaded] = useState(false);
+  const [uiSaving, setUiSaving] = useState(false);
+  const [uiApplying, setUiApplying] = useState(false);
+  const [uiMsg, setUiMsg] = useState("");
+  const [uiErr, setUiErr] = useState("");
+  const [uiRejected, setUiRejected] = useState<FpRejectedUiKey[]>([]);
+  const [uiRunning, setUiRunning] = useState<string[]>([]);
+  const [templateUuid, setTemplateUuid] = useState("");
+  const [extracting, setExtracting] = useState(false);
+  const [advOpen, setAdvOpen] = useState(false);
+  const [jsonText, setJsonText] = useState("");
+  const [jsonErr, setJsonErr] = useState("");
+
   const refreshKernels = useCallback(async () => {
     setKernelsLoading(true);
     try {
@@ -107,6 +197,179 @@ export function KernelModal() {
       if (unlisten) unlisten();
     };
   }, [refreshKernels, refreshScan]);
+
+  useEffect(() => {
+    void api
+      .getFpWindowLayoutPref()
+      .then((p) => setLayoutDraft(p))
+      .catch((err) => setLayoutErr(String(err)));
+    void api
+      .getFpBrowserUiPrefs()
+      .then((st: FpBrowserUiPrefsState) => {
+        const ov = st.overrides ?? {};
+        setUiOverrides(ov);
+        setUiRows(overridesToRows(ov));
+        setUiAccounts(st.accounts ?? []);
+        const firstConfigured = (st.accounts ?? []).find((a) => a.configured);
+        if (firstConfigured) setTemplateUuid(firstConfigured.uuid);
+        setJsonText(JSON.stringify(ov, null, 2));
+        setUiLoaded(true);
+      })
+      .catch((err) => {
+        setUiErr(String(err));
+        setUiLoaded(true);
+      });
+  }, []);
+
+  const patchLayout = (patch: Partial<FpWindowLayoutPref>) => {
+    setLayoutDraft((d) => (d ? { ...d, ...patch } : d));
+    setLayoutMsg("");
+    setLayoutErr("");
+  };
+
+  const saveLayout = async (pref: FpWindowLayoutPref) => {
+    if (layoutSaving) return;
+    setLayoutSaving(true);
+    setLayoutErr("");
+    setLayoutMsg("");
+    try {
+      const saved = await api.setFpWindowLayoutPref(pref);
+      setLayoutDraft(saved);
+      setLayoutMsg(t("已保存，下次打开浏览器窗口即按此样式排布"));
+    } catch (err) {
+      setLayoutErr(String(err));
+    } finally {
+      setLayoutSaving(false);
+    }
+  };
+
+  const clearUiNotice = () => {
+    setUiMsg("");
+    setUiErr("");
+    setUiRejected([]);
+    setUiRunning([]);
+  };
+
+  const setOverride = (key: string, value: unknown) => {
+    const next: Record<string, unknown> = { ...uiOverrides };
+    if (value === undefined) delete next[key];
+    else next[key] = value;
+    setUiOverrides(next);
+    setUiRows(overridesToRows(next));
+    clearUiNotice();
+  };
+
+  const toggleAdv = (open: boolean) => {
+    setAdvOpen(open);
+    if (open) {
+      setUiRows(overridesToRows(uiOverrides));
+      setJsonText(JSON.stringify(uiOverrides, null, 2));
+      setJsonErr("");
+    }
+  };
+
+  const updateRow = (id: number, patch: Partial<UiValueRow>) =>
+    setUiRows((rows) => rows.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  const removeRow = (id: number) => setUiRows((rows) => rows.filter((r) => r.id !== id));
+  const addRow = () => setUiRows((rows) => [...rows, { id: ++uiRowSeq, key: "", text: "true" }]);
+
+  const applyRows = () => {
+    const next: Record<string, unknown> = {};
+    for (const row of uiRows) {
+      const key = row.key.trim();
+      if (!key) continue;
+      const parsed = parseUiValueText(row.text);
+      if (!parsed.ok) {
+        setUiErr(t("配置项 {0} 的值无法解析：{1}", key, parsed.error));
+        return;
+      }
+      next[key] = parsed.value;
+    }
+    setUiOverrides(next);
+    setUiRows(overridesToRows(next));
+    setJsonText(JSON.stringify(next, null, 2));
+    setUiErr("");
+    setUiRejected([]);
+    setUiRunning([]);
+    setUiMsg(t("已应用编辑（{0} 项），点「保存并应用到全部账号」生效", Object.keys(next).length));
+  };
+
+  const applyJson = () => {
+    try {
+      const parsed = JSON.parse(jsonText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setJsonErr(t("JSON 必须是对象：{ \"键\": 值, ... }"));
+        return;
+      }
+      const next: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (v === null) {
+          setJsonErr(t("键 {0} 的值为 null；要取消请直接删掉该键", k));
+          return;
+        }
+        next[k.trim()] = v;
+      }
+      setUiOverrides(next);
+      setUiRows(overridesToRows(next));
+      setJsonErr("");
+      setUiErr("");
+      setUiRejected([]);
+      setUiRunning([]);
+      setUiMsg(t("已应用 JSON（{0} 项），点「保存并应用到全部账号」生效", Object.keys(next).length));
+    } catch (err) {
+      setJsonErr(t("JSON 格式错误：{0}", String(err)));
+    }
+  };
+
+  const extractTemplate = async () => {
+    if (!templateUuid || extracting) return;
+    setExtracting(true);
+    clearUiNotice();
+    try {
+      const res = await api.extractFpBrowserUiTemplate(templateUuid);
+      const next = res.overrides ?? {};
+      setUiOverrides(next);
+      setUiRows(overridesToRows(next));
+      setJsonText(JSON.stringify(next, null, 2));
+      const acc = uiAccounts.find((a) => a.uuid === templateUuid);
+      const count = Object.keys(next).length;
+      setUiMsg(
+        count > 0
+          ? t("已从「{0}」读取 {1} 项界面配置，确认后点「保存并应用到全部账号」生效", acc?.name ?? templateUuid, count)
+          : t("该账号没有可提取的界面样式配置")
+      );
+    } catch (err) {
+      setUiErr(String(err));
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  const saveAndApplyUi = async () => {
+    if (uiSaving || uiApplying) return;
+    setUiSaving(true);
+    clearUiNotice();
+    try {
+      const saved = await api.saveFpBrowserUiPrefs(uiOverrides);
+      setUiOverrides(saved.overrides);
+      setUiRows(overridesToRows(saved.overrides));
+      setJsonText(JSON.stringify(saved.overrides, null, 2));
+      setUiRejected(saved.rejected);
+      setUiSaving(false);
+      setUiApplying(true);
+      const res = await api.applyFpBrowserUiPrefsToAll();
+      if (res.rejected.length > 0) {
+        setUiRejected((prev) => [...prev, ...res.rejected]);
+      }
+      setUiRunning(res.running ?? []);
+      setUiMsg(t("已保存并应用到 {0} / {1} 个账号", res.updated, res.total));
+    } catch (err) {
+      setUiErr(String(err));
+    } finally {
+      setUiSaving(false);
+      setUiApplying(false);
+    }
+  };
 
   const supported = status?.supported !== false;
   const installed = Boolean(status?.installed);
@@ -246,6 +509,336 @@ export function KernelModal() {
             </div>
           </div>
         ) : null}
+      </div>
+
+      {/* v33.1：默认窗口位置与大小（全局设置，老号新号统一按此排布） */}
+      <div className="card">
+        <div className="card-title">{t("默认窗口位置与大小")}</div>
+        <div className="card-sub">
+          {t("独立原生浏览器窗口打开时的默认位置与大小。只作用于新打开的窗口，不会移动正在使用的窗口，也绝不改账号资料、Cookie、代理、时区与 FP # 种子。")}
+        </div>
+        {layoutDraft ? (
+          <>
+            <div className="switch-row">
+              <span>
+                {t("每次打开强制按此样式排布")}
+                <span className="switch-sub">
+                  {t("开启：所有账号（含老账号）每次打开都按下面的宽高、起始位置与阶梯排布；关闭：仅新账号用默认 1280×820 + 阶梯，老账号沿用 Chrome 自己记住的位置。")}
+                </span>
+              </span>
+              <Switch checked={layoutDraft.forceLayout} onChange={(v) => patchLayout({ forceLayout: v })} disabled={layoutSaving} />
+            </div>
+            <div className={`wl-grid ${layoutDraft.forceLayout ? "" : "is-off"}`}>
+              <div className="wl-row">
+                <span className="wl-label">{t("默认大小（DIP）")}</span>
+                <div className="wl-size">
+                  <input
+                    className="input wl-num"
+                    type="number"
+                    min={640}
+                    max={2560}
+                    step={10}
+                    value={layoutDraft.width}
+                    aria-label={t("默认宽度")}
+                    onChange={(e) => patchLayout({ width: e.target.value === "" ? 0 : Number(e.target.value) })}
+                  />
+                  <span className="wl-x">×</span>
+                  <input
+                    className="input wl-num"
+                    type="number"
+                    min={480}
+                    max={1600}
+                    step={10}
+                    value={layoutDraft.height}
+                    aria-label={t("默认高度")}
+                    onChange={(e) => patchLayout({ height: e.target.value === "" ? 0 : Number(e.target.value) })}
+                  />
+                  <div className="tz-presets">
+                    {WINDOW_SIZE_PRESETS.map((p) => (
+                      <button
+                        key={p.label}
+                        type="button"
+                        className={`tz-chip ${layoutDraft.width === p.w && layoutDraft.height === p.h ? "active" : ""}`}
+                        onClick={() => patchLayout({ width: p.w, height: p.h })}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              <div className="wl-row">
+                <span className="wl-label">{t("起始位置")}</span>
+                <div className="wl-pos">
+                  <Segmented
+                    ariaLabel={t("起始位置")}
+                    value={layoutDraft.positionMode}
+                    onChange={(v) => patchLayout({ positionMode: v })}
+                    options={[
+                      { value: "center", label: t("自动居中") },
+                      { value: "manual", label: t("手动指定 X / Y") },
+                    ]}
+                  />
+                  {layoutDraft.positionMode === "manual" ? (
+                    <span className="wl-xy">
+                      X
+                      <input
+                        className="input wl-num"
+                        type="number"
+                        min={0}
+                        max={8000}
+                        step={10}
+                        value={layoutDraft.x}
+                        aria-label="X"
+                        onChange={(e) => patchLayout({ x: e.target.value === "" ? 0 : Number(e.target.value) })}
+                      />
+                      Y
+                      <input
+                        className="input wl-num"
+                        type="number"
+                        min={0}
+                        max={8000}
+                        step={10}
+                        value={layoutDraft.y}
+                        aria-label="Y"
+                        onChange={(e) => patchLayout({ y: e.target.value === "" ? 0 : Number(e.target.value) })}
+                      />
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+              <div className="wl-row">
+                <span className="wl-label">{t("多窗自动阶梯错开")}</span>
+                <div className="wl-pos">
+                  <Switch checked={layoutDraft.stagger} onChange={(v) => patchLayout({ stagger: v })} disabled={layoutSaving} />
+                  <span className="wl-xy">
+                    {t("步长")}
+                    <input
+                      className="input wl-num"
+                      type="number"
+                      min={0}
+                      max={120}
+                      step={2}
+                      value={layoutDraft.step}
+                      aria-label={t("阶梯步长")}
+                      onChange={(e) => patchLayout({ step: e.target.value === "" ? 0 : Number(e.target.value) })}
+                    />
+                    DIP
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div className="card-sub">
+              {t("超过屏幕工作区右边/底边会自动换行并回绕，绝不超出屏幕与任务栏；手动 X / Y 为屏幕坐标（DIP），超出时自动夹回工作区内；宽高大于工作区时自动收紧到工作区。")}
+            </div>
+            <div className="row-actions">
+              <button type="button" className="btn primary" disabled={layoutSaving} onClick={() => void saveLayout(layoutDraft)}>
+                {layoutSaving ? t("保存中…") : t("保存设置")}
+              </button>
+              <button type="button" className="btn" disabled={layoutSaving} onClick={() => void saveLayout({ ...DEFAULT_WINDOW_LAYOUT })}>
+                {t("恢复默认")}
+              </button>
+              {layoutMsg ? <span className="wl-msg ok">{tBackend(layoutMsg)}</span> : null}
+            </div>
+          </>
+        ) : (
+          <div className="card-empty">{t("正在读取窗口布局设置…")}</div>
+        )}
+        {layoutErr ? <div className="inline-error">{tBackend(layoutErr)}</div> : null}
+      </div>
+
+      {/* v33.1：统一浏览器界面样式（快捷开关 + 从任意账号复制样式 + 默认折叠的高级自定义编辑器） */}
+      <div className="card">
+        <div className="card-title">{t("统一浏览器界面样式")}</div>
+        <div className="card-sub">
+          {t("统一应用到所有独立浏览器窗口：写入各账号 Chrome 原生界面设置（Default/Preferences），不传命令行参数（零黄色警告条），绝不碰 Cookie、登录态、代理、时区、FP # 种子与指纹参数。每次打开窗口自动生效；改完点下方按钮立即同步到全部账号。")}
+        </div>
+        {!uiLoaded ? (
+          <div className="card-empty">{t("正在读取界面样式…")}</div>
+        ) : (
+          <>
+            <div className="switch-rows">
+              <label className="switch-row">
+                <span>
+                  {t("隐藏左上角「标签页搜索」按钮")}
+                  <span className="switch-sub ui-inline-key">{QUICK_UI_KEYS.hideTabSearch} = false</span>
+                </span>
+                <Switch
+                  checked={uiOverrides[QUICK_UI_KEYS.hideTabSearch] === false}
+                  onChange={(v) => setOverride(QUICK_UI_KEYS.hideTabSearch, !v)}
+                />
+              </label>
+              <label className="switch-row">
+                <span>
+                  {t("显示书签栏")}
+                  <span className="switch-sub ui-inline-key">{QUICK_UI_KEYS.showBookmarkBar}</span>
+                </span>
+                <Switch
+                  checked={uiOverrides[QUICK_UI_KEYS.showBookmarkBar] === true}
+                  onChange={(v) => setOverride(QUICK_UI_KEYS.showBookmarkBar, v)}
+                />
+              </label>
+              <label className="switch-row">
+                <span>
+                  {t("显示主页按钮")}
+                  <span className="switch-sub ui-inline-key">{QUICK_UI_KEYS.showHomeButton}</span>
+                </span>
+                <Switch
+                  checked={uiOverrides[QUICK_UI_KEYS.showHomeButton] === true}
+                  onChange={(v) => setOverride(QUICK_UI_KEYS.showHomeButton, v)}
+                />
+              </label>
+              <label className="switch-row">
+                <span>
+                  {t("显示前进按钮")}
+                  <span className="switch-sub ui-inline-key">{QUICK_UI_KEYS.showForwardButton}</span>
+                </span>
+                <Switch
+                  checked={uiOverrides[QUICK_UI_KEYS.showForwardButton] === true}
+                  onChange={(v) => setOverride(QUICK_UI_KEYS.showForwardButton, v)}
+                />
+              </label>
+            </div>
+
+            <div className="ui-copy-row">
+              <span className="wl-label">{t("从任意账号复制样式")}</span>
+              <select
+                className="select"
+                value={templateUuid}
+                onChange={(e) => setTemplateUuid(e.target.value)}
+              >
+                {uiAccounts.length === 0 ? <option value="">{t("暂无账号")}</option> : null}
+                {uiAccounts.map((a) => (
+                  <option key={a.uuid} value={a.uuid} disabled={!a.configured}>
+                    {a.name}
+                    {a.configured ? "" : t("（未打开过）")}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={
+                  !templateUuid ||
+                  extracting ||
+                  !uiAccounts.find((a) => a.uuid === templateUuid)?.configured
+                }
+                onClick={() => void extractTemplate()}
+              >
+                {extracting ? t("读取中…") : t("读取为模板")}
+              </button>
+            </div>
+            <div className="card-sub">
+              {t("先在任意一个 Chrome 窗口里把外观调成喜欢的样子并正常关闭，再选该账号点「读取为模板」——只提取安全的外壳/界面相关键（browser.* / bookmark_bar.* / tab_search.* / toolbar.* / side_panel.* / extensions.ui.* / ntp.* / download.* 等），绝不提取 Cookie、账号、代理、密码、站点权限与指纹参数。")}
+            </div>
+
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={uiSaving || uiApplying}
+                onClick={() => void saveAndApplyUi()}
+              >
+                {uiSaving || uiApplying ? t("正在同步…") : t("保存并应用到全部账号")}
+              </button>
+              {uiMsg ? <span className="wl-msg ok">{tBackend(uiMsg)}</span> : null}
+            </div>
+            {uiRunning.length > 0 ? (
+              <div className="wl-msg">
+                {t("以下账号窗口正在运行，关闭重开后生效：{0}", uiRunning.join("、"))}
+              </div>
+            ) : null}
+            {uiRejected.length > 0 ? (
+              <div className="ui-warn">
+                {t("以下配置项涉及受保护的键（登录态 / 账号资料 / 密码支付 / 代理 / 语言时区 / 扩展设置 / 安全或指纹），已拒绝并跳过：")}
+                <ul>
+                  {uiRejected.map((r, i) => (
+                    <li key={`${r.key}-${i}`}>
+                      <code>{r.key}</code> — {r.reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {uiErr ? <div className="inline-error">{tBackend(uiErr)}</div> : null}
+
+            <button type="button" className="btn sm ui-adv-toggle" onClick={() => toggleAdv(!advOpen)}>
+              {advOpen ? t("收起高级自定义配置项 ▴") : t("高级自定义键值 / JSON 编辑器 ▾")}
+            </button>
+            {advOpen ? (
+              <div className="ui-adv">
+                <div className="card-sub">
+                  {t("自由新增 / 修改 / 删除 Chromium 原生配置项（点路径键）。值支持：true / false / 数字 / JSON 数组或对象 / 字符串（请加双引号，例如 \"abc\"）。涉及登录态、账号资料、密码支付、代理、语言时区、扩展设置、安全或指纹的受保护键会在保存时被拒绝并跳过。")}
+                </div>
+                <div className="ui-rows">
+                  {uiRows.map((row) => (
+                    <div className="wl-row ui-row" key={row.id}>
+                      <input
+                        className="input ui-key"
+                        value={row.key}
+                        placeholder="例如 browser.show_home_button"
+                        spellCheck={false}
+                        onChange={(e) => updateRow(row.id, { key: e.target.value })}
+                      />
+                      <span className="wl-x">=</span>
+                      <input
+                        className="input ui-val"
+                        value={row.text}
+                        placeholder='true / 36 / ["a"] / "文本"'
+                        spellCheck={false}
+                        onChange={(e) => updateRow(row.id, { text: e.target.value })}
+                      />
+                      <button
+                        type="button"
+                        className="btn sm ui-row-del"
+                        title={t("删除这一项")}
+                        onClick={() => removeRow(row.id)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div className="row-actions">
+                  <button type="button" className="btn sm" onClick={() => addRow()}>
+                    + {t("添加配置项")}
+                  </button>
+                  <button type="button" className="btn sm primary" onClick={() => applyRows()}>
+                    {t("应用编辑")}
+                  </button>
+                </div>
+                <div className="ui-json-head">
+                  <span className="wl-label">{t("高级 JSON（整表替换）")}</span>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => {
+                      setJsonText(JSON.stringify(uiOverrides, null, 2));
+                      setJsonErr("");
+                    }}
+                  >
+                    {t("从当前配置生成")}
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => applyJson()}>
+                    {t("应用 JSON")}
+                  </button>
+                </div>
+                <textarea
+                  className="textarea ui-json"
+                  rows={8}
+                  value={jsonText}
+                  spellCheck={false}
+                  placeholder='{ "bookmark_bar.show_on_all_tabs": true }'
+                  onChange={(e) => {
+                    setJsonText(e.target.value);
+                    setJsonErr("");
+                  }}
+                />
+                {jsonErr ? <div className="inline-error">{jsonErr}</div> : null}
+              </div>
+            ) : null}
+          </>
+        )}
       </div>
 
       <div className="card">

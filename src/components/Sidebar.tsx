@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AccountRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo } from "../types";
+import type { AccountProxyLatency, AccountRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo } from "../types";
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
@@ -18,6 +18,7 @@ import {
   setModal,
   splitKeyOf,
   switchToAccount,
+  useProxyLatencyWatcher,
   useStore,
 } from "../lib/store";
 import {
@@ -133,6 +134,8 @@ interface AccountRowProps {
   canOpenProtocol: boolean;
   /** v33.0: 当前模式小徽标：协议（淡绿）/ 网页（淡蓝灰）。 */
   modeKind: "proto" | "web";
+  /** v33.1: 当前配置代理的轻量延迟徽标（后端按唯一节点去重低频探测）。 */
+  latency?: AccountProxyLatency;
   onClick: (acc: AccountRecord) => void;
   onContextMenu: (ev: React.MouseEvent, acc: AccountRecord) => void;
   onToggleCheck: (key: string) => void;
@@ -168,6 +171,7 @@ const AccountRow = React.memo(function AccountRow({
   canOpenWindow,
   canOpenProtocol,
   modeKind,
+  latency,
   onClick,
   onContextMenu,
   onToggleCheck,
@@ -235,6 +239,7 @@ const AccountRow = React.memo(function AccountRow({
           >
             {modeKind === "proto" ? t("协议") : t("网页")}
           </span>
+          {latency ? <LatencyBadge latency={latency} /> : null}
           {timeText ? <span className="sb-time">{timeText}</span> : null}
         </div>
         {preview ? <div className={`sb-preview ${previewWarn ? "warn" : ""}`}>{preview}</div> : null}
@@ -276,6 +281,45 @@ const AccountRow = React.memo(function AccountRow({
         </span>
       ) : null}
     </div>
+  );
+});
+
+// v33.1：代理延迟小徽标（协议/网页徽标右侧、时间左侧）——绿 <200ms / 橙 200-599ms / 红 ≥600ms 或超时，直连淡灰，未测出 --。
+// 只读 store 里后端去重缓存的轻量数字，无高频轮询、不挤占账号名（white-space: nowrap + flex-shrink: 0）。
+const LatencyBadge = React.memo(function LatencyBadge({ latency }: { latency: AccountProxyLatency }) {
+  let level = "pending";
+  let text = "--";
+  let title = t("正在测速…");
+  if (latency.status === "direct") {
+    level = "direct";
+    text = t("直连");
+    title = t("该账号未配置代理（直连，无延迟数据）");
+  } else if (latency.status === "pending") {
+    level = "pending";
+    text = "--";
+    title = t("正在测速…");
+  } else if (latency.status === "ok" && typeof latency.latencyMs === "number") {
+    const ms = Math.max(0, Math.round(latency.latencyMs));
+    text = `${ms}ms`;
+    if (ms < 200) {
+      level = "fast";
+      title = t("当前配置代理延迟约 {0} ms（畅通）", ms);
+    } else if (ms < 600) {
+      level = "mid";
+      title = t("当前配置代理延迟约 {0} ms（偏慢）", ms);
+    } else {
+      level = "slow";
+      title = t("当前配置代理延迟高达 {0} ms（几乎不可用）", ms);
+    }
+  } else {
+    level = "bad";
+    text = t("超时");
+    title = t("当前配置代理不可达 / 测速超时");
+  }
+  return (
+    <span className={`sb-lat ${level}`} title={title}>
+      {text}
+    </span>
   );
 });
 
@@ -517,6 +561,9 @@ export function Sidebar() {
   const unread = useStore((s) => s.unread);
   const showDock = useStore((s) => s.showDock);
   const stageCleared = useStore((s) => s.stageCleared);
+  const proxyLatency = useStore((s) => s.proxyLatency);
+  // v33.1：侧栏账号行代理延迟徽标 —— 低频（90s）+ 后端探测完成事件刷新，只拉轻量缓存快照。
+  useProxyLatencyWatcher();
   const [query, setQuery] = useState("");
   const [pins, setPins] = useState<Set<string>>(() => new Set(loadStringArray(PINNED_KEY)));
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(loadStringArray(COLLAPSED_KEY)));
@@ -837,6 +884,7 @@ export function Sidebar() {
         canOpenWindow={canOpenWindow}
         canOpenProtocol={canOpenProtocol}
         modeKind={modeKind}
+        latency={proxyLatency[`${acc.providerId}:${acc.uuid}`]}
         onClick={handleAccountClick}
         onContextMenu={handleContextMenu}
         onToggleCheck={toggleChecked}
