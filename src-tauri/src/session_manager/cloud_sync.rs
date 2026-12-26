@@ -2895,7 +2895,7 @@ impl SessionManager {
       return;
     }
     let mut uploaded = HashMap::<String, String>::new();
-    let cache_dir = Self::resolve_media_cache_dir(app_data_dir);
+    let cache_dir = Self::resolve_media_cache_dir(&app_data_dir);
     for fname in pending_files {
       let path = cache_dir.join(&fname);
       let Ok(meta) = std::fs::metadata(&path) else {

@@ -1436,7 +1436,7 @@ impl SessionManager {
       )
     };
 
-    let path = Self::resolve_media_cache_dir(app_data_dir).join(safe_name);
+    let path = Self::resolve_media_cache_dir(&app_data_dir).join(safe_name);
     let Some(sha256) = blob_sha_opt else {
       return Err("缓存媒体文件不存在".to_string());
     };
@@ -1456,7 +1456,7 @@ impl SessionManager {
       &sha256,
     )
     .await?;
-    let cache_dir = Self::resolve_media_cache_dir(app_data_dir);
+    let cache_dir = Self::resolve_media_cache_dir(&app_data_dir);
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("创建媒体缓存目录失败: {e}"))?;
     let tmp_path = cache_dir.join(format!("{safe_name}.dl-{}", Uuid::new_v4().simple()));
     std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入下载媒体失败: {e}"))?;
@@ -1464,7 +1464,7 @@ impl SessionManager {
       let _ = std::fs::copy(&tmp_path, &path);
       let _ = std::fs::remove_file(&tmp_path);
     }
-    Self::prune_media_cache_for(app_data_dir, &cache_dir);
+    Self::prune_media_cache_for(&app_data_dir, &cache_dir);
     Ok(path)
   }
 
