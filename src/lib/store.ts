@@ -72,6 +72,8 @@ export interface AppState {
   unread: Record<string, number>;
   authNotice: string | null;
   switchingKey: AccountKey | null;
+  /** v35.3：刚点选 / 刚新建的右侧舞台账号（后端快照尚未确认前也保证舞台立即切到它，不留空舞台）。 */
+  stageFocus: AccountKey | null;
   showDock: boolean;
   /** v35.1：「管理账号与平台」里被隐藏的内置平台（持久化到 localStorage；只影响左栏列表与 + 号新增菜单，账号数据不动）。 */
   hiddenProviders: Record<string, true>;
@@ -279,6 +281,7 @@ let state: AppState = {
   unread: loadUnread(),
   authNotice: null,
   switchingKey: null,
+  stageFocus: null,
   showDock: loadShowDock(),
   hiddenProviders: loadHiddenProviders(),
 };
@@ -586,6 +589,20 @@ export function acceptSnapshot(next: ManagerSnapshot | null | undefined, force =
   const prevPlatform = document.documentElement.dataset.platform;
   document.documentElement.dataset.platform = next.platform;
   state = { ...state, snapshot: next, bootError: null };
+  // v35.3：快照一旦确认了刚点选的账号（或该账号已被删除），就交还给快照的 activeAccount 接管；
+  // 若后端正在切到某账号（activeAccount 仍为 null、switchingAccount 有值），直接把它当作舞台焦点，避免空舞台。
+  if (state.stageFocus) {
+    const f = state.stageFocus;
+    const exists = next.accounts.some((a) => a.providerId === f.providerId && a.uuid === f.uuid);
+    const matched =
+      Boolean(next.activeAccount) &&
+      next.activeAccount!.providerId === f.providerId &&
+      next.activeAccount!.uuid === f.uuid;
+    if (!exists || matched) state = { ...state, stageFocus: null };
+  }
+  if (!state.stageFocus && !next.activeAccount && next.switchingAccount) {
+    state = { ...state, stageFocus: next.switchingAccount };
+  }
   // v35：iOS 端首次进入默认收起账号栏（抽屉式），全屏展示对话；可点左上角按钮随时展开。
   if (next.platform === "ios" && prevPlatform !== "ios") {
     try {
@@ -656,7 +673,7 @@ export function setPlatformFilter(filter: PlatformFilter): void {
 
 export function selectGroup(groupId: string): void {
   clearUnread("group", "", groupId);
-  setState({ switchingKey: null, stageCleared: false });
+  setState({ switchingKey: null, stageCleared: false, stageFocus: null });
   void (async () => {
     try {
       const snap = await api.selectGroupChat(groupId);
@@ -676,7 +693,8 @@ export async function switchToAccount(providerId: string, uuid: string): Promise
     await activateFpSplitAccount(providerId, uuid);
     return;
   }
-  setState({ switchingKey: { providerId, uuid } });
+  // v35.3：点选侧栏任意账号 → 右侧舞台必定切到该账号（不等后端快照确认，先立即显示它的状态卡/页面，不留空舞台）。
+  setState({ switchingKey: { providerId, uuid }, stageFocus: { providerId, uuid } });
   try {
     const snap = await api.switchAccount(providerId, uuid);
     acceptSnapshot(snap);
@@ -691,7 +709,7 @@ export async function switchToAccount(providerId: string, uuid: string): Promise
 
 /** v33.0：单屏顶栏 × —— 只清空右侧舞台（显示图标 + Helm），不关闭/不休眠任何账号与浏览器窗口。 */
 export function clearStage(): void {
-  setState({ stageCleared: true, splitPickerSlot: -1, splitDetailSlot: -1, splitSwapHover: -1 });
+  setState({ stageCleared: true, stageFocus: null, splitPickerSlot: -1, splitDetailSlot: -1, splitSwapHover: -1 });
 }
 
 export function notifyInlineError(err: unknown): void {

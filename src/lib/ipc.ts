@@ -52,6 +52,7 @@ import type {
   GoogleDriveAuthResult,
   LanSyncShareInfo,
   ScanQrResult,
+  LoginCookieSyncResult,
 } from "../types";
 
 const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
@@ -126,7 +127,12 @@ export const updateCustomProvider = (args: {
   shortName?: string | null;
   entryUrl: string;
   allowedHosts?: string[];
+  /** v35.3：编辑表单里的「浏览器启动语言」（en / system，随站点名称一起保存）。 */
+  launchLang?: string | null;
 }) => call<ManagerSnapshot>("update_custom_provider", args);
+/** v35.3：逐平台设置「浏览器启动语言」（en = --lang=en-US；system = 跟随系统），重启永久保留。 */
+export const setProviderLaunchLang = (providerId: string, lang: string) =>
+  call<ManagerSnapshot>("set_provider_launch_lang", { providerId, lang });
 /** v35.2：新增自定义平台（站点名称 / 短名 / HTTPS 入口 / 可选允许域名）→ 立即刷新平台列表。 */
 export const addCustomProvider = (args: {
   name: string;
@@ -195,6 +201,9 @@ export const startGeminiBrowserLogin = (uuid: string) =>
   call<ManagerSnapshot>("start_gemini_browser_login", { uuid });
 export const cancelGeminiBrowserLogin = (uuid: string) =>
   call<ManagerSnapshot>("cancel_gemini_browser_login", { uuid });
+/** v35.3：「我已登录，同步 Cookie / 切协议」——不重开/不重启浏览器窗口，后台读取 Moltskin 资料目录 Cookie 并探测登录态。 */
+export const syncLoginCookiesAndProbe = (providerId: string, uuid: string) =>
+  call<LoginCookieSyncResult>("sync_login_cookies_and_probe", { providerId, uuid });
 
 export const startXiaodouQrLogin = (uuid: string) => call<XiaodouQrStartResult>("start_xiaodou_qr_login", { uuid });
 export const pollXiaodouQrLogin = (uuid: string, token: string) =>
