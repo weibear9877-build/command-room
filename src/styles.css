@@ -441,12 +441,24 @@ body.sb-resizing * {
 
 .sb-row-top {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+/* v35.2：右侧徽标簇（协议/网页 + 延迟 + 时间）统一靠右；没有时间的行不留空位，直接紧贴最右 */
+.sb-row-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex: 0 0 auto;
+  min-width: 0;
 }
 
 .sb-name {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   font-size: 13px;
   font-weight: 550;
@@ -459,12 +471,24 @@ body.sb-resizing * {
   font-size: 10.5px;
   color: var(--text-3);
   flex: 0 0 auto;
+  text-align: right;
   font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
 }
 
 .sb-preview {
   font-size: 11.5px;
   color: var(--text-3);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sb-preview-text {
+  flex: 0 1 auto;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -480,18 +504,21 @@ body.sb-resizing * {
 }
 
 .sb-unread {
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 9px;
+  /* v35.2：未读角标随预览文字末尾显示，不占第一行宽度 */
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
   background: var(--accent);
   color: #fff;
-  font-size: 10.5px;
+  font-size: 9.5px;
   font-weight: 650;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
 }
 
 .sb-row-ops {
@@ -5020,6 +5047,10 @@ body.sb-resizing * {
 /* 左侧账号行极简模式小徽标：协议（淡绿）/ 网页（淡蓝灰） */
 .sb-mode-badge {
   flex: 0 0 auto;
+  /* v35.2：统一固定宽度，让各行「协议/网页」「248ms」「17:53」纵向对齐 */
+  box-sizing: border-box;
+  min-width: 30px;
+  text-align: center;
   font-size: 9.5px;
   font-weight: 650;
   line-height: 1;
@@ -5179,6 +5210,10 @@ body.sb-resizing * {
 .sb-lat {
   flex: 0 0 auto;
   white-space: nowrap;
+  /* v35.2：延迟徽标统一固定宽度 + 等宽数字 */
+  box-sizing: border-box;
+  min-width: 38px;
+  text-align: center;
   font-size: 9.5px;
   font-weight: 650;
   line-height: 1;
@@ -5186,6 +5221,7 @@ body.sb-resizing * {
   border-radius: 4px;
   letter-spacing: 0.1px;
   font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
 }
 .sb-lat.fast {
   color: #248a3d;
@@ -6627,14 +6663,29 @@ body.helm-media-dragging * {
 .quick-add-menu .quick-add-manage {
   font-weight: 600;
 }
+/* v35.2：确认框固定在视口正中悬浮（不随 .manage-body 滚动），任何滚动位置点删除都能立刻看到 */
+.manage-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.36);
+}
 .manage-confirm {
+  width: min(420px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
   border: 1px solid rgba(255, 59, 48, 0.45);
-  background: rgba(255, 59, 48, 0.08);
-  border-radius: 10px;
-  padding: 10px 12px;
+  background: var(--bg-canvas);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+  border-radius: 12px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .manage-confirm-title {
   font-size: 12.5px;
@@ -6650,4 +6701,44 @@ body.helm-media-dragging * {
   display: flex;
   justify-content: flex-end;
   gap: 6px;
+}
+
+/* ================= v35.2：480px 窄宽标题栏防溢出 ================= */
+/* 窗口最小宽度 480px（开启系统缩放 / Win11 分屏格）时，压缩左右间距并隐藏次要分段（单屏/2分屏/4分屏），
+   确认按钮只留紧凑省略文案，保证右上角三枚 Windows 控制按钮（— □ ×）永远完整可见可点。 */
+@media (max-width: 560px) {
+  .titlebar {
+    gap: 4px;
+    /* 右侧内边距保持 8px、.win-btn 保持 30px，与 max_button_hit_test 的命中矩形保持一致 */
+    padding: 0 8px 0 8px;
+  }
+  .titlebar-left {
+    gap: 6px;
+    min-width: 0;
+  }
+  .titlebar-right {
+    gap: 4px;
+    min-width: 0;
+  }
+  .titlebar .titlebar-split-seg {
+    display: none;
+  }
+  .titlebar .split-confirm-btn {
+    max-width: 88px;
+    padding: 0 7px;
+    font-size: 10.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .titlebar .tb-icon-btn {
+    width: 26px;
+  }
+  .titlebar-drag-space {
+    min-width: 0;
+  }
+}
+@media (max-width: 430px) {
+  .titlebar .titlebar-title {
+    display: none;
+  }
 }
