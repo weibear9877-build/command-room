@@ -136,6 +136,7 @@ const APP_COMMANDS: &[&str] = &[
   "cf_sync_start",
   "cf_sync_stop",
   "cf_sync_sync_now",
+  "cf_sync_clear_room",
   "google_drive_oauth_authorize",
   "self_hosted_sync_auth",
   "self_hosted_sync_list_devices",
