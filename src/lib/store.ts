@@ -19,7 +19,7 @@ import { tBackend } from "../i18n";
 
 export type PlatformFilter = string;
 
-export type SettingsSection = "general" | "appearance" | "kernel" | "proxy" | "optimize" | "mediaCache";
+export type SettingsSection = "general" | "appearance" | "sync" | "kernel" | "proxy" | "optimize" | "mediaCache";
 
 export type ModalState =
   | { kind: "none" }
@@ -531,8 +531,19 @@ export function acceptSnapshot(next: ManagerSnapshot | null | undefined, force =
   ) {
     return false;
   }
+  const prevPlatform = document.documentElement.dataset.platform;
   document.documentElement.dataset.platform = next.platform;
   state = { ...state, snapshot: next, bootError: null };
+  // v35：iOS 端首次进入默认收起账号栏（抽屉式），全屏展示对话；可点左上角按钮随时展开。
+  if (next.platform === "ios" && prevPlatform !== "ios") {
+    try {
+      if (localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === null) {
+        state = { ...state, sidebarCollapsed: true };
+      }
+    } catch {
+      // ignore
+    }
+  }
   // Clear filters that point at providers that no longer exist.
   if (state.platformFilter !== "all" && state.platformFilter !== "group") {
     const exists = next.providers.some((p) => p.id === state.platformFilter);

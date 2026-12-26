@@ -54,6 +54,11 @@ export function findAccountPageError(state: ManagerSnapshot | null, key: Account
   return hit && hit.message.trim() ? hit.message.trim() : null;
 }
 
+/** v35：iOS 端彻底纯协议（前后端双锁）：不提供网页聊天 / 网页弹窗 / 模式切换。 */
+export function isProtocolOnlyPlatform(platform?: string): boolean {
+  return platform === "ios";
+}
+
 export function usesNativeDirectStage(acc: AccountRecord | undefined, platform?: string): boolean {
   if (!acc) return false;
   if (acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini") return true;
@@ -61,11 +66,17 @@ export function usesNativeDirectStage(acc: AccountRecord | undefined, platform?:
     return Boolean(acc.lightweightChat) || platform === "android" || platform === "ios";
   }
   if (acc.authState !== "authenticated") return false;
+  // v35：iOS 端已登录的 Hark / Muse 一律走纯协议单聊，永远不落到网页模式。
+  if (isProtocolOnlyPlatform(platform)) {
+    return acc.providerId === "hark" || acc.providerId === "muse";
+  }
   return (acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat);
 }
 
 export function supportsLightweightMode(acc: AccountRecord | undefined, platform?: string): boolean {
   if (!acc) return false;
+  // v35：iOS 端纯协议锁定——不显示任何「协议 / 网页」模式切换入口。
+  if (isProtocolOnlyPlatform(platform)) return false;
   const mobile = platform === "android" || platform === "ios";
   if (acc.providerId === "xiaodou") return !mobile;
   if (acc.providerId === "hark" || acc.providerId === "muse") {

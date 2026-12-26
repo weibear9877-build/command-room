@@ -43,6 +43,15 @@ import type {
   FpRunningUuidsEvent,
   MediaCacheFileItem,
   MediaCacheOverview,
+  CloudSyncRequestConfig,
+  CloudSyncPushResult,
+  CloudSyncTestResult,
+  CloudSyncConfigQrResult,
+  ExportSyncBundleResponse,
+  ImportSyncBundleResponse,
+  GoogleDriveAuthResult,
+  LanSyncShareInfo,
+  ScanQrResult,
 } from "../types";
 
 const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
@@ -243,7 +252,8 @@ export const updateGroupWorkflow = (args: {
 // ---------- history / media / attachments ----------
 export const loadChatHistory = (owner: string, before: number) =>
   call<GroupChatMessage[]>("load_chat_history", { owner, before });
-export const loadCachedMedia = (cacheFile: string) => call<CachedMediaPayload>("load_cached_media", { cacheFile });
+export const loadCachedMedia = (cacheFile: string, maxBytes?: number) =>
+  call<CachedMediaPayload>("load_cached_media", maxBytes ? { cacheFile, maxBytes } : { cacheFile });
 export const saveCachedMediaToDownloads = (cacheFile: string, suggestedName: string) =>
   call<string>("save_cached_media_to_downloads", { cacheFile, suggestedName });
 export const downloadMediaUrlToDownloads = (args: {
@@ -424,6 +434,81 @@ export const accountRevokeDevice = (deviceId: string) =>
 export const accountLogout = () => call<ManagerSnapshot>("account_logout");
 export const revealDownloadedFile = (downloadId: number) =>
   call<void>("reveal_downloaded_file", { downloadId });
+
+// ---------- v35: sync (Cloudflare Worker realtime / Google Drive / LAN / encrypted backup) ----------
+export const cfSyncStart = (url: string, passphrase: string) =>
+  call<ManagerSnapshot>("cf_sync_start", { url, passphrase });
+export const cfSyncStop = () => call<ManagerSnapshot>("cf_sync_stop");
+export const cfSyncSyncNow = () => call<ManagerSnapshot>("cf_sync_sync_now");
+
+export const exportSyncBundle = (args: {
+  passphrase: string;
+  includeProxy?: boolean;
+  accountKeys?: string[] | null;
+  includeFullConfig?: boolean;
+}) => call<ExportSyncBundleResponse>("export_sync_bundle", args);
+export const importSyncBundle = (args: {
+  bundleJson: string;
+  passphrase: string;
+  includeProxy?: boolean;
+  includeFullConfig?: boolean;
+}) => call<ImportSyncBundleResponse>("import_sync_bundle", args);
+
+export const startLanSyncShare = (args: {
+  passphrase?: string | null;
+  includeProxy?: boolean;
+  accountKeys?: string[] | null;
+  includeFullConfig?: boolean;
+}) => call<LanSyncShareInfo>("start_lan_sync_share", args);
+export const stopLanSyncShare = () => call<void>("stop_lan_sync_share");
+export const pullLanSyncShare = (args: {
+  address: string;
+  passphrase: string;
+  includeProxy?: boolean;
+  includeFullConfig?: boolean;
+}) => call<ImportSyncBundleResponse>("pull_lan_sync_share", args);
+export const scanSyncQrCode = () => call<ScanQrResult>("scan_sync_qr_code");
+
+export const testCloudSync = (config: CloudSyncRequestConfig) =>
+  call<CloudSyncTestResult>("test_cloud_sync", { config });
+export const pushCloudSync = (args: {
+  config: CloudSyncRequestConfig;
+  passphrase: string;
+  includeProxy?: boolean;
+  accountKeys?: string[] | null;
+  includeFullConfig?: boolean;
+}) => call<CloudSyncPushResult>("push_cloud_sync", args);
+export const pullCloudSync = (args: {
+  config: CloudSyncRequestConfig;
+  passphrase: string;
+  includeProxy?: boolean;
+  includeFullConfig?: boolean;
+}) => call<ImportSyncBundleResponse>("pull_cloud_sync", args);
+export const googleDriveOAuthAuthorize = (clientId: string, clientSecret: string) =>
+  call<GoogleDriveAuthResult>("google_drive_oauth_authorize", { clientId, clientSecret });
+export const updateCloudSyncConfig = (args: {
+  config: CloudSyncRequestConfig;
+  syncPassphrase: string;
+  autoSyncEnabled: boolean;
+  autoPullOnStartup: boolean;
+  autoPushOnAuth: boolean;
+  autoPullOnResume: boolean;
+  autoPushIntervalMins: number;
+  autoIncludeProxy: boolean;
+  autoIncludeFullConfig?: boolean | null;
+}) => call<ManagerSnapshot>("update_cloud_sync_config", args);
+export const exportCloudSyncConfigQr = (args: {
+  config: CloudSyncRequestConfig;
+  syncPassphrase: string;
+  autoSyncEnabled: boolean;
+  autoPullOnStartup: boolean;
+  autoPushOnAuth: boolean;
+  autoPullOnResume: boolean;
+  autoPushIntervalMins: number;
+  autoIncludeProxy: boolean;
+}) => call<CloudSyncConfigQrResult>("export_cloud_sync_config_qr", args);
+export const importCloudSyncConfigUri = (configUri: string, pullNow?: boolean) =>
+  call<ManagerSnapshot>("import_cloud_sync_config_uri", { configUri, pullNow: pullNow ?? true });
 
 // ---------- events ----------
 type EventMap = {
