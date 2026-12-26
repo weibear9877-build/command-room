@@ -7024,3 +7024,25 @@ body.helm-media-dragging * {
   width: 400px;
   max-width: calc(100vw - 48px);
 }
+
+/* ===== v36：Pickle 协议平台 + 浏览器环境 ===== */
+.pickle-panel { display: flex; flex-direction: column; gap: 8px; border: 1px solid rgba(127,127,127,0.22); border-radius: 10px; padding: 10px; margin-top: 8px; }
+.pickle-small { font-size: 11px; line-height: 1.5; color: var(--muted, #8b8b8b); }
+.pickle-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+.pickle-warn { color: #d7811c; }
+.pickle-ok { color: #2f9e5b; }
+.pickle-dd { border: 1px solid rgba(127,127,127,0.18); border-radius: 8px; padding: 6px 8px; }
+.pickle-dd > summary { cursor: pointer; font-size: 12px; font-weight: 600; user-select: none; }
+.pickle-preview-wrap { max-height: 220px; overflow: auto; border: 1px solid rgba(127,127,127,0.16); border-radius: 6px; margin: 6px 0; }
+.pickle-preview-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.pickle-preview-table th, .pickle-preview-table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid rgba(127,127,127,0.12); vertical-align: top; }
+.pickle-preview-table td:nth-child(2) { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pickle-preview-table th { position: sticky; top: 0; background: var(--panel, #1b1b1d); }
+.pickle-btn-row { flex-wrap: wrap; }
+.pickle-template-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.pickle-explain { margin: 6px 0 0 16px; padding: 0; font-size: 11px; line-height: 1.55; color: var(--muted, #8b8b8b); }
+.pickle-explain b { color: inherit; }
+.pickle-wait-banner { border-left: 3px solid #d7811c; padding-left: 8px; }
+.pickle-wait-card { border: 1px solid rgba(215,129,28,0.5); border-radius: 10px; padding: 10px; margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.pickle-wait-title { font-size: 13px; font-weight: 700; color: #d7811c; }
+.pickle-hr { border: none; border-top: 1px solid rgba(127,127,127,0.2); margin: 8px 0; }

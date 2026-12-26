@@ -403,6 +403,71 @@ export interface AppSettings {
   cfSync?: CfSyncConfig;
   /** v35.3：每个平台的「浏览器启动语言」（providerId → "en" | "system"）。未设置的平台走默认：AI 协议平台英文，其他跟随系统。 */
   providerLaunchLang?: Record<string, string>;
+  /** v36：每个平台的「浏览器环境」（providerId → 手机预设 / 手动微调）；缺省 = 桌面（默认）*/ 
+  providerBrowserEnv?: Record<string, BrowserEnvConfig>;
+}
+
+/** v36：平台级「浏览器环境」配置（管理账号与平台 → 浏览器环境）。 */
+export interface BrowserEnvConfig {
+  mode: "mobile" | "desktop" | string;
+  preset?: string | null;
+  platform?: string | null;
+  webgl?: string | null;
+  screen?: string | null;
+  concurrency?: number | null;
+  memory?: number | null;
+  userAgent?: string | null;
+}
+
+/** v36：Pickle 协议请求头高级设置（按账号覆盖）。 */
+export interface PickleHeaderPair {
+  name: string;
+  value: string;
+}
+
+export interface PickleHeaderAdvanced {
+  xClientVersion?: string | null;
+  xClientBuild?: string | null;
+  userAgent?: string | null;
+  acceptLanguage?: string | null;
+  extraHeaders?: PickleHeaderPair[];
+}
+
+/** v36：Pickle 客户端 Build 按账号锁定。 */
+export interface PickleBuildLock {
+  iosBuild: string;
+  androidBuild: string;
+  lockedAtMs: number;
+}
+
+export interface PickleHeaderPreviewEntry {
+  name: string;
+  value: string;
+  source: string;
+}
+
+export interface PickleEffectiveHeadersResp {
+  headers: PickleHeaderPreviewEntry[];
+  profile: string;
+  effectiveBuild: string;
+  latestIosBuild: string;
+  latestAndroidBuild: string;
+  apiBase: string;
+  fetchedAtMs: number;
+  lockedAtMs: number;
+}
+
+export interface PickleSmsSendResult {
+  expiresIn: number;
+  region: string;
+  message: string;
+}
+
+export interface PickleInviteCheck {
+  ok: boolean;
+  code: string;
+  message: string;
+  httpStatus?: number | null;
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
@@ -531,6 +596,15 @@ export interface AccountRecord {
   activeCueAgentUid?: string | null;
   /** v35.5：账号级「语言」五档设置（None/空 = 跟随平台设置）。 */
   launchLang?: string | null;
+  /** v36：账号级「浏览器环境」覆盖：null = 跟随平台默认；"desktop" / "mobile"。 */
+  browserEnv?: string | null;
+  /** v36：Pickle 客户端画像（按账号独立绑定，绝不自动切换）："ios"（默认）/ "android"。 */
+  pickleProfile?: string | null;
+  pickleHeaders?: PickleHeaderAdvanced | null;
+  pickleInvite?: string | null;
+  pickleWaitState?: string | null;
+  pickleBuildLock?: PickleBuildLock | null;
+  picklePhone?: string | null;
 }
 
 export interface ConflictItem {
@@ -901,6 +975,8 @@ export interface ManagerSnapshot {
   dotBrowserWaitingUuid?: string | null;
   dotOauthAuthorizeUrl?: string | null;
   geminiBrowserWaitingUuid?: string | null;
+  /** v36：Pickle 谷歌授权（Stytch PKCE）等待中的账号。 */
+  pickleBrowserWaitingUuid?: string | null;
   officialRelayUrl?: string | null;
   officialServerUrl?: string | null;
   protocolCaptureEnabled?: boolean;
