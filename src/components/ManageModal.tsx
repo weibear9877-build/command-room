@@ -11,7 +11,7 @@ import {
   useStore,
 } from "../lib/store";
 import { localizeAccountAlias } from "../lib/quota";
-import { Modal, ProviderLogo } from "./common";
+import { Modal, ProviderLogo, Segmented } from "./common";
 import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
 
@@ -21,7 +21,27 @@ type EditingDraft = {
   shortName: string;
   entryUrl: string;
   allowedHosts: string;
+  launchLang: "en" | "system";
 };
+
+// v35.3：每平台「浏览器启动语言」——默认：AI 协议平台（cue/hark/muse/dot/gemini）英文（--lang=en-US），
+// 其他平台（outlook / 自定义平台 / xiaodou 等）跟随系统；手动切换的结果保存在 snapshot.settings.providerLaunchLang。
+const AI_DEFAULT_EN_PROVIDERS = new Set(["cue", "hark", "muse", "dot", "gemini"]);
+
+function defaultLaunchLang(providerId: string, isCustom: boolean): "en" | "system" {
+  if (isCustom || providerId.startsWith("custom-")) return "system";
+  return AI_DEFAULT_EN_PROVIDERS.has(providerId) ? "en" : "system";
+}
+
+function effectiveLaunchLang(
+  providerId: string,
+  isCustom: boolean,
+  map: Record<string, string> | undefined
+): "en" | "system" {
+  const v = map?.[providerId];
+  if (v === "en" || v === "system") return v;
+  return defaultLaunchLang(providerId, isCustom);
+}
 
 function isCustomProvider(p: ProviderInfo): boolean {
   return Boolean(p.isCustom) || p.id.startsWith("custom-");
@@ -48,6 +68,7 @@ export function ManageModal() {
   const [error, setError] = useState("");
   const [editing, setEditing] = useState<EditingDraft | null>(null);
   const [editBusy, setEditBusy] = useState(false);
+  const [langBusy, setLangBusy] = useState<string>("");
   // 弹窗内确认条（替代全局 confirmAction：确认后仍留在「管理账号与平台」里，方便连续清理多个账号 / 平台）
   const [confirm, setConfirm] = useState<{
     title: string;
@@ -190,6 +211,7 @@ export function ManageModal() {
       shortName: rec.shortName ?? "",
       entryUrl: rec.entryUrl,
       allowedHosts: (rec.allowedHosts ?? []).join(", "),
+      launchLang: effectiveLaunchLang(rec.id, true, snapshot?.settings.providerLaunchLang),
     });
   };
 
@@ -204,6 +226,7 @@ export function ManageModal() {
         shortName: editing.shortName.trim() || null,
         entryUrl: editing.entryUrl.trim(),
         allowedHosts: splitHosts(editing.allowedHosts),
+        launchLang: editing.launchLang,
       });
       acceptSnapshot(snap);
       setEditing(null);
@@ -211,6 +234,21 @@ export function ManageModal() {
       setError(String(err));
     } finally {
       setEditBusy(false);
+    }
+  };
+
+  // v35.3：一键切换某平台的「浏览器启动语言」（内置平台行右侧 / 折叠态自定义平台行右侧）。
+  const setLaunchLang = async (providerId: string, lang: "en" | "system") => {
+    if (busy || langBusy) return;
+    setLangBusy(providerId);
+    setError("");
+    try {
+      acceptSnapshot(await api.setProviderLaunchLang(providerId, lang));
+    } catch (err) {
+      setError(String(err));
+      notifyInlineError(err);
+    } finally {
+      setLangBusy("");
     }
   };
 
@@ -317,6 +355,8 @@ export function ManageModal() {
             const platformAllOn = keys.length > 0 && keys.every((k) => checked.has(k));
             const platformSomeOn = keys.some((k) => checked.has(k));
             const isEditing = editing?.providerId === p.id;
+            const launchLang = effectiveLaunchLang(p.id, custom, snapshot.settings.providerLaunchLang);
+            const showInlineLang = !(custom && isEditing);
             return (
               <div key={p.id} className={`manage-platform ${hidden ? "is-hidden" : ""}`}>
                 <div className="manage-platform-head">
@@ -339,6 +379,21 @@ export function ManageModal() {
                   {custom ? <span className="tag">{t("自定义平台")}</span> : null}
                   {hidden ? <span className="pill-pill warn">{t("已隐藏")}</span> : null}
                   <span className="manage-platform-count">{t("{0} 个账号", accs.length)}</span>
+                  {showInlineLang ? (
+                    <span className="manage-lang" title={t("该平台拉起 Moltskin 指纹浏览器时的启动语言（英文 = 追加 --lang=en-US；跟随系统 = 不追加参数）")}>
+                      <span className="manage-lang-label">{t("启动语言")}</span>
+                      <Segmented<"en" | "system">
+                        ariaLabel={t("浏览器启动语言")}
+                        value={launchLang}
+                        onChange={(v) => void setLaunchLang(p.id, v)}
+                        options={[
+                          { value: "system", label: t("跟随系统") },
+                          { value: "en", label: t("英文") },
+                        ]}
+                      />
+                      {langBusy === p.id ? <span className="manage-lang-busy">{t("保存中…")}</span> : null}
+                    </span>
+                  ) : null}
                   <span className="manage-platform-ops">
                     {custom ? (
                       <>
@@ -412,6 +467,22 @@ export function ManageModal() {
                         onChange={(ev) => setEditing({ ...editing, allowedHosts: ev.target.value })}
                       />
                     </label>
+                    {/* v35.3：紧接「允许域名」下面一行 —— 浏览器启动语言（跟随系统 / 英文），跟站点信息一起保存 */}
+                    <div className="field">
+                      <span className="field-label">{t("浏览器启动语言")}</span>
+                      <Segmented<"en" | "system">
+                        ariaLabel={t("浏览器启动语言")}
+                        value={editing.launchLang}
+                        onChange={(v) => setEditing({ ...editing, launchLang: v })}
+                        options={[
+                          { value: "system", label: t("跟随系统") },
+                          { value: "en", label: t("英文（en-US）") },
+                        ]}
+                      />
+                      <span className="field-hint">
+                        {t("英文：拉起该平台的 Moltskin 指纹浏览器时追加 --lang=en-US；跟随系统：不追加参数（中文系统即中文启动）。重启永久保留。")}
+                      </span>
+                    </div>
                     <div className="manage-edit-actions">
                       <button type="button" className="btn sm" disabled={editBusy} onClick={() => setEditing(null)}>
                         {t("取消")}

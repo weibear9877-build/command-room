@@ -53,6 +53,13 @@ function draftFromPool(pool: ProxyPool, boundKeys: AccountKey[]): PoolDraft {
   };
 }
 
+function parseFilterTerms(subFilter: string): string[] {
+  return subFilter
+    .split(/[|,，\s]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 export function ProxyPoolModal() {
   const snapshot = useStore((s) => s.snapshot);
   const pools = snapshot?.proxyPools ?? [];
@@ -112,13 +119,11 @@ export function ProxyPoolModal() {
     setError("");
     try {
       const fetched = await api.fetchSubscriptionNodes(source);
-      const terms = draft.subFilter
-        .split(/[|,，\s]+/)
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-      const mapped = fetched.map((n, idx) => ({
+      const terms = parseFilterTerms(draft.subFilter);
+      // v35.3：过滤词留空时默认全部勾选（去掉原先只勾前 40 个的截断）。
+      const mapped = fetched.map((n) => ({
         ...n,
-        enabled: terms.length > 0 ? terms.some((term) => n.name.toLowerCase().includes(term)) : idx < 40,
+        enabled: terms.length > 0 ? terms.some((term) => n.name.toLowerCase().includes(term)) : true,
       }));
       patch({ subNodes: mapped });
       setSubTestMap(null);
@@ -134,13 +139,11 @@ export function ProxyPoolModal() {
     try {
       const imported = await api.importProxyPoolNodesFile();
       if (!imported || imported.length === 0) return;
-      const terms = draft.subFilter
-        .split(/[|,，\s]+/)
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-      const mapped = imported.map((n, idx) => ({
+      const terms = parseFilterTerms(draft.subFilter);
+      // v35.3：过滤词留空时默认全部勾选（去掉原先只勾前 40 个的截断）。
+      const mapped = imported.map((n) => ({
         ...n,
-        enabled: terms.length > 0 ? terms.some((term) => n.name.toLowerCase().includes(term)) : idx < 40,
+        enabled: terms.length > 0 ? terms.some((term) => n.name.toLowerCase().includes(term)) : true,
       }));
       patch({ subNodes: mapped });
       setSubTestMap(null);
@@ -295,7 +298,7 @@ export function ProxyPoolModal() {
               </button>
             </div>
             <div className="row-input">
-              <input className="input grow" placeholder={t("节点过滤关键词（空格或 | 分隔，留空取前 40 个）")} value={draft.subFilter} disabled={saving} onChange={(ev) => patch({ subFilter: ev.target.value })} />
+              <input className="input grow" placeholder={t("节点过滤关键词（空格或 | 分隔，留空默认全选）")} value={draft.subFilter} disabled={saving} onChange={(ev) => patch({ subFilter: ev.target.value })} />
               <button type="button" className="btn sm" disabled={saving || loadingSub} onClick={() => void importFile()}>
                 {t("导入文件")}
               </button>
@@ -305,19 +308,33 @@ export function ProxyPoolModal() {
               <>
                 <div className="row-actions">
                   <span className="field-hint">{t("共 {0} 个节点，已启用 {1} 个", draft.subNodes.length, subEnabled)}</span>
+                  {/* v35.3：统计文字紧右边新增「全选 / 全不选」一键按钮 */}
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={saving || testing !== null}
+                    onClick={() => patch({ subNodes: draft.subNodes.map((n) => ({ ...n, enabled: true })) })}
+                  >
+                    {t("全选")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={saving || testing !== null}
+                    onClick={() => patch({ subNodes: draft.subNodes.map((n) => ({ ...n, enabled: false })) })}
+                  >
+                    {t("全不选")}
+                  </button>
                   <button
                     type="button"
                     className="btn sm"
                     disabled={saving || testing !== null}
                     onClick={() => {
-                      const terms = draft.subFilter
-                        .split(/[|,，\s]+/)
-                        .map((s) => s.trim().toLowerCase())
-                        .filter(Boolean);
+                      const terms = parseFilterTerms(draft.subFilter);
                       patch({
-                        subNodes: draft.subNodes.map((n, idx) => ({
+                        subNodes: draft.subNodes.map((n) => ({
                           ...n,
-                          enabled: terms.length > 0 ? terms.some((term) => n.name.toLowerCase().includes(term)) : idx < 40,
+                          enabled: terms.length > 0 ? terms.some((term) => n.name.toLowerCase().includes(term)) : true,
                         })),
                       });
                     }}

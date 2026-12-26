@@ -14,6 +14,7 @@ import {
 import {
   findBestAvailableAccount,
   fpAccountRouteLabel,
+  isCustomProviderId,
   localizeAccountAlias,
   quotaRemainingLabel,
   quotaRemainingPercent,
@@ -60,6 +61,22 @@ function singleRouteShort(snapshot: ManagerSnapshot, acc: AccountRecord): { labe
   return { label, short: shortRouteLabel(label, summary?.pinnedNodeIndex ?? null) };
 }
 
+// v35.3：支持协议登录态探测 / 切协议的平台（Cue / Hark / Muse / Dot / Gemini / 小豆）。
+function providerSupportsProtocolLogin(providerId: string): boolean {
+  return providerId === "cue" || providerId === "hark" || providerId === "muse" || providerId === "dot" || providerId === "gemini" || providerId === "xiaodou";
+}
+
+// v35.3：Windows 桌面端，尚未登录成功的账号（含 Cue / Hark / Dot / Gemini / Muse / 小豆 与全部网页账号）
+// 右侧统一展示带 代理 / 时区 / FP # / 换新指纹 / 打开或置顶浏览器窗口 的网页状态卡，
+// 不进空舞台，也不直接进纯协议未登录视图（iOS 端不调用此函数，保持纯协议提示卡）。
+function shouldShowWebStatusCard(snapshot: ManagerSnapshot, acc: AccountRecord): boolean {
+  if (snapshot.platform !== "windows") return false;
+  if (isCustomProviderId(acc.providerId, snapshot)) return true;
+  if (!providerSupportsProtocolLogin(acc.providerId)) return true;
+  const presence = resolveAccountPresence(snapshot, acc);
+  return acc.authState !== "authenticated" || presence.state === "offline";
+}
+
 // ---------- web (fingerprint browser) stage ----------
 // v32.3 路线B：指纹网页账号一律在「独立原生 Moltskin 159 浏览器窗口」里运行（AdsPower / BitBrowser 风格）。
 // 右侧舞台不再有被裁剪贴靠的空白洞（.fp-single-hole），改成一张清爽的状态与启动卡：
@@ -76,6 +93,10 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
   const running = Boolean(fp.state?.running);
   const [busy, setBusy] = useState<"" | "open" | "sleep" | "rotate">("");
   const [launching, setLaunching] = useState(false);
+  // v35.3：「我已登录，同步 Cookie / 切协议」按钮状态 + 内联提示
+  const [syncingLogin, setSyncingLogin] = useState(false);
+  const [syncHint, setSyncHint] = useState<{ ok: boolean; text: string } | null>(null);
+  const canSyncLoginCookies = isWindows && providerSupportsProtocolLogin(acc.providerId) && acc.authState !== "authenticated";
   const status: "running" | "launching" | "sleeping" = launching || fp.state === null ? "launching" : running ? "running" : "sleeping";
   const statusText = fp.state === null && !launching ? t("查询中…") : launching ? t("启动中") : running ? t("浏览器窗口运行中") : t("已休眠释放");
 
@@ -142,6 +163,24 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
       notifyInlineError(err);
     } finally {
       setBusy("");
+    }
+  };
+
+  // v35.3：不重开 / 不重启浏览器窗口，后台同步读取 Moltskin 资料目录 Cookie 并立即探测登录态；
+  // 已登录成功 → 自动切入协议界面；未登录 → 内联提示。
+  const syncLoginCookies = async () => {
+    if (busy || syncingLogin) return;
+    setSyncingLogin(true);
+    setSyncHint(null);
+    try {
+      const res = await api.syncLoginCookiesAndProbe(acc.providerId, acc.uuid);
+      acceptSnapshot(res.snapshot);
+      setSyncHint({ ok: res.loggedIn, text: res.message });
+      fp.reload();
+    } catch (err) {
+      setSyncHint({ ok: false, text: String(err) });
+    } finally {
+      setSyncingLogin(false);
     }
   };
 
@@ -293,6 +332,17 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
               {t("打开 / 置顶浏览器窗口")}
             </button>
             <div className="wsc-sub-actions">
+              {canSyncLoginCookies ? (
+                <button
+                  type="button"
+                  className="btn sync-login-btn"
+                  disabled={busy !== "" || syncingLogin}
+                  onClick={() => void syncLoginCookies()}
+                >
+                  {syncingLogin ? <Spinner size={12} /> : null}
+                  {syncingLogin ? t("同步中…") : t("我已登录，同步 Cookie / 切协议")}
+                </button>
+              ) : null}
               <button type="button" className="btn" disabled={busy !== "" || !running} onClick={() => void sleepNow()}>
                 {t("休眠释放内存")}
               </button>
@@ -319,6 +369,12 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
             </div>
           </div>
 
+          {syncHint ? (
+            <div className={`wsc-sync-hint ${syncHint.ok ? "ok" : "err"}`} role="status">
+              {tBackend(syncHint.text)}
+            </div>
+          ) : null}
+
           <div className="wsc-note">
             {t("独立原生浏览器窗口（Moltskin 159）：同一资料目录、FP # 种子、代理、时区完全隔离；分屏请用 Win11 自带贴靠（鼠标悬停窗口右上角 □ 或 Win + ← / →）。")}
           </div>
@@ -333,6 +389,8 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
   const fp = useFpAccountState(acc.uuid, true);
   const route = singleRouteShort(snapshot, acc);
   const [busy, setBusy] = useState(false);
+  const [syncingLogin, setSyncingLogin] = useState(false);
+  const [syncHint, setSyncHint] = useState<{ ok: boolean; text: string } | null>(null);
   const isWindows = snapshot.platform === "windows";
   const running = Boolean(fp.state?.running);
 
@@ -341,6 +399,24 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
     const timer = window.setInterval(() => fp.reload(), 2000);
     return () => window.clearInterval(timer);
   }, [isWindows, fp.reload]);
+
+  // v35.3：「我已登录，同步 Cookie / 切协议」——不重开 / 不重启浏览器窗口，
+  // 后台只读同步 Moltskin 资料目录里的最新 Cookie 并立即探测登录态。
+  const syncLoginCookies = async () => {
+    if (busy || syncingLogin) return;
+    setSyncingLogin(true);
+    setSyncHint(null);
+    try {
+      const res = await api.syncLoginCookiesAndProbe(acc.providerId, acc.uuid);
+      acceptSnapshot(res.snapshot);
+      setSyncHint({ ok: res.loggedIn, text: res.message });
+      fp.reload();
+    } catch (err) {
+      setSyncHint({ ok: false, text: String(err) });
+    } finally {
+      setSyncingLogin(false);
+    }
+  };
 
   const cancelWaiting = async () => {
     try {
@@ -436,6 +512,10 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
                 {fp.state?.customSeed ? ` · ${t("自定义")}` : ""}
               </strong>
             </div>
+            <div className="wsc-meta-item">
+              <span>{t("时区")}</span>
+              <strong>{acc.timezone?.trim() || t("跟随系统 / 代理")}</strong>
+            </div>
           </div>
           <div className="wsc-hint">
             {t("已在独立的指纹浏览器窗口中打开 {0} 授权页，完成登录后会自动回传凭据；窗口被关闭可点下方按钮重新打开。", provider?.shortName ?? acc.providerId)}
@@ -446,6 +526,15 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
               {running ? t("重新打开授权窗口") : t("打开授权窗口")}
             </button>
             <div className="wsc-sub-actions">
+              <button
+                type="button"
+                className="btn sync-login-btn"
+                disabled={busy || syncingLogin}
+                onClick={() => void syncLoginCookies()}
+              >
+                {syncingLogin ? <Spinner size={12} /> : null}
+                {syncingLogin ? t("同步中…") : t("我已登录，同步 Cookie / 切协议")}
+              </button>
               {isWindows ? (
                 <button type="button" className="btn" disabled={busy} onClick={() => void rotateSeed()}>
                   {t("换新指纹")}
@@ -456,6 +545,11 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
               </button>
             </div>
           </div>
+          {syncHint ? (
+            <div className={`wsc-sync-hint ${syncHint.ok ? "ok" : "err"}`} role="status">
+              {tBackend(syncHint.text)}
+            </div>
+          ) : null}
           <div className="wsc-note">
             {t("授权窗口同样是独立原生浏览器窗口（同一 FP # 种子 / 代理 / 时区），不再贴靠裁剪进右侧舞台。")}
           </div>
@@ -522,6 +616,7 @@ export function Stage() {
   const splitMode = useStore((s) => s.splitMode);
   const detailDrawerOpen = useStore((s) => s.detailDrawerOpen);
   const stageCleared = useStore((s) => s.stageCleared);
+  const stageFocus = useStore((s) => s.stageFocus);
 
   if (!snapshot) return <main className="stage" />;
 
@@ -552,8 +647,13 @@ export function Stage() {
     );
   }
 
-  const acc = snapshot.activeAccount
-    ? snapshot.accounts.find((a) => a.providerId === snapshot.activeAccount!.providerId && a.uuid === snapshot.activeAccount!.uuid)
+  // v35.3：点选瞬时就有舞台目标（stageFocus → switchingAccount → activeAccount），
+  // 后端快照尚未确认或切换在途时也立即展示该账号的状态卡，绝不停在空舞台。
+  const focusKey = snapshot.activeGroupId
+    ? snapshot.activeAccount
+    : stageFocus ?? snapshot.activeAccount ?? snapshot.switchingAccount;
+  const acc = focusKey
+    ? snapshot.accounts.find((a) => a.providerId === focusKey.providerId && a.uuid === focusKey.uuid)
     : undefined;
   const provider = acc ? snapshot.providers.find((p) => p.id === acc.providerId) : undefined;
 
@@ -570,6 +670,9 @@ export function Stage() {
       );
     } else if (waitKind) {
       content = <AuthWaitStage acc={acc} provider={provider} snapshot={snapshot} kind={waitKind} />;
+    } else if (shouldShowWebStatusCard(snapshot, acc)) {
+      // v35.3：尚未登录成功的账号（Windows）一律展示网页状态卡（代理 / 时区 / FP # / 换新指纹 / 打开窗口）。
+      content = <WebStage acc={acc} provider={provider} snapshot={snapshot} />;
     } else if (usesNativeDirectStage(acc, snapshot.platform)) {
       content = <DirectChatPane acc={acc} provider={provider} snapshot={snapshot} />;
     } else {

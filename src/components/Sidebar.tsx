@@ -445,7 +445,7 @@ function AccountContextMenu({
           <Icon name="globe" size={13} /> {t("打开 / 置顶浏览器窗口")}
         </button>
       ) : null}
-      <button type="button" className="ctx-item" onClick={() => run(async () => acceptSnapshot(await api.switchAccount(acc.providerId, acc.uuid)))}>
+      <button type="button" className="ctx-item" onClick={() => run(() => switchToAccount(acc.providerId, acc.uuid))}>
         {t("切换到该账号")}
       </button>
       <div className="ctx-sep" />

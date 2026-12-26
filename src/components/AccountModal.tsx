@@ -61,6 +61,12 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
   const [testRes, setTestRes] = useState<ProxyTestResult | null>(null);
   const [error, setError] = useState("");
   const [showCookieImport, setShowCookieImport] = useState(false);
+  // v35.3：「账号设置」弹窗内直接显示指纹种子 FP #xxxx 与「换新指纹」按钮
+  const [fpSeed, setFpSeed] = useState<number | null>(null);
+  const [fpCustomSeed, setFpCustomSeed] = useState(false);
+  const [fpRotating, setFpRotating] = useState(false);
+  const [fpMsg, setFpMsg] = useState("");
+  const [fpErr, setFpErr] = useState("");
 
   useEffect(() => {
     if (modal.kind !== "account") return;
@@ -76,8 +82,46 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
       setTimezoneMode(tzMode);
       setTimezone(tzMode === "manual" ? sanitizeTimezone(acc.timezone) : "");
     }
+    // v35.3：编辑已有账号（Windows）时挂载即拉取指纹种子，在弹窗内直接展示。
+    setFpSeed(null);
+    setFpCustomSeed(false);
+    setFpMsg("");
+    setFpErr("");
+    if (!creating && account && snapshot?.platform === "windows") {
+      void api
+        .getFpAccountState(account.uuid)
+        .then((st) => {
+          setFpSeed(st.seed);
+          setFpCustomSeed(st.customSeed);
+        })
+        .catch((err) => setFpErr(String(err)));
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modal.kind]);
+
+  const rotateSeedInModal = async () => {
+    if (!account || fpRotating) return;
+    setFpRotating(true);
+    setFpMsg("");
+    setFpErr("");
+    try {
+      const next = await api.rotateFpSeed(account.providerId, account.uuid);
+      setFpSeed(next);
+      setFpCustomSeed(false);
+      setFpMsg(t("已换新指纹：FP #{0}", next));
+      window.dispatchEvent(new Event("commandroom:fp-resync"));
+    } catch (err) {
+      setFpErr(String(err));
+    } finally {
+      setFpRotating(false);
+    }
+  };
+
+  const copySeedInModal = () => {
+    if (fpSeed == null) return;
+    void navigator.clipboard?.writeText(String(fpSeed)).catch(() => {});
+    setFpMsg(t("已复制指纹种子 FP #{0}", fpSeed));
+  };
 
   const selectedPool = useMemo(() => pools.find((p) => p.id === poolId), [pools, poolId]);
   const poolNodes = useMemo(() => {
@@ -368,6 +412,35 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
                 {testRes.exitIp ? ` · ${testRes.exitIp}${testRes.exitLocation ? ` (${testRes.exitLocation})` : ""}` : ""}
               </span>
             ) : null}
+          </div>
+        ) : null}
+
+        {/* v35.3：指纹种子与「换新指纹」——不用退出「账号设置」弹窗就能看指纹、换指纹 */}
+        {!creating && account && snapshot.platform === "windows" ? (
+          <div className="field fp-seed-field">
+            <span className="field-label">{t("指纹种子")}</span>
+            <div className="fp-seed-row">
+              <button
+                type="button"
+                className="fp-seed-value"
+                disabled={fpSeed == null}
+                title={t("点击复制指纹种子")}
+                onClick={copySeedInModal}
+              >
+                <strong>FP #{fpSeed != null ? fpSeed : "…"}</strong>
+                {fpCustomSeed ? <span className="fp-seed-tag">{t("自定义")}</span> : null}
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={fpRotating || saving}
+                onClick={() => void rotateSeedInModal()}
+              >
+                {fpRotating ? t("更换中…") : t("换新指纹")}
+              </button>
+              {fpMsg ? <span className="fp-seed-msg ok">{fpMsg}</span> : null}
+              {fpErr ? <span className="fp-seed-msg err">{tBackend(fpErr)}</span> : null}
+            </div>
           </div>
         ) : null}
 
