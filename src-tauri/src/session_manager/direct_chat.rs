@@ -314,7 +314,7 @@ impl SessionManager {
       || (acc.provider_id.is_xiaodou() && (!cfg!(desktop) || acc.lightweight_chat))
       || (acc.auth_state == AuthState::Authenticated
         && (acc.provider_id.is_hark() || acc.provider_id.is_muse())
-        && acc.lightweight_chat)
+        && (acc.lightweight_chat || cfg!(target_os = "ios")))
   }
 
   pub(crate) async fn read_protocol_cookie_header_for_key(
@@ -1090,6 +1090,11 @@ impl SessionManager {
     {
       return Err("仅 Hark、Muse、Gemini 与小豆账号支持切换模式".to_string());
     }
+    // v35：iOS 端纯协议单锁——一律不允许切换到网页模式（任何网页聊天 / 网页弹窗都不开）。
+    #[cfg(target_os = "ios")]
+    if !enabled {
+      return Err(crate::platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+    }
     if provider_id.is_dot() && !enabled {
       return Err("Dot 仅支持原生协议模式".to_string());
     }
@@ -1228,6 +1233,11 @@ impl SessionManager {
     app: &AppHandle,
     enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
+    // v35：iOS 端纯协议单锁——批量切回网页模式一律拒绝。
+    #[cfg(target_os = "ios")]
+    if !enabled {
+      return Err(crate::platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+    }
     let (changed_count, need_switch_key, snap) = {
       let mut locked = self.inner.lock().await;
       let mut target_keys: Vec<(ProviderId, String)> = Vec::new();

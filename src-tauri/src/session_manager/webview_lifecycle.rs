@@ -1300,12 +1300,29 @@ impl SessionManager {
           }
           return Ok(snap);
         }
+        // v35：iOS 端纯协议单锁——非协议账号（如未登录的 Hark / Muse）绝不打开 WKWebView 网页会话，
+        // 只给出清晰提示「iOS 版仅支持纯协议模式，请在电脑端指纹浏览器登录后同步」。
+        #[cfg(target_os = "ios")]
+        {
+          locked.notice = Some(crate::platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+          let snap = Self::snapshot_from_locked(&locked);
+          return Ok(snap);
+        }
+        #[allow(unreachable_code)]
         acc
       };
 
-      self
-        .open_mobile_session(app, account_record, next_seq, view_instance_id, is_cold_start)
-        .await
+      #[cfg(not(target_os = "ios"))]
+      {
+        self
+          .open_mobile_session(app, account_record, next_seq, view_instance_id, is_cold_start)
+          .await
+      }
+      #[cfg(target_os = "ios")]
+      {
+        let _ = (account_record, next_seq, view_instance_id, is_cold_start);
+        Ok(self.get_snapshot().await)
+      }
     }
   }
 

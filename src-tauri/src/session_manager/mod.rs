@@ -19,7 +19,7 @@ use crate::storage::{
   normalize_reply_sound_preset, normalize_ui_zoom_percent, normalize_uuid, now_ms,
   parse_cue_role_uuid, AccountKey, AccountRecord, AccountStorage, AccountsStoreFile,
   AiNoteActionKind, AiNoteActionRecord, AiNoteActionStatus, AppSettings, AuthState,
-  CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
+  CfSyncConfig, CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
   DirectApprovalRequest, DirectChatTopic, ExternalAgentKind, ExternalAgentRecord, GroupAttachment,
   GroupChatRecord, GroupMediaAttachment, GroupMemberRole, GroupRelayTemplate,
   GroupRelayTemplateStep, GroupReplyStatus, GroupReplyTask, GroupSharedSkill, GroupTaskCard,
@@ -70,6 +70,8 @@ pub use accounts_proxy::AccountProxyLatency;
 mod auth_providers;
 mod bridges_im;
 mod cloud_sync;
+mod cf_sync;
+pub use cf_sync::CfSyncStatus;
 mod direct_chat;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;
@@ -164,6 +166,9 @@ pub struct ManagerSnapshot {
   pub notes: Vec<NoteRecord>,
   #[serde(default)]
   pub self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
+  /// v35：Cloudflare Worker 实时同步运行状态（连接中 / 已连接 / 上次同步时间 / 错误）。
+  #[serde(default)]
+  pub cf_sync_status: CfSyncStatus,
   #[serde(default)]
   pub local_device_id: String,
   #[serde(default)]
@@ -564,6 +569,7 @@ pub(crate) struct InnerState {
   pending_open_urls: HashMap<AccountKey, String>,
   protocol_capture_enabled: bool,
   self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
+  cf_sync_status: CfSyncStatus,
   pub(crate) remote_hosts: HashMap<String, crate::storage::RemoteHostPresence>,
   last_direct_stream_push_ms: HashMap<String, u64>,
   /// v31.9：Cue 流式中正在输入中的 Agent 名字（按账号 uuid），不落盘。
@@ -1115,6 +1121,29 @@ struct RemoteToolExecResult {
   outbound_file_size_bytes: Option<u64>,
 }
 
+/// v35：iOS 端「纯协议单锁」——导入/同步账号后，Hark / Muse / 小豆账号一律强制进入协议模式
+/// （Cue / Dot / Gemini 本身就是纯协议）；Page 内嵌网页聊天在 iOS 端永远不会出现。返回是否有改动。
+pub(crate) fn enforce_ios_protocol_only(store: &mut crate::storage::AccountsStoreFile) -> bool {
+  #[cfg(target_os = "ios")]
+  {
+    let mut changed = false;
+    for acc in &mut store.accounts {
+      if (acc.provider_id.is_hark() || acc.provider_id.is_muse() || acc.provider_id.is_xiaodou())
+        && !acc.lightweight_chat
+      {
+        acc.lightweight_chat = true;
+        changed = true;
+      }
+    }
+    changed
+  }
+  #[cfg(not(target_os = "ios"))]
+  {
+    let _ = store;
+    false
+  }
+}
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -1171,6 +1200,7 @@ pub struct SessionManager {
   #[cfg_attr(not(has_local_extensions), allow(dead_code))]
   pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
+  cf_sync_rt: Arc<cf_sync::CfSyncRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
   in_flight_protocol_muse: std::sync::Mutex<HashMap<AccountKey, usize>>,
   pub(crate) inner: Mutex<InnerState>,
@@ -1247,6 +1277,14 @@ impl SessionManager {
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     for acc in &mut loaded.store.accounts {
       if acc.provider_id.is_dot() && !acc.lightweight_chat {
+        acc.lightweight_chat = true;
+        startup_store_dirty = true;
+      }
+      // v35：iOS 端彻底只保留纯协议模式——Hark / Muse / 小豆一律常驻协议会话，绝不打开网页聊天。
+      #[cfg(target_os = "ios")]
+      if (acc.provider_id.is_hark() || acc.provider_id.is_muse() || acc.provider_id.is_xiaodou())
+        && !acc.lightweight_chat
+      {
         acc.lightweight_chat = true;
         startup_store_dirty = true;
       }
@@ -1341,6 +1379,7 @@ impl SessionManager {
     #[cfg(desktop)]
     let im_channels = crate::im_channel::ImChannelRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
+    let cf_sync_rt = cf_sync::CfSyncRuntime::new();
 
     Self {
       current_seq: Arc::new(AtomicU64::new(1)),
@@ -1394,6 +1433,7 @@ impl SessionManager {
       #[cfg(desktop)]
       im_channels,
       self_hosted_rt,
+      cf_sync_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
@@ -1456,6 +1496,7 @@ impl SessionManager {
         pending_open_urls: HashMap::new(),
         protocol_capture_enabled: false,
         self_hosted_sync_status: Default::default(),
+        cf_sync_status: Default::default(),
         remote_hosts: HashMap::new(),
         last_direct_stream_push_ms: HashMap::new(),
         cue_stream_typing: HashMap::new(),
@@ -2541,6 +2582,7 @@ impl SessionManager {
       prompt_templates: locked.store.prompt_templates.clone(),
       notes: locked.store.notes.clone(),
       self_hosted_sync_status: locked.self_hosted_sync_status.clone(),
+      cf_sync_status: locked.cf_sync_status.clone(),
       local_device_id: locked.store.settings.webdav.sync_device_id.clone(),
       local_device_name: crate::self_hosted_sync::default_device_name(),
       remote_control_sync_allowed: crate::extensions::is_remote_control_sync_allowed(
@@ -2948,6 +2990,7 @@ impl SessionManager {
   pub async fn get_snapshot(&self) -> ManagerSnapshot {
     let mut locked = self.inner.lock().await;
     locked.self_hosted_sync_status = self.self_hosted_rt.status();
+    locked.cf_sync_status = self.cf_sync_rt.status();
     Self::snapshot_from_locked(&locked)
   }
 
@@ -3101,6 +3144,14 @@ impl SessionManager {
       self
         .self_hosted_rt
         .sync_with_config(Arc::clone(self), app.clone(), webdav_cfg);
+      let cf_sync_cfg = {
+        let locked = self.inner.lock().await;
+        locked.store.settings.cf_sync.clone()
+      };
+      self
+        .cf_sync_rt
+        .sync_with_config(Arc::clone(self), app.clone(), cf_sync_cfg)
+        .await;
       self.emit_current_snapshot(app).await;
     }
 

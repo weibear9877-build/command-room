@@ -1473,11 +1473,24 @@ impl SessionManager {
     app: &AppHandle,
     cache_file: String,
   ) -> Result<CachedMediaPayload, String> {
+    self.load_cached_media_with_limit(app, cache_file, None).await
+  }
+
+  /// v35：带自定义体积上限的缓存读取——协议缓存面板「直接预览」用更大上限（如 64MB）内嵌音频 / 视频。
+  pub async fn load_cached_media_with_limit(
+    &self,
+    app: &AppHandle,
+    cache_file: String,
+    max_bytes: Option<u64>,
+  ) -> Result<CachedMediaPayload, String> {
     use base64::Engine as _;
     let safe_name = Self::validate_media_cache_filename(&cache_file)?.to_string();
     let path = self.ensure_media_cache_file_local(app, &safe_name).await?;
     let meta = std::fs::metadata(&path).map_err(|_| "缓存媒体文件不存在".to_string())?;
-    if meta.len() > 26 * 1024 * 1024 {
+    let limit = max_bytes
+      .unwrap_or(26 * 1024 * 1024)
+      .clamp(1, 200 * 1024 * 1024);
+    if meta.len() > limit {
       return Err("缓存文件体积过大，请使用保存功能到本地查看".to_string());
     }
     let bytes = std::fs::read(&path).map_err(|e| format!("读取缓存媒体失败: {e}"))?;

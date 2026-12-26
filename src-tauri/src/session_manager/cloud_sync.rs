@@ -341,6 +341,32 @@ impl SessionManager {
       }
     }
 
+    // v35：带上电脑端当前指纹内核版本（iOS 导入后优先用于协议请求头 UA / sec-ch-ua），
+    // 以及电脑端已授权的 Google Drive 同步配置（iOS 免网页授权直接拉取云盘同步包）。
+    let (synced_chrome_version, synced_google_drive) = {
+      let locked = self.inner.lock().await;
+      let w = &locked.store.settings.webdav;
+      let gd = if w.provider == CloudSyncProvider::GoogleDrive
+        && !w.gdrive_refresh_token.trim().is_empty()
+        && !w.gdrive_client_id.trim().is_empty()
+      {
+        Some(crate::sync_bundle::SyncedGoogleDriveConfig {
+          client_id: w.gdrive_client_id.trim().to_string(),
+          client_secret: w.gdrive_client_secret.clone(),
+          refresh_token: w.gdrive_refresh_token.trim().to_string(),
+          filename: w.filename.clone(),
+          slot_id: w.slot_id.clone(),
+          sync_passphrase: w.sync_passphrase.clone(),
+        })
+      } else {
+        None
+      };
+      let ver = crate::fp_browser::current_fp_kernel_version().trim().to_string();
+      (
+        if ver.is_empty() { None } else { Some(ver) },
+        gd,
+      )
+    };
     let payload = crate::sync_bundle::SyncBundlePayload {
       schema_version: 1,
       exported_at_ms: now_ms(),
@@ -351,13 +377,15 @@ impl SessionManager {
       fp_seeds,
       group_chats,
       external_agents,
-      cue_direct_chats,
+      direct_chats: cue_direct_chats,
       custom_providers,
       prompt_templates,
       notes,
       proxy_pools,
       provider_order,
       app_config,
+      synced_chrome_version,
+      synced_google_drive,
     };
     Ok((payload, cookie_account_count))
   }
@@ -404,6 +432,9 @@ impl SessionManager {
     let mut merged_proxy_pools = 0usize;
     let mut merged_mcp_servers = 0usize;
     let mut restored_app_config = false;
+    // v35：同步包带来的电脑端内核版本 / Google Drive 授权 / iOS 纯协议单锁
+    let mut adopted_chrome_version: Option<String> = None;
+    let mut adopted_google_drive = false;
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
     let mut pending_cookie_writes: Vec<(
       AccountKey,
@@ -1072,7 +1103,7 @@ impl SessionManager {
         });
       }
 
-      for mut dc in payload.cue_direct_chats {
+      for mut dc in payload.direct_chats {
         let Some(norm_uuid) = normalize_uuid(&dc.account_uuid) else {
           continue;
         };
@@ -1298,6 +1329,47 @@ impl SessionManager {
           }
         }
       }
+
+      // v35：采纳电脑端同步包带来的指纹内核版本（非 Windows 端优先用于协议请求头 UA / sec-ch-ua）。
+      if let Some(ver) = payload.synced_chrome_version.as_deref() {
+        #[cfg(not(windows))]
+        {
+          adopted_chrome_version = crate::protocol_identity::set_synced_chrome_version(Some(ver));
+        }
+        #[cfg(windows)]
+        {
+          let _ = ver;
+        }
+      }
+      // v35：若本机还没有 Google Drive 授权（例如 iOS 端），采纳电脑端同步包带来的 Google Drive 同步配置。
+      if let Some(gd) = payload.synced_google_drive.as_ref() {
+        let has_refresh = !gd.refresh_token.trim().is_empty();
+        let has_client = !gd.client_id.trim().is_empty();
+        if has_refresh && has_client {
+          let s = &mut locked.store.settings.webdav;
+          if s.gdrive_refresh_token.trim().is_empty() {
+            s.provider = CloudSyncProvider::GoogleDrive;
+            s.gdrive_client_id = gd.client_id.trim().to_string();
+            s.gdrive_client_secret = gd.client_secret.clone();
+            s.gdrive_refresh_token = gd.refresh_token.trim().to_string();
+            if !gd.filename.trim().is_empty() {
+              s.filename = crate::sync_bundle::normalize_cloud_filename(Some(gd.filename.as_str()));
+            }
+            if !gd.slot_id.trim().is_empty() {
+              if let Ok(slot) = crate::sync_bundle::normalize_cloud_slot_id(&gd.slot_id) {
+                s.slot_id = slot;
+              }
+            }
+            if !gd.sync_passphrase.trim().is_empty() {
+              s.sync_passphrase = gd.sync_passphrase.clone();
+            }
+            s.last_sync_status = "已从同步包恢复电脑端 Google Drive 授权（免网页授权）".to_string();
+            adopted_google_drive = true;
+          }
+        }
+      }
+      // v35：iOS 端导入后强制所有 Hark / Muse / 小豆账号进入纯协议模式。
+      let _ = enforce_ios_protocol_only(&mut locked.store);
 
       let app_data_dir = locked.app_data_dir.clone();
       // 恢复各账号自定义指纹种子（.fp_seed_override）；下次拉起指纹浏览器即按新种子生效。
@@ -1634,6 +1706,8 @@ impl SessionManager {
         merged_proxy_pools,
         merged_mcp_servers,
         restored_app_config,
+        synced_chrome_version: adopted_chrome_version,
+        adopted_google_drive,
       },
     })
   }
