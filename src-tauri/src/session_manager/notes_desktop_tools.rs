@@ -2599,18 +2599,27 @@ impl SessionManager {
       rec.short_name = short_name;
       rec.entry_url = parsed_url.to_string();
       rec.allowed_hosts = allowed_hosts;
+      // v35.4（M8）：先写盘 persist_metadata()? 成功后再刷新 fp_browser 内存表；写盘失败回滚语言设置。
+      let prev_launch_lang = locked.store.settings.provider_launch_lang.clone();
+      let mut launch_lang_changed = false;
       // v35.3：自定义平台「编辑」表单里的「浏览器启动语言」随站点名称一起保存。
       if let Some(raw_lang) = raw_launch_lang.filter(|s| !s.trim().is_empty()) {
         locked.store.settings.provider_launch_lang.insert(
           provider_id.as_str().to_string(),
           crate::fp_browser::normalize_provider_launch_lang(raw_lang).to_string(),
         );
+        launch_lang_changed = true;
+      }
+      crate::providers::sync_custom_providers(&locked.store.custom_providers);
+      if let Err(err) = locked.persist_metadata() {
+        locked.store.settings.provider_launch_lang = prev_launch_lang;
+        return Err(err);
+      }
+      if launch_lang_changed {
         crate::fp_browser::set_provider_launch_lang_overrides(
           locked.store.settings.provider_launch_lang.clone(),
         );
       }
-      crate::providers::sync_custom_providers(&locked.store.custom_providers);
-      locked.persist_metadata()?;
       self.mark_store_dirty();
       locked.notice = Some(format!("已更新自定义站点「{name}」"));
       Self::snapshot_from_locked(&locked)

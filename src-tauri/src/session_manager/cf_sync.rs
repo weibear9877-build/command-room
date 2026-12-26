@@ -14,7 +14,7 @@
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Mutex as StdMutex;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -339,6 +339,8 @@ impl CfSyncRuntime {
           tokio::time::interval(std::time::Duration::from_millis(CF_SYNC_PUSH_TICK_MS));
         push_tick.tick().await;
         let mut last_rx_at = tokio::time::Instant::now();
+        // v35.4（H3）：同一时间只允许一个后台上传任务，避免慢速大包阻塞 WS 心跳/读循环触发 70 秒断线重连。
+        let push_in_flight = Arc::new(AtomicBool::new(false));
 
         // v35.2（Y6）：welcome / updated 通知只往队列里投一条消息，拉取 + 解密 + 合并交给独立异步任务，
         // 绝不阻塞 WS 主循环（心跳 / pong 超时判断 / 推送 / 后续通知照常处理）；
@@ -404,9 +406,35 @@ impl CfSyncRuntime {
               if last_push_at > 0 && now_ms().saturating_sub(last_push_at) < CF_SYNC_MIN_PUSH_INTERVAL_MS {
                 continue;
               }
-              runtime
-                .push_local_payload(Arc::clone(&mgr), &app, next_gen, &base, &room_id, &token, &pass, &device_id)
-                .await;
+              // v35.4（H3）：push_local_payload 放到独立后台任务，不阻塞 select! 的心跳 / 读循环；
+              // 慢速大包上传即使超过 70 秒，WS 仍能持续收发 pong，不会被误判断线重连。
+              if push_in_flight.swap(true, Ordering::SeqCst) {
+                continue;
+              }
+              let push_rt = Arc::clone(&runtime);
+              let push_mgr = Arc::clone(&mgr);
+              let push_app = app.clone();
+              let push_base = base.clone();
+              let push_room = room_id.clone();
+              let push_token = token.clone();
+              let push_pass = pass.clone();
+              let push_device = device_id.clone();
+              let push_flag = Arc::clone(&push_in_flight);
+              tauri::async_runtime::spawn(async move {
+                push_rt
+                  .push_local_payload(
+                    push_mgr,
+                    &push_app,
+                    next_gen,
+                    &push_base,
+                    &push_room,
+                    &push_token,
+                    &push_pass,
+                    &push_device,
+                  )
+                  .await;
+                push_flag.store(false, Ordering::SeqCst);
+              });
             }
             msg_opt = ws_rx.next() => {
               let Some(msg_res) = msg_opt else { break; };
@@ -965,11 +993,13 @@ async fn cf_fetch_remote_payload_with_pass(
   let Some(ciphertext) = ciphertext else {
     return Ok(None);
   };
+  // v35.4（H2）：细化解密失败报错——只有明确是 AEAD 认证失败（口令错误 / 密文损坏）时才提示口令可能不一致，
+  // 其它格式 / 版本 / 解压 / 解析类失败按「坏包或版本不兼容」如实报告，避免一律误报为「房间加密口令不一致」。
   let payload = crate::sync_bundle::decrypt_sync_bundle(ciphertext, passphrase).map_err(|err| {
-    if err.contains("口令") {
-      "远端实时同步包解密失败：房间加密口令不一致".to_string()
+    if err == "同步口令错误或备份文件已损坏" {
+      "远端实时同步包解密失败：房间加密口令可能不一致，或云端同步包损坏/校验失败（请确认两端房间口令完全一致；若仍失败可重新推送一次或清空云端房间后重试）".to_string()
     } else {
-      format!("远端实时同步包解密失败: {err}")
+      format!("远端实时同步包解密失败（同步包损坏或格式/版本不兼容）: {err}")
     }
   })?;
   Ok(Some(payload))

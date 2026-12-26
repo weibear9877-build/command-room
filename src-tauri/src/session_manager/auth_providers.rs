@@ -1,6 +1,7 @@
 use super::*;
 
 /// v35.3：「我已登录，同步 Cookie / 切协议」探测到的账号元数据（用于 apply_detected_metadata）。
+#[derive(Clone)]
 struct LoginProbeMeta {
   identity: Option<String>,
   avatar: Option<String>,
@@ -4290,6 +4291,17 @@ impl SessionManager {
     raw_provider: &str,
     raw_uuid: &str,
   ) -> Result<LoginCookieSyncResult, String> {
+    // v35.4（M3）：iOS 端纯协议单锁——绝不提供网页 / 资料目录 Cookie 读取入口，立即返回统一提示。
+    if cfg!(target_os = "ios") {
+      return Err(crate::platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+    }
+    // v35.4（M3）：非 Windows 平台没有 Moltskin 资料目录 Cookie 读取 / DPAPI 解密能力，直接报错不重试。
+    #[cfg(not(windows))]
+    {
+      return Err(
+        "「我已登录，同步 Cookie / 切协议」仅支持 Windows 桌面端".to_string(),
+      );
+    }
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey {
@@ -4564,6 +4576,93 @@ impl SessionManager {
         cache.insert(key.clone(), (cookie_header.clone(), now_ms()));
       }
     }
+
+    // v35.4（M6）：Hark / Muse 同步 Cookie 成功后，登录态写入 + lightweight_chat=true + 等待态清理 + 关闭授权窗
+    // 全部合并在同一轮，期间绝不 emit 中间快照，最后只发一次 emit_snapshot，消除「先闪一下网页卡再切协议」。
+    if provider_id.is_hark() || provider_id.is_muse() {
+      let (became_authenticated, should_push_auth) = {
+        let mut locked = self.inner.lock().await;
+        let (_, became_authenticated, _needs_cookie_check, _fg_title, should_push_auth) =
+          Self::apply_detected_metadata_locked(
+            &mut locked,
+            &key,
+            0,
+            meta.identity.clone(),
+            None,
+            meta.avatar.clone(),
+            meta.quota_text.clone(),
+            meta.quota_percent,
+            meta.quota_detail.clone(),
+          );
+        if let Some(acc) = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        {
+          acc.lightweight_chat = true;
+        }
+        #[cfg(desktop)]
+        {
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+          }
+          Self::apply_desktop_layout_locked(app, &locked);
+        }
+        locked.pending_open_urls.remove(&key);
+        if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.hark_browser_waiting_uuid = None;
+        }
+        if locked.cue_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.cue_browser_waiting_uuid = None;
+        }
+        if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.dot_browser_waiting_uuid = None;
+          locked.dot_oauth_authorize_url = None;
+        }
+        if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.gemini_browser_waiting_uuid = None;
+        }
+        // 登录态写入与 lightweight_chat=true 两次写盘合为一次持久化。
+        locked.persist_or_notify(MessageWrites::Unchanged);
+        self.mark_store_dirty();
+        (became_authenticated, should_push_auth)
+      };
+      if became_authenticated {
+        self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+      }
+      if should_push_auth {
+        self.mark_store_dirty();
+        self.schedule_auth_cloud_push(app);
+      }
+      if provider_id.is_hark() {
+        self.clear_pending_hark_login(&uuid);
+      } else {
+        crate::fp_browser::close_auth_window(&uuid);
+      }
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some("已同步登录 Cookie，并切换到协议界面".to_string());
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      self.check_and_alert_account_health(app, &key).await;
+      let logged_in = snap
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .is_some_and(|a| a.auth_state == AuthState::Authenticated);
+      return Ok(LoginCookieSyncResult {
+        snapshot: snap,
+        logged_in,
+        message: if logged_in {
+          "已同步登录 Cookie，并切换到协议界面".to_string()
+        } else {
+          "Cookie 已同步，但登录态校验未通过，请重试".to_string()
+        },
+      });
+    }
+
     let _ = self
       .apply_detected_metadata(
         app,
@@ -4602,13 +4701,6 @@ impl SessionManager {
       "dot" => self.cancel_pending_dot_oauth_for_uuid(&uuid),
       "gemini" => self.cancel_pending_gemini_browser_login_for_uuid(&uuid),
       _ => crate::fp_browser::close_auth_window(&uuid),
-    }
-
-    // Hark / Muse：已登录成功后自动切到协议模式（「切协议」）。
-    if provider_id.is_hark() || provider_id.is_muse() {
-      let _ = self
-        .set_account_lightweight_chat(app, provider_id.as_str(), &uuid, true)
-        .await;
     }
 
     let snap = {
