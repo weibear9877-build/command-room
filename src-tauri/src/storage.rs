@@ -1116,6 +1116,10 @@ pub struct AccountRecord {
   pub cue_agents: Vec<CueAgentProfile>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub active_cue_agent_uid: Option<String>,
+  /// v35.5：账号级「浏览器启动语言」：None = 跟随平台设置（默认）；Some("system" | "proxy" | BCP-47 语言码)。
+  /// 账号级设置优先于平台级设置；本地目录名 / 存储标识 / 协议字段一律不变。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub launch_lang: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2287,6 +2291,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("auth_updated_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+      let launch_lang = item_obj
+        .get("launchLang")
+        .or_else(|| item_obj.get("launch_lang"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::fp_browser::normalize_provider_launch_lang);
 
       accounts.push(AccountRecord {
         provider_id,
@@ -2311,6 +2322,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         lightweight_chat,
         cue_agents,
         active_cue_agent_uid,
+        launch_lang,
       });
     }
   }
@@ -2905,6 +2917,22 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
           }
         } else {
           dirty = true;
+        }
+      }
+    }
+    if let Some(lang_map) = settings_obj
+      .get("providerLaunchLang")
+      .or_else(|| settings_obj.get("provider_launch_lang"))
+      .and_then(|v| v.as_object())
+    {
+      for (pid, raw) in lang_map {
+        let key = pid.trim().to_ascii_lowercase();
+        if let Some(v) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+          if !key.is_empty() {
+            settings
+              .provider_launch_lang
+              .insert(key, crate::fp_browser::normalize_provider_launch_lang(v));
+          }
         }
       }
     }

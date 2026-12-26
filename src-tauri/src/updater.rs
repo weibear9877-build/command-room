@@ -13,12 +13,12 @@ const GITHUB_LATEST_API_URL: &str =
 const RELEASES_PAGE_URL: &str =
   "https://github.com/weibear9877-build/command-room/releases";
 
-/// 私有定制版「指挥室」开关：禁用指向原版仓库的自动更新拉取/安装，
+/// 私有定制版「Helm」开关：禁用指向原版仓库的自动更新拉取/安装，
 /// 并停用对原版 community.json、thanks.json 的远端请求，
 /// 防止原版更新覆盖指纹改造或回连原版统计。
 const PRIVATE_BUILD_DISABLE_UPSTREAM: bool = true;
 const PRIVATE_BUILD_UPDATE_DISABLED_MESSAGE: &str =
-  "当前为私有定制版「指挥室」，已禁用原版自动更新以防覆盖指纹功能";
+  "当前为私有定制版「Helm」，已禁用原版自动更新以防覆盖指纹功能";
 const RAW_SERVER_URL: &str = match option_env!("COMMAND_ROOM_SERVER_URL") {
   Some(v) => v,
   None => "",
@@ -1073,7 +1073,7 @@ struct RemoteCommunityConfig {
 
 fn fallback_community_qr() -> CommunityQrInfo {
   CommunityQrInfo {
-    title: "加入「指挥室」AI交流群".to_string(),
+    title: "加入「Helm」AI交流群".to_string(),
     subtitle: "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法".to_string(),
     qr_data_url: None,
     wechat_qr_data_url: None,
@@ -1147,7 +1147,7 @@ async fn fetch_qr_image_data_url(
 
 async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
   if PRIVATE_BUILD_DISABLE_UPSTREAM {
-    return Err("私有定制版「指挥室」已停用原版远端 community.json 请求".to_string());
+    return Err("私有定制版「Helm」已停用原版远端 community.json 请求".to_string());
   }
   let config_url = std::env::var("MAAM_COMMUNITY_QR_URL")
     .ok()
@@ -1422,7 +1422,7 @@ fn build_thanks_base(cfg: &RemoteThanksConfig, source: &str) -> SpecialThanksInf
       .as_deref()
       .map(str::trim)
       .filter(|s| !s.is_empty())
-      .unwrap_or("感谢每一位赞赏与支持「指挥室」的朋友")
+      .unwrap_or("感谢每一位赞赏与支持「Helm」的朋友")
       .to_string(),
     footer_tip: cfg
       .footer_tip
@@ -1482,7 +1482,7 @@ fn parse_remote_thanks_config(val: serde_json::Value) -> Result<RemoteThanksConf
 
 async fn load_remote_special_thanks() -> Result<SpecialThanksInfo, String> {
   if PRIVATE_BUILD_DISABLE_UPSTREAM {
-    return Err("私有定制版「指挥室」已停用原版远端 thanks.json 请求".to_string());
+    return Err("私有定制版「Helm」已停用原版远端 thanks.json 请求".to_string());
   }
   let override_url = std::env::var("MAAM_SPECIAL_THANKS_URL")
     .ok()

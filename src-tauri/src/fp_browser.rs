@@ -1628,6 +1628,8 @@ mod stub {
     _profile_dir: Option<&std::path::Path>,
     _proxy_url: Option<&url::Url>,
     _provider_id: Option<&str>,
+    _timezone: Option<&str>,
+    _launch_lang: Option<&str>,
   ) -> Result<bool, String> {
     Ok(false)
   }
@@ -1701,24 +1703,166 @@ pub fn auth_instance_key(uuid: &str) -> String {
   format!("auth:{}", uuid.trim())
 }
 
-// ---------- v35.3：按平台「浏览器启动语言」配置（管理账号与平台 → 每个平台右侧切换 跟随系统 / 英文 en-US） ----------
-/// 未手动设置时的默认启动语言：内置 AI 平台（cue / hark / muse / dot / gemini）默认英文 `--lang=en-US`；
+// ---------- v35.5：统一五档「语言」控件（跟随系统 / 跟随代理 / 英文 / 日文 / 手填 BCP-47 语言码） ----------
+/// 存储值约定：`"system"` = 跟随系统；`"proxy"` = 跟随代理出口国家/时区；其余为标准化 BCP-47 语言码
+/// （如 `"en-US"`、`"ja-JP"`、`"zh-CN"`）。旧版 v35.3/v35.4 的 `"en"` 自动归一为 `"en-US"`。
+pub const LAUNCH_LANG_SYSTEM: &str = "system";
+pub const LAUNCH_LANG_PROXY: &str = "proxy";
+
+/// 未手动设置时平台的默认启动语言：内置 AI 平台（cue / hark / muse / dot / gemini）默认英文 `--lang=en-US`；
 /// 其他平台（outlook / grok / instinct / 小豆 / 所有自定义平台）默认跟随系统语言（中文 Win11 即中文启动）。
 pub fn default_provider_launch_lang(provider_id: &str) -> &'static str {
   match provider_id.trim().to_ascii_lowercase().as_str() {
-    "cue" | "hark" | "muse" | "dot" | "gemini" => "en",
-    _ => "system",
+    "cue" | "hark" | "muse" | "dot" | "gemini" => "en-US",
+    _ => LAUNCH_LANG_SYSTEM,
   }
 }
 
-/// 规范化用户选择的启动语言：仅接受 `en` / `system`，非法值回退 `system`。
-pub fn normalize_provider_launch_lang(raw: &str) -> &'static str {
-  let v = raw.trim();
-  if v.eq_ignore_ascii_case("en") || v.eq_ignore_ascii_case("en-US") {
-    "en"
-  } else {
-    "system"
+/// 校验并标准化 BCP-47 语言码（如 `zh-cn` → `zh-CN`、`pt-br` → `pt-BR`、`zh-hans-cn` → `zh-Hans-CN`）。
+/// 非法值（含空白、参数注入、超长）返回 None，绝不把用户输入原样拼进 `--lang=`。
+pub fn normalize_launch_lang_code(raw: &str) -> Option<String> {
+  let v = raw.trim().replace('_', "-");
+  if v.is_empty() || v.len() > 32 {
+    return None;
   }
+  let parts: Vec<&str> = v.split('-').collect();
+  if parts.is_empty() || parts.len() > 4 {
+    return None;
+  }
+  let primary = parts[0];
+  if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+    return None;
+  }
+  let mut out: Vec<String> = vec![primary.to_ascii_lowercase()];
+  for part in &parts[1..] {
+    if !(2..=8).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_alphanumeric()) {
+      return None;
+    }
+    if part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+      out.push(part.to_ascii_uppercase());
+    } else if part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+      let mut chars = part.chars();
+      let first = chars.next().map(|c| c.to_ascii_uppercase()).unwrap_or_default();
+      out.push(format!("{first}{}", chars.as_str().to_ascii_lowercase()));
+    } else {
+      out.push(part.to_ascii_lowercase());
+    }
+  }
+  Some(out.join("-"))
+}
+
+/// 规范化用户选择的启动语言设置：`system` / `proxy` / `en`(=en-US) / `ja`(=ja-JP) / 任意合法 BCP-47；
+/// 非法值回退 `system`（跟随系统）。返回规范存储值。
+pub fn normalize_provider_launch_lang(raw: &str) -> String {
+  let v = raw.trim();
+  if v.is_empty()
+    || v.eq_ignore_ascii_case("system")
+    || v.eq_ignore_ascii_case("跟随系统")
+  {
+    return LAUNCH_LANG_SYSTEM.to_string();
+  }
+  if v.eq_ignore_ascii_case("proxy")
+    || v.eq_ignore_ascii_case("follow-proxy")
+    || v.eq_ignore_ascii_case("follow_proxy")
+    || v.eq_ignore_ascii_case("跟随代理")
+  {
+    return LAUNCH_LANG_PROXY.to_string();
+  }
+  if v.eq_ignore_ascii_case("en") || v.eq_ignore_ascii_case("en-US") {
+    return "en-US".to_string();
+  }
+  if v.eq_ignore_ascii_case("ja") || v.eq_ignore_ascii_case("ja-JP") {
+    return "ja-JP".to_string();
+  }
+  normalize_launch_lang_code(v).unwrap_or_else(|| LAUNCH_LANG_SYSTEM.to_string())
+}
+
+/// 设置值的界面/提示文案（中文）。
+pub fn launch_lang_display_label(setting: &str) -> String {
+  match setting {
+    LAUNCH_LANG_SYSTEM => "跟随系统".to_string(),
+    LAUNCH_LANG_PROXY => "跟随代理".to_string(),
+    "en-US" => "英文 en-US".to_string(),
+    "ja-JP" => "日文 ja-JP".to_string(),
+    other => format!("手填 {other}"),
+  }
+}
+
+/// 「跟随代理」：按代理出口国家码映射浏览器语言（直连或未识别返回 None → 跟随系统不传 `--lang`）。
+pub fn lang_for_country_code(code: &str) -> Option<&'static str> {
+  match code.trim().to_ascii_uppercase().as_str() {
+    "JP" => Some("ja-JP"),
+    "US" | "GB" | "CA" | "AU" | "SG" => Some("en-US"),
+    "HK" | "TW" => Some("zh-TW"),
+    "CN" => Some("zh-CN"),
+    "KR" => Some("ko-KR"),
+    "DE" => Some("de-DE"),
+    "FR" => Some("fr-FR"),
+    "ES" => Some("es-ES"),
+    "BR" => Some("pt-BR"),
+    "RU" => Some("ru-RU"),
+    "TH" => Some("th-TH"),
+    "ID" => Some("id-ID"),
+    _ => None,
+  }
+}
+
+/// 「跟随代理」：复用账号已探测到的代理出口 IANA 时区（v34 自动时区）反推国家并映射浏览器语言。
+/// 直连或未识别地区返回 None → 跟随系统不传 `--lang`。
+pub fn lang_for_proxy_timezone(timezone: &str) -> Option<&'static str> {
+  let tz = timezone.trim().to_ascii_lowercase();
+  if tz.is_empty() {
+    return None;
+  }
+  match tz.as_str() {
+    "asia/tokyo" => Some("ja-JP"),
+    "asia/seoul" => Some("ko-KR"),
+    "asia/hong_kong" | "asia/macau" | "asia/taipei" => Some("zh-TW"),
+    "asia/shanghai" | "asia/chongqing" | "asia/harbin" | "asia/urumqi" => Some("zh-CN"),
+    "asia/singapore" => Some("en-US"),
+    "asia/bangkok" => Some("th-TH"),
+    "asia/jakarta" | "asia/pontianak" | "asia/makassar" | "asia/jayapura" => Some("id-ID"),
+    "europe/berlin" | "europe/busingen" => Some("de-DE"),
+    "europe/paris" | "europe/monaco" => Some("fr-FR"),
+    "europe/madrid" | "africa/ceuta" => Some("es-ES"),
+    "europe/moscow" | "europe/samara" | "europe/volgograd" | "asia/yekaterinburg"
+    | "asia/novosibirsk" | "asia/krasnoyarsk" | "asia/irkutsk" | "asia/vladivostok" => {
+      Some("ru-RU")
+    }
+    "america/sao_paulo" | "america/fortaleza" | "america/recife" | "america/manaus"
+    | "america/belem" | "america/bahia" => Some("pt-BR"),
+    "europe/london" | "europe/dublin" | "europe/isle_of_man" => Some("en-US"),
+    "america/new_york" | "america/chicago" | "america/denver" | "america/los_angeles"
+    | "america/phoenix" | "america/anchorage" | "america/honolulu" | "america/detroit"
+    | "america/indianapolis" | "america/indiana/indianapolis" | "america/louisville"
+    | "america/boise" | "america/toronto" | "america/vancouver" | "america/edmonton"
+    | "america/winnipeg" | "america/halifax" | "america/montreal" | "america/regina"
+    | "america/st_johns" | "america/whitehorse" | "america/yellowknife" | "america/iqaluit" => {
+      Some("en-US")
+    }
+    _ if tz.starts_with("australia/") => Some("en-US"),
+    _ => None,
+  }
+}
+
+/// 生成最终 `--lang=` 取值（None = 不传 `--lang`，跟随系统）：
+/// 账号级 `launch_lang` 优先于平台级设置；`跟随代理` → 按账号代理出口时区反推语言。
+pub fn resolve_launch_lang_flag(
+  account_launch_lang: Option<&str>,
+  provider_id: &str,
+  timezone: Option<&str>,
+) -> Option<String> {
+  let setting = match account_launch_lang.map(str::trim).filter(|s| !s.is_empty()) {
+    Some(v) => normalize_provider_launch_lang(v),
+    None => effective_provider_launch_lang(provider_id),
+  };
+  if setting == LAUNCH_LANG_SYSTEM {
+    return None;
+  }
+  if setting == LAUNCH_LANG_PROXY {
+    return timezone.and_then(lang_for_proxy_timezone).map(str::to_string);
+  }
+  Some(setting)
 }
 
 static PROVIDER_LAUNCH_LANG_OVERRIDES: std::sync::OnceLock<
@@ -1738,11 +1882,11 @@ pub fn set_provider_launch_lang_overrides(map: std::collections::BTreeMap<String
   }
 }
 
-/// 该平台当前生效的启动语言（`en` = 追加 `--lang=en-US`；`system` = 跟随系统语言）。
-pub fn effective_provider_launch_lang(provider_id: &str) -> &'static str {
+/// 该平台当前生效的启动语言设置（`system` / `proxy` / BCP-47 语言码）。
+pub fn effective_provider_launch_lang(provider_id: &str) -> String {
   let trimmed = provider_id.trim();
   if trimmed.is_empty() {
-    return "system";
+    return LAUNCH_LANG_SYSTEM.to_string();
   }
   if let Ok(g) = provider_launch_lang_store().read() {
     if let Some(v) = g.get(trimmed) {
@@ -1759,7 +1903,7 @@ pub fn effective_provider_launch_lang(provider_id: &str) -> &'static str {
       }
     }
   }
-  default_provider_launch_lang(trimmed)
+  default_provider_launch_lang(trimmed).to_string()
 }
 
 #[cfg(not(windows))]
@@ -1777,6 +1921,7 @@ pub async fn launch_account_page(
   _enable_cdp: bool,
   _hidden_startup: bool,
   _timezone: Option<&str>,
+  _launch_lang: Option<&str>,
 ) -> Result<(), String> {
   Err("仅 Windows 支持外调 Moltskin 159.0.8154.59 指纹内核".to_string())
 }
@@ -2331,6 +2476,8 @@ mod imp {
     cookie_inject_cdp: bool,
     /// v28：拉起时使用的账号时区（IANA，经 TZ 环境变量生效），重启/重新拉起时复用。
     timezone: Option<String>,
+    /// v35.5：拉起时使用的账号级「浏览器启动语言」设置（None = 跟随平台设置），重启/重新拉起时复用。
+    launch_lang: Option<String>,
     /// v28：实例拉起时间（新拉起账号给前端上报布局的宽限期，避免误回收）。
     launched_at: Instant,
     /// v32.2：贴靠自愈节拍——每 ~500ms 复核一次裁剪区/DWM 属性/内容子窗口实际位置。
@@ -2359,8 +2506,11 @@ mod imp {
     url: String,
     profile_dir: Option<PathBuf>,
     proxy_url: Option<String>,
-    /// v35.1：授权窗口所属平台（cue / hark / dot / gemini 等）——海外平台重启窗口时同样追加 `--lang=en-US`。
+    /// v35.1：授权窗口所属平台（cue / hark / dot / gemini 等）——重启窗口时按平台语言设置追加 `--lang=`。
     provider_id: Option<String>,
+    /// v35.5：授权窗口所属账号的时区（「跟随代理」语言按出口时区反推）与账号级语言设置。
+    timezone: Option<String>,
+    launch_lang: Option<String>,
   }
 
   struct SharedState {
@@ -2792,19 +2942,20 @@ mod imp {
     cmd.arg("--disable-component-update");
   }
 
-  /// v35.1 / v35.3：按「管理账号与平台」里该平台当前的「启动语言」设置决定是否追加 `--lang=en-US`：
-  /// - 默认：cue / hark / muse / dot / gemini 英文（与协议端 en-US 请求头对齐）；
-  ///   outlook / 自定义平台 / 小豆 默认跟随系统语言；
-  /// - 用户可在「管理账号与平台」每个平台右侧手动切换 跟随系统 / 英文，重启永久保留；
-  /// - 普通打开、重启窗口与授权窗口（open_auth_window）全部走同一份判定。
-  /// 绝不改动任何 `--moltskin-*` 指纹参数。
-  fn provider_uses_overseas_lang(provider_id: &str) -> bool {
-    crate::fp_browser::effective_provider_launch_lang(provider_id) == "en"
-  }
-
-  fn append_overseas_lang_arg(cmd: &mut Command, provider_id: Option<&str>) {
-    if provider_id.is_some_and(provider_uses_overseas_lang) {
-      cmd.arg("--lang=en-US");
+  /// v35.5：统一五档「语言」设置（跟随系统 / 跟随代理 / 英文 / 日文 / 手填 BCP-47 语言码）——
+  /// 账号级设置优先于平台级设置；`跟随代理` 依据账号已探测的代理出口时区反推语言；
+  /// 跟随系统 / 直连 / 代理地区未识别 → 不追加 `--lang`。
+  /// 普通打开、重启窗口与授权窗口（open_auth_window）全部走同一份判定；绝不改动任何 `--moltskin-*` 指纹参数。
+  fn append_launch_lang_arg(
+    cmd: &mut Command,
+    account_launch_lang: Option<&str>,
+    provider_id: &str,
+    timezone: Option<&str>,
+  ) {
+    if let Some(lang) =
+      crate::fp_browser::resolve_launch_lang_flag(account_launch_lang, provider_id, timezone)
+    {
+      cmd.arg(format!("--lang={lang}"));
     }
   }
 
@@ -4305,6 +4456,8 @@ mod imp {
     profile_dir: Option<&Path>,
     proxy_url: Option<&url::Url>,
     provider_id: Option<&str>,
+    timezone: Option<&str>,
+    launch_lang: Option<&str>,
   ) -> Result<bool, String> {
     let clean_uuid = uuid.trim();
     let clean_url = url.trim();
@@ -4337,6 +4490,14 @@ mod imp {
           profile_dir: profile_dir.map(|p| p.to_path_buf()),
           proxy_url: proxy_url.map(|p| p.to_string()),
           provider_id: provider_id.map(|p| p.to_string()),
+          timezone: timezone
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+          launch_lang: launch_lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::fp_browser::normalize_provider_launch_lang),
         },
       );
     }
@@ -4370,8 +4531,8 @@ mod imp {
     append_moltskin_base_args(&mut cmd, &external_dir);
     append_moltskin_fingerprint_args(&mut cmd, seed);
     append_moltskin_disable_features(&mut cmd);
-    // v35.1：海外平台（cue / hark / muse / dot / gemini）授权窗口同样统一 `--lang=en-US`（小豆保持中文）。
-    append_overseas_lang_arg(&mut cmd, provider_id);
+    // v35.5：授权窗口同样按「账号级语言 > 平台级语言」五档设置追加 `--lang=`（跟随系统/未识别不传）。
+    append_launch_lang_arg(&mut cmd, launch_lang, provider_id.unwrap_or(""), timezone);
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
     cmd.arg("--disable-crash-reporter");
@@ -4488,7 +4649,14 @@ mod imp {
           cold_nudge_attempts: 0,
           first_title_check_at: None,
           cookie_inject_cdp: false,
-          timezone: None,
+          timezone: timezone
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+          launch_lang: launch_lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::fp_browser::normalize_provider_launch_lang),
           launched_at: Instant::now(),
           last_heal_at: None,
         },
@@ -4559,6 +4727,8 @@ mod imp {
       spec.profile_dir.as_deref(),
       proxy.as_ref(),
       spec.provider_id.as_deref(),
+      spec.timezone.as_deref(),
+      spec.launch_lang.as_deref(),
     ) {
       Ok(true) => Ok(native),
       Ok(false) => {
@@ -8755,6 +8925,7 @@ mod imp {
           Option<String>,
           String,
           Option<String>,
+          Option<String>,
         )> = Vec::new();
         let mut viewport_updates: Vec<(
           String,
@@ -9562,6 +9733,7 @@ mod imp {
                   inst.proxy_url.clone(),
                   inst.entry_url.clone(),
                   inst.timezone.clone(),
+                  inst.launch_lang.clone(),
                 ));
               }
               // v30（问题 #6）：进程已退出，锁已释放，把该账号的大体积组件/语音包缓存记入待清理。
@@ -9765,7 +9937,7 @@ mod imp {
         // 弹出大窗被用户关闭：自动收回贴靠（detached 复位为 false）并重新拉起该账号 fingerprint-chromium，
         // 同时通知前端顶栏按钮恢复为「弹出大窗」。
         if let Some(app) = app_opt.clone() {
-          for (uuid, provider_id, profile_dir, proxy_url, entry_url, timezone) in relaunch_detached {
+          for (uuid, provider_id, profile_dir, proxy_url, entry_url, timezone, launch_lang) in relaunch_detached {
             let app_c = app.clone();
             tauri::async_runtime::spawn(async move {
               let Some(chrome) = resolve_chrome(&profile_dir) else {
@@ -9797,6 +9969,7 @@ mod imp {
                 relaunch_split,
                 false,
                 timezone.as_deref(),
+                launch_lang.as_deref(),
               )
               .await
               .is_ok()
@@ -11734,7 +11907,7 @@ mod imp {
       .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
       .map(|s| s.inner().clone())
       .ok_or_else(|| "会话管理器不可用".to_string())?;
-    let (provider_id, profile_dir, proxy_url, entry_url, auto_approve_for_page, timezone) = {
+    let (provider_id, profile_dir, proxy_url, entry_url, auto_approve_for_page, timezone, launch_lang) = {
       let locked = mgr.inner.lock().await;
       let acc = locked
         .store
@@ -11763,6 +11936,7 @@ mod imp {
         spec.info.entry_url.clone(),
         auto_approve_for_page,
         acc.timezone.clone(),
+        acc.launch_lang.clone(),
       )
     };
     let chrome = resolve_chrome(&profile_dir).ok_or_else(|| {
@@ -11816,6 +11990,7 @@ mod imp {
       enable_cdp,
       false,
       timezone.as_deref(),
+      launch_lang.as_deref(),
     )
     .await?;
     // 新实例由后续轮询按当前前端上报的单窗/分屏矩形贴靠显示；立即重算一次布局并通知前端重测。
@@ -11891,6 +12066,7 @@ mod imp {
     enable_cdp: bool,
     hidden_startup: bool,
     timezone: Option<&str>,
+    launch_lang: Option<&str>,
   ) -> Result<(), String> {
     launch_account_page_sync(
       app,
@@ -11905,6 +12081,7 @@ mod imp {
       enable_cdp,
       hidden_startup,
       timezone,
+      launch_lang,
     )
   }
 
@@ -11924,6 +12101,7 @@ mod imp {
     enable_cdp: bool,
     hidden_startup: bool,
     timezone: Option<&str>,
+    launch_lang: Option<&str>,
   ) -> Result<(), String> {
     let fp_profile = profile_dir.join("fp-chromium");
     std::fs::create_dir_all(&fp_profile)
@@ -12026,8 +12204,8 @@ mod imp {
     // v26：Moltskin 指纹与反检测参数（由账号 FP # 种子确定性派生；不传 --moltskin-screen-metrics）。
     append_moltskin_fingerprint_args(&mut cmd, seed);
     append_moltskin_disable_features(&mut cmd);
-    // v35.1：海外平台（cue / hark / muse / dot / gemini）统一 `--lang=en-US`，与协议端 en-US 请求头对齐；小豆保持中文。
-    append_overseas_lang_arg(&mut cmd, Some(provider_id));
+    // v35.5：统一五档语言设置（账号级优先于平台级）→ 追加 `--lang=`（跟随系统/直连/未识别不传）。
+    append_launch_lang_arg(&mut cmd, launch_lang, provider_id, timezone);
     // 单屏普通网页绝不带 --remote-debugging-port（只在确实需要 CDP 的分屏/自动审批/Cookie 注入时开启）。
     if use_cdp {
       cmd.arg(format!("--remote-debugging-port={port}"));
@@ -12174,6 +12352,10 @@ mod imp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+          launch_lang: launch_lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::fp_browser::normalize_provider_launch_lang),
           launched_at: Instant::now(),
           last_heal_at: None,
         },
@@ -12417,7 +12599,7 @@ mod imp {
       .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
       .map(|s| s.inner().clone())
       .ok_or_else(|| "会话管理器不可用".to_string())?;
-    let (provider_id, profile_dir, proxy_url, entry_url, timezone) = {
+    let (provider_id, profile_dir, proxy_url, entry_url, timezone, launch_lang) = {
       let locked = mgr.inner.lock().await;
       let acc = locked
         .store
@@ -12446,6 +12628,7 @@ mod imp {
         proxy,
         spec.info.entry_url.clone(),
         acc.timezone.clone(),
+        acc.launch_lang.clone(),
       )
     };
     // 切到协议模式后的过渡帧里网页窗口可能还没隐藏：最多等 1.5 秒。
@@ -12491,6 +12674,7 @@ mod imp {
       true,
       true,
       timezone.as_deref(),
+      launch_lang.as_deref(),
     )
     .await?;
     let (port, pid) = lock_state()

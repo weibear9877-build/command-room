@@ -236,6 +236,7 @@ async fn add_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  launch_lang: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .add_account(
@@ -248,6 +249,7 @@ async fn add_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      launch_lang.as_deref(),
     )
     .await
 }
@@ -265,6 +267,7 @@ async fn rename_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  launch_lang: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .update_account_settings(
@@ -277,6 +280,7 @@ async fn rename_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      launch_lang.as_deref(),
     )
     .await
 }
@@ -2204,6 +2208,7 @@ async fn add_custom_provider(
   short_name: Option<String>,
   entry_url: String,
   allowed_hosts: Option<Vec<String>>,
+  launch_lang: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以添加自定义站点".to_string());
@@ -2215,6 +2220,7 @@ async fn add_custom_provider(
       short_name.as_deref(),
       &entry_url,
       allowed_hosts.unwrap_or_default(),
+      launch_lang.as_deref(),
     )
     .await
 }
