@@ -769,7 +769,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 conn = (parsed.openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
-                    readTimeout = 60_000
+                    // v35.2（Y5）：读超时 60s → 180s，避免大同步包在手机网络被截断。
+                    readTimeout = 180_000
                     requestMethod = method
                     useCaches = false
                     args.headers?.forEach { (k, v) ->
