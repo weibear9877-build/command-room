@@ -1,5 +1,5 @@
 import * as api from "../lib/ipc";
-import { setSplitMode, useStore } from "../lib/store";
+import { setSidebarCollapsed, setSplitMode, useStore } from "../lib/store";
 import { applyTheme } from "../lib/theme";
 import { Segmented } from "./common";
 import { Icon } from "./Icons";
@@ -11,9 +11,12 @@ export function TitleBar() {
   const splitMode = useStore((s) => s.splitMode);
   const splitSelectedSlots = useStore((s) => s.splitSelectedSlots);
   const splitSlots = useStore((s) => s.splitSlots);
+  const sidebarCollapsed = useStore((s) => s.sidebarCollapsed);
   const platform = snapshot?.platform ?? "";
   const isWindows = platform === "windows";
   const isMac = platform === "macos";
+  // v35：iOS 端抽屉式账号栏开关（☰ / 收起）。
+  const isIos = platform === "ios";
   const canOpenSplit = Boolean(isWindows && snapshot && !snapshot.activeGroupId);
   // v33.0：「4 选 2 → 2 分屏」与「2 选 1 → 进入单屏」确认按钮（只统计选中且真实的格）。
   const selectedCount = splitSelectedSlots.filter((i) => Boolean(splitSlots[i])).length;
@@ -23,6 +26,17 @@ export function TitleBar() {
   return (
     <header className={`titlebar wx-drag-region ${isMac ? "is-mac" : ""}`}>
       <div className="titlebar-left wx-drag-region">
+        {isIos ? (
+          <button
+            type="button"
+            className="tb-icon-btn ios-drawer-btn"
+            title={sidebarCollapsed ? t("展开账号栏") : t("收起账号栏")}
+            aria-label={sidebarCollapsed ? t("展开账号栏") : t("收起账号栏")}
+            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+          >
+            <Icon name={sidebarCollapsed ? "panel-left" : "close"} size={18} />
+          </button>
+        ) : null}
         <img src="/logos/app-logo.png" alt="" className="titlebar-logo" draggable={false} />
         <span className="titlebar-title">Helm</span>
       </div>

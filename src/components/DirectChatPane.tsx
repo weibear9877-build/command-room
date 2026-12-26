@@ -262,6 +262,11 @@ export function DirectChatPane({
   };
 
   const switchToWeb = async () => {
+    // v35：iOS 端纯协议单锁——前端不提供任何切回网页模式入口。
+    if (platform === "ios") {
+      notifyInlineError("iOS 版仅支持纯协议模式，请在电脑端指纹浏览器登录后同步");
+      return;
+    }
     try {
       // v33.0：后端 set_account_lightweight_chat(false) 会对当前账号只拉起一次独立原生浏览器窗口；
       // 前端不再补 ensure（否则与后端重复，关掉窗口后会被第二个补拉出来）。
@@ -402,7 +407,7 @@ export function DirectChatPane({
                 if (v === "web") void switchToWeb();
               }}
             />
-          ) : isCue || acc.providerId === "dot" || acc.providerId === "gemini" ? (
+          ) : isCue || acc.providerId === "dot" || acc.providerId === "gemini" || platform === "ios" ? (
             <span className="tag proto">{t("原生协议")}</span>
           ) : null}
           {presence.state === "limited" ? (

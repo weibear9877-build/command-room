@@ -5,6 +5,7 @@ import {
   acceptSnapshot,
   clearStage,
   notifyInlineError,
+  openSettings,
   setModal,
   switchToAccount,
   toggleDetailDrawer,
@@ -465,6 +466,48 @@ function waitingKindFor(snapshot: ManagerSnapshot, acc: AccountRecord): "cue" | 
   return null;
 }
 
+// ---------- v35: iOS 纯协议提示卡（绝不渲染网页舞台 / 网页弹窗） ----------
+function IosProtocolOnlyStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: ProviderInfo; snapshot: ManagerSnapshot }) {
+  const presence = resolveAccountPresence(snapshot, acc);
+  return (
+    <div className="ios-proto-stage">
+      <div className="ios-proto-card">
+        <div className="ios-proto-icon">
+          <Icon name="proto-chat" size={30} />
+        </div>
+        <div className="ios-proto-title">{t("iOS 版仅支持纯协议模式")}</div>
+        <div className="ios-proto-desc">
+          {t("请在电脑端指纹浏览器登录后同步账号（谷歌云盘 / Cloudflare 实时同步 / 局域网直传均可）；iPhone 端不再打开网页聊天与网页弹窗。")}
+        </div>
+        <div className="ios-proto-acc">
+          <AccountAvatar acc={acc} provider={provider} size={36} presence={presence.state} />
+          <div className="ios-proto-acc-meta">
+            <div className="ios-proto-acc-name">{localizeAccountAlias(acc.alias)}</div>
+            <div className="ios-proto-acc-sub">
+              {provider?.shortName ?? acc.providerId}
+              {presence.state === "offline" ? ` · ${t("需在电脑端重新登录后同步")}` : ` · ${presence.label}`}
+            </div>
+          </div>
+        </div>
+        <div className="ios-proto-actions">
+          <button type="button" className="btn primary" onClick={() => openSettings("sync")}>
+            {t("打开同步设置")}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              void setModal({ kind: "auth", providerId: acc.providerId, uuid: acc.uuid });
+            }}
+          >
+            {t("协议登录方式")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ---------- main stage ----------
 export function Stage() {
   const snapshot = useStore((s) => s.snapshot);
@@ -490,6 +533,8 @@ export function Stage() {
 
   const activeGroup = snapshot.activeGroupId ? snapshot.groupChats.find((g) => g.id === snapshot.activeGroupId) : undefined;
   const isWindows = snapshot.platform === "windows";
+  // v35：iOS 端彻底纯协议（不显示任何网页舞台 / 网页弹窗入口）。
+  const isIos = snapshot.platform === "ios";
 
   if (isWindows && splitMode > 1 && !snapshot.activeGroupId) {
     return (
@@ -509,7 +554,13 @@ export function Stage() {
     content = <GroupChatPane group={activeGroup} snapshot={snapshot} />;
   } else if (acc) {
     const waitKind = waitingKindFor(snapshot, acc);
-    if (waitKind) {
+    if (isIos) {
+      content = usesNativeDirectStage(acc, snapshot.platform) ? (
+        <DirectChatPane acc={acc} provider={provider} snapshot={snapshot} />
+      ) : (
+        <IosProtocolOnlyStage acc={acc} provider={provider} snapshot={snapshot} />
+      );
+    } else if (waitKind) {
       content = <AuthWaitStage acc={acc} provider={provider} snapshot={snapshot} kind={waitKind} />;
     } else if (usesNativeDirectStage(acc, snapshot.platform)) {
       content = <DirectChatPane acc={acc} provider={provider} snapshot={snapshot} />;
@@ -519,17 +570,30 @@ export function Stage() {
   } else {
     content = (
       <div className="stage-empty wx-drag-region">
-        <EmptyState title={t("选择左侧账号开始对话")} desc={t("支持 Muse / Hark / Cue / Dot / Gemini / 小豆 等协议与指纹网页多开。")}>
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => {
-              const first = snapshot.providers.find((p) => p.enabled);
-              if (first) void setModal({ kind: "account", mode: "add", providerId: first.id });
-            }}
-          >
-            {t("新增账号")}
-          </button>
+        <EmptyState
+          title={t("选择左侧账号开始对话")}
+          desc={
+            isIos
+              ? t("iOS 版仅支持纯协议模式：请在电脑端登录账号后，用同步（谷歌云盘 / Cloudflare 实时同步 / 局域网直传）把账号带到 iPhone。")
+              : t("支持 Muse / Hark / Cue / Dot / Gemini / 小豆 等协议与指纹网页多开。")
+          }
+        >
+          {isIos ? (
+            <button type="button" className="btn primary" onClick={() => openSettings("sync")}>
+              {t("同步电脑端账号")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => {
+                const first = snapshot.providers.find((p) => p.enabled);
+                if (first) void setModal({ kind: "account", mode: "add", providerId: first.id });
+              }}
+            >
+              {t("新增账号")}
+            </button>
+          )}
           <button type="button" className="btn" onClick={() => void setModal({ kind: "group" })}>
             {t("发起群聊")}
           </button>

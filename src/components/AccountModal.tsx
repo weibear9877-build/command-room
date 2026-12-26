@@ -198,6 +198,11 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
         </button>
       </div>
       {!creating && account ? <div className="modal-sub">{account.alias}</div> : null}
+      {creating && snapshot.platform === "ios" ? (
+        <div className="ios-protocol-banner">
+          {t("iOS 版仅支持纯协议模式：建议在电脑端指纹浏览器登录账号后通过同步导入；新增时请尽量直接粘贴 Cookie / Token。")}
+        </div>
+      ) : null}
       <div className="modal-body form-stack">
         <label className="field">
           <span className="field-label">{t("备注名称")}</span>

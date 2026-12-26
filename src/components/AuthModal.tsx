@@ -8,7 +8,7 @@ import { t, tBackend } from "../i18n";
 
 type XdTab = "qr" | "sms" | "cookie";
 
-function XiaodouLogin({ acc, onError }: { acc: AccountRecord; onError: (msg: string) => void }) {
+function XiaodouLogin({ acc, onError, isIos }: { acc: AccountRecord; onError: (msg: string) => void; isIos?: boolean }) {
   const [tab, setTab] = useState<XdTab>("qr");
   const [qr, setQr] = useState<{ token: string; qrDataUrl: string } | null>(null);
   const [qrState, setQrState] = useState<string>("");
@@ -137,18 +137,20 @@ function XiaodouLogin({ acc, onError }: { acc: AccountRecord; onError: (msg: str
           >
             {t("登录")}
           </button>
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => {
-              void api
-                .openXiaodouSsoLogin(accUuid)
-                .then(acceptSnapshot)
-                .catch((err) => onError(String(err)));
-            }}
-          >
-            {t("打开小豆官方认证窗口")}
-          </button>
+          {!isIos ? (
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => {
+                void api
+                  .openXiaodouSsoLogin(accUuid)
+                  .then(acceptSnapshot)
+                  .catch((err) => onError(String(err)));
+              }}
+            >
+              {t("打开小豆官方认证窗口")}
+            </button>
+          ) : null}
         </div>
       ) : null}
       {tab === "cookie" ? (
@@ -209,6 +211,13 @@ export function AuthModal() {
   const provider: ProviderInfo | undefined = snapshot.providers.find((p) => p.id === providerId);
   if (!acc) return null;
   const provShort = provider?.shortName ?? providerId;
+  // v35：iOS 端纯协议单锁——不显示任何网页 / 浏览器授权入口。
+  const isIos = snapshot.platform === "ios";
+  const iosHint = isIos ? (
+    <div className="auth-hint ios-protocol-hint">
+      {t("iOS 版仅支持纯协议模式，请在电脑端指纹浏览器登录后同步；本页仅保留协议登录方式。")}
+    </div>
+  ) : null;
   const waiting =
     (providerId === "cue" && snapshot.cueBrowserWaitingUuid === uuid) ||
     (providerId === "hark" && snapshot.harkBrowserWaitingUuid === uuid) ||
@@ -234,19 +243,22 @@ export function AuthModal() {
   if (providerId === "cue") {
     content = (
       <div className="auth-body">
+        {iosHint}
         <div className="auth-actions">
-          <button
-            type="button"
-            className="btn primary"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                acceptSnapshot(await api.startCueBrowserLogin(uuid));
-              })
-            }
-          >
-            {t("打开独立指纹浏览器登录 Cue")}
-          </button>
+          {!isIos ? (
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  acceptSnapshot(await api.startCueBrowserLogin(uuid));
+                })
+              }
+            >
+              {t("打开独立指纹浏览器登录 Cue")}
+            </button>
+          ) : null}
           {waiting ? (
             <button
               type="button"
@@ -261,9 +273,11 @@ export function AuthModal() {
               {t("取消等待")}
             </button>
           ) : null}
-          <button type="button" className="btn" onClick={() => void openExternalUrl("https://cue.im/login").catch(() => {})}>
-            {t("系统浏览器打开登录页")}
-          </button>
+          {!isIos ? (
+            <button type="button" className="btn" onClick={() => void openExternalUrl("https://cue.im/login").catch(() => {})}>
+              {t("系统浏览器打开登录页")}
+            </button>
+          ) : null}
         </div>
         <div className="auth-form">
           <div className="auth-label">{t("粘贴 Cue Token / 回调 URL / Cookie")}</div>
@@ -313,18 +327,20 @@ export function AuthModal() {
     content = (
       <div className="auth-body">
         <div className="auth-actions">
-          <button
-            type="button"
-            className="btn primary"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                acceptSnapshot(await api.reopenHarkBrowserLogin(uuid));
-              })
-            }
-          >
-            {t("打开独立指纹浏览器登录 Hark")}
-          </button>
+          {!isIos ? (
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  acceptSnapshot(await api.reopenHarkBrowserLogin(uuid));
+                })
+              }
+            >
+              {t("打开独立指纹浏览器登录 Hark")}
+            </button>
+          ) : null}
           {waiting ? (
             <button
               type="button"
@@ -340,25 +356,32 @@ export function AuthModal() {
             </button>
           ) : null}
         </div>
-        <div className="auth-hint">{t("登录完成后会自动回传 Cookie；若内核浏览器已弹出，请直接在其中完成登录。")}</div>
+        <div className="auth-hint">
+          {isIos
+            ? t("iOS 版仅支持纯协议模式，请在电脑端指纹浏览器登录 Hark 后通过同步导入登录态。")
+            : t("登录完成后会自动回传 Cookie；若内核浏览器已弹出，请直接在其中完成登录。")}
+        </div>
       </div>
     );
   } else if (providerId === "dot") {
     content = (
       <div className="auth-body">
+        {iosHint}
         <div className="auth-actions">
-          <button
-            type="button"
-            className="btn primary"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                acceptSnapshot(await api.startDotBrowserLogin(uuid));
-              })
-            }
-          >
-            {t("打开浏览器授权 Dot")}
-          </button>
+          {!isIos ? (
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  acceptSnapshot(await api.startDotBrowserLogin(uuid));
+                })
+              }
+            >
+              {t("打开浏览器授权 Dot")}
+            </button>
+          ) : null}
           {waiting ? (
             <button
               type="button"
@@ -421,19 +444,22 @@ export function AuthModal() {
   } else if (providerId === "gemini") {
     content = (
       <div className="auth-body">
+        {iosHint}
         <div className="auth-actions">
-          <button
-            type="button"
-            className="btn primary"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                acceptSnapshot(await api.startGeminiBrowserLogin(uuid));
-              })
-            }
-          >
-            {t("打开浏览器登录 Gemini")}
-          </button>
+          {!isIos ? (
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  acceptSnapshot(await api.startGeminiBrowserLogin(uuid));
+                })
+              }
+            >
+              {t("打开浏览器登录 Gemini")}
+            </button>
+          ) : null}
           {waiting ? (
             <button
               type="button"
@@ -448,9 +474,11 @@ export function AuthModal() {
               {t("取消等待")}
             </button>
           ) : null}
-          <button type="button" className="btn" onClick={() => void openExternalUrl("https://gemini.google.com/app").catch(() => {})}>
-            {t("系统浏览器打开 Gemini")}
-          </button>
+          {!isIos ? (
+            <button type="button" className="btn" onClick={() => void openExternalUrl("https://gemini.google.com/app").catch(() => {})}>
+              {t("系统浏览器打开 Gemini")}
+            </button>
+          ) : null}
         </div>
         <div className="auth-form">
           <div className="auth-label">{t("导入 Cookie（需含 __Secure-1PSID / __Secure-1PSIDTS）")}</div>
@@ -480,11 +508,15 @@ export function AuthModal() {
       </div>
     );
   } else if (providerId === "xiaodou") {
-    content = <XiaodouLogin acc={acc} onError={setError} />;
+    content = <XiaodouLogin acc={acc} onError={setError} isIos={isIos} />;
   } else {
     content = (
       <div className="auth-body">
-        <div className="auth-hint">{t("该平台请在右侧网页中直接登录，登录状态会自动同步。")}</div>
+        <div className="auth-hint">
+          {isIos
+            ? t("iOS 版仅支持纯协议模式，请在电脑端指纹浏览器登录后同步。")
+            : t("该平台请在右侧网页中直接登录，登录状态会自动同步。")}
+        </div>
       </div>
     );
   }

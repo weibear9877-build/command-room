@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import * as api from "../lib/ipc";
 import { formatFileBytes } from "../lib/format";
-import type { MediaCacheFileItem, MediaCacheOverview } from "../types";
+import type { CachedMediaPayload, MediaCacheFileItem, MediaCacheOverview } from "../types";
 import {
   acceptSnapshot,
   closeModal,
@@ -24,7 +24,8 @@ import {
   saveProtoChatFont,
   type ProtoChatFontSettings,
 } from "../lib/protoFont";
-import { Modal, Segmented, Switch } from "./common";
+import { Modal, Segmented, Spinner, Switch } from "./common";
+import { SyncPane } from "./SyncPane";
 import { Icon } from "./Icons";
 import { KernelModal } from "./KernelModal";
 import { ProxyPoolModal } from "./ProxyPoolModal";
@@ -32,10 +33,11 @@ import { ProxyPoolModal } from "./ProxyPoolModal";
 const NAV_ITEMS: Array<{
   id: SettingsSection;
   label: string;
-  icon: "settings" | "sun" | "fingerprint" | "globe" | "bolt" | "download";
+  icon: "settings" | "sun" | "fingerprint" | "globe" | "bolt" | "download" | "sync";
 }> = [
   { id: "general", label: t("常规"), icon: "settings" },
   { id: "appearance", label: t("外观"), icon: "sun" },
+  { id: "sync", label: t("同步"), icon: "sync" },
   { id: "kernel", label: t("指纹内核"), icon: "fingerprint" },
   { id: "proxy", label: t("代理池"), icon: "globe" },
   { id: "optimize", label: t("后台优化"), icon: "bolt" },
@@ -342,7 +344,32 @@ function AppearancePane() {
   );
 }
 
-// v33.2：设置 → 协议缓存（自定义缓存位置 / 容量总览与上限 / 分类一把清理 / 明细勾选删除）
+// v35：协议缓存面板「点击直接预览」的辅助函数
+function previewKindOf(f: MediaCacheFileItem): "image" | "video" | "audio" | "pdf" | "text" | "other" {
+  const ext = (f.ext || "").toLowerCase();
+  const mime = (f.mimeType || "").toLowerCase();
+  if (mime.startsWith("image/") || ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "svg", "heic", "heif", "ico"].includes(ext)) return "image";
+  if (mime.startsWith("video/") || ["mp4", "webm", "mov", "m4v", "mkv", "avi"].includes(ext)) return "video";
+  if (mime.startsWith("audio/") || ["mp3", "wav", "ogg", "opus", "m4a", "flac", "aac"].includes(ext)) return "audio";
+  if (mime === "application/pdf" || ext === "pdf") return "pdf";
+  if (mime.startsWith("text/") || ["txt", "md", "markdown", "json", "csv", "tsv", "xml", "yaml", "yml", "log", "html", "htm", "css", "sql", "sh", "toml", "ini", "py", "rs", "ts", "tsx", "js", "jsx"].includes(ext)) return "text";
+  return "other";
+}
+
+function decodeBase64Utf8(b64: string): string {
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  } catch {
+    return "";
+  }
+}
+
+const PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
+
+// v33.2：设置 → 协议缓存（自定义缓存位置 / 容量总览与上限 / 分类一把清理 / 明细勾选删除 + v35 点击直接预览）
 function MediaCachePane() {
   const [overview, setOverview] = useState<MediaCacheOverview | null>(null);
   const [files, setFiles] = useState<MediaCacheFileItem[]>([]);
@@ -354,6 +381,50 @@ function MediaCachePane() {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [pendingClear, setPendingClear] = useState<"image" | "document" | "other" | "all" | null>(null);
+  // v35：协议缓存文件「点击直接预览」状态
+  const [previewFile, setPreviewFile] = useState<MediaCacheFileItem | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewPayload, setPreviewPayload] = useState<CachedMediaPayload | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const [previewSaving, setPreviewSaving] = useState(false);
+  const [previewSavedMsg, setPreviewSavedMsg] = useState("");
+
+  const openPreview = useCallback(async (f: MediaCacheFileItem) => {
+    setPreviewFile(f);
+    setPreviewPayload(null);
+    setPreviewError("");
+    setPreviewSavedMsg("");
+    setPreviewLoading(true);
+    try {
+      const payload = await api.loadCachedMedia(f.filename, PREVIEW_MAX_BYTES);
+      setPreviewPayload(payload);
+    } catch (err) {
+      setPreviewError(String(err));
+    } finally {
+      setPreviewLoading(false);
+    }
+  }, []);
+
+  const closePreview = useCallback(() => {
+    setPreviewFile(null);
+    setPreviewPayload(null);
+    setPreviewError("");
+    setPreviewSavedMsg("");
+  }, []);
+
+  const savePreview = useCallback(async () => {
+    if (!previewFile || previewSaving) return;
+    setPreviewSaving(true);
+    setPreviewError("");
+    try {
+      const loc = await api.saveCachedMediaToDownloads(previewFile.filename, previewFile.filename);
+      setPreviewSavedMsg(t("已保存：{0}", loc));
+    } catch (err) {
+      setPreviewError(String(err));
+    } finally {
+      setPreviewSaving(false);
+    }
+  }, [previewFile, previewSaving]);
 
   const applyOverview = useCallback((ov: MediaCacheOverview) => {
     setOverview(ov);
@@ -646,15 +717,23 @@ function MediaCachePane() {
             <div className="mc-empty">{t("当前没有符合条件的缓存文件")}</div>
           ) : (
             files.map((f) => (
-              <label className="mc-file-row" key={f.filename}>
+              <div className="mc-file-row" key={f.filename}>
                 <input type="checkbox" checked={selected.has(f.filename)} onChange={() => toggleSelected(f.filename)} />
                 <span className={`mc-cat ${f.category}`}>{catLabel(f.category)}</span>
-                <span className="mc-file-name" title={f.filename}>
+                <button
+                  type="button"
+                  className="mc-file-name mc-file-open"
+                  title={t("点击直接预览")}
+                  onClick={() => void openPreview(f)}
+                >
                   {f.filename}
-                </span>
+                </button>
                 <span className="mc-file-meta">{formatFileBytes(f.sizeBytes) || "0KB"}</span>
                 <span className="mc-file-meta">{f.modifiedMs ? new Date(f.modifiedMs).toLocaleString() : "-"}</span>
-              </label>
+                <button type="button" className="btn sm mc-file-preview-btn" onClick={() => void openPreview(f)}>
+                  {t("预览")}
+                </button>
+              </div>
             ))
           )}
         </div>
@@ -662,6 +741,65 @@ function MediaCachePane() {
 
       {notice ? <div className="result-box">{notice}</div> : null}
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}
+
+      {previewFile ? (
+        <Modal
+          onClose={() => {
+            if (!previewSaving) closePreview();
+          }}
+          width={860}
+          className="mc-preview-modal"
+          dismissable={!previewSaving}
+        >
+          <div className="modal-head">
+            <div className="modal-title mc-preview-title" title={previewFile.filename}>
+              {previewFile.filename}
+            </div>
+            <button type="button" className="modal-x" onClick={closePreview} aria-label={t("关闭")}>
+              ×
+            </button>
+          </div>
+          <div className="modal-sub">
+            {catLabel(previewFile.category)} · {formatFileBytes(previewFile.sizeBytes) || "0KB"} · {previewFile.mimeType || "-"}
+          </div>
+          <div className="mc-preview-body">
+            {previewLoading ? (
+              <div className="mc-preview-loading">
+                <Spinner size={20} />
+                <span>{t("正在读取缓存文件…")}</span>
+              </div>
+            ) : null}
+            {!previewLoading && previewError ? <div className="inline-error">{tBackend(previewError)}</div> : null}
+            {!previewLoading && previewPayload
+              ? (() => {
+                  const kind = previewKindOf(previewFile);
+                  const dataUrl = `data:${previewPayload.mimeType || "application/octet-stream"};base64,${previewPayload.dataBase64}`;
+                  if (kind === "image") return <img className="mc-preview-image" src={dataUrl} alt={previewFile.filename} />;
+                  if (kind === "video") return <video className="mc-preview-video" src={dataUrl} controls playsInline preload="metadata" />;
+                  if (kind === "audio") return <audio className="mc-preview-audio" src={dataUrl} controls preload="metadata" />;
+                  if (kind === "pdf") return <iframe className="mc-preview-frame" src={dataUrl} title={previewFile.filename} />;
+                  const textOut = previewPayload.textContent ?? (kind === "text" ? decodeBase64Utf8(previewPayload.dataBase64) : null);
+                  if (textOut) {
+                    return <pre className="mc-preview-text">{textOut.length > 200000 ? `${textOut.slice(0, 200000)}\n…` : textOut}</pre>;
+                  }
+                  return <div className="mc-preview-unsupported">{t("该文件类型不支持内嵌预览，可点下方「保存 / 分享」用系统应用打开。")}</div>;
+                })()
+              : null}
+          </div>
+          {previewSavedMsg ? <div className="result-box">{previewSavedMsg}</div> : null}
+          <div className="modal-foot">
+            <span className="field-hint">{t("预览最大支持 64MB；更大的文件请直接保存")}</span>
+            <div className="pane-foot-right">
+              <button type="button" className="btn" onClick={closePreview} disabled={previewSaving}>
+                {t("关闭")}
+              </button>
+              <button type="button" className="btn primary" onClick={() => void savePreview()} disabled={previewSaving}>
+                {previewSaving ? t("保存中…") : t("保存 / 分享")}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      ) : null}
     </div>
   );
 }
@@ -746,7 +884,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v34</div>
+          <div className="settings-nav-footer">Helm v35</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">
@@ -758,6 +896,7 @@ export function SettingsModal() {
           <div className="settings-body">
             {section === "general" ? <GeneralPane onSaved={() => {}} /> : null}
             {section === "appearance" ? <AppearancePane /> : null}
+            {section === "sync" ? <SyncPane /> : null}
             {section === "kernel" ? (
               <div className="settings-pane">
                 <KernelModal />

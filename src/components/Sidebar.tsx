@@ -17,6 +17,7 @@ import {
   selectGroup,
   setActiveAccountDrag,
   setModal,
+  setSidebarCollapsed,
   splitKeyOf,
   switchToAccount,
   useFpRunningWatcher,
@@ -781,6 +782,8 @@ export function Sidebar() {
         toggleChecked(`acc:${acc.providerId}:${acc.uuid}`);
         return;
       }
+      // v35：iOS 抽屉式账号栏——点选账号后自动收起抽屉，全屏看对话。
+      if (getState().snapshot?.platform === "ios") setSidebarCollapsed(true);
       void switchToAccount(acc.providerId, acc.uuid);
     },
     [batchMode, toggleChecked]
@@ -788,6 +791,7 @@ export function Sidebar() {
 
   const handleGroupClick = useCallback((gid: string) => {
     clearUnread("group", "", gid);
+    if (getState().snapshot?.platform === "ios") setSidebarCollapsed(true);
     selectGroup(gid);
   }, []);
 
