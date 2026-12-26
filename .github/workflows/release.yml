@@ -21,6 +21,12 @@ on:
         type: boolean
         default: false
         required: false
+      ios_runner:
+        description: macOS runner label for the iOS job
+        type: choice
+        options: [macos-15-intel, macos-15, macos-14]
+        default: macos-15-intel
+        required: false
 
 permissions:
   contents: read
@@ -375,7 +381,8 @@ jobs:
     name: iOS (Unsigned IPA)
     # v35：macos-15（arm64）近期长期排队无法分配机器，改用同代 Intel 标准托管机（4 核 / 14GB），
     # 仍用 rustc aarch64-apple-ios 交叉编译 + xcodebuild ARCHS=arm64 产出 arm64 未签名 IPA。
-    runs-on: macos-15-intel
+    # 可用 workflow_dispatch 的 ios_runner 在三档 Mac runner 间切换；tag/push 触发回退 macos-15-intel。
+    runs-on: ${{ inputs.ios_runner || 'macos-15-intel' }}
     timeout-minutes: 120
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
