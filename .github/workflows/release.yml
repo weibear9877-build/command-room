@@ -16,6 +16,11 @@ on:
         type: boolean
         default: false
         required: false
+      only_ios:
+        description: Build iOS only (skip desktop and android)
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
@@ -23,6 +28,7 @@ permissions:
 jobs:
   desktop:
     name: ${{ matrix.name }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.only_ios == true) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
     strategy:
@@ -154,6 +160,7 @@ jobs:
 
   android:
     name: Android
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.only_ios == true) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     env:
