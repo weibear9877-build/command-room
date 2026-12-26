@@ -990,7 +990,7 @@ impl SessionManager {
       .unwrap_or_else(|| "file.bin".to_string());
     let kind = crate::protocol_client::classify_media_kind("", None, Some(&file_name));
     let ext = Self::safe_media_cache_ext(None, Some(&file_name), "");
-    let cache_dir = app_data_dir.join("media_cache");
+    let cache_dir = Self::resolve_media_cache_dir(app_data_dir);
     let _ = std::fs::create_dir_all(&cache_dir);
     let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
     std::fs::write(cache_dir.join(&cache_name), &bytes).ok()?;

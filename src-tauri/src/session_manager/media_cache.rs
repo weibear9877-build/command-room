@@ -1,6 +1,514 @@
 use super::*;
 
+// ================= v33.2：「协议缓存」管理（media_cache 自定义目录 / 容量上限 / 分类清理 / 明细） =================
+
+/// v33.2：「协议缓存」设置——持久化在 `<app_data_dir>/media_cache_prefs.json`。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MediaCachePrefs {
+  /// 自定义缓存目录；None / 空串 = 使用默认目录 `<app_data_dir>/media_cache`。
+  pub custom_dir: Option<String>,
+  /// 最大文件数量上限（默认 400）。
+  pub max_files: u32,
+  /// 最大总容量上限（MB，默认 300）。
+  pub max_size_mb: u32,
+}
+
+pub const MEDIA_CACHE_DEFAULT_MAX_FILES: u32 = 400;
+pub const MEDIA_CACHE_DEFAULT_MAX_SIZE_MB: u32 = 300;
+const MEDIA_CACHE_PREFS_FILE: &str = "media_cache_prefs.json";
+
+impl Default for MediaCachePrefs {
+  fn default() -> Self {
+    Self {
+      custom_dir: None,
+      max_files: MEDIA_CACHE_DEFAULT_MAX_FILES,
+      max_size_mb: MEDIA_CACHE_DEFAULT_MAX_SIZE_MB,
+    }
+  }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaCacheCategoryStats {
+  pub count: u64,
+  pub bytes: u64,
+}
+
+/// v33.2：协议缓存面板总览（目录 / 上限 / 总文件数 / 总大小 / 图片 / 文档 / 其他）。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaCacheOverview {
+  pub dir: String,
+  pub default_dir: String,
+  pub is_custom: bool,
+  pub max_files: u32,
+  pub max_size_mb: u32,
+  pub total_files: u64,
+  pub total_bytes: u64,
+  pub image: MediaCacheCategoryStats,
+  pub document: MediaCacheCategoryStats,
+  pub other: MediaCacheCategoryStats,
+  /// 本次切换目录时自动迁移成功的文件数 / 失败数（其他操作恒为 0）。
+  pub migrated_files: u64,
+  pub migrate_failed_files: u64,
+}
+
+/// v33.2：协议缓存明细中的单个文件。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaCacheFileItem {
+  pub filename: String,
+  pub ext: String,
+  /// image | document | other
+  pub category: String,
+  pub mime_type: String,
+  pub size_bytes: u64,
+  pub modified_ms: u64,
+}
+
+/// v33.2：按扩展名给协议缓存文件分类（图片 / 文档 / 其他文件）。
+pub(crate) fn media_cache_category_for_ext(ext: &str) -> &'static str {
+  match ext.to_ascii_lowercase().as_str() {
+    "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "avif" | "heic" | "heif" | "ico" => "image",
+    "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "markdown" | "csv"
+    | "tsv" | "json" | "xml" | "yaml" | "yml" | "log" | "html" | "htm" | "css" | "sql" | "sh"
+    | "toml" | "ini" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" => "document",
+    _ => "other",
+  }
+}
+
+/// v33.2：读取 `<app_data_dir>/media_cache_prefs.json`（文件不存在 / 损坏时回退默认值）。
+pub(crate) fn load_media_cache_prefs(app_data_dir: &Path) -> MediaCachePrefs {
+  let mut prefs = std::fs::read_to_string(app_data_dir.join(MEDIA_CACHE_PREFS_FILE))
+    .ok()
+    .and_then(|raw| serde_json::from_str::<MediaCachePrefs>(&raw).ok())
+    .unwrap_or_default();
+  prefs.max_files = prefs.max_files.clamp(10, 100_000);
+  prefs.max_size_mb = prefs.max_size_mb.clamp(1, 100_000);
+  prefs.custom_dir = prefs
+    .custom_dir
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+  prefs
+}
+
+/// v33.2：解析「协议缓存」当前生效目录（自定义目录优先，否则默认 `<app_data_dir>/media_cache`）。
+pub(crate) fn resolve_media_cache_dir_for(app_data_dir: &Path) -> PathBuf {
+  let prefs = load_media_cache_prefs(app_data_dir);
+  match prefs.custom_dir.as_deref() {
+    Some(dir) => PathBuf::from(dir),
+    None => app_data_dir.join("media_cache"),
+  }
+}
+
+/// v33.2：校验协议缓存文件名（只能是单层文件名，绝不允许路径穿越）。
+pub(crate) fn safe_media_cache_filename(raw: &str) -> Result<String, String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty()
+    || trimmed.contains('/')
+    || trimmed.contains('\\')
+    || trimmed.contains("..")
+    || trimmed.starts_with('.')
+  {
+    return Err("无效的缓存文件名".to_string());
+  }
+  Ok(trimmed.to_string())
+}
+
 impl SessionManager {
+  pub(crate) fn read_media_cache_prefs(app_data_dir: &Path) -> MediaCachePrefs {
+    load_media_cache_prefs(app_data_dir)
+  }
+
+  pub(crate) fn write_media_cache_prefs(app_data_dir: &Path, prefs: &MediaCachePrefs) -> Result<(), String> {
+    let path = app_data_dir.join(MEDIA_CACHE_PREFS_FILE);
+    if let Some(parent) = path.parent() {
+      std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(prefs).map_err(|e| format!("序列化配置失败: {e}"))?;
+    let tmp = app_data_dir.join(format!(".{MEDIA_CACHE_PREFS_FILE}.tmp-{}", Uuid::new_v4().simple()));
+    std::fs::write(&tmp, format!("{text}\n")).map_err(|e| format!("写入配置失败: {e}"))?;
+    if std::fs::rename(&tmp, &path).is_err() {
+      let _ = std::fs::remove_file(&tmp);
+      return Err("保存协议缓存配置失败（无法替换旧文件）".to_string());
+    }
+    Ok(())
+  }
+
+  pub(crate) fn default_media_cache_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("media_cache")
+  }
+
+  pub(crate) fn resolve_media_cache_dir(app_data_dir: &Path) -> PathBuf {
+    resolve_media_cache_dir_for(app_data_dir)
+  }
+
+  fn media_cache_overview_for(app_data_dir: &Path, migrated_files: u64, migrate_failed_files: u64) -> MediaCacheOverview {
+    let prefs = Self::read_media_cache_prefs(app_data_dir);
+    let default_dir = Self::default_media_cache_dir(app_data_dir);
+    let dir = Self::resolve_media_cache_dir(app_data_dir);
+    let mut ov = MediaCacheOverview {
+      dir: dir.to_string_lossy().into_owned(),
+      default_dir: default_dir.to_string_lossy().into_owned(),
+      is_custom: prefs.custom_dir.is_some(),
+      max_files: prefs.max_files,
+      max_size_mb: prefs.max_size_mb,
+      total_files: 0,
+      total_bytes: 0,
+      image: MediaCacheCategoryStats::default(),
+      document: MediaCacheCategoryStats::default(),
+      other: MediaCacheCategoryStats::default(),
+      migrated_files,
+      migrate_failed_files,
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+      return ov;
+    };
+    for ent in rd.flatten() {
+      let Ok(meta) = ent.metadata() else {
+        continue;
+      };
+      if !meta.is_file() {
+        continue;
+      }
+      let len = meta.len();
+      let name = ent.file_name().to_string_lossy().to_string();
+      if name.starts_with('.') && name.contains(".tmp-") {
+        continue;
+      }
+      let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+      let cat = media_cache_category_for_ext(&ext);
+      ov.total_files += 1;
+      ov.total_bytes = ov.total_bytes.saturating_add(len);
+      let slot = match cat {
+        "image" => &mut ov.image,
+        "document" => &mut ov.document,
+        _ => &mut ov.other,
+      };
+      slot.count += 1;
+      slot.bytes = slot.bytes.saturating_add(len);
+    }
+    ov
+  }
+
+  /// v33.2：协议缓存总览（当前目录、上限、总数量/体积、分类统计）。
+  pub async fn media_cache_overview(&self) -> MediaCacheOverview {
+    let app_data_dir = self.app_data_dir().await;
+    Self::media_cache_overview_for(&app_data_dir, 0, 0)
+  }
+
+  /// v33.2：协议缓存文件明细（filter: all / image / document / other），按修改时间倒序。
+  pub async fn list_media_cache_files(&self, filter: Option<String>) -> Result<Vec<MediaCacheFileItem>, String> {
+    let app_data_dir = self.app_data_dir().await;
+    let dir = Self::resolve_media_cache_dir(&app_data_dir);
+    let want = match filter.as_deref().map(str::trim).unwrap_or("all") {
+      "image" | "document" | "other" => filter.as_deref().map(str::trim).unwrap_or("all"),
+      _ => "all",
+    };
+    let mut items: Vec<MediaCacheFileItem> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+      return Ok(items);
+    };
+    for ent in rd.flatten() {
+      let Ok(meta) = ent.metadata() else {
+        continue;
+      };
+      if !meta.is_file() {
+        continue;
+      }
+      let name = ent.file_name().to_string_lossy().to_string();
+      if name.starts_with('.') && name.contains(".tmp-") {
+        continue;
+      }
+      let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+      let cat = media_cache_category_for_ext(&ext);
+      if want != "all" && cat != want {
+        continue;
+      }
+      let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+      items.push(MediaCacheFileItem {
+        mime_type: Self::mime_from_cache_filename(&name).to_string(),
+        filename: name,
+        ext,
+        category: cat.to_string(),
+        size_bytes: meta.len(),
+        modified_ms,
+      });
+    }
+    items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+    Ok(items)
+  }
+
+  /// v33.2：切换协议缓存目录（None = 恢复默认）——把原目录已有缓存文件自动迁移到新目录，并持久化。
+  pub async fn set_media_cache_directory(&self, new_dir: Option<String>) -> Result<MediaCacheOverview, String> {
+    let app_data_dir = self.app_data_dir().await;
+    let mut prefs = Self::read_media_cache_prefs(&app_data_dir);
+    let old_dir = Self::resolve_media_cache_dir(&app_data_dir);
+    let default_dir = Self::default_media_cache_dir(&app_data_dir);
+    let (target_dir, custom): (PathBuf, Option<String>) = match new_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      Some(raw) => {
+        let p = PathBuf::from(raw);
+        if !p.is_absolute() {
+          return Err("请选择完整的绝对路径文件夹".to_string());
+        }
+        (p, Some(raw.to_string()))
+      }
+      None => (default_dir.clone(), None),
+    };
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("创建目录失败: {e}"))?;
+    let mut migrated: u64 = 0;
+    let mut failed: u64 = 0;
+    if old_dir != target_dir {
+      if let Ok(rd) = std::fs::read_dir(&old_dir) {
+        for ent in rd.flatten() {
+          let src = ent.path();
+          let is_file = ent.metadata().map(|m| m.is_file()).unwrap_or(false);
+          if !is_file {
+            continue;
+          }
+          let dst = target_dir.join(ent.file_name());
+          if std::fs::rename(&src, &dst).is_ok() {
+            migrated += 1;
+          } else if std::fs::copy(&src, &dst).is_ok() {
+            let _ = std::fs::remove_file(&src);
+            migrated += 1;
+          } else {
+            failed += 1;
+          }
+        }
+      }
+    }
+    prefs.custom_dir = custom;
+    Self::write_media_cache_prefs(&app_data_dir, &prefs)?;
+    Self::prune_media_cache_for(&app_data_dir, &target_dir);
+    Ok(Self::media_cache_overview_for(&app_data_dir, migrated, failed))
+  }
+
+  /// v33.2：保存容量上限（最大文件数 / 最大总容量 MB），持久化并立即按新上限清理。
+  pub async fn update_media_cache_limits(&self, max_files: u32, max_size_mb: u32) -> Result<MediaCacheOverview, String> {
+    let app_data_dir = self.app_data_dir().await;
+    let mut prefs = Self::read_media_cache_prefs(&app_data_dir);
+    prefs.max_files = max_files.clamp(10, 100_000);
+    prefs.max_size_mb = max_size_mb.clamp(1, 100_000);
+    Self::write_media_cache_prefs(&app_data_dir, &prefs)?;
+    let dir = Self::resolve_media_cache_dir(&app_data_dir);
+    Self::prune_media_cache_for(&app_data_dir, &dir);
+    Ok(Self::media_cache_overview_for(&app_data_dir, 0, 0))
+  }
+
+  /// v33.2：删除协议缓存中勾选的若干文件。
+  pub async fn delete_media_cache_files(&self, filenames: Vec<String>) -> Result<MediaCacheOverview, String> {
+    let app_data_dir = self.app_data_dir().await;
+    let dir = Self::resolve_media_cache_dir(&app_data_dir);
+    for raw in &filenames {
+      let safe = Self::validate_media_cache_filename(raw)?;
+      let path = dir.join(safe);
+      if path.is_file() {
+        let _ = std::fs::remove_file(&path);
+      }
+    }
+    Ok(Self::media_cache_overview_for(&app_data_dir, 0, 0))
+  }
+
+  /// v33.2：按分类一键清理协议缓存（image / document / other / all）。
+  pub async fn clear_media_cache_category(&self, category: String) -> Result<MediaCacheOverview, String> {
+    let app_data_dir = self.app_data_dir().await;
+    let dir = Self::resolve_media_cache_dir(&app_data_dir);
+    let want = category.trim().to_ascii_lowercase();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+      for ent in rd.flatten() {
+        let Ok(meta) = ent.metadata() else {
+          continue;
+        };
+        if !meta.is_file() {
+          continue;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        let cat = media_cache_category_for_ext(&ext);
+        if want == "all" || want == cat {
+          let _ = std::fs::remove_file(ent.path());
+        }
+      }
+    }
+    Ok(Self::media_cache_overview_for(&app_data_dir, 0, 0))
+  }
+
+  /// v33.2：拖拽消息里的纯远程外链文件时，由后端带账号 Cookie / 代理异步拉进媒体缓存（不阻塞主线程）。
+  /// 成功返回缓存文件内容（与 load_cached_media 相同的 payload），供聊天输入框挂为待发送附件或本地秒拖。
+  pub async fn cache_media_url_for_attach(
+    &self,
+    app: &AppHandle,
+    url: String,
+    suggested_name: Option<String>,
+    provider_id: Option<String>,
+    account_uuid: Option<String>,
+  ) -> Result<CachedMediaPayload, String> {
+    use base64::Engine as _;
+    let raw_url = url.trim().to_string();
+    if raw_url.is_empty() {
+      return Err("缺少文件地址".to_string());
+    }
+    let requested_pid = provider_id
+      .as_deref()
+      .and_then(ProviderId::parse)
+      .filter(|p| !p.is_external());
+    let mut proxy_url: Option<Url> = None;
+    let mut cookie_header = String::new();
+    let mut fetch_pid: Option<ProviderId> = requested_pid.clone();
+    let mut account_key: Option<AccountKey> = None;
+    {
+      let locked = self.inner.lock().await;
+      let lookup = |pid: &ProviderId| -> Option<AccountRecord> {
+        let by_uuid = account_uuid.as_deref().and_then(|u| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| &a.provider_id == pid && a.uuid == u)
+            .cloned()
+        });
+        by_uuid.or_else(|| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| &a.provider_id == pid && a.auth_state == AuthState::Authenticated)
+            .cloned()
+        })
+      };
+      if let Some(pid) = requested_pid.clone() {
+        if let Some(acc) = lookup(&pid) {
+          proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)
+            .ok()
+            .flatten();
+          if acc.auth_state == AuthState::Authenticated {
+            account_key = Some(AccountKey { provider_id: pid, uuid: acc.uuid.clone() });
+          }
+        }
+      } else {
+        for pid in [
+          ProviderId::cue(),
+          ProviderId::hark(),
+          ProviderId::muse(),
+          ProviderId::xiaodou(),
+          ProviderId::dot(),
+          ProviderId::gemini(),
+        ] {
+          if crate::protocol_client::is_provider_first_party_media_url(&pid, &raw_url) {
+            fetch_pid = Some(pid.clone());
+            if let Some(acc) = lookup(&pid) {
+              proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)
+                .ok()
+                .flatten();
+              if acc.auth_state == AuthState::Authenticated {
+                account_key = Some(AccountKey { provider_id: pid, uuid: acc.uuid.clone() });
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+    if let Some(key) = account_key.as_ref() {
+      cookie_header = self
+        .read_protocol_cookie_header_for_key(app, key)
+        .await
+        .unwrap_or_default();
+    }
+    let mut mime: Option<String> = None;
+    let mut filename_hint = suggested_name
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string);
+    let bytes: Vec<u8>;
+    if let Some((data_mime, data_bytes)) = Self::decode_data_url_bytes(&raw_url) {
+      mime = Some(data_mime);
+      bytes = data_bytes;
+    } else {
+      let parsed = Url::parse(&raw_url).map_err(|_| "文件地址无效".to_string())?;
+      if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("不支持的文件地址".to_string());
+      }
+      let media_pid = fetch_pid.unwrap_or_else(ProviderId::cue);
+      let Some(mut response) = crate::protocol_client::fetch_media_response(
+        proxy_url.as_ref(),
+        &media_pid,
+        &cookie_header,
+        &raw_url,
+      )
+      .await
+      else {
+        return Err("拉取失败：无法访问该文件地址（链接可能已过期或需要重新登录）".to_string());
+      };
+      if let Some(ct) = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
+        .filter(|v| !v.is_empty())
+      {
+        mime = Some(ct);
+      }
+      if filename_hint.is_none() {
+        if let Some(cd) = response
+          .headers()
+          .get(reqwest::header::CONTENT_DISPOSITION)
+          .and_then(|v| v.to_str().ok())
+        {
+          if let Some(index) = cd.to_ascii_lowercase().find("filename=") {
+            let name = cd[index + 9..]
+              .split(';')
+              .next()
+              .unwrap_or("")
+              .trim()
+              .trim_matches(['"', '\''])
+              .trim();
+            if !name.is_empty() {
+              filename_hint = Some(name.to_string());
+            }
+          }
+        }
+      }
+      let max_bytes = 200 * 1024 * 1024;
+      bytes = crate::protocol_client::read_media_bytes(&mut response, max_bytes)
+        .await
+        .ok_or_else(|| "拉取失败：文件过大或读取失败".to_string())?;
+    }
+    let ext = Self::safe_media_cache_ext(mime.as_deref(), filename_hint.as_deref(), &raw_url);
+    let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+    let app_data_dir = self.app_data_dir().await;
+    let cache_dir = Self::resolve_media_cache_dir(&app_data_dir);
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("创建媒体缓存目录失败: {e}"))?;
+    let path = cache_dir.join(&cache_name);
+    std::fs::write(&path, &bytes).map_err(|e| format!("写入媒体缓存失败: {e}"))?;
+    Self::prune_media_cache_for(&app_data_dir, &cache_dir);
+    let mime_type = mime
+      .clone()
+      .filter(|m| !m.trim().is_empty())
+      .unwrap_or_else(|| Self::mime_from_cache_filename(&cache_name).to_string());
+    let text_content = Self::extract_utf8_text_preview(
+      &bytes,
+      Some(mime_type.as_str()),
+      filename_hint.as_deref().or(Some(cache_name.as_str())),
+      &raw_url,
+    );
+    Ok(CachedMediaPayload {
+      filename: cache_name,
+      mime_type,
+      size_bytes: bytes.len() as u64,
+      data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+      text_content,
+    })
+  }
+
   pub(super) fn safe_media_cache_ext(mime: Option<&str>, name: Option<&str>, url: &str) -> &'static str {
     for raw in [name.unwrap_or(""), url.split(['?', '#']).next().unwrap_or("")] {
       if let Some((_, ext)) = raw.trim().rsplit_once('.') {
@@ -222,7 +730,7 @@ impl SessionManager {
   ) -> (String, Vec<GroupMediaAttachment>) {
     const MAX_LOCAL_FILES: usize = 12;
     const MAX_LOCAL_FILE_BYTES: u64 = 50 * 1024 * 1024;
-    let cache_dir = app_data_dir.join("media_cache");
+    let cache_dir = Self::resolve_media_cache_dir(app_data_dir);
     let mut cache_dir_ready = false;
     let mut seen_paths = HashSet::<std::path::PathBuf>::new();
     let mut out_media = Vec::<GroupMediaAttachment>::new();
@@ -345,7 +853,7 @@ impl SessionManager {
     }
 
     if !out_media.is_empty() {
-      Self::prune_media_cache_dir(&cache_dir);
+      Self::prune_media_cache_for(app_data_dir, &cache_dir);
     }
     let normalized = if out_media.is_empty() {
       text.to_string()
@@ -458,7 +966,8 @@ impl SessionManager {
     crate::protocol_client::is_provider_first_party_media_url(provider_id, target_url)
   }
 
-  pub(super) fn prune_media_cache_dir(cache_dir: &Path) {
+  /// v33.2：按上限（文件个数 + 总容量字节）清理缓存目录——保留最近 10 分钟内的文件，防异步读取中断。
+  pub(super) fn prune_media_cache_dir(cache_dir: &Path, max_files: usize, max_bytes: u64) {
     let Ok(rd) = std::fs::read_dir(cache_dir) else {
       return;
     };
@@ -477,7 +986,7 @@ impl SessionManager {
       total_bytes = total_bytes.saturating_add(len);
       entries.push((path, len, modified));
     }
-    if entries.len() <= 400 && total_bytes <= 300 * 1024 * 1024 {
+    if entries.len() <= max_files && total_bytes <= max_bytes {
       return;
     }
     entries.sort_by_key(|(_, _, modified)| *modified);
@@ -486,7 +995,7 @@ impl SessionManager {
       .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     let mut remaining_count = entries.len();
     for (path, len, modified) in entries {
-      if remaining_count <= 300 && total_bytes <= 200 * 1024 * 1024 {
+      if remaining_count <= max_files && total_bytes <= max_bytes {
         break;
       }
       if modified > recent_cutoff {
@@ -499,6 +1008,16 @@ impl SessionManager {
     }
   }
 
+  /// v33.2：按「协议缓存」当前设置的上限清理缓存目录。
+  pub(super) fn prune_media_cache_for(app_data_dir: &Path, cache_dir: &Path) {
+    let prefs = Self::read_media_cache_prefs(app_data_dir);
+    Self::prune_media_cache_dir(
+      cache_dir,
+      prefs.max_files as usize,
+      (prefs.max_size_mb as u64).saturating_mul(1024 * 1024),
+    );
+  }
+
   pub(super) async fn cache_group_media_attachments(
     app_data_dir: &Path,
     provider_id: &ProviderId,
@@ -509,7 +1028,7 @@ impl SessionManager {
     if items.is_empty() {
       return items;
     }
-    let cache_dir = app_data_dir.join("media_cache");
+    let cache_dir = Self::resolve_media_cache_dir(app_data_dir);
     let _ = std::fs::create_dir_all(&cache_dir);
     let mut out = Vec::with_capacity(items.len().min(10));
     let mut wrote_file = false;
@@ -604,7 +1123,7 @@ impl SessionManager {
       out.push(item);
     }
     if wrote_file {
-      Self::prune_media_cache_dir(&cache_dir);
+      Self::prune_media_cache_for(app_data_dir, &cache_dir);
     }
     out
   }
@@ -618,7 +1137,7 @@ impl SessionManager {
     if media.is_empty() {
       return None;
     }
-    let cache_dir = app_data_dir.join("media_cache");
+    let cache_dir = Self::resolve_media_cache_dir(app_data_dir);
     let lines: Vec<String> = media
       .iter()
       .filter_map(|m| {
@@ -665,7 +1184,7 @@ impl SessionManager {
     atts: &[crate::protocol_client::DirectUploadAttachment],
   ) -> Result<Vec<GroupMediaAttachment>, String> {
     use base64::Engine as _;
-    let cache_dir = app_data_dir.join("media_cache");
+    let cache_dir = Self::resolve_media_cache_dir(app_data_dir);
     let _ = std::fs::create_dir_all(&cache_dir);
     let mut out = Vec::with_capacity(atts.len());
     for att in atts {
@@ -727,7 +1246,7 @@ impl SessionManager {
       });
     }
     if out.iter().any(|m| m.local_path.is_some()) {
-      Self::prune_media_cache_dir(&cache_dir);
+      Self::prune_media_cache_for(app_data_dir, &cache_dir);
     }
     Ok(out)
   }
@@ -767,7 +1286,7 @@ impl SessionManager {
     if items.is_empty() {
       return Vec::new();
     }
-    let cache_dir = app_data_dir.join("media_cache");
+    let cache_dir = Self::resolve_media_cache_dir(app_data_dir);
     let mut out = Vec::new();
     for item in items {
       let Some(ref local_name) = item.local_path else {
@@ -883,7 +1402,7 @@ impl SessionManager {
   ) -> Result<PathBuf, String> {
     let (app_data_dir, blob_sha_opt, sh_cfg) = {
       let locked = self.inner.lock().await;
-      let path = locked.app_data_dir.join("media_cache").join(safe_name);
+      let path = Self::resolve_media_cache_dir(&locked.app_data_dir).join(safe_name);
       if path.exists() {
         return Ok(path);
       }
@@ -917,7 +1436,7 @@ impl SessionManager {
       )
     };
 
-    let path = app_data_dir.join("media_cache").join(safe_name);
+    let path = Self::resolve_media_cache_dir(app_data_dir).join(safe_name);
     let Some(sha256) = blob_sha_opt else {
       return Err("缓存媒体文件不存在".to_string());
     };
@@ -937,7 +1456,7 @@ impl SessionManager {
       &sha256,
     )
     .await?;
-    let cache_dir = app_data_dir.join("media_cache");
+    let cache_dir = Self::resolve_media_cache_dir(app_data_dir);
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("创建媒体缓存目录失败: {e}"))?;
     let tmp_path = cache_dir.join(format!("{safe_name}.dl-{}", Uuid::new_v4().simple()));
     std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入下载媒体失败: {e}"))?;
@@ -945,7 +1464,7 @@ impl SessionManager {
       let _ = std::fs::copy(&tmp_path, &path);
       let _ = std::fs::remove_file(&tmp_path);
     }
-    Self::prune_media_cache_dir(&cache_dir);
+    Self::prune_media_cache_for(app_data_dir, &cache_dir);
     Ok(path)
   }
 

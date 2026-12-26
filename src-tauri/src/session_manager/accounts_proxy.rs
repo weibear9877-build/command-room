@@ -3164,8 +3164,8 @@ struct NodeLatencyProbe {
   checked_at_ms: u64,
 }
 
-/// 延迟缓存最大新鲜期（毫秒）：超过则下次查询时在后台重新探测（低频，不阻塞 UI）。
-const NODE_LATENCY_FRESH_MS: u64 = 90_000;
+/// 延迟缓存最大新鲜期（毫秒）：v33.2 统一改为 5 分钟，超过则下次查询时在后台重新探测（低频，不阻塞 UI）。
+const NODE_LATENCY_FRESH_MS: u64 = 300_000;
 /// 单次查询最多新排队的唯一节点探测数（防止订阅池上百节点瞬间大量请求）。
 const NODE_LATENCY_MAX_PROBE_PER_PASS: usize = 24;
 /// 全局最多 4 个节点同时在测（绝不按账号数量并发 N 次）。
@@ -3228,6 +3228,7 @@ impl SessionManager {
   pub async fn get_account_proxy_latencies(
     self: &Arc<Self>,
     app: &AppHandle,
+    force: bool,
   ) -> Vec<AccountProxyLatency> {
     let (accounts, pools, relay_enabled) = {
       let locked = self.inner.lock().await;
@@ -3353,21 +3354,32 @@ impl SessionManager {
     }
 
     // 触发过期/缺失的节点探测（后台异步，最多 NODE_LATENCY_MAX_PROBE_PER_PASS 个新排队）。
+    // v33.2：force=true（侧栏「立即测速」按钮）时跳过 5 分钟缓存、不受单次上限限制地对全部节点重测一遍。
     let now = now_ms();
     let mut to_probe: Vec<(String, String)> = Vec::new();
+    let max_probe = if force {
+      target_urls.len().max(NODE_LATENCY_MAX_PROBE_PER_PASS)
+    } else {
+      NODE_LATENCY_MAX_PROBE_PER_PASS
+    };
     {
-      let cache = node_latency_cache().lock().unwrap_or_else(|e| e.into_inner());
+      let mut cache = node_latency_cache().lock().unwrap_or_else(|e| e.into_inner());
       let mut inflight = node_latency_inflight().lock().unwrap_or_else(|e| e.into_inner());
       for (key, url) in &target_urls {
-        let fresh = cache
-          .get(key)
-          .map(|e| now.saturating_sub(e.checked_at_ms) < NODE_LATENCY_FRESH_MS)
-          .unwrap_or(false);
+        let fresh = !force
+          && cache
+            .get(key)
+            .map(|e| now.saturating_sub(e.checked_at_ms) < NODE_LATENCY_FRESH_MS)
+            .unwrap_or(false);
         if fresh || inflight.contains(key) {
           continue;
         }
-        if to_probe.len() >= NODE_LATENCY_MAX_PROBE_PER_PASS {
+        if to_probe.len() >= max_probe {
           break;
+        }
+        // force：清掉旧结果，让本次返回的列表先显示「测速中…」（pending），探测完成后由事件刷新为新数值。
+        if force {
+          cache.remove(key);
         }
         inflight.insert(key.clone());
         to_probe.push((key.clone(), url.clone()));

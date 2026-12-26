@@ -76,6 +76,8 @@ pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
 mod group_execution;
 mod media_cache;
+pub use media_cache::{MediaCacheCategoryStats, MediaCacheFileItem, MediaCacheOverview};
+pub(crate) use media_cache::{resolve_media_cache_dir_for, safe_media_cache_filename};
 mod notes_desktop_tools;
 mod webview_lifecycle;
 
@@ -2495,7 +2497,7 @@ impl SessionManager {
     let mut group_chats = locked.store.group_chats.clone();
     let mut cue_direct_chats = locked.store.cue_direct_chats.clone();
     Self::strip_cached_inline_media_from_chats(
-      &locked.app_data_dir.join("media_cache"),
+      &Self::resolve_media_cache_dir(&locked.app_data_dir),
       &mut group_chats,
       &mut cue_direct_chats,
     );
