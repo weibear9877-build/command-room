@@ -5,6 +5,7 @@ import { acceptSnapshot, closeModal, confirmAction, useStore } from "../lib/stor
 import { forceResyncCurrentFp } from "../lib/fp";
 import { Modal, Segmented } from "./common";
 import { LaunchLangField } from "./LaunchLangField";
+import { PickleSettingsPanel } from "./PickleLogin";
 import { effectiveProviderLaunchLang } from "../lib/launchLang";
 import { t, tBackend } from "../i18n";
 
@@ -67,6 +68,10 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
       )
   );
   const [rawCookies, setRawCookies] = useState("");
+  // v36：账号级「浏览器环境」覆盖：跟随平台默认 / 桌面 / 手机。
+  const [browserEnv, setBrowserEnv] = useState<string>(() =>
+    account?.browserEnv === "mobile" ? "mobile" : account?.browserEnv === "desktop" ? "desktop" : "follow"
+  );
   const [importCookies, setImportCookies] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -111,6 +116,7 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
         acc.launchLang?.trim() ||
           effectiveProviderLaunchLang(acc.providerId, isCustomProv, snap?.settings.providerLaunchLang)
       );
+      setBrowserEnv(acc.browserEnv === "mobile" ? "mobile" : acc.browserEnv === "desktop" ? "desktop" : "follow");
     }
     // v35.3：编辑已有账号（Windows）时挂载即拉取指纹种子，在弹窗内直接展示。
     setFpSeed(null);
@@ -237,7 +243,20 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           proxyPoolNodeId: common.proxyPoolNodeId,
         });
         acceptSnapshot(snap);
+        if (browserEnv !== "follow") {
+          const created =
+            (snap.activeAccount && snap.activeAccount.providerId === providerId
+              ? snap.accounts.find((a) => a.providerId === providerId && a.uuid === snap.activeAccount!.uuid)
+              : undefined) ??
+            snap.accounts
+              .filter((a) => a.providerId === providerId)
+              .sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0))[0];
+          if (created) {
+            acceptSnapshot(await api.setAccountBrowserEnv(providerId, created.uuid, browserEnv));
+          }
+        }
       } else if (account) {
+        const prevEnv = account.browserEnv === "mobile" ? "mobile" : account.browserEnv === "desktop" ? "desktop" : "follow";
         const snap = await api.renameAccount({
           providerId: account.providerId,
           uuid: account.uuid,
@@ -249,6 +268,9 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           proxyPoolNodeId: proxyMode === "pool" ? poolNodeId ?? "" : "",
         });
         acceptSnapshot(snap);
+        if (browserEnv !== prevEnv) {
+          acceptSnapshot(await api.setAccountBrowserEnv(account.providerId, account.uuid, browserEnv));
+        }
       }
       closeModal();
       // v32.1: new web account / edited account — push the .fp-single-hole geometry immediately
@@ -471,6 +493,24 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           />
         </div>
 
+        {/* v36：账号级「浏览器环境」覆盖（桌面（默认）/ 手机），优先于平台级「浏览器环境」 */}
+        <div className="field">
+          <span className="field-label">{t("浏览器环境")}</span>
+          <Segmented
+            ariaLabel={t("浏览器环境")}
+            value={browserEnv}
+            onChange={setBrowserEnv}
+            options={[
+              { value: "follow", label: t("跟随平台默认") },
+              { value: "desktop", label: t("桌面") },
+              { value: "mobile", label: t("手机") },
+            ]}
+          />
+          <span className="field-hint">
+            {t("账号级覆盖平台级；默认「桌面」= 指纹参数与原来完全一致。选「手机」时套用该平台设置里的手机预设 / 手动微调（在「管理账号与平台」里设置）。")}
+          </span>
+        </div>
+
         {/* v35.3：指纹种子与「换新指纹」——不用退出「账号设置」弹窗就能看指纹、换指纹 */}
         {!creating && account && snapshot.platform === "windows" ? (
           <div className="field fp-seed-field">
@@ -497,6 +537,13 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
               {fpMsg ? <span className="fp-seed-msg ok">{fpMsg}</span> : null}
               {fpErr ? <span className="fp-seed-msg err">{tBackend(fpErr)}</span> : null}
             </div>
+          </div>
+        ) : null}
+
+        {!creating && account && account.providerId === "pickle" ? (
+          <div className="field">
+            <span className="field-label">{t("Pickle 协议设置（画像 / 请求头高级设置 / Build 锁）")}</span>
+            <PickleSettingsPanel acc={account} onError={setError} />
           </div>
         ) : null}
 

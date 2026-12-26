@@ -106,7 +106,9 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
             ? "dot"
             : acc.providerId === "gemini" && snapshot.geminiBrowserWaitingUuid === acc.uuid
               ? "gemini"
-              : null
+              : acc.providerId === "pickle" && snapshot.pickleBrowserWaitingUuid === acc.uuid
+                ? "pickle"
+                : null
       : null;
 
   const openOrFocus = async () => {
@@ -114,6 +116,11 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
     setBusy("open");
     setLaunching(true);
     try {
+      if (acc.providerId === "pickle") {
+        acceptSnapshot(await api.startPickleBrowserLogin(acc.uuid));
+        fp.reload();
+        return;
+      }
       await api.ensureFpAccountRunning(acc.providerId, acc.uuid, true);
       fp.reload();
     } catch (err) {

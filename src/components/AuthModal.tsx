@@ -4,6 +4,7 @@ import * as api from "../lib/ipc";
 import { acceptSnapshot, closeModal, setModal, useStore } from "../lib/store";
 import { openExternalUrl } from "../lib/ipc";
 import { Modal, Segmented, Spinner } from "./common";
+import { PickleLogin } from "./PickleLogin";
 import { t, tBackend } from "../i18n";
 
 type XdTab = "qr" | "sms" | "cookie";
@@ -222,7 +223,8 @@ export function AuthModal() {
     (providerId === "cue" && snapshot.cueBrowserWaitingUuid === uuid) ||
     (providerId === "hark" && snapshot.harkBrowserWaitingUuid === uuid) ||
     (providerId === "dot" && snapshot.dotBrowserWaitingUuid === uuid) ||
-    (providerId === "gemini" && snapshot.geminiBrowserWaitingUuid === uuid);
+    (providerId === "gemini" && snapshot.geminiBrowserWaitingUuid === uuid) ||
+    (providerId === "pickle" && snapshot.pickleBrowserWaitingUuid === uuid);
 
   const run = async (fn: () => Promise<void>) => {
     if (busy) return;
@@ -509,6 +511,8 @@ export function AuthModal() {
     );
   } else if (providerId === "xiaodou") {
     content = <XiaodouLogin acc={acc} onError={setError} isIos={isIos} />;
+  } else if (providerId === "pickle") {
+    content = <PickleLogin acc={acc} onError={setError} isIos={isIos} />;
   } else {
     content = (
       <div className="auth-body">
@@ -541,7 +545,7 @@ export function AuthModal() {
         <button type="button" className="btn" onClick={closeModal}>
           {t("关闭")}
         </button>
-        {providerId !== "xiaodou" && providerId !== "cue" && providerId !== "dot" && providerId !== "gemini" && providerId !== "hark" ? (
+        {providerId !== "xiaodou" && providerId !== "cue" && providerId !== "dot" && providerId !== "gemini" && providerId !== "hark" && providerId !== "pickle" ? (
           <button type="button" className="btn primary" onClick={() => void setModal({ kind: "none" })}>
             {t("完成")}
           </button>

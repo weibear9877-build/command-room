@@ -1089,7 +1089,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v35.5</div>
+          <div className="settings-nav-footer">Helm v36</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

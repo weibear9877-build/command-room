@@ -493,10 +493,14 @@ export function DirectChatPane({
         emptyTitle={
           isCue
             ? t("{0} 原生单聊已就绪", provider?.shortName ?? "Cue")
-            : t("{0} 原生轻量单聊已就绪", provider?.shortName ?? acc.providerId)
+            : acc.providerId === "pickle"
+              ? t("{0} 原生协议单聊已就绪", provider?.shortName ?? "Pickle")
+              : t("{0} 原生轻量单聊已就绪", provider?.shortName ?? acc.providerId)
         }
         emptyDesc={
-          acc.providerId === "muse"
+          acc.providerId === "pickle"
+            ? t("已直连 Pickle 协议（独立设备身份 / 独立代理 / SSE 流式回复），支持图片、附件与授权审批卡片。")
+            : acc.providerId === "muse"
             ? t("已直连 Muse 协议，支持实时流式回复与图片/文件附件。")
             : acc.providerId === "hark"
               ? t("已直连 Hark 协议，支持实时流式回复。")

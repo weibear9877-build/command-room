@@ -11,7 +11,7 @@ import {
   useStore,
 } from "../lib/store";
 import { localizeAccountAlias } from "../lib/quota";
-import { Modal, ProviderLogo } from "./common";
+import { Modal, ProviderLogo, Segmented } from "./common";
 import { LaunchLangField } from "./LaunchLangField";
 import { effectiveProviderLaunchLang } from "../lib/launchLang";
 import { Icon } from "./Icons";
@@ -27,7 +27,69 @@ type EditingDraft = {
   allowedHosts: string;
   /** v35.5：统一五档语言（system / proxy / en-US / ja-JP / 手填 BCP-47 语言码）。 */
   launchLang: string;
+  /** v36：平台级「浏览器环境」：desktop（默认，指纹参数零改动）/ mobile（手机预设 + 手动微调）。 */
+  envMode: "desktop" | "mobile";
+  envPreset: string;
+  envPlatform: string;
+  envWebgl: string;
+  envScreen: string;
+  envConcurrency: string;
+  envMemory: string;
+  envUserAgent: string;
 };
+
+/** v36：三套手机预设（与后端 fp_browser::MOBILE_ENV_PRESETS 完全一致）。 */
+const MOBILE_ENV_PRESETS = [
+  {
+    id: "pixel9",
+    label: "Android 15 · Google Pixel 9（默认推荐）",
+    platform: "android:15.0.0:arm64:Pixel 9",
+    webgl: "ARM Mali-G715|ARM|Mali-G715",
+    screen: "412x915x24@2.625",
+    concurrency: 8,
+    memory: 8,
+  },
+  {
+    id: "galaxy_s24",
+    label: "Android 14 · Galaxy S24",
+    platform: "android:14.0.0:arm64:SM-S921B",
+    webgl: "Qualcomm Adreno 740|Qualcomm|Adreno (TM) 740",
+    screen: "360x780x24@3",
+    concurrency: 8,
+    memory: 8,
+  },
+  {
+    id: "iphone16pro",
+    label: "iOS 18 · iPhone 16 Pro",
+    platform: "ios:18.2:arm64",
+    webgl: "Apple GPU (iOS)|Apple Inc.|Apple GPU",
+    screen: "393x852x24@3",
+    concurrency: 6,
+    memory: 8,
+  },
+];
+
+function envDraftFromSnapshot(providerId: string, map: Record<string, import("../types").BrowserEnvConfig> | undefined): Pick<EditingDraft, "envMode" | "envPreset" | "envPlatform" | "envWebgl" | "envScreen" | "envConcurrency" | "envMemory" | "envUserAgent"> {
+  const cfg = map?.[providerId] ?? map?.[providerId.toLowerCase()];
+  if (!cfg || cfg.mode !== "mobile") {
+    return { envMode: "desktop", envPreset: "pixel9", envPlatform: "", envWebgl: "", envScreen: "", envConcurrency: "", envMemory: "", envUserAgent: "" };
+  }
+  const preset = MOBILE_ENV_PRESETS.find((p) => p.id === cfg.preset) ?? MOBILE_ENV_PRESETS[0];
+  return {
+    envMode: "mobile",
+    envPreset: preset.id,
+    envPlatform: cfg.platform ?? "",
+    envWebgl: cfg.webgl ?? "",
+    envScreen: cfg.screen ?? "",
+    envConcurrency: cfg.concurrency != null ? String(cfg.concurrency) : "",
+    envMemory: cfg.memory != null ? String(cfg.memory) : "",
+    envUserAgent: cfg.userAgent ?? "",
+  };
+}
+
+function presetDefaults(id: string) {
+  return MOBILE_ENV_PRESETS.find((p) => p.id === id) ?? MOBILE_ENV_PRESETS[0];
+}
 
 // v35.5：每平台「语言」五档（跟随系统 / 跟随代理 / 英文 / 日文 / 手填）——默认：AI 协议平台
 // （cue/hark/muse/dot/gemini）英文 en-US，其他平台（outlook / 自定义平台 / xiaodou 等）跟随系统；
@@ -209,6 +271,7 @@ export function ManageModal() {
       entryUrl: rec.entryUrl,
       allowedHosts: (rec.allowedHosts ?? []).join(", "),
       launchLang: effectiveLaunchLang(rec.id, true, snapshot?.settings.providerLaunchLang),
+      ...envDraftFromSnapshot(rec.id, snapshot?.settings.providerBrowserEnv),
     });
   };
 
@@ -223,6 +286,7 @@ export function ManageModal() {
       entryUrl: p.entryUrl ?? "",
       allowedHosts: (p.allowedHosts ?? []).join(", "),
       launchLang: effectiveLaunchLang(p.id, false, snapshot?.settings.providerLaunchLang),
+      ...envDraftFromSnapshot(p.id, snapshot?.settings.providerBrowserEnv),
     });
   };
 
@@ -231,10 +295,28 @@ export function ManageModal() {
     setEditBusy(true);
     setError("");
     try {
+      const envConfig = () => {
+        if (editing.envMode !== "mobile") return { mode: "desktop" as const };
+        const num = (raw: string) => {
+          const n = Number.parseInt(raw.trim(), 10);
+          return Number.isFinite(n) && n > 0 ? Math.min(64, n) : null;
+        };
+        return {
+          mode: "mobile" as const,
+          preset: editing.envPreset || "pixel9",
+          platform: editing.envPlatform.trim() || null,
+          webgl: editing.envWebgl.trim() || null,
+          screen: editing.envScreen.trim() || null,
+          concurrency: num(editing.envConcurrency),
+          memory: num(editing.envMemory),
+          userAgent: editing.envUserAgent.trim() || null,
+        };
+      };
       if (editing.builtin) {
-        // 内置平台只保存「浏览器启动语言」，站点信息只读不改。
+        // 内置平台只保存「浏览器启动语言」与「浏览器环境」，站点信息只读不改。
         const snap = await api.setProviderLaunchLang(editing.providerId, editing.launchLang);
         acceptSnapshot(snap);
+        acceptSnapshot(await api.setProviderBrowserEnv(editing.providerId, envConfig()));
       } else {
         const snap = await api.updateCustomProvider({
           providerId: editing.providerId,
@@ -245,6 +327,7 @@ export function ManageModal() {
           launchLang: editing.launchLang,
         });
         acceptSnapshot(snap);
+        acceptSnapshot(await api.setProviderBrowserEnv(editing.providerId, envConfig()));
       }
       setEditing(null);
     } catch (err) {
@@ -484,6 +567,96 @@ export function ManageModal() {
                         onChange={(v) => setEditing({ ...editing, launchLang: v })}
                       />
                     </div>
+                    {/* v36：全平台（含自定义平台）「浏览器环境」：桌面（默认）/ 手机（预设 + 手动微调） */}
+                    <div className="field">
+                      <span className="field-label">{t("浏览器环境")}</span>
+                      <Segmented<"desktop" | "mobile">
+                        ariaLabel={t("浏览器环境")}
+                        value={editing.envMode}
+                        onChange={(v) => {
+                          if (v === "desktop") {
+                            setEditing({ ...editing, envMode: "desktop" });
+                            return;
+                          }
+                          if (editing.envMode === "mobile") return;
+                          const p = presetDefaults(editing.envPreset);
+                          setEditing({
+                            ...editing,
+                            envMode: "mobile",
+                            envPreset: p.id,
+                            envPlatform: editing.envPlatform || p.platform,
+                            envWebgl: editing.envWebgl || p.webgl,
+                            envScreen: editing.envScreen || p.screen,
+                            envConcurrency: editing.envConcurrency || String(p.concurrency),
+                            envMemory: editing.envMemory || String(p.memory),
+                          });
+                        }}
+                        options={[
+                          { value: "desktop", label: t("桌面（默认）") },
+                          { value: "mobile", label: t("手机") },
+                        ]}
+                      />
+                      <span className="field-hint">
+                        {editing.envMode === "mobile"
+                          ? t("手机环境：使用手机机型预设（Android / iOS）拉起 Moltskin；账号在「账号设置」里可单独覆盖。")
+                          : t("桌面（默认）：指纹参数与原来完全一致，绝不追加任何新参数。")
+                        }
+                      </span>
+                    </div>
+                    {editing.envMode === "mobile" ? (
+                      <div className="pickle-panel">
+                        <label className="field">
+                          <span className="field-label">{t("手机预设")}</span>
+                          <select
+                            className="input select"
+                            disabled={editBusy}
+                            value={editing.envPreset}
+                            onChange={(ev) => {
+                              const p = presetDefaults(ev.target.value);
+                              setEditing({
+                                ...editing,
+                                envPreset: p.id,
+                                envPlatform: p.platform,
+                                envWebgl: p.webgl,
+                                envScreen: p.screen,
+                                envConcurrency: String(p.concurrency),
+                                envMemory: String(p.memory),
+                              });
+                            }}
+                          >
+                            {MOBILE_ENV_PRESETS.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {t(p.label)}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <div className="pickle-small pickle-mono">
+                          --moltskin-platform={editing.envPlatform || presetDefaults(editing.envPreset).platform} · --moltskin-webgl={editing.envWebgl || presetDefaults(editing.envPreset).webgl} · --moltskin-screen={editing.envScreen || presetDefaults(editing.envPreset).screen} · --window-size={presetDefaults(editing.envPreset).id === "pixel9" ? "412,915" : presetDefaults(editing.envPreset).id === "galaxy_s24" ? "360,780" : "393,852"}
+                        </div>
+                        {editing.envPreset === "iphone16pro" ? (
+                          <div className="pickle-small pickle-warn">
+                            {t("小字提示：底层网络仍为 Chromium BoringSSL，高风控站点建议优先用 Android 画像。")}
+                          </div>
+                        ) : null}
+                        <details className="pickle-dd">
+                          <summary>{t("高级 / 手动修改")}</summary>
+                          <div className="auth-form">
+                            <input className="input" placeholder={t("platform，如 android:15.0.0:arm64:Pixel 9")} value={editing.envPlatform} disabled={editBusy} onChange={(ev) => setEditing({ ...editing, envPlatform: ev.target.value })} />
+                            <input className="input" placeholder={t("webgl，如 ARM Mali-G715|ARM|Mali-G715")} value={editing.envWebgl} disabled={editBusy} onChange={(ev) => setEditing({ ...editing, envWebgl: ev.target.value })} />
+                            <input className="input" placeholder={t("screen，如 412x915x24@2.625")} value={editing.envScreen} disabled={editBusy} onChange={(ev) => setEditing({ ...editing, envScreen: ev.target.value })} />
+                            <div className="auth-row">
+                              <input className="input" placeholder={t("CPU 并发核数（如 8）")} value={editing.envConcurrency} disabled={editBusy} onChange={(ev) => setEditing({ ...editing, envConcurrency: ev.target.value.replace(/[^0-9]/g, "").slice(0, 2) })} />
+                              <input className="input" placeholder={t("内存 GB（如 8）")} value={editing.envMemory} disabled={editBusy} onChange={(ev) => setEditing({ ...editing, envMemory: ev.target.value.replace(/[^0-9]/g, "").slice(0, 2) })} />
+                            </div>
+                            <input className="input" placeholder={t("User-Agent（留空 = 自动按所选机型生成，避免冲突）")} value={editing.envUserAgent} disabled={editBusy} onChange={(ev) => setEditing({ ...editing, envUserAgent: ev.target.value })} />
+                            <div className="pickle-small">
+                              {t("手动填写的 platform / webgl / screen 会原样传给 --moltskin-* 参数（值不得含 moltskin 或换行）；UA 留空则自动按所选机型生成。")}
+                            </div>
+                          </div>
+                        </details>
+                      </div>
+                    ) : null}
                     <div className="manage-edit-actions">
                       <button type="button" className="btn sm" disabled={editBusy} onClick={() => setEditing(null)}>
                         {t("取消")}

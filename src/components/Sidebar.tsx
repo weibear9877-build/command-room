@@ -383,7 +383,7 @@ const GroupRow = React.memo(function GroupRow({ snapshot, group, active, preview
 
 // v32.3 路线B：这些纯协议服务的账号没有可打开的网页窗口（其余 Windows 账号都可一键打开/置顶独立浏览器窗口）。
 function providerHasWebWindow(providerId: string): boolean {
-  return providerId !== "cue" && providerId !== "dot" && providerId !== "gemini";
+  return providerId !== "cue" && providerId !== "dot" && providerId !== "gemini" && providerId !== "pickle";
 }
 
 // v33.0：侧栏悬停「协议聊天」图标 — 支持协议模式的服务（Muse / Hark / 小豆，以及原生协议的 Cue / Dot / Gemini）。

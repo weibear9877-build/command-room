@@ -63,7 +63,7 @@ function singleRouteShort(snapshot: ManagerSnapshot, acc: AccountRecord): { labe
 
 // v35.3：支持协议登录态探测 / 切协议的平台（Cue / Hark / Muse / Dot / Gemini / 小豆）。
 function providerSupportsProtocolLogin(providerId: string): boolean {
-  return providerId === "cue" || providerId === "hark" || providerId === "muse" || providerId === "dot" || providerId === "gemini" || providerId === "xiaodou";
+  return providerId === "cue" || providerId === "hark" || providerId === "muse" || providerId === "dot" || providerId === "gemini" || providerId === "xiaodou" || providerId === "pickle";
 }
 
 // v35.3：Windows 桌面端，尚未登录成功的账号（含 Cue / Hark / Dot / Gemini / Muse / 小豆 与全部网页账号）
@@ -94,13 +94,13 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
   // v35.5：Cue / Dot / Gemini 只有协议登录、没有可打开的网页窗口——状态卡主按钮改为直接拉起/置顶
   // Moltskin 登录授权窗（startCueBrowserLogin / startDotBrowserLogin / startGeminiBrowserLogin），
   // 不再调用 ensureFpAccountRunning（避免报「该账号只有协议模式，没有可打开的网页窗口」）。
-  const isAuthWindowProvider = acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini";
+  const isAuthWindowProvider = acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" || acc.providerId === "pickle";
   const [busy, setBusy] = useState<"" | "open" | "sleep" | "rotate">("");
   const [launching, setLaunching] = useState(false);
   // v35.3：「我已登录，同步 Cookie / 切协议」按钮状态 + 内联提示
   const [syncingLogin, setSyncingLogin] = useState(false);
   const [syncHint, setSyncHint] = useState<{ ok: boolean; text: string } | null>(null);
-  const canSyncLoginCookies = isWindows && providerSupportsProtocolLogin(acc.providerId) && acc.authState !== "authenticated";
+  const canSyncLoginCookies = isWindows && providerSupportsProtocolLogin(acc.providerId) && acc.authState !== "authenticated" && acc.providerId !== "pickle";
   const status: "running" | "launching" | "sleeping" = launching || fp.state === null ? "launching" : running ? "running" : "sleeping";
   const statusText = fp.state === null && !launching ? t("查询中…") : launching ? t("启动中") : running ? t("浏览器窗口运行中") : t("已休眠释放");
 
@@ -134,11 +134,13 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
     setLaunching(true);
     try {
       if (isAuthWindowProvider) {
-        // v35.5：Cue / Dot / Gemini 直接打开或置顶 Moltskin 登录授权窗（后端登记等待状态 → AuthWaitStage）。
+        // v35.5：Cue / Dot / Gemini / Pickle 直接打开或置顶 Moltskin 登录授权窗（后端登记等待状态 → AuthWaitStage）。
         if (acc.providerId === "cue") {
           acceptSnapshot(await api.startCueBrowserLogin(acc.uuid));
         } else if (acc.providerId === "dot") {
           acceptSnapshot(await api.startDotBrowserLogin(acc.uuid));
+        } else if (acc.providerId === "pickle") {
+          acceptSnapshot(await api.startPickleBrowserLogin(acc.uuid));
         } else {
           acceptSnapshot(await api.startGeminiBrowserLogin(acc.uuid));
         }
@@ -205,7 +207,7 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
   };
 
   const relogin = () => {
-    if (acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" || acc.providerId === "hark" || acc.providerId === "xiaodou") {
+    if (acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" || acc.providerId === "hark" || acc.providerId === "xiaodou" || acc.providerId === "pickle") {
       setModal({ kind: "auth", providerId: acc.providerId, uuid: acc.uuid });
       return;
     }
@@ -348,6 +350,15 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
               {isAuthWindowProvider ? t("打开登录授权窗口") : t("打开 / 置顶浏览器窗口")}
             </button>
             <div className="wsc-sub-actions">
+              {acc.providerId === "pickle" ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setModal({ kind: "auth", providerId: acc.providerId, uuid: acc.uuid })}
+                >
+                  {t("短信验证码 / 邀请码登录")}
+                </button>
+              ) : null}
               {canSyncLoginCookies ? (
                 <button
                   type="button"
@@ -387,6 +398,10 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
             </div>
           </div>
 
+          {acc.providerId === "pickle" && acc.pickleWaitState ? (
+            <PickleWaitCard acc={acc} />
+          ) : null}
+
           {syncHint ? (
             <div className={`wsc-sync-hint ${syncHint.ok ? "ok" : "err"}`} role="status">
               {tBackend(syncHint.text)}
@@ -394,7 +409,9 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
           ) : null}
 
           <div className="wsc-note">
-            {t("独立原生浏览器窗口（Moltskin 159）：同一资料目录、FP # 种子、代理、时区完全隔离；分屏请用 Win11 自带贴靠（鼠标悬停窗口右上角 □ 或 Win + ← / →）。")}
+            {acc.providerId === "pickle"
+              ? t("Pickle 纯协议平台：无网页聊天；已登录后自动进入协议聊天窗。未登录时主按钮拉起独立指纹浏览器做谷歌授权，也可点「短信验证码 / 邀请码登录」。")
+              : t("独立原生浏览器窗口（Moltskin 159）：同一资料目录、FP # 种子、代理、时区完全隔离；分屏请用 Win11 自带贴靠（鼠标悬停窗口右上角 □ 或 Win + ← / →）。")}
           </div>
         </div>
       </div>
@@ -402,8 +419,109 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
   );
 }
 
+// v36：Pickle 等待队列卡片（WebStage 内嵌）：邀请链接/邀请码验证 + 打开指纹浏览器（或📱手机环境）+ 立即检测。
+function PickleWaitCard({ acc }: { acc: AccountRecord }) {
+  const [invite, setInvite] = useState(acc.pickleInvite ?? "");
+  const [busy, setBusy] = useState(false);
+  const [hint, setHint] = useState<{ ok: boolean; text: string } | null>(null);
+  const run = async (fn: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await fn();
+    } catch (err) {
+      setHint({ ok: false, text: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="pickle-wait-card">
+      <div className="pickle-wait-title">
+        {t("等待邀请激活（{0}）", acc.pickleWaitState ?? "waitlist")}
+      </div>
+      <div className="pickle-small">
+        {t("登录会话已保存在本机（不用重新收验证码）；系统每 6–8 秒自动复查，激活后自动进入 Pickle 协议聊天。")}
+      </div>
+      <div className="auth-row">
+        <input
+          className="input"
+          placeholder={t("粘贴邀请链接或邀请码")}
+          value={invite}
+          disabled={busy}
+          onChange={(e) => setInvite(e.target.value)}
+        />
+        <button
+          type="button"
+          className="btn sm"
+          disabled={busy || !invite.trim()}
+          onClick={() =>
+            void run(async () => {
+              const res = await api.verifyPickleInvite(acc.uuid, invite.trim());
+              setHint({ ok: res.ok, text: res.message });
+            })
+          }
+        >
+          {t("验证有效性")}
+        </button>
+      </div>
+      <div className="wsc-sub-actions">
+        <button
+          type="button"
+          className="btn sm"
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              acceptSnapshot(await api.openPickleInviteWindow(acc.uuid, invite.trim() || null, false));
+              setHint({ ok: true, text: t("已在指纹浏览器打开邀请链接：用对应手机号登录并接受邀请。") });
+            })
+          }
+        >
+          {t("指纹浏览器打开邀请链接")}
+        </button>
+        <button
+          type="button"
+          className="btn sm"
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              acceptSnapshot(await api.openPickleInviteWindow(acc.uuid, invite.trim() || null, true));
+              setHint({ ok: true, text: t("已用「📱 手机环境」临时打开邀请链接（不改平台设置）。") });
+            })
+          }
+        >
+          {t("📱 手机环境打开")}
+        </button>
+        <button
+          type="button"
+          className="btn sm primary"
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              const snap = await api.refreshPickleAccountStatus(acc.uuid);
+              acceptSnapshot(snap);
+              const updated = snap.accounts.find((a) => a.providerId === "pickle" && a.uuid === acc.uuid);
+              if (updated?.authState === "authenticated" && !updated.pickleWaitState) {
+                setHint({ ok: true, text: t("邀请已接受，账号已激活并进入 Pickle 协议聊天") });
+              } else {
+                setHint({ ok: true, text: t("仍在等待激活，系统会继续自动复查。") });
+              }
+            })
+          }
+        >
+          {t("我已接受邀请，立即检测")}
+        </button>
+      </div>
+      <div className="pickle-small pickle-warn">
+        {t("如无效或仍处于等待队列，请在手机端用对应手机号打开邀请链接接受邀请后，再点刷新/重试")}
+      </div>
+      {hint ? <div className={`wsc-sync-hint ${hint.ok ? "ok" : "err"}`}>{tBackend(hint.text)}</div> : null}
+    </div>
+  );
+}
+
 // ---------- auth-wait stage (standalone native fingerprint browser waiting for login) ----------
-function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; provider?: ProviderInfo; snapshot: ManagerSnapshot; kind: "cue" | "hark" | "dot" | "gemini" }) {
+function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; provider?: ProviderInfo; snapshot: ManagerSnapshot; kind: "cue" | "hark" | "dot" | "gemini" | "pickle" }) {
   const fp = useFpAccountState(acc.uuid, true);
   const route = singleRouteShort(snapshot, acc);
   const [busy, setBusy] = useState(false);
@@ -441,6 +559,7 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
       if (kind === "cue") acceptSnapshot(await api.cancelCueBrowserWaiting(acc.uuid));
       else if (kind === "hark") acceptSnapshot(await api.cancelHarkBrowserWaiting(acc.uuid));
       else if (kind === "dot") acceptSnapshot(await api.cancelDotBrowserLogin(acc.uuid));
+      else if (kind === "pickle") acceptSnapshot(await api.cancelPickleBrowserWaiting(acc.uuid));
       else acceptSnapshot(await api.cancelGeminiBrowserLogin(acc.uuid));
     } catch (err) {
       notifyInlineError(err);
@@ -453,12 +572,33 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
       if (kind === "cue") acceptSnapshot(await api.startCueBrowserLogin(acc.uuid));
       else if (kind === "hark") acceptSnapshot(await api.reopenHarkBrowserLogin(acc.uuid));
       else if (kind === "dot") acceptSnapshot(await api.startDotBrowserLogin(acc.uuid));
+      else if (kind === "pickle") acceptSnapshot(await api.startPickleBrowserLogin(acc.uuid));
       else acceptSnapshot(await api.startGeminiBrowserLogin(acc.uuid));
       fp.reload();
     } catch (err) {
       notifyInlineError(err);
     } finally {
       setBusy(false);
+    }
+  };
+  const refreshPickle = async () => {
+    if (busy || syncingLogin) return;
+    setSyncingLogin(true);
+    setSyncHint(null);
+    try {
+      const snap = await api.refreshPickleAccountStatus(acc.uuid);
+      acceptSnapshot(snap);
+      const updated = snap.accounts.find((a) => a.providerId === "pickle" && a.uuid === acc.uuid);
+      if (updated?.pickleWaitState) {
+        setSyncHint({ ok: true, text: t("仍在等待队列（{0}）：请先接受邀请，系统会自动复查。", updated.pickleWaitState) });
+      } else if (updated?.authState === "authenticated") {
+        setSyncHint({ ok: true, text: t("Pickle 已登录，进入协议聊天") });
+      }
+      fp.reload();
+    } catch (err) {
+      setSyncHint({ ok: false, text: String(err) });
+    } finally {
+      setSyncingLogin(false);
     }
   };
   const rotateSeed = async () => {
@@ -536,7 +676,9 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
             </div>
           </div>
           <div className="wsc-hint">
-            {t("已在独立的指纹浏览器窗口中打开 {0} 授权页，完成登录后会自动回传凭据；窗口被关闭可点下方按钮重新打开。", provider?.shortName ?? acc.providerId)}
+            {kind === "pickle"
+              ? t("已在独立的指纹浏览器窗口中打开 Pickle Google 授权页；默认不抢注系统协议，若没有自动捕获，请在登录弹窗（短信验证码 / 邀请码登录）里粘贴回调 URL 或 Token。")
+              : t("已在独立的指纹浏览器窗口中打开 {0} 授权页，完成登录后会自动回传凭据；窗口被关闭可点下方按钮重新打开。", provider?.shortName ?? acc.providerId)}
           </div>
           <div className="wsc-actions">
             <button type="button" className="btn primary wsc-open" disabled={busy} onClick={() => void reopen()}>
@@ -544,15 +686,27 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
               {running ? t("重新打开授权窗口") : t("打开授权窗口")}
             </button>
             <div className="wsc-sub-actions">
-              <button
-                type="button"
-                className="btn sync-login-btn"
-                disabled={busy || syncingLogin}
-                onClick={() => void syncLoginCookies()}
-              >
-                {syncingLogin ? <Spinner size={12} /> : null}
-                {syncingLogin ? t("同步中…") : t("我已登录，同步 Cookie / 切协议")}
-              </button>
+              {kind === "pickle" ? (
+                <button
+                  type="button"
+                  className="btn sync-login-btn"
+                  disabled={busy || syncingLogin}
+                  onClick={() => void refreshPickle()}
+                >
+                  {syncingLogin ? <Spinner size={12} /> : null}
+                  {syncingLogin ? t("检测中…") : t("重新检测 / 登录")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn sync-login-btn"
+                  disabled={busy || syncingLogin}
+                  onClick={() => void syncLoginCookies()}
+                >
+                  {syncingLogin ? <Spinner size={12} /> : null}
+                  {syncingLogin ? t("同步中…") : t("我已登录，同步 Cookie / 切协议")}
+                </button>
+              )}
               {isWindows ? (
                 <button type="button" className="btn" disabled={busy} onClick={() => void rotateSeed()}>
                   {t("换新指纹")}
@@ -577,27 +731,40 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
   );
 }
 
-function waitingKindFor(snapshot: ManagerSnapshot, acc: AccountRecord): "cue" | "hark" | "dot" | "gemini" | null {
+function waitingKindFor(snapshot: ManagerSnapshot, acc: AccountRecord): "cue" | "hark" | "dot" | "gemini" | "pickle" | null {
   if (snapshot.platform !== "windows") return null;
   if (acc.providerId === "cue" && snapshot.cueBrowserWaitingUuid === acc.uuid) return "cue";
   if (acc.providerId === "hark" && snapshot.harkBrowserWaitingUuid === acc.uuid) return "hark";
   if (acc.providerId === "dot" && snapshot.dotBrowserWaitingUuid === acc.uuid) return "dot";
   if (acc.providerId === "gemini" && snapshot.geminiBrowserWaitingUuid === acc.uuid) return "gemini";
+  if (acc.providerId === "pickle" && snapshot.pickleBrowserWaitingUuid === acc.uuid) return "pickle";
   return null;
 }
 
 // ---------- v35: iOS 纯协议提示卡（绝不渲染网页舞台 / 网页弹窗） ----------
 function IosProtocolOnlyStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: ProviderInfo; snapshot: ManagerSnapshot }) {
   const presence = resolveAccountPresence(snapshot, acc);
+  const isPickle = acc.providerId === "pickle";
+  const refreshPickle = async () => {
+    try {
+      acceptSnapshot(await api.refreshPickleAccountStatus(acc.uuid));
+    } catch (err) {
+      notifyInlineError(err);
+    }
+  };
   return (
     <div className="ios-proto-stage">
       <div className="ios-proto-card">
         <div className="ios-proto-icon">
           <Icon name="proto-chat" size={30} />
         </div>
-        <div className="ios-proto-title">{t("iOS 版仅支持纯协议模式")}</div>
+        <div className="ios-proto-title">
+          {isPickle ? t("Pickle 请在电脑端登录后同步") : t("iOS 版仅支持纯协议模式")}
+        </div>
         <div className="ios-proto-desc">
-          {t("请在电脑端指纹浏览器登录后同步账号（谷歌云盘 / Cloudflare 实时同步 / 局域网直传均可）；iPhone 端不再打开网页聊天与网页弹窗。")}
+          {isPickle
+            ? t("手机端不支持 Pickle 登录（短信与谷歌授权均不提供）。请在电脑端 Helm 登录 Pickle，保持电脑端在线自动续票，iPhone 端用同步过来的 5 分钟短票直接发消息；短票过期时仍可查看全部历史记录。")
+            : t("请在电脑端指纹浏览器登录后同步账号（谷歌云盘 / Cloudflare 实时同步 / 局域网直传均可）；iPhone 端不再打开网页聊天与网页弹窗。")}
         </div>
         <div className="ios-proto-acc">
           <AccountAvatar acc={acc} provider={provider} size={36} presence={presence.state} />
@@ -605,6 +772,7 @@ function IosProtocolOnlyStage({ acc, provider, snapshot }: { acc: AccountRecord;
             <div className="ios-proto-acc-name">{localizeAccountAlias(acc.alias)}</div>
             <div className="ios-proto-acc-sub">
               {provider?.shortName ?? acc.providerId}
+              {acc.pickleWaitState ? ` · ${t("等待队列（{0}）", acc.pickleWaitState)}` : ""}
               {presence.state === "offline" ? ` · ${t("需在电脑端重新登录后同步")}` : ` · ${presence.label}`}
             </div>
           </div>
@@ -613,15 +781,21 @@ function IosProtocolOnlyStage({ acc, provider, snapshot }: { acc: AccountRecord;
           <button type="button" className="btn primary" onClick={() => openSettings("sync")}>
             {t("打开同步设置")}
           </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              void setModal({ kind: "auth", providerId: acc.providerId, uuid: acc.uuid });
-            }}
-          >
-            {t("协议登录方式")}
-          </button>
+          {isPickle ? (
+            <button type="button" className="btn" onClick={() => void refreshPickle()}>
+              {t("重新检测")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                void setModal({ kind: "auth", providerId: acc.providerId, uuid: acc.uuid });
+              }}
+            >
+              {t("协议登录方式")}
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -681,11 +855,18 @@ export function Stage() {
   } else if (acc) {
     const waitKind = waitingKindFor(snapshot, acc);
     if (isIos) {
-      content = usesNativeDirectStage(acc, snapshot.platform) ? (
-        <DirectChatPane acc={acc} provider={provider} snapshot={snapshot} />
-      ) : (
-        <IosProtocolOnlyStage acc={acc} provider={provider} snapshot={snapshot} />
-      );
+      content =
+        acc.providerId === "pickle" ? (
+          acc.authState === "authenticated" ? (
+            <DirectChatPane acc={acc} provider={provider} snapshot={snapshot} />
+          ) : (
+            <IosProtocolOnlyStage acc={acc} provider={provider} snapshot={snapshot} />
+          )
+        ) : usesNativeDirectStage(acc, snapshot.platform) ? (
+          <DirectChatPane acc={acc} provider={provider} snapshot={snapshot} />
+        ) : (
+          <IosProtocolOnlyStage acc={acc} provider={provider} snapshot={snapshot} />
+        );
     } else if (waitKind) {
       content = <AuthWaitStage acc={acc} provider={provider} snapshot={snapshot} kind={waitKind} />;
     } else if (shouldShowWebStatusCard(snapshot, acc)) {
@@ -704,7 +885,7 @@ export function Stage() {
           desc={
             isIos
               ? t("iOS 版仅支持纯协议模式：请在电脑端登录账号后，用同步（谷歌云盘 / Cloudflare 实时同步 / 局域网直传）把账号带到 iPhone。")
-              : t("支持 Muse / Hark / Cue / Dot / Gemini / 小豆 等协议与指纹网页多开。")
+              : t("支持 Muse / Hark / Cue / Dot / Gemini / Pickle / 小豆 等协议与指纹网页多开。")
           }
         >
           {isIos ? (
