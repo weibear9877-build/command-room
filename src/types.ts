@@ -35,6 +35,48 @@ export interface SelfHostedSyncStatus {
   lastError: string | null;
 }
 
+/** v35：Cloudflare Worker 实时同步（Windows / iOS 通用）持久化配置。 */
+export interface CfSyncConfig {
+  enabled: boolean;
+  url: string;
+  passphrase: string;
+}
+
+/** v35：Cloudflare Worker 实时同步运行状态。 */
+export interface CfSyncStatus {
+  enabled: boolean;
+  connecting: boolean;
+  connected: boolean;
+  roomId: string;
+  lastSyncAtMs: number;
+  lastRemoteExportedAtMs: number;
+  lastPushAtMs: number;
+  lastError?: string | null;
+}
+
+/** v35：云端同步请求配置（与后端 CloudSyncRequestConfig 对应）。 */
+export interface CloudSyncRequestConfig {
+  provider: CloudSyncProvider;
+  url?: string;
+  username?: string;
+  password?: string;
+  filename?: string | null;
+  authHeaderName?: string;
+  authToken?: string;
+  gistId?: string;
+  slotId?: string;
+  syncRealtimeEnabled?: boolean;
+  gdriveClientId?: string;
+  gdriveClientSecret?: string;
+  gdriveRefreshToken?: string;
+}
+
+export interface GoogleDriveAuthResult {
+  refreshToken: string;
+  email?: string | null;
+  message: string;
+}
+
 export interface SelfHostedDeviceInfo {
   deviceId: string;
   deviceName: string;
@@ -355,6 +397,8 @@ export interface AppSettings {
   translationMuseUuids?: string[];
   domesticDirectEnabled?: boolean;
   domesticDirectRules?: string;
+  /** v35：Cloudflare Worker 实时同步配置。 */
+  cfSync?: CfSyncConfig;
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
@@ -858,6 +902,8 @@ export interface ManagerSnapshot {
   promptTemplates?: PromptTemplate[];
   notes?: NoteRecord[];
   selfHostedSyncStatus?: SelfHostedSyncStatus;
+  /** v35：Cloudflare Worker 实时同步运行状态。 */
+  cfSyncStatus?: CfSyncStatus;
   localDeviceId?: string;
   localDeviceName?: string;
   remoteHosts?: RemoteHostPresence[];
@@ -917,6 +963,10 @@ export interface SyncImportSummary {
   mergedProxyPools?: number;
   mergedMcpServers?: number;
   restoredAppConfig?: boolean;
+  /** v35：本次导入后生效的电脑端指纹内核版本（iOS 沿用为协议请求头版本）。 */
+  syncedChromeVersion?: string | null;
+  /** v35：是否从同步包中采纳了电脑端的 Google Drive 授权配置。 */
+  adoptedGoogleDrive?: boolean;
 }
 
 export interface SpecialThanksItem {

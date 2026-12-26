@@ -5760,3 +5760,577 @@ body.helm-media-dragging * {
   width: 18px;
   height: 46px;
 }
+
+/* ==========================================================================
+   v35 · 同步面板（Cloudflare Worker 实时同步 / 谷歌云盘 / 局域网直传 / 加密备份）
+   ========================================================================== */
+.sync-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sync-card {
+  gap: 8px;
+}
+.sync-card .card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sync-card .card-title.small {
+  font-size: 12.5px;
+  font-weight: 650;
+}
+.sync-state-text {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: inline-block;
+  flex: 0 0 auto;
+  background: var(--text-3);
+}
+.sync-dot.on {
+  background: var(--green);
+  box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.18);
+}
+.sync-dot.wait {
+  background: var(--orange);
+  box-shadow: 0 0 0 3px rgba(255, 149, 0, 0.18);
+  animation: syncPulse 1.2s ease-in-out infinite;
+}
+.sync-dot.idle {
+  background: var(--accent);
+}
+.sync-dot.off {
+  background: var(--text-3);
+}
+@keyframes syncPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.sync-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.sync-actions .input.grow {
+  min-width: 180px;
+  flex: 1 1 220px;
+}
+.sync-pass-input {
+  width: 180px;
+  flex: 0 0 auto;
+}
+.sync-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.sync-switch-row .switch-row {
+  flex: 1 1 220px;
+}
+.sync-subcard {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-grouped);
+  border: 1px solid var(--divider);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sync-qr-wrap {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+.sync-qr-svg {
+  width: 148px;
+  height: 148px;
+  flex: 0 0 auto;
+  padding: 6px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.sync-qr-svg svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.sync-uri-text {
+  margin-top: 6px;
+  font-size: 10.5px;
+  min-height: 54px;
+  resize: vertical;
+}
+.sync-bundle-text {
+  width: 100%;
+  margin-top: 6px;
+  font-size: 10.5px;
+  resize: vertical;
+}
+.sync-help-toggle {
+  align-self: flex-start;
+  font-size: 11.5px;
+}
+.sync-help-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--text-2);
+}
+
+/* ---------- v35：协议缓存「直接预览」弹窗 ---------- */
+.mc-file-open {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.mc-file-open:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.mc-file-preview-btn {
+  flex: 0 0 auto;
+}
+.mc-preview-modal {
+  width: min(860px, calc(100vw - 32px));
+  max-height: 90vh;
+}
+.mc-preview-title {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  max-width: 70vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-preview-body {
+  padding: 10px 16px;
+  overflow: auto;
+  flex: 1;
+  min-height: 120px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  background: var(--bg-grouped);
+  margin: 0 16px;
+  border-radius: 14px;
+}
+.mc-preview-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 24px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.mc-preview-image {
+  max-width: 100%;
+  max-height: 64vh;
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
+  object-fit: contain;
+  background: #fff;
+}
+.mc-preview-video {
+  width: 100%;
+  max-height: 64vh;
+  border-radius: 12px;
+  background: #000;
+}
+.mc-preview-audio {
+  width: 100%;
+  max-width: 520px;
+  margin: 24px auto;
+  display: block;
+}
+.mc-preview-frame {
+  width: 100%;
+  height: 64vh;
+  border: none;
+  border-radius: 12px;
+  background: #fff;
+}
+.mc-preview-text {
+  width: 100%;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--divider);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+  max-height: 64vh;
+  overflow: auto;
+}
+.mc-preview-unsupported {
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.mc-preview-modal .modal-foot {
+  padding: 10px 16px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* ---------- v35：iOS 纯协议提示卡 / 横幅 ---------- */
+.ios-proto-stage {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--bg-grouped);
+}
+.ios-proto-card {
+  width: 100%;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  padding: 26px 22px;
+  border-radius: 24px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--divider);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.1);
+}
+.ios-proto-icon {
+  width: 62px;
+  height: 62px;
+  border-radius: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  background: linear-gradient(145deg, #34c759, #248a3d);
+  box-shadow: 0 8px 18px rgba(52, 199, 89, 0.32);
+}
+.ios-proto-title {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+}
+.ios-proto-desc {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.ios-proto-acc {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 16px;
+  background: var(--bg-grouped);
+  text-align: left;
+}
+.ios-proto-acc-meta {
+  min-width: 0;
+  flex: 1;
+}
+.ios-proto-acc-name {
+  font-size: 13.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ios-proto-acc-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.ios-proto-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.ios-protocol-banner {
+  margin: 8px 16px 0;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(0, 122, 255, 0.08);
+  border: 1px solid rgba(0, 122, 255, 0.22);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.ios-protocol-banner-card {
+  background: rgba(0, 122, 255, 0.08);
+  border-color: rgba(0, 122, 255, 0.22);
+}
+.ios-protocol-hint {
+  border-radius: 12px;
+  background: rgba(0, 122, 255, 0.08);
+  padding: 8px 10px;
+}
+
+/* ==========================================================================
+   v35 · iOS 苹果极简风移动端适配（灵动岛安全区 / 毛玻璃顶栏底栏 / 大圆角卡片 / 抽屉）
+   ========================================================================== */
+.app.platform-ios {
+  height: 100dvh;
+  padding-top: env(safe-area-inset-top);
+  background: var(--bg-chrome);
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+}
+.platform-ios .titlebar {
+  height: 52px;
+  flex: 0 0 52px;
+  padding: 0 10px 0 8px;
+  background: color-mix(in srgb, var(--bg-chrome) 76%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(22px);
+  backdrop-filter: saturate(180%) blur(22px);
+  border-bottom: 0.5px solid var(--divider);
+  position: relative;
+  z-index: 30;
+}
+.platform-ios .titlebar-logo {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+}
+.platform-ios .titlebar-title {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+}
+.platform-ios .tb-icon-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  color: var(--accent);
+}
+.platform-ios .ios-drawer-btn {
+  margin-right: 2px;
+}
+.platform-ios .workspace {
+  position: relative;
+  background: var(--bg-grouped);
+  overflow: hidden;
+}
+.platform-ios .stage {
+  background: var(--bg-grouped);
+}
+.platform-ios .app.with-dock .workspace,
+.platform-ios.with-dock .workspace {
+  padding-bottom: calc(74px + env(safe-area-inset-bottom));
+}
+
+/* 抽屉式账号栏：绝对定位覆盖 + 大圆角 + 毛玻璃 */
+.platform-ios .sidebar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 45;
+  width: min(86vw, 352px) !important;
+  flex: 0 0 auto;
+  border-right: none;
+  border-radius: 0 24px 24px 0;
+  background: color-mix(in srgb, var(--bg-sidebar) 88%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(26px);
+  backdrop-filter: saturate(180%) blur(26px);
+  box-shadow: 20px 0 56px rgba(0, 0, 0, 0.2);
+  transition: transform 0.32s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.22s ease;
+  padding-bottom: env(safe-area-inset-bottom);
+  -webkit-overflow-scrolling: touch;
+}
+.platform-ios.sb-collapsed .sidebar {
+  display: flex;
+  transform: translateX(-104%);
+  opacity: 0;
+  pointer-events: none;
+}
+.platform-ios .sb-resize-handle,
+.platform-ios .sb-expand-edge {
+  display: none !important;
+}
+
+/* 毛玻璃顶栏 / 底栏 + 大圆角卡片 + 柔和阴影 */
+.platform-ios .pane-header {
+  height: 50px;
+  flex-basis: 50px;
+  padding: 0 12px;
+  background: color-mix(in srgb, var(--bg-canvas) 80%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: 0.5px solid var(--divider);
+}
+.platform-ios .pane-title {
+  font-size: 16px;
+  font-weight: 700;
+  max-width: 46vw;
+}
+.platform-ios .pane-head-left {
+  gap: 6px;
+}
+.platform-ios .pill-pill.route,
+.platform-ios .pill-pill.fp {
+  display: none;
+}
+.platform-ios .card,
+.platform-ios .web-stage-card,
+.platform-ios .ios-proto-card,
+.platform-ios .drawer-card {
+  border-radius: 22px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.08);
+}
+.platform-ios .dock-wrap {
+  height: calc(74px + env(safe-area-inset-bottom));
+  padding-bottom: env(safe-area-inset-bottom);
+  align-items: flex-end;
+  padding-top: 8px;
+}
+.platform-ios .dock {
+  border-radius: 26px;
+  padding: 8px 12px;
+  background: color-mix(in srgb, var(--bg-elevated) 74%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
+  backdrop-filter: saturate(180%) blur(24px);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.16);
+}
+.platform-ios .dock-item {
+  width: 46px;
+  height: 46px;
+  border-radius: 15px;
+}
+
+/* 模态框全屏化（Siri / 设置 风格大圆角卡片） */
+.platform-ios .modal-scrim {
+  padding: 0;
+  align-items: flex-end;
+  background: rgba(0, 0, 0, 0.36);
+}
+.platform-ios .modal-card {
+  width: 100% !important;
+  max-width: 100% !important;
+  max-height: 92dvh;
+  border-radius: 26px 26px 0 0;
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+  padding-bottom: env(safe-area-inset-bottom);
+  box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.24);
+}
+.platform-ios .settings-modal {
+  width: 100% !important;
+  height: min(92dvh, 92dvh);
+  max-height: 92dvh;
+}
+.platform-ios .settings-shell {
+  flex-direction: column;
+}
+.platform-ios .settings-nav {
+  width: 100%;
+  flex: 0 0 auto;
+  flex-direction: row;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-right: none;
+  border-bottom: 0.5px solid var(--divider);
+  padding: 10px 10px 8px;
+  gap: 6px;
+}
+.platform-ios .settings-nav-title,
+.platform-ios .settings-nav-footer {
+  display: none;
+}
+.platform-ios .settings-nav-item {
+  flex: 0 0 auto;
+  height: 36px;
+  border-radius: 999px;
+  padding: 0 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.platform-ios .settings-content {
+  flex: 1;
+  min-height: 0;
+}
+.platform-ios .sync-pass-input {
+  width: 100%;
+  flex: 1 1 100%;
+}
+.platform-ios .sync-actions .input.grow {
+  flex-basis: 100%;
+}
+
+/* 聊天区域：单手顺手、底栏安全区、输入框大圆角 */
+.platform-ios .msg-list {
+  padding-left: 10px;
+  padding-right: 10px;
+  -webkit-overflow-scrolling: touch;
+}
+.platform-ios .composer {
+  padding-bottom: calc(8px + env(safe-area-inset-bottom) * 0);
+}
+.platform-ios .composer-box {
+  border-radius: 22px;
+}
+.platform-ios .bubble,
+.platform-ios .msg-bubble {
+  border-radius: 20px;
+}
+.platform-ios .btn,
+.platform-ios .hdr-btn {
+  min-height: 36px;
+  border-radius: 12px;
+}
+.platform-ios .input,
+.platform-ios .textarea,
+.platform-ios .select {
+  font-size: 16px; /* 防止 iOS WKWebView 聚焦输入框时自动放大页面 */
+  border-radius: 12px;
+}
+.platform-ios .drawer-notice,
+.platform-ios .result-box {
+  border-radius: 14px;
+}
+.platform-ios .detail-drawer {
+  display: none;
+}
+.platform-ios .app-toast {
+  left: 12px;
+  right: 12px;
+  bottom: calc(86px + env(safe-area-inset-bottom));
+  max-width: none;
+  border-radius: 16px;
+}
+.platform-ios .fullscreen-open-btn,
+.platform-ios .ios-back-btn {
+  display: inline-flex;
+}
