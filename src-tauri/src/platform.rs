@@ -267,6 +267,185 @@ pub fn parse_account_timezone(raw: &str) -> Result<Option<String>, String> {
   Ok(Some(trimmed.to_string()))
 }
 
+/// v34（选代理即自动设为代理的时区）：
+/// 在接受真实出口 IP 探测之前，按节点名称 / 代理池名 / 代理地址里的地区关键词兜底推断 IANA 时区。
+/// 返回 None 表示没有命中任何关键词（调用方再退回到真实探测或保留已有值）。
+pub fn guess_timezone_from_proxy_hints(hints: &[&str]) -> Option<String> {
+  fn has_keyword(hay_lower: &str, kw: &str) -> bool {
+    if kw.is_empty() {
+      return false;
+    }
+    if kw.is_ascii() {
+      // ASCII 关键词：大小写不敏感（调用前已转小写）+ 左右必须是非字母（允许数字相邻，如 SG01 / us1）
+      let bytes = hay_lower.as_bytes();
+      let kb = kw.as_bytes();
+      if kb.len() > bytes.len() {
+        return false;
+      }
+      let mut i = 0usize;
+      while i + kb.len() <= bytes.len() {
+        if &bytes[i..i + kb.len()] == kb {
+          let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphabetic();
+          let right_ok =
+            i + kb.len() == bytes.len() || !bytes[i + kb.len()].is_ascii_alphabetic();
+          if left_ok && right_ok {
+            return true;
+          }
+        }
+        i += 1;
+      }
+      false
+    } else {
+      hay_lower.contains(kw)
+    }
+  }
+  // 表按「先具体、后代码」排序：城市 / 国家全称 → 双字母国家代码。
+  const TABLE: &[(&str, &str)] = &[
+    ("new york", "America/New_York"),
+    ("newyork", "America/New_York"),
+    ("纽约", "America/New_York"),
+    ("los angeles", "America/Los_Angeles"),
+    ("losangeles", "America/Los_Angeles"),
+    ("洛杉矶", "America/Los_Angeles"),
+    ("san jose", "America/Los_Angeles"),
+    ("sanfrancisco", "America/Los_Angeles"),
+    ("旧金山", "America/Los_Angeles"),
+    ("seattle", "America/Los_Angeles"),
+    ("西雅图", "America/Los_Angeles"),
+    ("chicago", "America/Chicago"),
+    ("芝加哥", "America/Chicago"),
+    ("dallas", "America/Chicago"),
+    ("toronto", "America/Toronto"),
+    ("多伦多", "America/Toronto"),
+    ("vancouver", "America/Vancouver"),
+    ("温哥华", "America/Vancouver"),
+    ("mexico", "America/Mexico_City"),
+    ("墨西哥", "America/Mexico_City"),
+    ("sao paulo", "America/Sao_Paulo"),
+    ("巴西", "America/Sao_Paulo"),
+    ("london", "Europe/London"),
+    ("伦敦", "Europe/London"),
+    ("frankfurt", "Europe/Berlin"),
+    ("法兰克福", "Europe/Berlin"),
+    ("berlin", "Europe/Berlin"),
+    ("柏林", "Europe/Berlin"),
+    ("paris", "Europe/Paris"),
+    ("巴黎", "Europe/Paris"),
+    ("amsterdam", "Europe/Amsterdam"),
+    ("阿姆斯特丹", "Europe/Amsterdam"),
+    ("zurich", "Europe/Zurich"),
+    ("苏黎世", "Europe/Zurich"),
+    ("stockholm", "Europe/Stockholm"),
+    ("moscow", "Europe/Moscow"),
+    ("莫斯科", "Europe/Moscow"),
+    ("istanbul", "Europe/Istanbul"),
+    ("dubai", "Asia/Dubai"),
+    ("迪拜", "Asia/Dubai"),
+    ("tokyo", "Asia/Tokyo"),
+    ("东京", "Asia/Tokyo"),
+    ("osaka", "Asia/Tokyo"),
+    ("大阪", "Asia/Tokyo"),
+    ("japan", "Asia/Tokyo"),
+    ("日本", "Asia/Tokyo"),
+    ("seoul", "Asia/Seoul"),
+    ("首尔", "Asia/Seoul"),
+    ("korea", "Asia/Seoul"),
+    ("韩国", "Asia/Seoul"),
+    ("singapore", "Asia/Singapore"),
+    ("新加坡", "Asia/Singapore"),
+    ("hong kong", "Asia/Hong_Kong"),
+    ("hongkong", "Asia/Hong_Kong"),
+    ("香港", "Asia/Hong_Kong"),
+    ("taipei", "Asia/Taipei"),
+    ("taiwan", "Asia/Taipei"),
+    ("台北", "Asia/Taipei"),
+    ("台湾", "Asia/Taipei"),
+    ("bangkok", "Asia/Bangkok"),
+    ("泰国", "Asia/Bangkok"),
+    ("kuala lumpur", "Asia/Kuala_Lumpur"),
+    ("马来西亚", "Asia/Kuala_Lumpur"),
+    ("jakarta", "Asia/Jakarta"),
+    ("印尼", "Asia/Jakarta"),
+    ("manila", "Asia/Manila"),
+    ("菲律宾", "Asia/Manila"),
+    ("hanoi", "Asia/Ho_Chi_Minh"),
+    ("越南", "Asia/Ho_Chi_Minh"),
+    ("mumbai", "Asia/Kolkata"),
+    ("india", "Asia/Kolkata"),
+    ("印度", "Asia/Kolkata"),
+    ("sydney", "Australia/Sydney"),
+    ("悉尼", "Australia/Sydney"),
+    ("melbourne", "Australia/Melbourne"),
+    ("墨尔本", "Australia/Melbourne"),
+    ("australia", "Australia/Sydney"),
+    ("澳大利亚", "Australia/Sydney"),
+    ("澳洲", "Australia/Sydney"),
+    ("auckland", "Pacific/Auckland"),
+    ("新西兰", "Pacific/Auckland"),
+    ("jp", "Asia/Tokyo"),
+    ("kr", "Asia/Seoul"),
+    ("sg", "Asia/Singapore"),
+    ("hk", "Asia/Hong_Kong"),
+    ("tw", "Asia/Taipei"),
+    ("us", "America/Los_Angeles"),
+    ("uk", "Europe/London"),
+    ("gb", "Europe/London"),
+    ("de", "Europe/Berlin"),
+    ("fr", "Europe/Paris"),
+    ("nl", "Europe/Amsterdam"),
+    ("ca", "America/Toronto"),
+    ("au", "Australia/Sydney"),
+    ("nz", "Pacific/Auckland"),
+    ("in", "Asia/Kolkata"),
+    ("ae", "Asia/Dubai"),
+    ("tr", "Europe/Istanbul"),
+  ];
+  for raw in hints {
+    let hay = raw.trim().to_lowercase();
+    if hay.is_empty() {
+      continue;
+    }
+    for (kw, tz) in TABLE {
+      if has_keyword(&hay, kw) {
+        return Some((*tz).to_string());
+      }
+    }
+  }
+  None
+}
+
+#[cfg(test)]
+mod proxy_hint_timezone_tests {
+  use super::*;
+
+  #[test]
+  fn guesses_iana_timezone_from_node_names_and_hosts() {
+    assert_eq!(
+      guess_timezone_from_proxy_hints(&["🇯🇵 日本东京 01"]).as_deref(),
+      Some("Asia/Tokyo")
+    );
+    assert_eq!(
+      guess_timezone_from_proxy_hints(&["SG-高级节点"]).as_deref(),
+      Some("Asia/Singapore")
+    );
+    assert_eq!(
+      guess_timezone_from_proxy_hints(&["香港 IPLC 02"]).as_deref(),
+      Some("Asia/Hong_Kong")
+    );
+    assert_eq!(
+      guess_timezone_from_proxy_hints(&["socks5://de.example.com:1080"]).as_deref(),
+      Some("Europe/Berlin")
+    );
+    assert_eq!(
+      guess_timezone_from_proxy_hints(&["New York 住宅 03"]).as_deref(),
+      Some("America/New_York")
+    );
+    assert_eq!(guess_timezone_from_proxy_hints(&["node 01"]), None);
+    // 词边界：普通单词里不会误命中双字母代码
+    assert_eq!(guess_timezone_from_proxy_hints(&["push-node"]), None);
+  }
+}
+
 #[cfg_attr(all(not(desktop), not(mobile)), allow(dead_code))]
 pub fn build_timezone_override_init_js(timezone: &str) -> String {
   let tz_json = serde_json::to_string(timezone).unwrap_or_else(|_| "\"UTC\"".to_string());
