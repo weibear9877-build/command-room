@@ -2,8 +2,13 @@
   "identifier": "manager-local-only",
   "description": "Grant account management commands strictly to the local manager webview",
   "local": true,
-  "windows": ["main", "manager"],
-  "webviews": ["manager"],
+  "windows": [
+    "main",
+    "manager"
+  ],
+  "webviews": [
+    "manager"
+  ],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -220,6 +225,20 @@
     "allow-rename-cue-agent-group",
     "allow-read-clipboard-image",
     "allow-convert-heic-to-jpeg",
-    "allow-get-desktop-queue-status"
+    "allow-get-desktop-queue-status",
+    "allow-send-pickle-sms-code",
+    "allow-login-pickle-sms-code",
+    "allow-start-pickle-browser-login",
+    "allow-cancel-pickle-browser-waiting",
+    "allow-import-pickle-callback-or-token",
+    "allow-logout-pickle-account",
+    "allow-refresh-pickle-account-status",
+    "allow-set-pickle-account-settings",
+    "allow-get-pickle-effective-headers",
+    "allow-sync-pickle-latest-build",
+    "allow-verify-pickle-invite",
+    "allow-open-pickle-invite-window",
+    "allow-set-provider-browser-env",
+    "allow-set-account-browser-env"
   ]
 }
