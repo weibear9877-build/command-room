@@ -120,6 +120,13 @@ function saveUnread(unread: Record<string, number>): void {
   }
 }
 
+// ---------- v33.2: sidebar width / collapse persistence ----------
+export const SIDEBAR_MIN_WIDTH = 120;
+export const SIDEBAR_MAX_WIDTH = 420;
+export const SIDEBAR_DEFAULT_WIDTH = 278;
+const SIDEBAR_WIDTH_KEY = "commandroom.sidebarWidth.v1";
+const SIDEBAR_COLLAPSED_KEY = "commandroom.sidebarCollapsed.v1";
+
 const initialSplit = loadSplitLayout();
 const initialSidebar = loadSidebarWidth();
 
@@ -130,13 +137,6 @@ function loadShowDock(): boolean {
     return true;
   }
 }
-
-// ---------- v33.2: sidebar width / collapse persistence ----------
-export const SIDEBAR_MIN_WIDTH = 120;
-export const SIDEBAR_MAX_WIDTH = 420;
-export const SIDEBAR_DEFAULT_WIDTH = 278;
-const SIDEBAR_WIDTH_KEY = "commandroom.sidebarWidth.v1";
-const SIDEBAR_COLLAPSED_KEY = "commandroom.sidebarCollapsed.v1";
 
 export function clampSidebarWidth(width: number): number {
   const n = Number.isFinite(width) ? Math.round(width) : SIDEBAR_DEFAULT_WIDTH;
