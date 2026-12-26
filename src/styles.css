@@ -6334,3 +6334,320 @@ body.helm-media-dragging * {
 .platform-ios .ios-back-btn {
   display: inline-flex;
 }
+
+/* ============================================================================
+ * v35.1 Helm：窄分屏顶栏优先级重排 + 极简短名胶囊 + 协议/网页状态色 + 管理账号与平台
+ * ========================================================================== */
+
+/* ---- 顶栏 [协议 | 网页] 切换条承接状态色：协议=亮绿，网页=亮蓝（与左栏配色统一） ---- */
+.mac-seg-btn.tone-proto.active {
+  color: #1e8e3e;
+  background: rgba(52, 199, 89, 0.2);
+  box-shadow: none;
+}
+.mac-seg-btn.tone-web.active {
+  color: #0066e0;
+  background: rgba(0, 122, 255, 0.16);
+  box-shadow: none;
+}
+:root[data-theme="dark"] .mac-seg-btn.tone-proto.active {
+  color: #30d158;
+  background: rgba(48, 209, 88, 0.24);
+}
+:root[data-theme="dark"] .mac-seg-btn.tone-web.active {
+  color: #64a8ff;
+  background: rgba(10, 132, 255, 0.28);
+}
+
+/* ---- 容器查询：单屏舞台（pane）与分屏格顶栏（cellbar） ---- */
+.direct-pane,
+.web-stage,
+.group-pane {
+  container-type: inline-size;
+  container-name: pane;
+}
+.split-cell-bar {
+  container-type: inline-size;
+  container-name: cellbar;
+}
+
+/* ---- 单屏顶栏：次要胶囊 / 次要按钮随宽度逐级隐藏，死保账号名称 + 最右 × ---- */
+.pane-head-left .pane-title {
+  flex: 0 1 auto;
+  min-width: 24px;
+}
+.pane-header .pane-head-actions .hdr-close {
+  flex: 0 0 auto;
+}
+
+@container pane (max-width: 760px) {
+  .pane-header .pill-pill.fp {
+    display: none;
+  }
+}
+@container pane (max-width: 660px) {
+  .pane-header {
+    gap: 6px;
+    padding: 0 8px;
+  }
+  .pane-head-left {
+    gap: 6px;
+  }
+  .pane-header .hdr-sec1 {
+    display: none;
+  }
+}
+@container pane (max-width: 560px) {
+  .pane-header .pill-pill.route {
+    display: none;
+  }
+  .pane-header .hdr-sec2 {
+    display: none;
+  }
+}
+@container pane (max-width: 470px) {
+  .pane-header .pane-quota {
+    display: none;
+  }
+}
+@container pane (max-width: 410px) {
+  .pane-header .tag {
+    display: none;
+  }
+}
+@container pane (max-width: 360px) {
+  .pane-header .mac-seg {
+    display: none;
+  }
+}
+
+/* ---- 分屏格顶栏：左侧可收缩区，右侧动作区（最右 ×）永不被挤出 ---- */
+.split-cell-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+.split-cell-bar .split-cell-actions {
+  margin-left: 0;
+  flex: 0 0 auto;
+}
+.split-cell-bar .split-cell-name {
+  flex: 0 1 auto;
+}
+.split-cell-bar .hdr-close {
+  flex: 0 0 auto;
+}
+
+@container cellbar (max-width: 540px) {
+  .split-cell-bar .pill-pill.fp {
+    display: none;
+  }
+}
+@container cellbar (max-width: 470px) {
+  .split-cell-bar .pill-pill.route {
+    display: none;
+  }
+  .split-cell-bar .split-auth-btn {
+    display: none;
+  }
+}
+@container cellbar (max-width: 380px) {
+  .split-cell-bar .split-pick-btn {
+    display: none;
+  }
+  .split-cell-bar .hdr-sec2 {
+    display: none;
+  }
+}
+@container cellbar (max-width: 310px) {
+  .split-cell-bar .tag {
+    display: none;
+  }
+}
+@container cellbar (max-width: 260px) {
+  .split-cell-bar .mac-seg {
+    display: none;
+  }
+  .split-cell-bar .split-cell-index {
+    display: none;
+  }
+}
+@container cellbar (max-width: 200px) {
+  .split-cell-bar .split-pick-pill {
+    display: none;
+  }
+}
+
+/* ---- 管理账号与平台弹窗 ---- */
+.manage-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(68vh, 560px);
+  overflow-y: auto;
+}
+.manage-note {
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.5;
+}
+.manage-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.manage-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.manage-toolbar-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.manage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.manage-platform {
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.manage-platform.is-hidden {
+  opacity: 0.78;
+  border-style: dashed;
+}
+.manage-platform-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.manage-check-all,
+.manage-account-check {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+.manage-platform-name {
+  font-size: 12.5px;
+  font-weight: 650;
+  max-width: 180px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.manage-platform-short {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.manage-platform-count {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.manage-platform-ops {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.manage-platform-ops .btn.sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.manage-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 22px;
+}
+.manage-account-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: 6px;
+}
+.manage-account-row:hover {
+  background: var(--bg-hover);
+}
+.manage-account-name {
+  font-size: 12px;
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.manage-account-uuid {
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+}
+.manage-account-del {
+  flex: 0 0 auto;
+}
+.manage-empty-accounts {
+  padding-left: 22px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.manage-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+}
+.manage-edit .field {
+  margin: 0;
+}
+.manage-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.quick-add-menu .quick-add-manage {
+  font-weight: 600;
+}
+.manage-confirm {
+  border: 1px solid rgba(255, 59, 48, 0.45);
+  background: rgba(255, 59, 48, 0.08);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.manage-confirm-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--red);
+}
+.manage-confirm-msg {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.manage-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}

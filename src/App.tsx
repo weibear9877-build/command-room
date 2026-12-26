@@ -17,6 +17,7 @@ import { AccountModal } from "./components/AccountModal";
 import { GroupModal, ConfirmModal } from "./components/GroupModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { AuthModal } from "./components/AuthModal";
+import { ManageModal } from "./components/ManageModal";
 import { Spinner } from "./components/common";
 import { t } from "./i18n";
 
@@ -211,6 +212,7 @@ export function App() {
       {modal.kind === "group" ? <GroupModal group={modal.group} /> : null}
       {modal.kind === "settings" ? <SettingsModal /> : null}
       {modal.kind === "auth" ? <AuthModal /> : null}
+      {modal.kind === "manage" ? <ManageModal /> : null}
       {modal.kind === "confirm" ? <ConfirmModal /> : null}
 
       {!snapshot && !bootError ? (
