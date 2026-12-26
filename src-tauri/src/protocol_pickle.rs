@@ -3680,10 +3680,10 @@ pub fn preview_effective_headers(
   let mut out = Vec::new();
   for (name, value) in pairs {
     let low = name.to_ascii_lowercase();
-    let source = match low.as_str() {
+    let source: String = match low.as_str() {
       "x-client-build" => {
         if adv.and_then(|h| h.x_client_build.as_deref()).and_then(sanitized_override).is_some() {
-          "手动覆盖"
+          "手动覆盖".to_string()
         } else if opts
           .build_lock
           .as_ref()
@@ -3693,30 +3693,30 @@ pub fn preview_effective_headers(
           })
           .unwrap_or(false)
         {
-          "账号锁定"
+          "账号锁定".to_string()
         } else {
-          "官网最新（未锁定）"
+          "官网最新（未锁定）".to_string()
         }
       }
       "x-client-version" => {
         if adv.and_then(|h| h.x_client_version.as_deref()).and_then(sanitized_override).is_some() {
-          "手动覆盖"
+          "手动覆盖".to_string()
         } else {
-          "默认"
+          "默认".to_string()
         }
       }
       "user-agent" => {
         if adv.and_then(|h| h.user_agent.as_deref()).and_then(sanitized_override).is_some() {
-          "手动覆盖"
+          "手动覆盖".to_string()
         } else {
-          "按画像自动生成"
+          "按画像自动生成".to_string()
         }
       }
       "accept-language" => {
         if adv.and_then(|h| h.accept_language.as_deref()).and_then(sanitized_override).is_some() {
-          "手动覆盖"
+          "手动覆盖".to_string()
         } else {
-          "默认"
+          "默认".to_string()
         }
       }
       "x-client-timezone" => "跟随账号时区".to_string(),
