@@ -1,6 +1,255 @@
 use super::*;
 
+// ================= v34：「选代理即自动设为代理的时区，不允许留空」 =================
+
+/// 最近一次真实「代理 URL → 出口 IP 时区」探测结果缓存（进程内）。测试代理 / 后台探测都会写入，
+/// 选代理或切换代理时优先使用它，其次才用关键词兜底。
+fn proxy_exit_timezone_cache() -> &'static std::sync::Mutex<HashMap<String, String>> {
+  static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+  CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// 记录一次出口 IP 时区探测结果（只接受合法 IANA 时区，如 Asia/Tokyo）。
+fn remember_proxy_exit_timezone(proxy: &str, tz: Option<&str>) {
+  let key = proxy.trim();
+  let clean = tz.map(str::trim).unwrap_or("");
+  if key.is_empty() || clean.is_empty() {
+    return;
+  }
+  if let Ok(Some(valid)) = platform::parse_account_timezone(clean) {
+    if let Ok(mut guard) = proxy_exit_timezone_cache().lock() {
+      if guard.len() > 1024 {
+        guard.clear();
+      }
+      guard.insert(key.to_string(), valid);
+    }
+  }
+}
+
+fn cached_proxy_exit_timezone(proxy: &str) -> Option<String> {
+  let key = proxy.trim();
+  if key.is_empty() {
+    return None;
+  }
+  proxy_exit_timezone_cache()
+    .lock()
+    .ok()
+    .and_then(|guard| guard.get(key).cloned())
+}
+
+/// v34：给某账号按其当前代理 / 代理池节点推导一个非空的 IANA 时区：
+/// ① 该账号生效代理最近一次出口 IP 探测到的真实时区
+/// ② 代理池自身已配置/已同步的时区
+/// ③ 节点名 / 池名 / 代理地址关键词兜底（日本/JP→Asia/Tokyo、新加坡/SG→Asia/Singapore …）
+/// 账号没有配代理（直连）时返回 None。
+fn auto_timezone_for_account(store: &AccountsStoreFile, acc: &AccountRecord) -> Option<String> {
+  let pool_id = acc
+    .proxy_pool_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  let direct_proxy = acc
+    .proxy_url
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  if pool_id.is_none() && direct_proxy.is_none() {
+    return None;
+  }
+  let resolved = SessionManager::resolve_account_effective_proxy(store, acc)
+    .ok()
+    .flatten();
+  if let Some(ref u) = resolved {
+    if let Some(tz) = cached_proxy_exit_timezone(u.as_str()) {
+      return Some(tz);
+    }
+  }
+  let mut hints: Vec<String> = Vec::new();
+  if let Some(pid) = pool_id {
+    if let Some(pool) = store.proxy_pools.iter().find(|p| p.id == pid) {
+      if let Some(nid) = acc
+        .proxy_pool_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        if let Some(node) = pool.subscription_nodes.iter().find(|n| n.id == nid) {
+          hints.push(node.name.clone());
+        }
+        if let Some(raw) = nid.strip_prefix("manual:") {
+          hints.push(raw.to_string());
+        }
+        if let Some(local) = crate::singbox_sidecar::get_pool_local_nodes(&pool.id)
+          .into_iter()
+          .find(|n| n.node_id == nid)
+        {
+          hints.push(local.name);
+        }
+      }
+      if let Some(tz) = pool
+        .timezone
+        .as_deref()
+        .and_then(|t| platform::parse_account_timezone(t).ok().flatten())
+      {
+        return Some(tz);
+      }
+      hints.push(pool.name.clone());
+      for p in pool.proxies.iter().take(8) {
+        hints.push(p.clone());
+      }
+      for n in pool.subscription_nodes.iter().filter(|n| n.enabled).take(20) {
+        hints.push(n.name.clone());
+      }
+    }
+  }
+  if let Some(p) = direct_proxy {
+    hints.push(p.to_string());
+  }
+  if let Some(ref u) = resolved {
+    hints.push(u.to_string());
+  }
+  let refs: Vec<&str> = hints.iter().map(|s| s.as_str()).collect();
+  platform::guess_timezone_from_proxy_hints(&refs)
+}
+
 impl SessionManager {
+  /// v34：选代理即自动设时区 —— 后台立即探测该账号当前代理的真实出口 IP 时区（probe_proxy_exit_ip），
+  /// 返回合法 IANA 时区后落盘覆盖（只在该账号的代理未变、且当前时区仍为空 / 仍是本次写入的兜底值时；
+  /// 用户期间手动改过别的时区则保留用户选择）。
+  pub(super) fn spawn_proxy_timezone_probe(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider_id: ProviderId,
+    uuid: String,
+    expected_tz: Option<String>,
+  ) {
+    let mgr = Arc::clone(self);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+      // 等等刚切换的代理 / 本地 sing-box 路由就绪
+      tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+      let proxy_str = {
+        let locked = mgr.inner.lock().await;
+        let Some(acc) = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+        else {
+          return;
+        };
+        match SessionManager::resolve_account_effective_proxy(&locked.store, acc) {
+          Ok(Some(u)) => u.to_string(),
+          _ => return,
+        }
+      };
+      if proxy_str.trim().is_empty() {
+        return;
+      }
+      let Some((_ip, _loc, Some(tz))) = platform::probe_proxy_exit_ip(&proxy_str).await else {
+        return;
+      };
+      let Ok(Some(real_tz)) = platform::parse_account_timezone(&tz) else {
+        return;
+      };
+      remember_proxy_exit_timezone(&proxy_str, Some(&real_tz));
+      let mut locked = mgr.inner.lock().await;
+      let found = {
+        let store = &locked.store;
+        store
+          .accounts
+          .iter()
+          .position(|a| a.provider_id == provider_id && a.uuid == uuid)
+          .map(|idx| {
+            let acc = &store.accounts[idx];
+            let same_proxy = SessionManager::resolve_account_effective_proxy(store, acc)
+              .ok()
+              .flatten()
+              .map(|u| u.to_string() == proxy_str)
+              .unwrap_or(false);
+            (idx, same_proxy, acc.timezone.clone())
+          })
+      };
+      let Some((idx, same_proxy, cur_tz)) = found else {
+        return;
+      };
+      if !same_proxy {
+        return;
+      }
+      let cur_matches = match cur_tz.as_deref() {
+        None => true,
+        Some(cur) => {
+          cur == real_tz.as_str()
+            || expected_tz.as_deref().map(|e| e == cur).unwrap_or(false)
+        }
+      };
+      if !cur_matches || cur_tz.as_deref() == Some(real_tz.as_str()) {
+        return;
+      }
+      locked.store.accounts[idx].timezone = Some(real_tz.clone());
+      let _ = locked.persist_metadata();
+      let snap = Self::snapshot_from_locked(&locked);
+      drop(locked);
+      mgr.emit_snapshot(&app, &snap);
+    });
+  }
+
+  /// v34：启动时自愈 —— 账号配了代理/代理池但 timezone 为空时，立刻按代理自动补全（关键词兜底），
+  /// 并后台立即探测真实出口 IP 时区精准覆盖，确保「有代理就不允许时区留空」。
+  pub(super) async fn normalize_proxy_account_timezones(self: &Arc<Self>, app: &AppHandle) {
+    let mut pending: Vec<(ProviderId, String, Option<String>)> = Vec::new();
+    let snap_opt = {
+      let mut locked = self.inner.lock().await;
+      let store_snapshot = locked.store.clone();
+      let mut updates: Vec<(usize, String)> = Vec::new();
+      for (idx, acc) in locked.store.accounts.iter().enumerate() {
+        let has_proxy = acc
+          .proxy_pool_id
+          .as_deref()
+          .is_some_and(|s| !s.trim().is_empty())
+          || acc
+            .proxy_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_proxy {
+          continue;
+        }
+        if acc
+          .timezone
+          .as_deref()
+          .map(str::trim)
+          .is_some_and(|s| !s.is_empty())
+        {
+          continue;
+        }
+        if let Some(tz) = auto_timezone_for_account(&store_snapshot, acc) {
+          updates.push((idx, tz));
+        }
+      }
+      for (idx, tz) in &updates {
+        locked.store.accounts[*idx].timezone = Some(tz.clone());
+        pending.push((
+          locked.store.accounts[*idx].provider_id.clone(),
+          locked.store.accounts[*idx].uuid.clone(),
+          Some(tz.clone()),
+        ));
+      }
+      if updates.is_empty() {
+        None
+      } else {
+        let _ = locked.persist_metadata();
+        Some(Self::snapshot_from_locked(&locked))
+      }
+    };
+    if let Some(snap) = snap_opt {
+      self.emit_snapshot(app, &snap);
+    }
+    for (provider_id, uuid, expected_tz) in pending {
+      self.spawn_proxy_timezone_probe(app, provider_id, uuid, expected_tz);
+    }
+  }
+
   pub async fn select_provider(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -151,6 +400,8 @@ impl SessionManager {
       && proxy_via_relay.unwrap_or(false);
     let timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
     let mut proxy_raw = proxy_url.clone().unwrap_or_default();
+    // v34：新建账号时若自动补了代理时区，记下 (provider, uuid, 兜底时区) 以便稍后后台探测真实出口 IP 时区
+    let mut created_tz_probe: Option<(ProviderId, String, Option<String>)> = None;
 
     let cookie_raw_opt = raw_cookies
       .map(|s| s.trim())
@@ -206,7 +457,7 @@ impl SessionManager {
         }
       }
 
-      let new_record = AccountRecord {
+      let mut new_record = AccountRecord {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
         alias,
@@ -234,6 +485,20 @@ impl SessionManager {
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
       };
+      // v34：「选代理即自动设为代理的时区，不允许留空」——未手填时区而配了代理时，立即按代理/代理池自动推导时区，
+      // 并在随后后台立即探测该代理的真实出口 IP 时区来精准覆盖。
+      let manual_tz_in_add = new_record.timezone.is_some();
+      let has_proxy_in_add = new_record.proxy_pool_id.is_some()
+        || new_record.proxy_url.is_some()
+        || new_record.proxy_via_relay;
+      if !manual_tz_in_add && has_proxy_in_add {
+        new_record.timezone = auto_timezone_for_account(&locked.store, &new_record);
+        created_tz_probe = Some((
+          new_record.provider_id.clone(),
+          new_record.uuid.clone(),
+          new_record.timezone.clone(),
+        ));
+      }
       if new_record.proxy_pool_id.is_some() {
         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
           proxy_raw = eff.to_string();
@@ -266,6 +531,9 @@ impl SessionManager {
           }
         }
       }
+    }
+    if let Some((pid, uid, expected_tz)) = created_tz_probe {
+      self.spawn_proxy_timezone_probe(app, pid, uid, expected_tz);
     }
 
     if let (Some(specs), Some(url)) = (parsed_cookie_specs.as_ref(), url_opt.as_ref()) {
@@ -550,6 +818,8 @@ impl SessionManager {
           .unwrap_or_default();
         result.exit_ip = Some(ip.clone());
         result.exit_location = loc;
+        // v34：记住这次真实出口 IP 时区，选代理/切代理时优先采用
+        remember_proxy_exit_timezone(&proxy_str, tz.as_deref());
         result.timezone = tz;
         result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}{tz_part}", result.message);
       } else {
@@ -625,6 +895,8 @@ impl SessionManager {
         .unwrap_or_default();
       result.exit_ip = Some(ip.clone());
       result.exit_location = loc;
+      // v34：记住这次真实出口 IP 时区，选代理/切代理时优先采用
+      remember_proxy_exit_timezone(&resolved, tz.as_deref());
       result.timezone = tz;
       result.message = format!("{} · 出口 {ip}{loc_part}{tz_part}", result.message);
     }
@@ -718,13 +990,32 @@ impl SessionManager {
       updated.proxy_via_relay = false;
     }
 
-    if let Some(tz) = timezone_update {
+    if let Some(tz) = timezone_update.clone() {
       updated.timezone = tz;
     }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url
       || updated.proxy_via_relay != locked.store.accounts[index].proxy_via_relay
       || updated.proxy_pool_id != locked.store.accounts[index].proxy_pool_id
       || updated.proxy_pool_node_id != locked.store.accounts[index].proxy_pool_node_id;
+    // v34：「选代理就自动设为代理的时区，不允许留空」：
+    //  - 换了代理 / 代理池 / 固定节点 → 不管本次带没带时区，都改为新代理推导出的时区；
+    //  - 代理没变但时区为空、或本次被清空（界面选「跟随代理」）→ 按当前代理自动补全；
+    //  - 用户刻意手动填了非空时区且代理未变 → 保留用户选择。
+    let account_has_proxy = updated
+      .proxy_pool_id
+      .as_deref()
+      .is_some_and(|s| !s.trim().is_empty())
+      || updated
+        .proxy_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+      || updated.proxy_via_relay;
+    let user_manual_tz = timezone_update.clone().flatten().is_some();
+    let mut auto_tz_applied = false;
+    if account_has_proxy && (proxy_changed || updated.timezone.is_none()) {
+      updated.timezone = auto_timezone_for_account(&locked.store, &updated);
+      auto_tz_applied = !user_manual_tz || proxy_changed;
+    }
     let timezone_changed = updated.timezone != locked.store.accounts[index].timezone;
     if (proxy_changed || timezone_changed) && !locked.conflicts.is_empty() {
       return Err("请先处理 UUID 归属冲突后再修改代理或时区".to_string());
@@ -736,6 +1027,16 @@ impl SessionManager {
     if let Err(err) = locked.persist_metadata() {
       locked.store.accounts[index] = previous;
       return Err(err);
+    }
+    // v34：自动推导的时区只是兜底，后台立即探测该代理的真实出口 IP 时区来精准覆盖
+    if auto_tz_applied && account_has_proxy {
+      let expected_tz = locked.store.accounts[index].timezone.clone();
+      self.spawn_proxy_timezone_probe(
+        app,
+        provider_id.clone(),
+        uuid.clone(),
+        expected_tz,
+      );
     }
 
     #[cfg(desktop)]
@@ -857,6 +1158,20 @@ impl SessionManager {
       .map(platform::parse_account_timezone)
       .transpose()?
       .flatten();
+    // v34：新建/保存代理池时若没有手填时区，按池名 / 节点名 / 代理地址关键词兜底推导一个时区，
+    // 绑定账号时（账号自身时区为空）直接写入，保证「配了代理池就不允许时区留空」。
+    let pool_hint_tz: Option<String> = timezone.clone().or_else(|| {
+      let mut hints: Vec<String> = Vec::new();
+      hints.push(name.to_string());
+      for p in proxies.iter().take(8) {
+        hints.push(p.clone());
+      }
+      for n in sub_nodes.iter().filter(|n| n.enabled).take(20) {
+        hints.push(n.name.clone());
+      }
+      let refs: Vec<&str> = hints.iter().map(|s| s.as_str()).collect();
+      platform::guess_timezone_from_proxy_hints(&refs)
+    });
     let target_set: HashSet<(ProviderId, String)> = account_keys
       .iter()
       .map(|k| (k.provider_id.clone(), k.uuid.clone()))
@@ -954,7 +1269,8 @@ impl SessionManager {
             acc.proxy_pool_node_id = None;
             acc.proxy_url = None;
             if acc.timezone.is_none() {
-              acc.timezone = timezone.clone();
+              // v34：紧绑代理池时账号时区为空 → 自动写入池时区（手填值优先，其次关键词兜底）
+              acc.timezone = pool_hint_tz.clone();
             }
             changed = true;
             modified_fields = true;

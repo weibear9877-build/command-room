@@ -3090,6 +3090,9 @@ impl SessionManager {
     self.start_webview_auto_approve_watcher(app.clone());
     crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;
+    // v34：「选代理即自动设为代理的时区，不允许留空」——启动时自愈：配了代理/代理池但时区为空的账号
+    // 立即按代理自动补全（关键词兜底），随后后台立即探测真实出口 IP 时区精准覆盖。
+    self.normalize_proxy_account_timezones(app).await;
     {
       let webdav_cfg = {
         let locked = self.inner.lock().await;
