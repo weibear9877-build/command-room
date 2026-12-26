@@ -122,8 +122,15 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
     setSaving(true);
     setError("");
     try {
+      // v34：「选代理就自动设为代理的时区，不允许留空」——跟随代理模式下若刚测过出口 IP 时区就直接带上；
+      // 没测过则传空，由后端立刻按代理关键词兜底写入并异步探测真实出口时区覆盖。
+      const probedTz = proxyMode !== "direct" ? sanitizeTimezone(testRes?.timezone) : "";
       const resolvedTimezone =
-        timezoneMode === "proxy" ? "" : timezoneMode === "system" ? SYSTEM_TIMEZONE : sanitizeTimezone(timezone);
+        timezoneMode === "proxy"
+          ? probedTz
+          : timezoneMode === "system"
+            ? SYSTEM_TIMEZONE
+            : sanitizeTimezone(timezone);
       const common = {
         alias: alias.trim(),
         proxyUrl: proxyMode === "manual" ? proxyUrl.trim() : "",
@@ -243,7 +250,10 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
               placeholder="socks5://user:pass@host:port 或 anytls://..."
               value={proxyUrl}
               disabled={saving}
-              onChange={(ev) => setProxyUrl(ev.target.value)}
+              onChange={(ev) => {
+                beforeChange();
+                setProxyUrl(ev.target.value);
+              }}
             />
           </label>
         ) : null}
@@ -257,6 +267,7 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
                 value={poolId}
                 disabled={saving}
                 onChange={(ev) => {
+                  beforeChange();
                   setPoolId(ev.target.value);
                   setPoolNodeId("");
                 }}
@@ -271,7 +282,15 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
             </label>
             <label className="field grow">
               <span className="field-label">{t("固定节点（可选）")}</span>
-              <select className="input select" value={poolNodeId} disabled={saving || !selectedPool} onChange={(ev) => setPoolNodeId(ev.target.value)}>
+              <select
+                className="input select"
+                value={poolNodeId}
+                disabled={saving || !selectedPool}
+                onChange={(ev) => {
+                  beforeChange();
+                  setPoolNodeId(ev.target.value);
+                }}
+              >
                 <option value="">{t("自动轮询")}</option>
                 {poolNodes.map((n) => (
                   <option key={n.id} value={n.id}>
@@ -325,7 +344,9 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           ) : (
             <span className="field-hint">
               {timezoneMode === "proxy"
-                ? t("自动跟随当前代理出口的时区")
+                ? proxyMode !== "direct"
+                  ? `${t("自动跟随当前代理出口的时区")}${sanitizeTimezone(testRes?.timezone) ? ` · ${sanitizeTimezone(testRes?.timezone)}` : ""}`
+                  : t("自动跟随当前代理出口的时区")
                 : t("跟随本机系统时区：{0}", SYSTEM_TIMEZONE || "—")}
             </span>
           )}
