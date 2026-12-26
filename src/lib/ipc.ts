@@ -127,6 +127,13 @@ export const updateCustomProvider = (args: {
   entryUrl: string;
   allowedHosts?: string[];
 }) => call<ManagerSnapshot>("update_custom_provider", args);
+/** v35.2：新增自定义平台（站点名称 / 短名 / HTTPS 入口 / 可选允许域名）→ 立即刷新平台列表。 */
+export const addCustomProvider = (args: {
+  name: string;
+  shortName?: string | null;
+  entryUrl: string;
+  allowedHosts?: string[];
+}) => call<ManagerSnapshot>("add_custom_provider", args);
 /** v35.1：管理账号与平台 —— 删除自定义站点（同时移除该站点下的账号条目）。 */
 export const deleteCustomProvider = (providerId: string) =>
   call<ManagerSnapshot>("delete_custom_provider", { providerId });
@@ -451,6 +458,7 @@ export const cfSyncStart = (url: string, passphrase: string) =>
   call<ManagerSnapshot>("cf_sync_start", { url, passphrase });
 export const cfSyncStop = () => call<ManagerSnapshot>("cf_sync_stop");
 export const cfSyncSyncNow = () => call<ManagerSnapshot>("cf_sync_sync_now");
+export const cfSyncClearRoom = () => call<ManagerSnapshot>("cf_sync_clear_room");
 
 export const exportSyncBundle = (args: {
   passphrase: string;

@@ -103,6 +103,53 @@ const MEDIA_TEXT_PREVIEW_CACHE_MAX = 200;
 const mediaUrlCache = new Map<string, string>();
 const mediaPending = new Map<string, Promise<string>>();
 export const mediaTextPreviewCache = new Map<string, string | null>();
+// v35.2：引用计数——屏幕上正在显示的媒体（已挂载的 <img>/<video>/<audio>）被 retain，卸载时 release；
+// LRU 淘汰只挑引用计数为 0 的旧项，绝不会 revoke 正在显示的 blob URL（修长对话图片变破图）。
+const mediaRefCounts = new Map<string, number>();
+
+/** v35.2：组件挂载 / 使用某个缓存媒体时 +1 引用，避免被 LRU 提前 revoke。 */
+export function retainMediaBlobUrl(cacheFile: string): void {
+  const key = cacheFile.trim();
+  if (!key) return;
+  mediaRefCounts.set(key, (mediaRefCounts.get(key) ?? 0) + 1);
+}
+
+/** v35.2：组件卸载 / 不再使用该媒体时 -1 引用（引用归零后才会被 LRU 淘汰）。 */
+export function releaseMediaBlobUrl(cacheFile: string): void {
+  const key = cacheFile.trim();
+  if (!key) return;
+  const next = (mediaRefCounts.get(key) ?? 0) - 1;
+  if (next > 0) {
+    mediaRefCounts.set(key, next);
+    return;
+  }
+  mediaRefCounts.delete(key);
+  evictUnreferencedMediaUrls();
+}
+
+function revokeMediaEntry(key: string): void {
+  const oldUrl = mediaUrlCache.get(key);
+  mediaUrlCache.delete(key);
+  mediaTextPreviewCache.delete(key);
+  mediaRefCounts.delete(key);
+  if (oldUrl) {
+    try {
+      URL.revokeObjectURL(oldUrl);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/** v35.2：只在超出上限时淘汰“引用计数为 0”的最旧项；全部在用则宁可暂时超限也不破图。 */
+function evictUnreferencedMediaUrls(): void {
+  if (mediaUrlCache.size <= MEDIA_URL_CACHE_MAX) return;
+  for (const key of Array.from(mediaUrlCache.keys())) {
+    if (mediaUrlCache.size <= MEDIA_URL_CACHE_MAX) break;
+    if ((mediaRefCounts.get(key) ?? 0) > 0) continue;
+    revokeMediaEntry(key);
+  }
+}
 
 /** Move an entry to the most-recently-used end of the Map (Map preserves insertion order). */
 function touch<K, V>(map: Map<K, V>, key: K, value: V): void {
@@ -121,20 +168,8 @@ function setMediaTextPreview(cacheFile: string, text: string): void {
 
 function putMediaUrl(cacheFile: string, url: string): void {
   touch(mediaUrlCache, cacheFile, url);
-  while (mediaUrlCache.size > MEDIA_URL_CACHE_MAX) {
-    const oldest = mediaUrlCache.keys().next().value as string | undefined;
-    if (oldest === undefined) break;
-    const oldUrl = mediaUrlCache.get(oldest);
-    mediaUrlCache.delete(oldest);
-    mediaTextPreviewCache.delete(oldest);
-    if (oldUrl) {
-      try {
-        URL.revokeObjectURL(oldUrl);
-      } catch {
-        // ignore
-      }
-    }
-  }
+  // v35.2：超出上限时只淘汰未被引用的最旧项（正在屏幕上的媒体不会被 revoke）。
+  evictUnreferencedMediaUrls();
 }
 
 /** Loads a cached local media file via the backend (load_cached_media) into a blob: URL. */
@@ -182,4 +217,5 @@ export function clearMediaBlobCache(): void {
   mediaUrlCache.clear();
   mediaTextPreviewCache.clear();
   mediaPending.clear();
+  mediaRefCounts.clear();
 }

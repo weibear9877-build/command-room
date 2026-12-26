@@ -28,6 +28,7 @@ export type ModalState =
   | { kind: "settings"; section: SettingsSection }
   | { kind: "auth"; providerId: string; uuid: string }
   | { kind: "manage" }
+  | { kind: "customProvider" }
   | {
       kind: "confirm";
       title: string;
