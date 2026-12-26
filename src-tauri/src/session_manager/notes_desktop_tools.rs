@@ -3514,6 +3514,7 @@ impl SessionManager {
               None,
               None,
               false,
+              timezone.as_deref(),
             )
             .await
             {
@@ -3589,6 +3590,7 @@ impl SessionManager {
                 &prompt,
                 &[],
                 cached_thread.as_deref(),
+                None,
                 None,
               )
               .await

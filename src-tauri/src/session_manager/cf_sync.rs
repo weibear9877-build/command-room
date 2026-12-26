@@ -26,6 +26,25 @@ pub const CF_SYNC_MAX_CIPHERTEXT_CHARS: usize = 64 * 1024 * 1024;
 /// 两次自动推送之间的最小间隔（毫秒），避免聊天流式输出时高频打包上传。
 const CF_SYNC_MIN_PUSH_INTERVAL_MS: u64 = 2500;
 const CF_SYNC_PUSH_TICK_MS: u64 = 1200;
+/// v35.2（Y5）：大同步包 HTTP 总超时 = 120 秒 + 每 16KB 1 秒，上限 900 秒（15 分钟）。
+/// 原 60 秒总超时会截断 30–50MB 级同步包的上传/下载（尤其手机 4G / 家用宽带上行）。
+const CF_SYNC_HTTP_BASE_TIMEOUT_SECS: u64 = 120;
+const CF_SYNC_HTTP_MAX_TIMEOUT_SECS: u64 = 900;
+const CF_SYNC_HTTP_TIMEOUT_PER_16KB_SECS: u64 = 1;
+/// v35.2（Y6）：WebSocket 超过该时长没有任何下行消息（pong 等）→ 判定半开连接并主动重连。
+const CF_SYNC_WS_STALE_TIMEOUT_SECS: u64 = 70;
+
+fn cf_sync_http_timeout_secs(body_len: usize) -> u64 {
+  let extra = (body_len as u64) / 16_384 * CF_SYNC_HTTP_TIMEOUT_PER_16KB_SECS;
+  CF_SYNC_HTTP_BASE_TIMEOUT_SECS
+    .saturating_add(extra)
+    .min(CF_SYNC_HTTP_MAX_TIMEOUT_SECS)
+}
+
+/// v35.2：口令校验失败限流（HTTP 429）统一提示文案。
+fn cf_sync_429_message() -> String {
+  "房间口令校验失败次数过多，已被 Worker 暂时限流（约 1 分钟），请稍后重试".to_string()
+}
 
 fn sha256_hex_str(input: &str) -> String {
   let mut hasher = Sha256::new();
@@ -184,6 +203,11 @@ impl CfSyncRuntime {
     let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = self.stop_tx.send(next_gen);
     let pass = cfg.passphrase.trim().to_string();
+    // v35.2（Y3）：把持久化的“已合并远端 exportedAtMs”载入内存，避免重启后重放同一份远端快照
+    // 覆盖本机离线修改的别名 / 代理 / 配置。
+    self
+      .last_applied_remote_at_ms
+      .store(cfg.last_applied_remote_at_ms, Ordering::SeqCst);
     let active = cfg.enabled && !cfg.url.trim().is_empty() && pass.chars().count() >= 4;
     if !active {
       self.set_status(CfSyncStatus::default());
@@ -314,18 +338,57 @@ impl CfSyncRuntime {
         let mut push_tick =
           tokio::time::interval(std::time::Duration::from_millis(CF_SYNC_PUSH_TICK_MS));
         push_tick.tick().await;
+        let mut last_rx_at = tokio::time::Instant::now();
+
+        // v35.2（Y6）：welcome / updated 通知只往队列里投一条消息，拉取 + 解密 + 合并交给独立异步任务，
+        // 绝不阻塞 WS 主循环（心跳 / pong 超时判断 / 推送 / 后续通知照常处理）；
+        // 合并前会再次校验 generation，停止或重配后旧房间的结果不会写入。
+        let (merge_tx, mut merge_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let merge_runtime = Arc::clone(&runtime);
+        let merge_mgr = Arc::clone(&mgr);
+        let merge_app = app.clone();
+        let merge_base = base.clone();
+        let merge_room = room_id.clone();
+        let merge_token = token.clone();
+        let merge_pass = pass.clone();
+        let merge_handle = tauri::async_runtime::spawn(async move {
+          while merge_rx.recv().await.is_some() {
+            if merge_runtime.generation.load(Ordering::SeqCst) != next_gen {
+              break;
+            }
+            match cf_fetch_remote_payload_with_pass(&merge_app, &merge_base, &merge_room, &merge_token, &merge_pass).await {
+              Ok(Some(payload)) => {
+                merge_runtime
+                  .apply_remote_payload(Arc::clone(&merge_mgr), &merge_app, next_gen, payload)
+                  .await;
+              }
+              Ok(None) => {}
+              Err(err) => {
+                merge_runtime.update_status(next_gen, |st| {
+                  st.last_error = Some(err);
+                });
+              }
+            }
+          }
+        });
 
         loop {
           if runtime.generation.load(Ordering::SeqCst) != next_gen {
+            merge_handle.abort();
             let _ = ws_tx.close().await;
             return;
           }
           tokio::select! {
             _ = stop_rx.changed() => {
+              merge_handle.abort();
               let _ = ws_tx.close().await;
               return;
             }
             _ = heartbeat.tick() => {
+              // v35.2（Y6）：超过 70 秒没有收到任何下行消息（包括 pong）→ 判定半开连接，跳出重连。
+              if last_rx_at.elapsed() >= std::time::Duration::from_secs(CF_SYNC_WS_STALE_TIMEOUT_SECS) {
+                break;
+              }
               let ping = serde_json::json!({ "type": "ping" }).to_string();
               if ws_tx.send(tokio_tungstenite::tungstenite::Message::Text(ping.into())).await.is_err() {
                 break;
@@ -348,6 +411,7 @@ impl CfSyncRuntime {
             msg_opt = ws_rx.next() => {
               let Some(msg_res) = msg_opt else { break; };
               let Ok(msg) = msg_res else { break; };
+              last_rx_at = tokio::time::Instant::now();
               match msg {
                 tokio_tungstenite::tungstenite::Message::Text(txt) => {
                   let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
@@ -356,33 +420,28 @@ impl CfSyncRuntime {
                       let has_snapshot = val.get("hasSnapshot").and_then(|v| v.as_bool()).unwrap_or(false);
                       let src_dev = val.get("deviceId").and_then(|v| v.as_str()).unwrap_or("");
                       if has_snapshot && src_dev != device_id {
-                        if let Ok(Some(payload)) = cf_fetch_remote_payload_with_pass(&app, &base, &room_id, &token, &pass).await {
-                          runtime
-                            .apply_remote_payload(Arc::clone(&mgr), &app, next_gen, payload)
-                            .await;
-                        }
+                        let _ = merge_tx.send(());
                       }
                     }
                     "updated" => {
                       let src_dev = val.get("deviceId").and_then(|v| v.as_str()).unwrap_or("");
                       if src_dev != device_id {
-                        if let Ok(Some(payload)) = cf_fetch_remote_payload_with_pass(&app, &base, &room_id, &token, &pass).await {
-                          runtime
-                            .apply_remote_payload(Arc::clone(&mgr), &app, next_gen, payload)
-                            .await;
-                        }
+                        let _ = merge_tx.send(());
                       }
                     }
                     "pong" => {}
                     _ => {}
                   }
                 }
+                tokio_tungstenite::tungstenite::Message::Ping(_) => {}
+                tokio_tungstenite::tungstenite::Message::Pong(_) => {}
                 tokio_tungstenite::tungstenite::Message::Close(_) => break,
                 _ => {}
               }
             }
           }
         }
+        merge_handle.abort();
 
         runtime.update_status(next_gen, |st| {
           st.connected = false;
@@ -396,6 +455,15 @@ impl CfSyncRuntime {
         backoff_secs = (backoff_secs * 2).min(30);
       }
     });
+  }
+
+  /// v35.2：把“已合并的远端 exportedAtMs”写入持久化配置（防重启后重放旧远端快照覆盖本地新修改）。
+  async fn persist_last_applied_remote(mgr: &Arc<SessionManager>, remote_at: u64) {
+    let mut locked = mgr.inner.lock().await;
+    if locked.store.settings.cf_sync.last_applied_remote_at_ms != remote_at {
+      locked.store.settings.cf_sync.last_applied_remote_at_ms = remote_at;
+      let _ = locked.persist_metadata();
+    }
   }
 
   /// 合并一份远端同步包（若它不比本机已合并的那份新，则忽略）。
@@ -415,17 +483,36 @@ impl CfSyncRuntime {
       return false;
     }
     if remote_at == self.last_pushed_exported_at_ms.load(Ordering::SeqCst) {
-      // Worker 回推的是本机刚推上去的那份，无需合并，只记下已见。
+      // Worker 回推的是本机刚推上去的那份，无需合并，只记下已见（并持久化，重启后不再重放）。
       self.last_applied_remote_at_ms.store(remote_at, Ordering::SeqCst);
+      Self::persist_last_applied_remote(&mgr, remote_at).await;
+      return false;
+    }
+    // 记录合并前本地未推送的变更版本：合并后不能把它们误标成“已推送”。
+    let local_ver_before = mgr.store_mutation_version.load(Ordering::SeqCst);
+    let pushed_ver_before = self.last_pushed_mutation_version.load(Ordering::SeqCst);
+    // 写入前再次校验 generation（拉取/解密期间可能已停止或重配同步）。
+    if self.generation.load(Ordering::SeqCst) != gen_id {
       return false;
     }
     match mgr.apply_sync_bundle(app, payload, true, true).await {
       Ok(_res) => {
         self.last_applied_remote_at_ms.store(remote_at, Ordering::SeqCst);
-        self.last_pushed_mutation_version.store(
-          mgr.store_mutation_version.load(Ordering::SeqCst),
-          Ordering::SeqCst,
-        );
+        Self::persist_last_applied_remote(&mgr, remote_at).await;
+        let after_ver = mgr.store_mutation_version.load(Ordering::SeqCst);
+        // v35.2（Y3/Y4）：合并结果 = 远端新增 ∪ 本地未推变更，不能在合并后把当前版本标成“已推送”。
+        // 只要本次合并带来了变化、或合并前本地还有未推送的变更，就把版本号推进一格并清掉已推送标记，
+        // 让 WS 推送循环（/ 手动同步）主动把并集回推到 Worker，两端最终一致。
+        let has_local_delta = after_ver != local_ver_before
+          || (local_ver_before != 0 && local_ver_before != pushed_ver_before);
+        if has_local_delta {
+          mgr.store_mutation_version.fetch_add(1, Ordering::SeqCst);
+          self.last_pushed_mutation_version.store(0, Ordering::SeqCst);
+        } else {
+          self
+            .last_pushed_mutation_version
+            .store(after_ver, Ordering::SeqCst);
+        }
         self.update_status(gen_id, |st| {
           st.last_sync_at_ms = now_ms();
           st.last_remote_exported_at_ms = remote_at;
@@ -458,7 +545,7 @@ impl CfSyncRuntime {
     device_id: &str,
   ) {
     let target_ver = mgr.store_mutation_version.load(Ordering::SeqCst);
-    let (payload, _cookie_count) = match mgr
+    let (mut payload, _cookie_count) = match mgr
       .build_sync_bundle_payload(app, true, None, true, true)
       .await
     {
@@ -470,6 +557,8 @@ impl CfSyncRuntime {
         return;
       }
     };
+    // v35.2：把电脑端本地上传的小体积图片/文档（单个 ≤4MB）随同步包一起带给手机端。
+    mgr.attach_embedded_media_blobs(&mut payload).await;
     let exported_at = payload.exported_at_ms;
     let encrypted = match crate::sync_bundle::encrypt_sync_bundle(&payload, pass) {
       Ok(v) => v,
@@ -521,6 +610,15 @@ impl CfSyncRuntime {
         });
         mgr.emit_current_snapshot(app).await;
       }
+      Ok((429, _)) => {
+        self
+          .last_pushed_exported_at_ms
+          .store(previous_pushed_at, Ordering::SeqCst);
+        self.update_status(gen_id, |st| {
+          st.last_error = Some(cf_sync_429_message());
+        });
+        mgr.emit_current_snapshot(app).await;
+      }
       Ok((status, text)) => {
         self
           .last_pushed_exported_at_ms
@@ -559,15 +657,18 @@ async fn cf_sync_http_request(
   #[cfg(desktop)]
   {
     let _ = app;
+    // v35.2（Y5）：按请求体大小动态延长总超时（60 秒 → 基础 120 秒 + 每 16KB 1 秒，上限 15 分钟）。
+    let timeout_secs = cf_sync_http_timeout_secs(body.as_ref().map(|b| b.len()).unwrap_or(0));
     let client = crate::platform::new_reqwest_client_builder()
       .user_agent("Helm-CFSync/1.0")
       .redirect(reqwest::redirect::Policy::none())
       .connect_timeout(std::time::Duration::from_secs(15))
-      .timeout(std::time::Duration::from_secs(60))
+      .timeout(std::time::Duration::from_secs(timeout_secs))
       .build()
       .map_err(|e| format!("初始化实时同步请求失败: {e}"))?;
     let mut req = match method {
       "POST" => client.post(url),
+      "DELETE" => client.delete(url),
       _ => client.get(url),
     };
     for (k, v) in &headers {
@@ -605,12 +706,42 @@ impl SessionManager {
     let base = normalize_cf_sync_base_url(&url)?;
     let pass = passphrase.trim().to_string();
     if pass.chars().count() < 4 {
-      return Err("房间加密口令至少需要 4 个字符".to_string());
+      return Err("房间加密口令至少需要 10 个字符（建议字母 + 数字混合）".to_string());
     }
+    // v35.2（Y7）：新设 / 修改房间口令要求强口令（≥10 字符、非纯数字、非重复单字符）。
+    // 兼容旧口令：与已保存口令完全一致（沿用旧口令），或该口令能连上 Worker 上已存在的旧房间时放行，
+    // 保证现有房间不会因升级而断连；其余短口令 / 纯数字弱口令一律拒绝。
+    if crate::sync_bundle::validate_sync_passphrase_strong(&pass).is_err() {
+      let stored_pass = {
+        let locked = self.inner.lock().await;
+        locked.store.settings.cf_sync.passphrase.trim().to_string()
+      };
+      let mut legacy_allowed = !stored_pass.is_empty() && stored_pass == pass;
+      if !legacy_allowed {
+        let room_id_probe = cf_sync_room_id(&pass);
+        let token_probe = cf_sync_room_token(&pass);
+        legacy_allowed = cf_room_exists_with_token(app, &base, &room_id_probe, &token_probe).await;
+      }
+      if !legacy_allowed {
+        crate::sync_bundle::validate_sync_passphrase_strong(&pass)?;
+      }
+    }
+    let previous_last_applied = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.cf_sync.clone()
+    };
+    let keep_last_applied = if previous_last_applied.passphrase.trim() == pass
+      && previous_last_applied.url.trim().trim_end_matches('/') == base.as_str()
+    {
+      previous_last_applied.last_applied_remote_at_ms
+    } else {
+      0
+    };
     let cfg = CfSyncConfig {
       enabled: true,
       url: base,
       passphrase: pass,
+      last_applied_remote_at_ms: keep_last_applied,
     };
     {
       let mut locked = self.inner.lock().await;
@@ -680,11 +811,19 @@ impl SessionManager {
           .await;
       }
     }
+    // v35.2：合并后如还有本地未推增量（apply_remote_payload 已把已推标记清零并推进版本号），
+    // 立即把并集回推到 Worker，保证两端最终一致。
+    let cur_ver = self.store_mutation_version.load(Ordering::SeqCst);
+    let pushed_ver = self.cf_sync_rt.last_pushed_mutation_version.load(Ordering::SeqCst);
+    let need_push = !applied
+      || (cur_ver != 0 && cur_ver != pushed_ver)
+      || (applied && self.cf_sync_rt.last_pushed_mutation_version.load(Ordering::SeqCst) == 0 && cur_ver != 0);
     let mut pushed_at = 0u64;
-    if !applied {
-      let (payload, _) = self
+    if need_push {
+      let (mut payload, _) = self
         .build_sync_bundle_payload(app, true, None, true, true)
         .await?;
+      self.attach_embedded_media_blobs(&mut payload).await;
       let exported_at = payload.exported_at_ms;
       let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &pass)?;
       let body = serde_json::json!({
@@ -699,6 +838,9 @@ impl SessionManager {
       let (status, text) = cf_sync_http_request(app, "POST", &url, &token, Some(body)).await?;
       if status == 403 {
         return Err("房间口令校验失败（403）：Worker 里该房间已被另一口令占用".to_string());
+      }
+      if status == 429 {
+        return Err(cf_sync_429_message());
       }
       if !(200..300).contains(&status) {
         let detail: String = text.chars().take(160).collect();
@@ -716,7 +858,9 @@ impl SessionManager {
     }
     if applied || pushed_at > 0 {
       let mut locked = self.inner.lock().await;
-      locked.notice = Some(if applied {
+      locked.notice = Some(if applied && pushed_at > 0 {
+        "已从 Cloudflare 实时同步拉取并合并，并把合并结果回推到云端".to_string()
+      } else if applied {
         "已从 Cloudflare 实时同步拉取并合并最新状态".to_string()
       } else {
         "已把本机最新状态推送到 Cloudflare 实时同步".to_string()
@@ -725,6 +869,69 @@ impl SessionManager {
     let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  /// v35.2：清空云端房间内的同步快照（Worker DELETE /v1/room/<roomId>，需房间口令校验）。
+  /// 只清理 Worker 端密文，不动本机数据；房间仍绑定原口令（proof 保留，不会被他人抢占）。
+  pub async fn cf_sync_clear_room(self: &Arc<Self>, app: &AppHandle) -> Result<ManagerSnapshot, String> {
+    let cfg = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.cf_sync.clone()
+    };
+    let pass = cfg.passphrase.trim().to_string();
+    if cfg.url.trim().is_empty() || pass.chars().count() < 4 {
+      return Err("请先填写 Cloudflare Worker 地址与房间加密口令".to_string());
+    }
+    let base = normalize_cf_sync_base_url(&cfg.url)?;
+    let room_id = cf_sync_room_id(&pass);
+    let token = cf_sync_room_token(&pass);
+    let url = format!("{base}/v1/room/{room_id}");
+    let (status, text) = cf_sync_http_request(app, "DELETE", &url, &token, None).await?;
+    if status == 403 {
+      return Err("房间口令校验失败（403）：当前口令无法清空该房间".to_string());
+    }
+    if status == 429 {
+      return Err(cf_sync_429_message());
+    }
+    if status == 404 || status == 405 {
+      return Err("Worker 还是旧版（不支持清空房间），请先在 Cloudflare 重新部署最新的 scripts/cloudflare-sync-worker.js".to_string());
+    }
+    if !(200..300).contains(&status) {
+      let detail: String = text.chars().take(160).collect();
+      return Err(format!("清空云端房间数据失败（HTTP {status}）{detail}"));
+    }
+    self.cf_sync_rt.last_applied_remote_at_ms.store(0, Ordering::SeqCst);
+    self.cf_sync_rt.last_pushed_exported_at_ms.store(0, Ordering::SeqCst);
+    // 清空后不让推送循环马上把本机状态重新传上去：把当前版本记为“已对齐”。
+    let cur_ver = self.store_mutation_version.load(Ordering::SeqCst);
+    self
+      .cf_sync_rt
+      .last_pushed_mutation_version
+      .store(cur_ver, Ordering::SeqCst);
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.cf_sync.last_applied_remote_at_ms = 0;
+      let _ = locked.persist_metadata();
+      locked.notice = Some("已清空云端房间数据（本机数据未受影响）".to_string());
+    }
+    let gen_id = self.cf_sync_rt.generation.load(Ordering::SeqCst);
+    self.cf_sync_rt.update_status(gen_id, |st| {
+      st.last_remote_exported_at_ms = 0;
+      st.last_sync_at_ms = now_ms();
+      st.last_error = None;
+    });
+    let snap = self.get_snapshot().await;
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+}
+
+/// v35.2：只读探测房间是否已存在且口令匹配（Worker `?check=1` 模式，绝不占用 / 登记新房间）。
+async fn cf_room_exists_with_token(app: &AppHandle, base: &str, room_id: &str, token: &str) -> bool {
+  let url = format!("{base}/v1/room/{room_id}?check=1");
+  match cf_sync_http_request(app, "GET", &url, token, None).await {
+    Ok((status, _)) => (200..300).contains(&status),
+    Err(_) => false,
   }
 }
 
@@ -740,6 +947,9 @@ async fn cf_fetch_remote_payload_with_pass(
   let (status, text) = cf_sync_http_request(app, "GET", &url, token, None).await?;
   if status == 403 {
     return Err("房间口令校验失败（403）：两台设备请填写完全相同的房间加密口令".to_string());
+  }
+  if status == 429 {
+    return Err(cf_sync_429_message());
   }
   if !(200..300).contains(&status) {
     let detail: String = text.chars().take(160).collect();

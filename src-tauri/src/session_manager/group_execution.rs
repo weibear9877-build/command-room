@@ -417,6 +417,8 @@ impl SessionManager {
         ))
         .await
       } else if member_key.provider_id.is_gemini() {
+        // v35.2（P4）：Gemini 群聊分支补上提交 checkpoint——发出 prompt 前标记「可能已提交」，
+        // 流式读取中断（connection reset / unexpected eof / timed out 等）不再触发 pre-send 重试重复发送。
         Box::pin(crate::protocol_gemini::send_and_stream_reply(
           &dot_profile_dir,
           &base_key.uuid,
@@ -426,6 +428,7 @@ impl SessionManager {
           &user_uploads,
           bound_thread_url.as_deref(),
           Some(prog_tx.clone()),
+          Some(&checkpoint),
         ))
         .await
       } else if member_key.provider_id.is_dot() {
@@ -447,6 +450,7 @@ impl SessionManager {
           Some(prog_tx.clone()),
           Some(&checkpoint),
           await_dispatch,
+          timezone.as_deref(),
         )).await;
         match result {
           crate::protocol_client::ProtocolOutcome::Ok(res) => {
@@ -938,6 +942,7 @@ impl SessionManager {
           proxy.as_ref(),
           &cookie_header,
           "请只回复两个字母：OK",
+          None,
           None,
           None,
         )

@@ -982,6 +982,11 @@ impl SessionManager {
     app: &AppHandle,
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
+    // v35.2（I2）：iOS 纯协议纵深加固——内部 helper 自身也拒绝任何网页登录流程（不只靠主 IPC 双锁）。
+    if cfg!(target_os = "ios") {
+      let _ = (self, app, raw_uuid);
+      return Err(crate::platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+    }
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     {
       let locked = self.inner.lock().await;
@@ -1241,6 +1246,9 @@ impl SessionManager {
   ) {
     // v31.8：先补全这批消息的 Agent 发送者名（未知 id 自动刷新 ListAgentsV2）。
     let mut remote_msgs = remote_msgs;
+    // v35.2（P2）：同一帧 / 同一批收到的多条回复按 created_at_ms 稳定排序后再合并下发，
+    // 不再让消息 ID 字典序决定展示顺序（实时推送与历史同步共用）。
+    remote_msgs.sort_by_key(|m| m.created_at_ms);
     let need_ids: HashSet<String> = remote_msgs
       .iter()
       .filter(|m| m.role == "assistant" && m.sender_name.is_none())
@@ -3199,6 +3207,11 @@ impl SessionManager {
     app: &AppHandle,
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
+    // v35.2（I2）：iOS 纯协议纵深加固——内部 helper 自身也拒绝小豆网页 SSO 登录（不只靠主 IPC 双锁）。
+    if cfg!(target_os = "ios") {
+      let _ = (self, app, raw_uuid);
+      return Err(crate::platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+    }
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let parsed_uuid = Uuid::parse_str(&uuid).map_err(|err| format!("非法 UUID: {err}"))?;
     let key = AccountKey {

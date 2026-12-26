@@ -262,6 +262,7 @@ impl SessionManager {
             attachments,
             None,
             progress_tx.clone(),
+            None,
           )
           .await
         } else if key.provider_id.is_dot() {
@@ -272,6 +273,7 @@ impl SessionManager {
             prompt,
             None,
             progress_tx.clone(),
+            timezone.as_deref(),
           )
           .await
         } else {

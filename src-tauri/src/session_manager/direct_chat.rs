@@ -251,6 +251,7 @@ impl SessionManager {
         attachments,
         None,
         progress_tx.clone(),
+        None,
       )
       .await
     } else if target_key.provider_id.is_dot() {
@@ -263,6 +264,7 @@ impl SessionManager {
         progress_tx.clone(),
         None,
         false,
+        timezone.as_deref(),
       )
       .await
       {
@@ -2543,6 +2545,7 @@ impl SessionManager {
         attachments,
         bound_thread_url.as_deref(),
         Some(prog_tx.clone()),
+        None,
       )
       .await
     } else if target_key.provider_id.is_dot() {
@@ -2555,6 +2558,7 @@ impl SessionManager {
         Some(prog_tx.clone()),
         None,
         false,
+        timezone.as_deref(),
       )
       .await
       {
@@ -3412,6 +3416,7 @@ impl SessionManager {
               &attachments,
               bound_thread_url.as_deref(),
               Some(prog_tx.clone()),
+              None,
             )
             .await
           } else if key.provider_id.is_dot() {
@@ -3425,6 +3430,7 @@ impl SessionManager {
               Some(prog_tx.clone()),
               None,
               false,
+              timezone.as_deref(),
             )
             .await
             {

@@ -1380,6 +1380,8 @@ impl SessionManager {
     let im_channels = crate::im_channel::ImChannelRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
     let cf_sync_rt = cf_sync::CfSyncRuntime::new();
+    // v35.2（W2）：启动时把当前 UI 缩放同步给 Win32 最大化按钮命中测试。
+    crate::fp_browser::set_hittest_ui_zoom_percent(initial_ui_zoom);
 
     Self {
       current_seq: Arc::new(AtomicU64::new(1)),

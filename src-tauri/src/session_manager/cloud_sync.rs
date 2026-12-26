@@ -386,23 +386,89 @@ impl SessionManager {
       app_config,
       synced_chrome_version,
       synced_google_drive,
+      sync_media_blobs: std::collections::BTreeMap::new(),
     };
     Ok((payload, cookie_account_count))
+  }
+
+  /// v35.2（Y2）：同 ID 消息合并。
+  /// - 远端 `Done` 而本地仍是 Streaming / Error / Queued / Sending：用远端最终正文 / 状态 / 错误 /
+  ///   发送者 / task 与媒体覆盖（修掉“流式占位消息永久停在半截”）。
+  /// - 双方都 `Done`：取内容更完整（更长）或更新（媒体更多 / 补上 task）的一方。
+  /// - 双方都未 `Done`：取流式内容更长的一方。
+  /// 返回是否产生了变化。
+  fn merge_same_id_message(existing: &mut GroupChatMessage, incoming: &GroupChatMessage) -> bool {
+    let media_changed = Self::merge_message_media_sync_blobs(existing, incoming);
+    let incoming_done = matches!(incoming.status, GroupReplyStatus::Done);
+    let existing_done = matches!(existing.status, GroupReplyStatus::Done);
+    let incoming_len = incoming.content.chars().count();
+    let existing_len = existing.content.chars().count();
+    let take_incoming = if incoming_done && !existing_done {
+      true
+    } else if incoming_done && existing_done {
+      incoming_len > existing_len
+        || (incoming_len == existing_len
+          && (incoming.media.len() > existing.media.len()
+            || (incoming.task.is_some() && existing.task.is_none())))
+    } else if !incoming_done && !existing_done {
+      incoming_len > existing_len
+    } else {
+      false
+    };
+    if !take_incoming {
+      return media_changed;
+    }
+    if !incoming.content.is_empty() || incoming_done {
+      existing.content = incoming.content.clone();
+    }
+    existing.status = incoming.status;
+    existing.error = incoming.error.clone();
+    if !incoming.sender_name.trim().is_empty() {
+      existing.sender_name = incoming.sender_name.clone();
+    }
+    if incoming.sender.is_some() {
+      existing.sender = incoming.sender.clone();
+    }
+    if incoming.task.is_some() {
+      existing.task = incoming.task.clone();
+    }
+    if incoming.pending_approval.is_some() {
+      existing.pending_approval = incoming.pending_approval.clone();
+    } else if existing.pending_approval.is_some() && incoming_done {
+      // 远端已给出结果（不再待审批）→ 清掉本地残留的待审批占位
+      existing.pending_approval = None;
+    }
+    if incoming.stage_label.is_some() {
+      existing.stage_label = incoming.stage_label.clone();
+    } else if incoming_done {
+      existing.stage_label = None;
+    }
+    if !incoming.media.is_empty() && (incoming.media.len() >= existing.media.len() || existing.media.is_empty()) {
+      existing.media = incoming.media.clone();
+    }
+    if incoming.created_at_ms > 0 {
+      existing.created_at_ms = incoming.created_at_ms;
+    }
+    true
   }
 
   fn merge_chat_messages(local: &mut Vec<GroupChatMessage>, incoming: Vec<GroupChatMessage>) {
     let mut positions: HashMap<_, _> = local.iter().enumerate()
       .map(|(index, message)| (message.id.clone(), index)).collect();
-    let previous = local.len();
+    let mut changed = false;
     for message in incoming {
       if let Some(&index) = positions.get(&message.id) {
-        Self::merge_message_media_sync_blobs(&mut local[index], &message);
+        if Self::merge_same_id_message(&mut local[index], &message) {
+          changed = true;
+        }
       } else {
         positions.insert(message.id.clone(), local.len());
         local.push(message);
+        changed = true;
       }
     }
-    if local.len() != previous {
+    // v35.2：新增或同 ID 更新后都按 created_at_ms 重排，保持时间顺序稳定。
+    if changed {
       local.sort_by_key(|message| message.created_at_ms);
     }
   }
@@ -448,6 +514,8 @@ impl SessionManager {
       crate::protocol_dot::DotOAuthCredentials,
     )> = Vec::new();
     let mut accepted_cookie_ts: HashMap<(ProviderId, String), u64> = HashMap::new();
+    // v35.2：随同步包内嵌的小体积本地附件（正文见 sync_media_blobs），导入后写入本机媒体缓存目录。
+    let embedded_media_blobs = payload.sync_media_blobs.clone();
 
     {
       let mut locked = self.inner.lock().await;
@@ -1479,6 +1547,10 @@ impl SessionManager {
       }
     }
 
+    // v35.2：把同步包内嵌的小体积附件（电脑端本地上传的图片/文档，单个 ≤4MB）落盘到本机媒体缓存，
+    // 手机端随后直接命中本地缓存文件显示，不再受“只传直链不传本地原文件”的限制。
+    let embedded_media_written = self.write_embedded_media_blobs(&embedded_media_blobs).await;
+
     let has_any_proxy_pool = {
       let locked = self.inner.lock().await;
       !locked.store.proxy_pools.is_empty()
@@ -1624,6 +1696,9 @@ impl SessionManager {
           skipped_cookie_accounts, reason
         ));
       }
+      if embedded_media_written > 0 {
+        notice.push_str(&format!("，写入 {} 个随包附件", embedded_media_written));
+      }
       locked.notice = Some(notice);
       Self::snapshot_from_locked(&locked)
     };
@@ -1720,6 +1795,8 @@ impl SessionManager {
     account_keys: Option<Vec<String>>,
     include_full_config: bool,
   ) -> Result<crate::sync_bundle::ExportSyncBundleResponse, String> {
+    // v35.2：新设备份口令要求 ≥10 字符（与已保存同步口令一致时兼容旧口令）。
+    let passphrase = self.ensure_sync_passphrase_strength(&passphrase).await?;
     let (payload, cookie_account_count) = self
       .build_sync_bundle_payload(
         app,
@@ -1804,7 +1881,8 @@ impl SessionManager {
     let _ = self.stop_lan_sync_share(app).await;
 
     let pass = match passphrase.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-      Some(p) => crate::sync_bundle::validate_sync_passphrase(p)?,
+      // v35.2（Y7）：用户指定的分享口令按新设口令强度校验（留空仍自动生成一次性随机口令）。
+      Some(p) => self.ensure_sync_passphrase_strength(p).await?,
       None => crate::sync_bundle::generate_lan_pin(),
     };
 
@@ -2072,7 +2150,8 @@ impl SessionManager {
     include_full_config: bool,
   ) -> Result<crate::sync_bundle::CloudSyncPushResult, String> {
     crate::sync_bundle::validate_cloud_sync_request_config(&cfg, false)?;
-    let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    // v35.2（Y7）：新设 / 修改同步口令必须 ≥10 字符且不能是纯数字（沿用已保存旧口令时放行）。
+    let passphrase = self.ensure_sync_passphrase_strength(&passphrase).await?;
     let _guard = self.webdav_sync_lock.lock().await;
     if cfg.provider == CloudSyncProvider::SelfHosted {
       self
@@ -2264,6 +2343,8 @@ impl SessionManager {
     auto_push_interval_mins: u16,
     auto_include_proxy: bool,
   ) -> Result<crate::sync_bundle::CloudSyncConfigQrResult, String> {
+    // v35.2（Y7）：配置码里携带的同步口令按新设口令强度校验（沿用旧口令时放行）。
+    let sync_passphrase = self.ensure_sync_passphrase_strength(&sync_passphrase).await?;
     let payload = crate::sync_bundle::CloudSyncSharePayload {
       v: 1,
       provider: cfg.provider,
@@ -2918,6 +2999,161 @@ impl SessionManager {
       }
     }
     changed
+  }
+
+  /// v35.2：把本机媒体缓存目录里的小体积附件（单个 ≤4MB、整包总量 ≤12MB）内嵌进同步包。
+  /// 只收集同步包聊天气泡实际引用到的 local_path；超限跳过，由调用方（Cloudflare 实时同步）随文字一并带给手机端。
+  pub(super) async fn attach_embedded_media_blobs(
+    &self,
+    payload: &mut crate::sync_bundle::SyncBundlePayload,
+  ) {
+    if !payload.sync_media_blobs.is_empty() {
+      return; // 已附带过，避免重复读盘
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut seen = HashSet::<String>::new();
+    let mut collect = |msgs: &[GroupChatMessage]| {
+      for msg in msgs {
+        for m in &msg.media {
+          if let Some(lp) = m.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(safe) = Self::validate_media_cache_filename(lp) {
+              if seen.insert(safe.to_string()) {
+                names.push(safe.to_string());
+              }
+            }
+          }
+        }
+      }
+    };
+    for grp in &payload.group_chats {
+      collect(&grp.messages);
+    }
+    for dc in &payload.direct_chats {
+      collect(&dc.messages);
+      for topic in &dc.archived_topics {
+        collect(&topic.messages);
+      }
+    }
+    if names.is_empty() {
+      return;
+    }
+    let app_data_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
+    let cache_dir = Self::resolve_media_cache_dir(&app_data_dir);
+    let mut total_bytes: u64 = 0;
+    for fname in names {
+      let path = cache_dir.join(&fname);
+      let Ok(meta) = std::fs::metadata(&path) else {
+        continue;
+      };
+      if meta.is_dir() || meta.len() == 0 {
+        continue;
+      }
+      if meta.len() > crate::sync_bundle::EMBED_MEDIA_MAX_FILE_BYTES {
+        continue; // 单个附件超过 4MB：不内嵌（仍可走直链 / 自托管 blob）
+      }
+      if total_bytes.saturating_add(meta.len()) > crate::sync_bundle::EMBED_MEDIA_MAX_TOTAL_BYTES {
+        continue; // 整包内嵌总量已达 12MB 上限：其余留待下次或直链
+      }
+      let Ok(bytes) = tokio::fs::read(&path).await else {
+        continue;
+      };
+      if bytes.len() as u64 > crate::sync_bundle::EMBED_MEDIA_MAX_FILE_BYTES {
+        continue;
+      }
+      use base64::Engine as _;
+      let sha256 = crate::sync_bundle::sha256_hex_bytes(&bytes);
+      let mime_type = Self::mime_from_cache_filename(&fname).to_string();
+      total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+      payload.sync_media_blobs.insert(
+        fname.clone(),
+        crate::sync_bundle::SyncMediaBlob {
+          sha256,
+          mime_type: Some(mime_type),
+          name: Some(fname),
+          size_bytes: bytes.len() as u64,
+          data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        },
+      );
+    }
+  }
+
+  /// v35.2：把同步包内嵌的小体积附件落盘写入本机媒体缓存目录（已存在同长度文件则跳过）。
+  /// 返回实际写入 / 已存在的文件数；文件名严格走 validate_media_cache_filename 防目录穿越。
+  pub(super) async fn write_embedded_media_blobs(
+    &self,
+    blobs: &std::collections::BTreeMap<String, crate::sync_bundle::SyncMediaBlob>,
+  ) -> usize {
+    if blobs.is_empty() {
+      return 0;
+    }
+    use base64::Engine as _;
+    let app_data_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
+    let cache_dir = Self::resolve_media_cache_dir(&app_data_dir);
+    if std::fs::create_dir_all(&cache_dir).is_err() {
+      return 0;
+    }
+    let mut total_bytes: u64 = 0;
+    let mut written = 0usize;
+    for (fname, blob) in blobs {
+      if blob.data_base64.trim().is_empty() {
+        continue;
+      }
+      let Ok(safe) = Self::validate_media_cache_filename(fname) else {
+        continue;
+      };
+      let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(blob.data_base64.trim()) else {
+        continue;
+      };
+      if bytes.is_empty() || bytes.len() as u64 > crate::sync_bundle::EMBED_MEDIA_MAX_FILE_BYTES {
+        continue;
+      }
+      if total_bytes.saturating_add(bytes.len() as u64) > crate::sync_bundle::EMBED_MEDIA_MAX_TOTAL_BYTES {
+        break;
+      }
+      let path = cache_dir.join(safe);
+      if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() == bytes.len() as u64 {
+          total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+          written += 1;
+          continue;
+        }
+      }
+      let tmp_path = cache_dir.join(format!("{safe}.emb-{}", Uuid::new_v4().simple()));
+      if std::fs::write(&tmp_path, &bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        continue;
+      }
+      if std::fs::rename(&tmp_path, &path).is_err() {
+        let _ = std::fs::copy(&tmp_path, &path);
+        let _ = std::fs::remove_file(&tmp_path);
+      }
+      total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+      written += 1;
+    }
+    if written > 0 {
+      Self::prune_media_cache_for(&app_data_dir, &cache_dir);
+    }
+    written
+  }
+
+  /// v35.2（Y7）：新设 / 修改同步口令的强度校验（≥10 字符、非纯数字、非重复单字符）；
+  /// 与已保存口令完全一致时视为沿用旧口令直接放行，保证旧口令兼容不断连。
+  async fn ensure_sync_passphrase_strength(&self, raw: &str) -> Result<String, String> {
+    let trimmed = crate::sync_bundle::validate_sync_passphrase(raw)?;
+    let stored = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.webdav.sync_passphrase.trim().to_string()
+    };
+    if !stored.is_empty() && stored == trimmed {
+      return Ok(trimmed);
+    }
+    crate::sync_bundle::validate_sync_passphrase_strong(&trimmed)
   }
 
   pub(super) async fn ensure_self_hosted_media_blobs_uploaded(

@@ -481,7 +481,11 @@ impl SessionManager {
         },
         cookie_expires_at_ms: None,
         cookie_session_only: false,
-        lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
+        // v35.2（I1）：iOS 纯协议——新建账号时 Hark / Muse 也立即置 lightweight_chat=true，
+        // 不再等下次重启才被 enforce_ios_protocol_only 修正（避免新建后短暂出现网页态/模式不一致）。
+        lightweight_chat: provider_id.is_xiaodou()
+          || provider_id.is_dot()
+          || (cfg!(target_os = "ios") && (provider_id.is_hark() || provider_id.is_muse())),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
       };

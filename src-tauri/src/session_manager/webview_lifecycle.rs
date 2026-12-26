@@ -184,7 +184,10 @@ impl SessionManager {
   }
 
   pub(super) fn apply_ui_zoom_to_webviews(app: &AppHandle, zoom_percent: u16, warm_labels: &[String]) {
-    let factor = (normalize_ui_zoom_percent(zoom_percent) as f64) / 100.0;
+    let normalized_zoom = normalize_ui_zoom_percent(zoom_percent);
+    // v35.2（W2）：把 UI 缩放同步给 Win32 最大化按钮命中测试（坐标按 dpi * zoom 换算）。
+    crate::fp_browser::set_hittest_ui_zoom_percent(normalized_zoom);
+    let factor = (normalized_zoom as f64) / 100.0;
     #[cfg(desktop)]
     if let Some(mgr_wv) = app.get_webview("manager") {
       let _ = mgr_wv.set_zoom(factor);
@@ -3889,6 +3892,11 @@ impl SessionManager {
     switch_seq: u64,
     oauth_url: &str,
   ) {
+    // v35.2（I2）：iOS 纯协议纵深加固——内部移动网页登录 helper 自身也拒绝（不只靠主 IPC 双锁）。
+    if cfg!(target_os = "ios") {
+      let _ = (self, app, uuid, switch_seq, oauth_url);
+      return;
+    }
     {
       let mut state = self.hark_login_state.lock().unwrap();
       let now = now_ms();
@@ -4035,6 +4043,11 @@ impl SessionManager {
     view_instance_id: u64,
     oauth_url: String,
   ) {
+    // v35.2（I2）：iOS 纯协议纵深加固——内部移动网页登录 helper 自身也拒绝（不只靠主 IPC 双锁）。
+    if cfg!(target_os = "ios") {
+      let _ = (self, app, &key, view_instance_id, &oauth_url);
+      return;
+    }
     let valid_https = Url::parse(&oauth_url)
       .map(|u| u.scheme() == "https")
       .unwrap_or(false);
@@ -4213,6 +4226,12 @@ impl SessionManager {
         reason,
         url,
       } => {
+        // v35.2（I2）：iOS 纯协议纵深加固——ExternalAuthUnavailable 在 iOS 端整体拒绝，
+        // 不再走 Cue / Hark / Muse 任何网页登录兜底。
+        if cfg!(target_os = "ios") {
+          let _ = (&reason, &url, switch_seq, view_instance_id);
+          return;
+        }
         let active_key_opt = {
           let locked = self.inner.lock().await;
           locked
