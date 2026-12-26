@@ -87,6 +87,9 @@ pub struct SyncAppPreferences {
   /// v35.4（M4）：每平台「浏览器启动语言」（providerId → "en" | "system"），随全量配置一起同步 / 恢复。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub provider_launch_lang: Option<BTreeMap<String, String>>,
+  /// v36：每平台「浏览器环境」（providerId → 手机预设 / 手动微调），随全量配置一起同步 / 恢复。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub provider_browser_env: Option<BTreeMap<String, crate::storage::BrowserEnvConfig>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -158,6 +161,10 @@ pub struct SyncBundlePayload {
   /// 接收端写入本地媒体缓存目录，破解此前只传直链不传本地原文件的限制。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub sync_media_blobs: BTreeMap<String, SyncMediaBlob>,
+  /// v36：Pickle 「电脑端唯一主人 + 同步短票」：电脑端把当前有效的 5 分钟 access_jwt 等随包带给 iOS；
+  /// 绝不包含一次性的 `login_session_token`（ls_…）刷新链。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub pickle_short_tickets: BTreeMap<String, crate::storage::PickleShortTicket>,
 }
 
 /// v35.2：随同步包内嵌的小体积本地附件（整包仍由同步口令 AES-256-GCM 加密）。
@@ -3205,6 +3212,13 @@ mod tests {
         cue_agents: Vec::new(),
         launch_lang: None,
         active_cue_agent_uid: None,
+        browser_env: None,
+        pickle_profile: None,
+        pickle_headers: None,
+        pickle_invite: None,
+        pickle_wait_state: None,
+        pickle_build_lock: None,
+        pickle_phone: None,
       }],
       account_cookies: cookies,
       dot_oauth_credentials: BTreeMap::new(),
@@ -3260,6 +3274,7 @@ mod tests {
         ..SyncAppConfigBundle::default()
       }),
       sync_media_blobs: BTreeMap::new(),
+      pickle_short_tickets: BTreeMap::new(),
       synced_chrome_version: Some("159.0.8154.59".to_string()),
       synced_google_drive: Some(SyncedGoogleDriveConfig {
         client_id: "cid".to_string(),

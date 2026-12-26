@@ -302,6 +302,17 @@ pub fn dot_device_id_from_seed(seed: &str) -> String {
   derive_device_uuid_from_token("dot", seed)
 }
 
+/// v36：Pickle 账号的设备号（大写带连字符 UUID，符合 iOS identifierForVendor 形态）。
+/// 由账号 uuid + 当前 FP # 确定性派生并写入 `protocol_device_ids.json`，固定、唯一、独立。
+pub fn pickle_device_id(account_uuid: &str) -> String {
+  account_device_id("pickle", account_uuid).to_ascii_uppercase()
+}
+
+/// v36：Pickle 只有 profile_dir 时的设备号（与 `pickle_device_id(uuid)` 结果一致）。
+pub fn pickle_device_id_for_profile_dir(profile_dir: &Path) -> String {
+  account_device_id_for_profile_dir("pickle", profile_dir).to_ascii_uppercase()
+}
+
 /// v34：清掉内存缓存（仅测试用；正常运行时无需调用）。
 #[cfg(test)]
 pub fn clear_memory_cache_for_test() {

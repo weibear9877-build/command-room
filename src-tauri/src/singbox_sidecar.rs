@@ -4075,6 +4075,13 @@ default            192.168.1.1        UGScIg                en0
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
       launch_lang: None,
+      browser_env: None,
+      pickle_profile: None,
+      pickle_headers: None,
+      pickle_invite: None,
+      pickle_wait_state: None,
+      pickle_build_lock: None,
+      pickle_phone: None,
     };
     let picked = super::collect_active_pool_nodes_for_accounts(&pool, &[acc]);
     assert_eq!(picked.len(), 50);

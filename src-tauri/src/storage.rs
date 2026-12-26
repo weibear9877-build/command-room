@@ -828,6 +828,9 @@ pub struct AppSettings {
   /// 未存值的平台走默认规则：cue / hark / muse / dot / gemini 默认英文 `--lang=en-US`，其他平台（outlook / 自定义 / 小豆 等）默认跟随系统。
   #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
   pub provider_launch_lang: std::collections::BTreeMap<String, String>,
+  /// v36：每个平台的「浏览器环境」设置（providerId → 桌面 / 手机 + 预设 / 手动微调）；未存值的平台 = 桌面。
+  #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+  pub provider_browser_env: std::collections::BTreeMap<String, BrowserEnvConfig>,
 }
 
 impl Default for AppSettings {
@@ -870,6 +873,7 @@ impl Default for AppSettings {
       domestic_direct_rules: default_domestic_direct_rules(),
       cf_sync: CfSyncConfig::default(),
       provider_launch_lang: std::collections::BTreeMap::new(),
+      provider_browser_env: std::collections::BTreeMap::new(),
     }
   }
 }
@@ -1120,6 +1124,105 @@ pub struct AccountRecord {
   /// 账号级设置优先于平台级设置；本地目录名 / 存储标识 / 协议字段一律不变。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub launch_lang: Option<String>,
+  /// v36：账号级「浏览器环境」覆盖：None = 跟随平台设置（默认）；Some("desktop" | "mobile")。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub browser_env: Option<String>,
+  /// v36：Pickle 客户端伪装画像（账号级绑定持久保存）：None = 默认 ios；Some("ios" | "android")。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pickle_profile: Option<String>,
+  /// v36：Pickle 协议请求头高级设置（按账号：版本 / UA / Accept-Language 覆盖 + 自定义额外请求头）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pickle_headers: Option<PickleHeaderAdvanced>,
+  /// v36：Pickle 邀请链接 / 邀请码（等待队列激活用，仅存本地）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pickle_invite: Option<String>,
+  /// v36：Pickle 等待队列状态（invite_waitlist_joined / region_waitlist_joined / phone_verification_required / invite_only）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pickle_wait_state: Option<String>,
+  /// v36：Pickle 客户端 Build 版本按账号锁定（首次登录从 backend-endpoints 拉取后持久保存；仅过旧/手动同步时更新）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pickle_build_lock: Option<PickleBuildLock>,
+  /// v36：Pickle 账号手机号（E.164，短信登录成功后保存；不存验证码）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pickle_phone: Option<String>,
+}
+
+/// v36：Pickle 自定义额外请求头（键 + 值）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickleHeaderPair {
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub value: String,
+}
+
+/// v36：Pickle 协议请求头高级覆盖（全部留空 = 用默认动态 / 锁定规则）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickleHeaderAdvanced {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub x_client_version: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub x_client_build: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub user_agent: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub accept_language: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub extra_headers: Vec<PickleHeaderPair>,
+}
+
+/// v36：Pickle 账号级 Build 版本锁（iOS / Android 各一份，首次登录或手动同步时写入）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickleBuildLock {
+  #[serde(default)]
+  pub ios_build: String,
+  #[serde(default)]
+  pub android_build: String,
+  #[serde(default)]
+  pub locked_at_ms: u64,
+}
+
+/// v36：Pickle 「电脑端唯一主人 + 同步短票」：随同步包下发给 iOS 的短期访问票（绝不包含 ls_ 刷新链）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickleShortTicket {
+  #[serde(default)]
+  pub access_jwt: String,
+  #[serde(default)]
+  pub access_exp_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub user_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub character_room_id: Option<String>,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+/// v36：平台级「浏览器环境」配置（管理账号与平台 → 浏览器环境：桌面（默认）/ 手机 + 预设 / 手动微调）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserEnvConfig {
+  /// "desktop"（桌面，默认）| "mobile"（手机）。
+  #[serde(default)]
+  pub mode: String,
+  /// 手机预设：pixel9（默认推荐）/ galaxy_s24 / iphone16pro。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub preset: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub platform: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub webgl: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub screen: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub concurrency: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub memory: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2298,6 +2401,50 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(crate::fp_browser::normalize_provider_launch_lang);
+      let browser_env = item_obj
+        .get("browserEnv")
+        .or_else(|| item_obj.get("browser_env"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::fp_browser::normalize_browser_env_mode(s))
+        .filter(|s| s != "follow");
+      let pickle_profile = item_obj
+        .get("pickleProfile")
+        .or_else(|| item_obj.get("pickle_profile"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::protocol_pickle::normalize_pickle_profile(s));
+      let pickle_headers = item_obj
+        .get("pickleHeaders")
+        .or_else(|| item_obj.get("pickle_headers"))
+        .and_then(|v| serde_json::from_value::<PickleHeaderAdvanced>(v.clone()).ok());
+      let pickle_invite = item_obj
+        .get("pickleInvite")
+        .or_else(|| item_obj.get("pickle_invite"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let pickle_wait_state = item_obj
+        .get("pickleWaitState")
+        .or_else(|| item_obj.get("pickle_wait_state"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let pickle_build_lock = item_obj
+        .get("pickleBuildLock")
+        .or_else(|| item_obj.get("pickle_build_lock"))
+        .and_then(|v| serde_json::from_value::<PickleBuildLock>(v.clone()).ok());
+      let pickle_phone = item_obj
+        .get("picklePhone")
+        .or_else(|| item_obj.get("pickle_phone"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
       accounts.push(AccountRecord {
         provider_id,
@@ -2323,6 +2470,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         cue_agents,
         active_cue_agent_uid,
         launch_lang,
+        browser_env,
+        pickle_profile,
+        pickle_headers,
+        pickle_invite,
+        pickle_wait_state,
+        pickle_build_lock,
+        pickle_phone,
       });
     }
   }
@@ -2932,6 +3086,26 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             settings
               .provider_launch_lang
               .insert(key, crate::fp_browser::normalize_provider_launch_lang(v));
+          }
+        }
+      }
+    }
+    if let Some(env_map) = settings_obj
+      .get("providerBrowserEnv")
+      .or_else(|| settings_obj.get("provider_browser_env"))
+      .and_then(|v| v.as_object())
+    {
+      for (pid, raw) in env_map {
+        let key = pid.trim().to_ascii_lowercase();
+        if key.is_empty() {
+          continue;
+        }
+        if let Ok(mut cfg) = serde_json::from_value::<BrowserEnvConfig>(raw.clone()) {
+          cfg.mode = crate::fp_browser::normalize_browser_env_mode(&cfg.mode);
+          if cfg.mode != "mobile" {
+            settings.provider_browser_env.remove(&key);
+          } else {
+            settings.provider_browser_env.insert(key, cfg);
           }
         }
       }

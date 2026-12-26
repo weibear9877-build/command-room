@@ -168,6 +168,29 @@ pub fn build_fresh_http1_protocol_client(
     .map_err(|e| format!("初始化 HTTP/1.1 协议客户端失败: {e}"))
 }
 
+/// v36：SSE / 长连接专用 HTTP 客户端（无总超时，只保留连接超时与单次读取超时）。
+/// 供 Pickle 账号级 `GET /api/events` 实时流使用；按账号创建独立连接池，绝不跨号共用。
+pub fn build_fresh_protocol_stream_client(
+  proxy_url: Option<&url::Url>,
+) -> Result<reqwest::Client, String> {
+  let mut builder = crate::platform::new_reqwest_client_builder_with_alpn(true)
+    .user_agent(crate::fp_browser::protocol_chrome_ua())
+    .http1_only()
+    .tcp_nodelay(true)
+    .pool_max_idle_per_host(0)
+    .connect_timeout(Duration::from_secs(15))
+    .read_timeout(Duration::from_secs(65));
+  if let Some(upstream) = proxy_url {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+    let proxy = reqwest::Proxy::all(effective.as_str())
+      .map_err(|e| format!("构造协议代理失败: {e}"))?;
+    builder = builder.proxy(proxy);
+  }
+  builder
+    .build()
+    .map_err(|e| format!("初始化协议实时流客户端失败: {e}"))
+}
+
 pub fn is_pre_send_connect_or_tls_chain(chain: &str, is_connect: bool) -> bool {
   if is_connect {
     return true;
@@ -901,6 +924,7 @@ pub fn is_provider_first_party_media_url(
     "dot" => &["openai.com", "chatgpt.com"],
     "gemini" => &["gemini.google.com", "google.com", "googleusercontent.com", "lh3.googleusercontent.com"],
     "xiaodou" => &["doubao.com", "bytedance.com", "byteimg.com"],
+    "pickle" => &["picklemem.com", "pickle.com", "cloudfront.net"],
     _ => &[],
   };
   domains

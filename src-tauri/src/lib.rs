@@ -21,6 +21,7 @@ mod protocol_gemini;
 mod protocol_hark;
 mod protocol_identity;
 mod protocol_muse;
+mod protocol_pickle;
 mod protocol_xiaodou;
 mod providers;
 mod proxy_bridge;
@@ -2281,6 +2282,246 @@ async fn set_provider_launch_lang(
   }
   mgr
     .set_provider_launch_lang(&app, &provider_id, &lang)
+    .await
+}
+
+// ---------- v36：Pickle 协议平台（双登录 + 邀请联动 + 请求头高级设置 + 浏览器环境） ----------
+
+#[tauri::command]
+async fn send_pickle_sms_code(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  phone: String,
+  region: Option<String>,
+) -> Result<session_manager::PickleSmsSendResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发送 Pickle 短信验证码".to_string());
+  }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&uuid, &phone, &region);
+    return Err(session_manager::PICKLE_IOS_NO_LOGIN_MESSAGE.to_string());
+  }
+  mgr
+    .send_pickle_sms_code(&uuid, &phone, region.as_deref())
+    .await
+}
+
+#[tauri::command]
+async fn login_pickle_sms_code(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  phone: String,
+  code: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以登录 Pickle 账号".to_string());
+  }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &uuid, &phone, &code);
+    return Err(session_manager::PICKLE_IOS_NO_LOGIN_MESSAGE.to_string());
+  }
+  mgr.login_pickle_sms_code(&app, &uuid, &phone, &code).await
+}
+
+#[tauri::command]
+async fn start_pickle_browser_login(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发起 Pickle 登录".to_string());
+  }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &uuid);
+    return Err(session_manager::PICKLE_IOS_NO_LOGIN_MESSAGE.to_string());
+  }
+  mgr.start_pickle_browser_login(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn cancel_pickle_browser_waiting(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以取消 Pickle 浏览器等待".to_string());
+  }
+  mgr.cancel_pickle_browser_waiting(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn import_pickle_callback_or_token(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  raw_input: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以写入 Pickle 授权凭据".to_string());
+  }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &uuid, &raw_input);
+    return Err(session_manager::PICKLE_IOS_NO_LOGIN_MESSAGE.to_string());
+  }
+  mgr
+    .import_pickle_callback_or_token(&app, &uuid, &raw_input)
+    .await
+}
+
+#[tauri::command]
+async fn logout_pickle_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以退出 Pickle 账号".to_string());
+  }
+  mgr.logout_pickle_account(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn refresh_pickle_account_status(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以刷新 Pickle 状态".to_string());
+  }
+  mgr.refresh_pickle_account_status(&app, &uuid).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn set_pickle_account_settings(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  profile: Option<String>,
+  headers_json: Option<String>,
+  invite: Option<String>,
+  invite_clear: Option<bool>,
+  browser_env: Option<String>,
+  browser_env_clear: Option<bool>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改 Pickle 账号设置".to_string());
+  }
+  mgr
+    .set_pickle_account_settings(
+      &app,
+      &uuid,
+      profile,
+      headers_json,
+      invite,
+      invite_clear.unwrap_or(false),
+      browser_env,
+      browser_env_clear.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_pickle_effective_headers(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以预览 Pickle 请求头".to_string());
+  }
+  mgr.get_pickle_effective_headers(&uuid).await
+}
+
+#[tauri::command]
+async fn sync_pickle_latest_build(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以同步 Pickle 最新 Build".to_string());
+  }
+  mgr.sync_pickle_latest_build(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn verify_pickle_invite(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  input: String,
+) -> Result<protocol_pickle::PickleInviteCheck, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以验证 Pickle 邀请".to_string());
+  }
+  mgr.verify_pickle_invite(&uuid, &input).await
+}
+
+#[tauri::command]
+async fn open_pickle_invite_window(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  url: Option<String>,
+  mobile: Option<bool>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开 Pickle 邀请链接".to_string());
+  }
+  mgr
+    .open_pickle_invite_window(&app, &uuid, url, mobile.unwrap_or(false))
+    .await
+}
+
+#[tauri::command]
+async fn set_provider_browser_env(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  config_json: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改浏览器环境".to_string());
+  }
+  mgr
+    .set_provider_browser_env(&app, &provider_id, &config_json)
+    .await
+}
+
+#[tauri::command]
+async fn set_account_browser_env(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  env: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改账号浏览器环境".to_string());
+  }
+  mgr
+    .set_account_browser_env(&app, &provider_id, &uuid, &env)
     .await
 }
 
@@ -5253,6 +5494,20 @@ pub fn run() {
       delete_custom_provider,
       update_custom_provider,
       set_provider_launch_lang,
+      send_pickle_sms_code,
+      login_pickle_sms_code,
+      start_pickle_browser_login,
+      cancel_pickle_browser_waiting,
+      import_pickle_callback_or_token,
+      logout_pickle_account,
+      refresh_pickle_account_status,
+      set_pickle_account_settings,
+      get_pickle_effective_headers,
+      sync_pickle_latest_build,
+      verify_pickle_invite,
+      open_pickle_invite_window,
+      set_provider_browser_env,
+      set_account_browser_env,
       update_webdav_auto_sync,
       update_cloud_sync_config,
       export_cloud_sync_config_qr,

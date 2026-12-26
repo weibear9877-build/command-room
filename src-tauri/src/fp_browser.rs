@@ -1906,6 +1906,236 @@ pub fn effective_provider_launch_lang(provider_id: &str) -> String {
   default_provider_launch_lang(trimmed).to_string()
 }
 
+// ---------- v36：全平台 & 全账号「独立手机指纹环境」切换 ----------
+// 铁律：环境解析结果为「桌面」时，本模块传给 Moltskin 159 的启动参数与 v35.5 逐字节一致（不追加任何新参数）。
+
+pub const BROWSER_ENV_DESKTOP: &str = "desktop";
+pub const BROWSER_ENV_MOBILE: &str = "mobile";
+pub const BROWSER_ENV_FOLLOW: &str = "follow";
+
+/// 规范化浏览器环境取值：`follow`（跟随平台默认）/ `desktop` / `mobile`。
+pub fn normalize_browser_env_mode(raw: &str) -> String {
+  let v = raw.trim().to_ascii_lowercase();
+  match v.as_str() {
+    "desktop" | "桌面" | "pc" => BROWSER_ENV_DESKTOP.to_string(),
+    "mobile" | "phone" | "手机" => BROWSER_ENV_MOBILE.to_string(),
+    _ => BROWSER_ENV_FOLLOW.to_string(),
+  }
+}
+
+pub struct MobileEnvPreset {
+  pub id: &'static str,
+  pub label: &'static str,
+  pub platform: &'static str,
+  pub webgl: &'static str,
+  pub screen: &'static str,
+  pub window_size: &'static str,
+  pub concurrency: u32,
+  pub memory: u32,
+  pub default_ua: &'static str,
+}
+
+/// 基于 yushui2022/Moltskin-Browser 官方 chromium_presets 的手机预设（三套）。
+pub const MOBILE_ENV_PRESETS: &[MobileEnvPreset] = &[
+  MobileEnvPreset {
+    id: "pixel9",
+    label: "Android 15 · Google Pixel 9（默认推荐）",
+    platform: "android:15.0.0:arm64:Pixel 9",
+    webgl: "ARM Mali-G715|ARM|Mali-G715",
+    screen: "412x915x24@2.625",
+    window_size: "412,915",
+    concurrency: 8,
+    memory: 8,
+    default_ua: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+  },
+  MobileEnvPreset {
+    id: "galaxy_s24",
+    label: "Android 14 · Galaxy S24",
+    platform: "android:14.0.0:arm64:SM-S921B",
+    webgl: "Qualcomm Adreno 740|Qualcomm|Adreno (TM) 740",
+    screen: "360x780x24@3",
+    window_size: "360,780",
+    concurrency: 8,
+    memory: 8,
+    default_ua: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+  },
+  MobileEnvPreset {
+    id: "iphone16pro",
+    label: "iOS 18 · iPhone 16 Pro",
+    platform: "ios:18.2:arm64",
+    webgl: "Apple GPU (iOS)|Apple Inc.|Apple GPU",
+    screen: "393x852x24@3",
+    window_size: "393,852",
+    concurrency: 6,
+    memory: 8,
+    default_ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
+  },
+];
+
+static PROVIDER_BROWSER_ENV_OVERRIDES: std::sync::OnceLock<
+  std::sync::RwLock<std::collections::BTreeMap<String, crate::storage::BrowserEnvConfig>>,
+> = std::sync::OnceLock::new();
+static ACCOUNT_BROWSER_ENV_OVERRIDES: std::sync::OnceLock<
+  std::sync::RwLock<std::collections::BTreeMap<String, String>>,
+> = std::sync::OnceLock::new();
+static TEMP_BROWSER_ENV_OVERRIDES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+  std::sync::OnceLock::new();
+
+fn provider_browser_env_store(
+) -> &'static std::sync::RwLock<std::collections::BTreeMap<String, crate::storage::BrowserEnvConfig>> {
+  PROVIDER_BROWSER_ENV_OVERRIDES.get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new()))
+}
+
+fn account_browser_env_store() -> &'static std::sync::RwLock<std::collections::BTreeMap<String, String>> {
+  ACCOUNT_BROWSER_ENV_OVERRIDES.get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new()))
+}
+
+fn temp_browser_env_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+  TEMP_BROWSER_ENV_OVERRIDES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 启动 / 修改设置 / 云端恢复后同步平台级「浏览器环境」内存表。
+pub fn set_provider_browser_env_overrides(
+  map: std::collections::BTreeMap<String, crate::storage::BrowserEnvConfig>,
+) {
+  if let Ok(mut w) = provider_browser_env_store().write() {
+    *w = map;
+  }
+}
+
+/// 同步各账号的「浏览器环境」覆盖（账号级 > 平台级）。
+pub fn set_account_browser_env_overrides(map: std::collections::BTreeMap<String, String>) {
+  if let Ok(mut w) = account_browser_env_store().write() {
+    *w = map;
+  }
+}
+
+/// 「📱 手机环境打开」临时覆盖：只消费一次（下一次拉起该账号网页时生效）。
+pub fn set_temp_browser_env_override(uuid: &str, mode: &str) {
+  if let Ok(mut g) = temp_browser_env_store().lock() {
+    g.insert(uuid.trim().to_string(), normalize_browser_env_mode(mode));
+  }
+}
+
+/// 解析账号实际生效的浏览器环境：临时覆盖 > 账号级覆盖 > 平台级设置 > 桌面（默认）。
+pub fn resolve_browser_env_mode(uuid: &str, provider_id: &str) -> String {
+  if let Ok(mut g) = temp_browser_env_store().lock() {
+    if let Some(mode) = g.remove(uuid.trim()) {
+      if mode == BROWSER_ENV_MOBILE || mode == BROWSER_ENV_DESKTOP {
+        return mode;
+      }
+    }
+  }
+  if let Ok(g) = account_browser_env_store().read() {
+    if let Some(mode) = g.get(uuid.trim()) {
+      let m = normalize_browser_env_mode(mode);
+      if m == BROWSER_ENV_MOBILE || m == BROWSER_ENV_DESKTOP {
+        return m;
+      }
+    }
+  }
+  if let Ok(g) = provider_browser_env_store().read() {
+    let trimmed = provider_id.trim();
+    let cfg = g.get(trimmed).or_else(|| g.get(&trimmed.to_ascii_lowercase()));
+    if let Some(cfg) = cfg {
+      let m = normalize_browser_env_mode(&cfg.mode);
+      if m == BROWSER_ENV_MOBILE || m == BROWSER_ENV_DESKTOP {
+        return m;
+      }
+    }
+  }
+  BROWSER_ENV_DESKTOP.to_string()
+}
+
+fn mobile_env_config_for(provider_id: &str) -> crate::storage::BrowserEnvConfig {
+  if let Ok(g) = provider_browser_env_store().read() {
+    let trimmed = provider_id.trim();
+    if let Some(cfg) = g.get(trimmed).or_else(|| g.get(&trimmed.to_ascii_lowercase())) {
+      return cfg.clone();
+    }
+  }
+  crate::storage::BrowserEnvConfig {
+    mode: BROWSER_ENV_MOBILE.to_string(),
+    preset: Some("pixel9".to_string()),
+    ..Default::default()
+  }
+}
+
+pub struct ResolvedMobileEnv {
+  pub platform: String,
+  pub webgl: String,
+  pub screen: String,
+  pub window_size: String,
+  pub concurrency: u32,
+  pub memory: u32,
+  pub user_agent: String,
+}
+
+/// 只有环境解析结果为「手机」时才返回手机预设参数；桌面一律 None（零改动）。
+pub fn resolve_mobile_env_args(uuid: &str, provider_id: &str) -> Option<ResolvedMobileEnv> {
+  if resolve_browser_env_mode(uuid, provider_id) != BROWSER_ENV_MOBILE {
+    return None;
+  }
+  let cfg = mobile_env_config_for(provider_id);
+  let preset = MOBILE_ENV_PRESETS
+    .iter()
+    .find(|p| Some(p.id) == cfg.preset.as_deref().map(str::trim))
+    .unwrap_or(&MOBILE_ENV_PRESETS[0]);
+  let pick = |o: &Option<String>, d: &str| -> String {
+    o.as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string)
+      .unwrap_or_else(|| d.to_string())
+  };
+  let platform = pick(&cfg.platform, preset.platform);
+  let webgl = pick(&cfg.webgl, preset.webgl);
+  let screen = pick(&cfg.screen, preset.screen);
+  let concurrency = cfg.concurrency.filter(|n| (1..=64).contains(n)).unwrap_or(preset.concurrency);
+  let memory = cfg.memory.filter(|n| (1..=64).contains(n)).unwrap_or(preset.memory);
+  let user_agent = cfg
+    .user_agent
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)
+    .unwrap_or_else(|| {
+      // UA 留空：自动按所选机型生成（避免与 platform 冲突）。
+      let is_apple = platform.trim().to_ascii_lowercase().starts_with("ios")
+        || webgl.to_ascii_lowercase().contains("apple gpu");
+      if is_apple {
+        MOBILE_ENV_PRESETS[2].default_ua.to_string()
+      } else {
+        preset.default_ua.to_string()
+      }
+    });
+  Some(ResolvedMobileEnv {
+    platform,
+    webgl,
+    screen,
+    window_size: preset.window_size.to_string(),
+    concurrency,
+    memory,
+    user_agent,
+  })
+}
+
+/// 追加手机环境专用的 `--moltskin-*` 参数（只在解析结果为手机时调用；桌面绝不调用）。
+fn append_mobile_env_args(cmd: &mut std::process::Command, env: &ResolvedMobileEnv) {
+  cmd.arg(format!("--moltskin-platform={}", env.platform));
+  cmd.arg(format!("--moltskin-webgl={}", env.webgl));
+  cmd.arg(format!("--moltskin-screen={}", env.screen));
+  cmd.arg(format!(
+    "--moltskin-hardware-concurrency={}",
+    env.concurrency
+  ));
+  cmd.arg(format!("--moltskin-device-memory={}", env.memory));
+  let ua = env.user_agent.trim();
+  if !ua.is_empty() && !ua.to_ascii_lowercase().contains("moltskin") {
+    cmd.arg(format!("--user-agent={ua}"));
+  }
+}
+
 #[cfg(not(windows))]
 #[allow(dead_code)]
 pub async fn launch_account_page(
@@ -4533,11 +4763,19 @@ mod imp {
     append_moltskin_disable_features(&mut cmd);
     // v35.5：授权窗口同样按「账号级语言 > 平台级语言」五档设置追加 `--lang=`（跟随系统/未识别不传）。
     append_launch_lang_arg(&mut cmd, launch_lang, provider_id.unwrap_or(""), timezone);
+    // v36：手机环境专用参数（仅解析结果为手机时追加；桌面零改动）。
+    let mobile_env = crate::fp_browser::resolve_mobile_env_args(clean_uuid, provider_id.unwrap_or(""));
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
     cmd.arg("--disable-crash-reporter");
     cmd.arg("--disable-breakpad");
-    if want_native {
+    if let Some(env) = mobile_env.as_ref() {
+      cmd.arg(format!("--window-size={}", env.window_size));
+      crate::fp_browser::append_mobile_env_args(&mut cmd, env);
+      append_moltskin_proxy_args(&mut cmd, proxy_url);
+      wait_local_proxy_port_ready(&cmd, Duration::from_millis(2500));
+      cmd.arg(clean_url);
+    } else if want_native {
       // v31.5（需求 9）：与普通账号「弹出大窗」（v31.2 纯原生大窗）完全一致：
       // 普通浏览器窗口（不传 --app=），只传 --window-size（不传 --window-position），
       // 由 Chromium 以原生方式居中显示；尺寸约 72% 宽 / 82% 高、夹在 760~1100 × 520~720 逻辑 px。
@@ -12179,6 +12417,8 @@ mod imp {
       0
     };
     let seed = resolve_seed(uuid, profile_dir);
+    // v36：账号级 > 平台级的「浏览器环境」；除结果为「手机」外一律 None（桌面零改动）。
+    let mobile_env = crate::fp_browser::resolve_mobile_env_args(uuid, provider_id);
 
     // v26：只做原生 .manifest / 核心 DLL 缺失保护，绝不改写 chrome.exe 内嵌 RT_MANIFEST。
     ensure_moltskin_manifest(chrome)?;
@@ -12210,6 +12450,10 @@ mod imp {
     append_moltskin_disable_features(&mut cmd);
     // v35.5：统一五档语言设置（账号级优先于平台级）→ 追加 `--lang=`（跟随系统/直连/未识别不传）。
     append_launch_lang_arg(&mut cmd, launch_lang, provider_id, timezone);
+    // v36：手机环境专用参数（仅环境解析结果为手机时追加；桌面绝不进入这里）。
+    if let Some(env) = mobile_env.as_ref() {
+      crate::fp_browser::append_mobile_env_args(&mut cmd, env);
+    }
     // 单屏普通网页绝不带 --remote-debugging-port（只在确实需要 CDP 的分屏/自动审批/Cookie 注入时开启）。
     if use_cdp {
       cmd.arg(format!("--remote-debugging-port={port}"));
@@ -12230,7 +12474,10 @@ mod imp {
     // 初始窗口直接放在该账号当前 hole 的大致位置（不再用 -30000 屏外坐标）：
     // 屏外坐标会被 Turnstile 读到 window.screenX=-30000，也会造成首次拉起时那一帧「跳窗」。
     // v31.2：纯原生大窗只用普通 --window-size（不传 --window-position），由 Chromium 以默认方式居中显示。
-    if want_native {
+    if let Some(env) = mobile_env.as_ref() {
+      // v36：手机环境固定使用手机预设窗口尺寸（412×915 等），不沿用桌面窗口位置/尺寸。
+      cmd.arg(format!("--window-size={}", env.window_size));
+    } else if want_native {
       // v33.1：全局「默认窗口位置与大小」——「每次打开强制按此样式排布」开启时按设定宽高/起始位置/阶梯
       // 打开（并同步写入该账号 Preferences 的 browser.window_placement）；关闭时保留 v33.0 首启逻辑
       // （仅从未保存过位置的新号用默认 1280×820 + 阶梯，老号沿用 Chrome 记忆）。
