@@ -18,6 +18,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+/// v34：「抓紧改成海外的英语版本」——海外协议端（Cue / Hark / Gemini / Muse / Dot）统一使用的语言请求头。
+/// 小豆（protocol_xiaodou.rs）是国内平台，保持原有 zh-CN / zh_CN 不变。
+pub const OVERSEAS_LOCALE: &str = "en-US";
+pub const OVERSEAS_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+
 const IDS_FILE_NAME: &str = "protocol_device_ids.json";
 const DERIVE_DOMAIN: &str = "helm-protocol-device-v34";
 

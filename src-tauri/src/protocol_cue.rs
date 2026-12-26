@@ -737,9 +737,14 @@ fn cue_rpc_headers(cookie_header: &str, token: Option<&str>) -> reqwest::header:
     reqwest::header::HeaderName::from_static("x-client-type"),
     reqwest::header::HeaderValue::from_static("web"),
   );
+  // v34：海外英语版 —— x-client-locale 改为 en-US，并补 Accept-Language
   h.insert(
     reqwest::header::HeaderName::from_static("x-client-locale"),
-    reqwest::header::HeaderValue::from_static("zh-CN"),
+    reqwest::header::HeaderValue::from_static(crate::protocol_identity::OVERSEAS_LOCALE),
+  );
+  h.insert(
+    reqwest::header::ACCEPT_LANGUAGE,
+    reqwest::header::HeaderValue::from_static(crate::protocol_identity::OVERSEAS_ACCEPT_LANGUAGE),
   );
   // v34：x-client-id 固定 = 该账号按 uuid + FP # 确定性派生并持久化的 UUID（绝不再每次 Uuid::new_v4()）
   if let Ok(cid) = reqwest::header::HeaderValue::from_str(&cue_client_id_for(cookie_header)) {
@@ -3660,7 +3665,8 @@ async fn open_cue_socketio_ws(
     let mut q = ws_url.query_pairs_mut();
     q.append_pair("EIO", "4");
     q.append_pair("transport", "websocket");
-    q.append_pair("locale", "zh-CN");
+    // v34：海外英语版 —— WebSocket 握手 locale 改为 en-US
+    q.append_pair("locale", crate::protocol_identity::OVERSEAS_LOCALE);
     q.append_pair("tz", tz);
     q.append_pair("clientType", "web");
     q.append_pair("x-product-name", "manus-agents");
@@ -3682,6 +3688,11 @@ async fn open_cue_socketio_ws(
         headers.insert("Cookie", v);
       }
       headers.insert("Origin", HeaderValue::from_static(CUE_WEB_ORIGIN));
+      // v34：海外英语版 —— WebSocket 握手同样带 Accept-Language: en-US,en;q=0.9
+      headers.insert(
+        "Accept-Language",
+        HeaderValue::from_static(crate::protocol_identity::OVERSEAS_ACCEPT_LANGUAGE),
+      );
       // v34：与 RPC 一致 —— 动态指纹内核 Windows Chrome UA + sec-ch-ua* 头
       if let Ok(v) = HeaderValue::from_str(crate::fp_browser::protocol_chrome_ua()) {
         headers.insert("User-Agent", v);

@@ -253,6 +253,11 @@ fn build_backend_api_headers(session: &DotSessionInfo) -> reqwest::header::Heade
     h.insert(reqwest::header::USER_AGENT, ua);
   }
   insert_dot_client_hints(&mut h);
+  // v34：海外英语版 —— 统一 Accept-Language
+  h.insert(
+    reqwest::header::ACCEPT_LANGUAGE,
+    reqwest::header::HeaderValue::from_static(crate::protocol_identity::OVERSEAS_ACCEPT_LANGUAGE),
+  );
   h.insert(
     reqwest::header::HeaderName::from_static("originator"),
     reqwest::header::HeaderValue::from_static(DOT_DESKTOP_ORIGINATOR),
@@ -1037,6 +1042,10 @@ fn build_binary_backend_headers(
     let mut h = reqwest::header::HeaderMap::new();
     // v34：网页端 UA 用动态指纹内核 Windows Chrome UA + sec-ch-ua*
     crate::fp_browser::insert_protocol_chrome_headers(&mut h);
+    h.insert(
+      reqwest::header::ACCEPT_LANGUAGE,
+      reqwest::header::HeaderValue::from_static(crate::protocol_identity::OVERSEAS_ACCEPT_LANGUAGE),
+    );
     h.insert(
       reqwest::header::ACCEPT,
       reqwest::header::HeaderValue::from_static("*/*"),

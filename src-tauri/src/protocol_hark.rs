@@ -73,7 +73,8 @@ fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   crate::fp_browser::insert_protocol_chrome_headers(&mut h);
   h.insert(
     reqwest::header::ACCEPT_LANGUAGE,
-    reqwest::header::HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
+    // v34：海外英语版（原 zh-CN,zh;q=0.9,en;q=0.8）
+    reqwest::header::HeaderValue::from_static(crate::protocol_identity::OVERSEAS_ACCEPT_LANGUAGE),
   );
   h.insert(
     reqwest::header::HeaderName::from_static("sec-fetch-site"),

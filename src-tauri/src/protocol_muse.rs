@@ -277,6 +277,11 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   );
   // v34（修改协议聊天机器人特征）：UA 与 sec-ch-ua* 动态对齐本机指纹内核真实版本（原写死 Chrome/148 已删除）
   crate::fp_browser::insert_protocol_chrome_headers(&mut h);
+  // v34：海外英语版 —— 统一 Accept-Language
+  h.insert(
+    reqwest::header::ACCEPT_LANGUAGE,
+    reqwest::header::HeaderValue::from_static(crate::protocol_identity::OVERSEAS_ACCEPT_LANGUAGE),
+  );
   h.insert(
     reqwest::header::HeaderName::from_static("sec-fetch-site"),
     reqwest::header::HeaderValue::from_static("same-origin"),

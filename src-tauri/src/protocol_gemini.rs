@@ -362,7 +362,8 @@ fn base_headers(cookie_header: &str, referer: &str) -> HeaderMap {
   );
   h.insert(
     ACCEPT_LANGUAGE,
-    HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
+    // v34：海外英语版（原 zh-CN,zh;q=0.9,en;q=0.8）
+    HeaderValue::from_static(crate::protocol_identity::OVERSEAS_ACCEPT_LANGUAGE),
   );
   if let Ok(v) = HeaderValue::from_str(referer) {
     h.insert(REFERER, v);
