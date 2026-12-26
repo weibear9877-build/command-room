@@ -1143,6 +1143,67 @@ export interface OldKernelRemoveResult {
   scan: OldKernelScan;
 }
 
+// ---------- v33.1: default window layout / unified browser UI style / sidebar proxy latency ----------
+
+/** v33.1：全局「默认窗口位置与大小」（设置 → 指纹内核）。 */
+export interface FpWindowLayoutPref {
+  forceLayout: boolean;
+  width: number;
+  height: number;
+  positionMode: "center" | "manual";
+  x: number;
+  y: number;
+  stagger: boolean;
+  step: number;
+}
+
+/** v33.1：被受保护键护栏拒绝的自定义配置项。 */
+export interface FpRejectedUiKey {
+  key: string;
+  reason: string;
+}
+
+/** v33.1：保存「统一浏览器界面样式」的结果。 */
+export interface FpBrowserUiSaveResult {
+  overrides: Record<string, unknown>;
+  rejected: FpRejectedUiKey[];
+}
+
+/** v33.1：「从任意账号复制样式」的可选账号。 */
+export interface FpUiStyleAccount {
+  uuid: string;
+  name: string;
+  configured: boolean;
+}
+
+/** v33.1：「统一浏览器界面样式」面板初始状态。 */
+export interface FpBrowserUiPrefsState {
+  overrides: Record<string, unknown>;
+  accounts: FpUiStyleAccount[];
+}
+
+/** v33.1：「读取为模板」结果（点路径键 → 值）。 */
+export interface FpUiTemplateResult {
+  overrides: Record<string, unknown>;
+}
+
+/** v33.1：「保存并应用到全部账号」结果。 */
+export interface FpBrowserUiApplyResult {
+  updated: number;
+  skipped: number;
+  total: number;
+  running: string[];
+  rejected: FpRejectedUiKey[];
+}
+
+/** v33.1：侧栏账号行代理延迟徽标。 */
+export interface AccountProxyLatency {
+  providerId: string;
+  uuid: string;
+  status: "ok" | "fail" | "pending" | "direct";
+  latencyMs: number | null;
+}
+
 export interface FpAccountState {
   uuid: string;
   seed: number;
