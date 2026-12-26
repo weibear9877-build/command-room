@@ -11607,14 +11607,43 @@ mod imp {
       ));
     }
     let mut header = cookie_header_from_specs(&filtered, entry_url);
-    if header.trim().is_empty() {
-      // 极端情况下入口 URL 域名与 Cookie 域名不完全一致时，退回把所有过滤后的 Cookie 拼成请求头。
-      header = filtered
+    let header_names: Vec<String> = header
+      .split(';')
+      .filter_map(|pair| {
+        let name = pair.split('=').next().unwrap_or("").trim();
+        if name.is_empty() {
+          None
+        } else {
+          Some(name.to_ascii_lowercase())
+        }
+      })
+      .collect();
+    let header_has_auth = header_names
+      .iter()
+      .any(|name| crate::platform::is_auth_cookie_name(name));
+    // v35.4（M12）：入口 URL 域名（如 Cue 的 cue.im）的 Cookie 头里若缺少认证 Cookie
+    // （实际登录态 Cookie 可能在 manus.im 的 session_id 上），自动回退全量拼接 filtered。
+    if header.trim().is_empty() || !header_has_auth {
+      let full = filtered
         .iter()
         .filter(|c| !c.name.trim().is_empty() && !c.value.trim().is_empty())
         .map(|c| format!("{}={}", c.name.trim(), c.value.trim()))
         .collect::<Vec<_>>()
         .join("; ");
+      let full_has_auth = full
+        .split(';')
+        .filter_map(|pair| {
+          let name = pair.split('=').next().unwrap_or("").trim();
+          if name.is_empty() {
+            None
+          } else {
+            Some(name.to_ascii_lowercase())
+          }
+        })
+        .any(|name| crate::platform::is_auth_cookie_name(&name));
+      if !full.trim().is_empty() && (header.trim().is_empty() || full_has_auth) {
+        header = full;
+      }
     }
     if header.trim().is_empty() {
       return Err(format!("已在 {source} 读取到 Cookie，但未能构造请求头"));

@@ -126,6 +126,9 @@ pub struct ProviderInfo {
   pub verified_methods: Vec<String>,
   #[serde(default)]
   pub is_custom: bool,
+  /// v35.4：只读展示用——该平台允许的域名（内置平台为完整规则；自定义平台同 allowed_hosts）。
+  #[serde(default)]
+  pub allowed_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +163,7 @@ fn builtin_web_provider(id: &str, name: &str, entry: &str, allowed_hosts: &[&str
       callback_origins: vec![entry_url.origin().ascii_serialization()],
       verified_methods: vec!["cookie".to_string()],
       is_custom: false,
+      allowed_hosts: Vec::new(),
     },
     allowed_hosts: allowed_hosts.iter().map(ToString::to_string).collect(),
   }
@@ -182,6 +186,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         ],
         verified_methods: vec!["email".to_string(), "phone".to_string()],
         is_custom: false,
+        allowed_hosts: Vec::new(),
       },
       allowed_hosts: vec![
         "muse.ai".to_string(),
@@ -239,6 +244,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "apple".to_string(),
         ],
         is_custom: false,
+        allowed_hosts: Vec::new(),
       },
       allowed_hosts: vec![
         "app.hark.com".to_string(),
@@ -276,6 +282,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "apple".to_string(),
         ],
         is_custom: false,
+        allowed_hosts: Vec::new(),
       },
       allowed_hosts: vec![
         "cue.im".to_string(),
@@ -306,6 +313,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "cookie".to_string(),
         ],
         is_custom: false,
+        allowed_hosts: Vec::new(),
       },
       allowed_hosts: vec![
         "doubao.com".to_string(),
@@ -342,6 +350,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "cookie".to_string(),
         ],
         is_custom: false,
+        allowed_hosts: Vec::new(),
       },
       allowed_hosts: vec![
         "chatgpt.com".to_string(),
@@ -369,6 +378,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         callback_origins: vec!["https://gemini.google.com".to_string()],
         verified_methods: vec!["cookie".to_string()],
         is_custom: false,
+        allowed_hosts: Vec::new(),
       },
       allowed_hosts: vec![
         "gemini.google.com".to_string(),
@@ -429,6 +439,7 @@ pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
           callback_origins: vec![origin],
           verified_methods: vec!["email".to_string(), "cookie".to_string()],
           is_custom: true,
+          allowed_hosts: Vec::new(),
         },
         allowed_hosts: allowed,
       })
@@ -443,23 +454,41 @@ pub fn resolve_provider(id: &ProviderId) -> Option<ProviderSpec> {
   if id.is_builtin() {
     return builtin_provider_specs()
       .into_iter()
-      .find(|p| &p.info.id == id);
+      .find(|p| &p.info.id == id)
+      .map(fill_spec_allowed_hosts);
   }
   if id.is_custom() {
     if let Ok(guard) = custom_registry().read() {
-      return guard.iter().find(|p| &p.info.id == id).cloned();
+      return guard
+        .iter()
+        .find(|p| &p.info.id == id)
+        .cloned()
+        .map(fill_spec_allowed_hosts);
     }
   }
   None
 }
 
+/// v35.4：把 spec 的 allowed_hosts 同步进 ProviderInfo，供前端「管理账号与平台」只读展示。
+fn fill_spec_allowed_hosts(mut spec: ProviderSpec) -> ProviderSpec {
+  spec.info.allowed_hosts = spec.allowed_hosts.clone();
+  spec
+}
+
 pub fn all_provider_infos() -> Vec<ProviderInfo> {
   let mut list: Vec<ProviderInfo> = builtin_provider_specs()
     .into_iter()
+    .map(fill_spec_allowed_hosts)
     .map(|p| p.info)
     .collect();
   if let Ok(guard) = custom_registry().read() {
-    list.extend(guard.iter().map(|p| p.info.clone()));
+    list.extend(
+      guard
+        .iter()
+        .cloned()
+        .map(fill_spec_allowed_hosts)
+        .map(|p| p.info),
+    );
   }
   list
 }

@@ -2080,15 +2080,26 @@ pub fn build_singbox_config_full(
     }
   }
 
+  // v35.4（「绕过系统 TUN」补全）：与 build_singbox_test_config 一致，开了「绕过系统 TUN」且拿到物理网卡时，
+  // route 也写入 default_interface，确保节点流量与 sing-box 自身 DNS 解析一起直走物理网卡、彻底绕开 Clash TUN。
+  let mut route = json!({
+    "default_domain_resolver": default_resolver,
+    "rules": rules,
+    "final": "direct",
+  });
+  if any_bypass {
+    if let Some(iface) = bypass_iface {
+      if let Some(map) = route.as_object_mut() {
+        map.insert("default_interface".to_string(), json!(iface));
+      }
+    }
+  }
+
   let mut root = json!({
     "log": { "level": "error" },
     "inbounds": inbounds,
     "outbounds": outbounds,
-    "route": {
-      "default_domain_resolver": default_resolver,
-      "rules": rules,
-      "final": "direct",
-    }
+    "route": route,
   });
   if let Some(obj) = root.as_object_mut() {
     if any_bypass && bypass_iface.is_some() {
@@ -2399,18 +2410,64 @@ mod desktop_runtime {
     Ok(child)
   }
 
-  async fn wait_ports_ready(ports: &[u16], child: &mut Child) -> Result<(), String> {
-    // v35.2（S1）：检查本次分配的全部端口（池节点端口 / 中转端口 / 链式端口，去重保序），
-    // 不再只看首尾两个——避免中间端口尚未 bind 就被判定启动成功。
-    let mut check_ports: Vec<u16> = Vec::with_capacity(ports.len());
-    for port in ports {
-      if *port != 0 && !check_ports.contains(port) {
-        check_ports.push(*port);
+  /// v35.4（M2）：从最终写入磁盘的 sing-box 配置里提取真实监听的端口（inbounds[].listen_port），
+  /// 不再依赖调用方传入的端口数组，避免端口被改写 / 漏传 / 顺序不一致时误判就绪。
+  /// 测速配置（inbounds 为空）回退到 experimental.clash_api.external_controller 的端口。
+  fn listen_ports_from_config(cfg_json: &Value) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    if let Some(arr) = cfg_json.get("inbounds").and_then(|v| v.as_array()) {
+      for ib in arr {
+        let port = ib
+          .get("listen_port")
+          .and_then(|v| {
+            v.as_u64()
+              .and_then(|n| u16::try_from(n).ok())
+              .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+          })
+          .unwrap_or(0);
+        if port != 0 && !ports.contains(&port) {
+          ports.push(port);
+        }
+      }
+    }
+    if ports.is_empty() {
+      if let Some(ctrl) = cfg_json
+        .pointer("/experimental/clash_api/external_controller")
+        .and_then(|v| v.as_str())
+      {
+        if let Some(port) = ctrl
+          .trim()
+          .rsplit(':')
+          .next()
+          .and_then(|s| s.parse::<u16>().ok())
+        {
+          if port != 0 {
+            ports.push(port);
+          }
+        }
+      }
+    }
+    ports
+  }
+
+  async fn wait_ports_ready(
+    cfg_json: &Value,
+    fallback_ports: &[u16],
+    child: &mut Child,
+  ) -> Result<(), String> {
+    // v35.4（M2）：以最终 cfg_json["inbounds"] 里的真实 listen_port 为准；配置里一个都读不到时才回退调用方端口。
+    let mut check_ports = listen_ports_from_config(cfg_json);
+    if check_ports.is_empty() {
+      for port in fallback_ports {
+        if *port != 0 && !check_ports.contains(port) {
+          check_ports.push(*port);
+        }
       }
     }
     if check_ports.is_empty() {
       return Ok(());
     }
+    let mut last_pending: Vec<u16> = check_ports.clone();
     for _ in 0..25 {
       if let Ok(Some(status)) = child.try_wait() {
         let mut stderr_msg = String::new();
@@ -2425,20 +2482,48 @@ mod desktop_runtime {
           format!("sing-box 启动失败: {}", detail.chars().take(240).collect::<String>())
         });
       }
-      let mut all_ready = true;
+      let mut pending: Vec<u16> = Vec::new();
       for port in &check_ports {
         let addr = format!("127.0.0.1:{port}");
-        if tokio::net::TcpStream::connect(&addr).await.is_err() {
-          all_ready = false;
-          break;
+        // 每次 connect 单独加超时，避免单个端口卡住整个就绪检查。
+        match tokio::time::timeout(
+          Duration::from_millis(300),
+          tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        {
+          Ok(Ok(_)) => {}
+          _ => pending.push(*port),
         }
       }
-      if all_ready {
+      if pending.is_empty() {
         return Ok(());
       }
+      last_pending = pending;
       tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err("等待 sing-box 本地端口就绪超时".to_string())
+    // 超时：先收掉仍挂着的子进程再读 stderr（避免管道阻塞），把未就绪端口与 stderr 诊断一并带回。
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut stderr_msg = String::new();
+    if let Some(mut err) = child.stderr.take() {
+      use std::io::Read;
+      let _ = err.read_to_string(&mut stderr_msg);
+    }
+    let detail = stderr_msg.trim();
+    let ports_txt = last_pending
+      .iter()
+      .map(|p| p.to_string())
+      .collect::<Vec<_>>()
+      .join(", ");
+    Err(if detail.is_empty() {
+      format!("等待 sing-box 本地端口就绪超时（未就绪端口: {ports_txt}）")
+    } else {
+      format!(
+        "等待 sing-box 本地端口就绪超时（未就绪端口: {ports_txt}）；stderr: {}",
+        detail.chars().take(240).collect::<String>()
+      )
+    })
   }
 
   /// v35.2（S2）：看门狗内部使用的进程内毫秒计时（用于判断子进程已健康存活 60 秒）。
@@ -2504,7 +2589,14 @@ mod desktop_runtime {
           };
           match spawn_singbox_process(&bin_path, &config_path) {
             Ok(mut new_child) => {
-              if wait_ports_ready(&ports, &mut new_child).await.is_ok() {
+              let watchdog_cfg = std::fs::read(&config_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or(Value::Null);
+              if wait_ports_ready(&watchdog_cfg, &ports, &mut new_child)
+                .await
+                .is_ok()
+              {
                 let mut swapped = false;
                 if let Some(lock) = CHILD_STATE.get() {
                   if let Ok(mut guard) = lock.lock() {
@@ -3047,7 +3139,7 @@ mod desktop_runtime {
           continue;
         }
       };
-      if let Err(err) = wait_ports_ready(&ports, &mut child).await {
+      if let Err(err) = wait_ports_ready(&cfg_json, &ports, &mut child).await {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&cfg_path);
@@ -3182,7 +3274,7 @@ mod desktop_runtime {
         return Err(err);
       }
     };
-    if let Err(err) = wait_ports_ready(&[port], &mut child).await {
+    if let Err(err) = wait_ports_ready(&cfg_json, &[port], &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
       let _ = std::fs::remove_file(&cfg_path);
@@ -3248,7 +3340,7 @@ mod desktop_runtime {
         return Err(err);
       }
     };
-    if let Err(err) = wait_ports_ready(&[port], &mut child).await {
+    if let Err(err) = wait_ports_ready(&cfg_json, &[port], &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
       let _ = std::fs::remove_file(&cfg_path);
@@ -3367,7 +3459,7 @@ mod desktop_runtime {
         return Err(err);
       }
     };
-    if let Err(err) = wait_ports_ready(&[clash_api_port], &mut child).await {
+    if let Err(err) = wait_ports_ready(&cfg_json, &[clash_api_port], &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
       let _ = std::fs::remove_file(&cfg_path);

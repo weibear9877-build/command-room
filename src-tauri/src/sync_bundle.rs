@@ -84,6 +84,9 @@ pub struct SyncAppPreferences {
   pub translation_secondary_lang: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub translation_muse_uuids: Vec<String>,
+  /// v35.4（M4）：每平台「浏览器启动语言」（providerId → "en" | "system"），随全量配置一起同步 / 恢复。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub provider_launch_lang: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
