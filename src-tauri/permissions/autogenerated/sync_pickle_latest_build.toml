@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-pickle-latest-build"
+description = "Enables the sync_pickle_latest_build command without any pre-configured scope."
+commands.allow = ["sync_pickle_latest_build"]
+
+[[permission]]
+identifier = "deny-sync-pickle-latest-build"
+description = "Denies the sync_pickle_latest_build command without any pre-configured scope."
+commands.deny = ["sync_pickle_latest_build"]
