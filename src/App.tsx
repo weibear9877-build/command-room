@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
-import { initApp, setState, useStore, type AppState } from "./lib/store";
+import { useEffect, useRef, type CSSProperties } from "react";
+import { clampSidebarWidth, initApp, setSidebarCollapsed, setSidebarWidth, setState, useStore, type AppState } from "./lib/store";
 import {
   installWindowRuntime,
   forceFpLayoutResync,
@@ -8,6 +8,7 @@ import {
   fpCtxEqual,
   type FpSyncContext,
 } from "./lib/fp";
+import { Icon } from "./components/Icons";
 import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import { Stage } from "./components/Stage";
@@ -27,11 +28,91 @@ function makeCtx(s: AppState): FpSyncContext {
   return buildFpSyncContext(s);
 }
 
+// v33.2：左侧账号栏右边缘拖拽调宽分割条（col-resize 光标，悬停轻微高亮；双击恢复默认宽度）。
+// 同时承担「边缘悬停浮出收起按钮」：左栏展开时在右边缘垂直居中浮出 ◀ 胶囊（tooltip「收起账号栏」）；
+// 左栏折叠后在最左边缘保留一条极窄隐形感应区，悬停时浮出 ▶ 胶囊（tooltip「展开账号栏」）。
+function SidebarEdge() {
+  const width = useStore((s) => s.sidebarWidth);
+  const collapsed = useStore((s) => s.sidebarCollapsed);
+  if (collapsed) {
+    return (
+      <div className="sb-expand-edge">
+        <button
+          type="button"
+          className="sb-edge-btn expand"
+          title={t("展开账号栏")}
+          aria-label={t("展开账号栏")}
+          onClick={() => setSidebarCollapsed(false)}
+        >
+          <Icon name="chevron-right" size={12} strokeWidth={2.6} />
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div
+      className="sb-resize-handle"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={t("拖动调整左侧账号栏宽度")}
+      title={t("拖动调整左侧账号栏宽度（双击恢复默认）")}
+      onDoubleClick={() => setSidebarWidth(278, false)}
+      onPointerDown={(ev) => {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        const startX = ev.clientX;
+        const startWidth = width;
+        const target = ev.currentTarget as HTMLElement;
+        try {
+          target.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        document.body.classList.add("sb-resizing");
+        const onMove = (e: PointerEvent) => {
+          setSidebarWidth(clampSidebarWidth(startWidth + (e.clientX - startX)), true);
+        };
+        const onUp = (e: PointerEvent) => {
+          try {
+            target.releasePointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+          document.body.classList.remove("sb-resizing");
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      }}
+    >
+      <button
+        type="button"
+        className="sb-edge-btn collapse"
+        title={t("收起账号栏")}
+        aria-label={t("收起账号栏")}
+        onPointerDown={(ev) => ev.stopPropagation()}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          setSidebarCollapsed(true);
+        }}
+      >
+        <Icon name="chevron-left" size={12} strokeWidth={2.6} />
+      </button>
+    </div>
+  );
+}
+
 export function App() {
   const snapshot = useStore((s) => s.snapshot);
   const bootError = useStore((s) => s.bootError);
   const showDock = useStore((s) => s.showDock);
   const authNotice = useStore((s) => s.authNotice);
+  const sidebarWidth = useStore((s) => s.sidebarWidth);
+  const sidebarCollapsed = useStore((s) => s.sidebarCollapsed);
+  const sidebarWidthCustom = useStore((s) => s.sidebarWidthCustom);
   const ctx = useStore((s) => makeCtx(s), ctxEqual);
   const ctxRef = useRef(ctx);
   ctxRef.current = ctx;
@@ -114,10 +195,15 @@ export function App() {
   const clearNotice = () => setState({ authNotice: null });
 
   return (
-    <div className={`app platform-${platform || "unknown"} ${showDock ? "with-dock" : "no-dock"}`}>
+    <div
+      className={`app platform-${platform || "unknown"} ${showDock ? "with-dock" : "no-dock"} ${sidebarCollapsed ? "sb-collapsed" : ""}`}
+      data-sb-custom={sidebarWidthCustom ? "1" : "0"}
+      style={{ "--sb-width": `${sidebarWidth}px` } as CSSProperties}
+    >
       <TitleBar />
       <div className="workspace">
         <Sidebar />
+        <SidebarEdge />
         <Stage />
       </div>
       <Dock />

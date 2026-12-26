@@ -1204,6 +1204,45 @@ export interface AccountProxyLatency {
   latencyMs: number | null;
 }
 
+// ---------- v33.2: running web windows / native file drag / protocol media cache management ----------
+
+/** v33.2：后端 `fp-running-changed` 事件载荷（当前正在运行的独立网页窗口账号 UUID）。 */
+export interface FpRunningUuidsEvent {
+  uuids: string[];
+}
+
+/** v33.2：「协议缓存」单分类统计。 */
+export interface MediaCacheCategoryStats {
+  count: number;
+  bytes: number;
+}
+
+/** v33.2：「协议缓存」面板总览。 */
+export interface MediaCacheOverview {
+  dir: string;
+  defaultDir: string;
+  isCustom: boolean;
+  maxFiles: number;
+  maxSizeMb: number;
+  totalFiles: number;
+  totalBytes: number;
+  image: MediaCacheCategoryStats;
+  document: MediaCacheCategoryStats;
+  other: MediaCacheCategoryStats;
+  migratedFiles: number;
+  migrateFailedFiles: number;
+}
+
+/** v33.2：「协议缓存」明细文件。 */
+export interface MediaCacheFileItem {
+  filename: string;
+  ext: string;
+  category: "image" | "document" | "other" | string;
+  mimeType: string;
+  sizeBytes: number;
+  modifiedMs: number;
+}
+
 export interface FpAccountState {
   uuid: string;
   seed: number;

@@ -233,14 +233,56 @@ select {
 
 /* ---------- sidebar ---------- */
 .sidebar {
-  width: 278px;
-  flex: 0 0 278px;
+  width: var(--sb-width, 278px);
+  flex: 0 0 var(--sb-width, 278px);
   min-height: 0;
   background: var(--bg-sidebar);
   border-right: 1px solid var(--divider);
   display: flex;
   flex-direction: column;
   position: relative;
+  /* v33.2：容器查询——按左侧账号栏当前宽度动态精简显示（≥250 完整 / 180-249 中等 / <180 紧凑）。 */
+  container-type: inline-size;
+  container-name: sb;
+}
+
+/* v33.2：一键收起左侧账号栏（「全屏」）后完全隐藏，右侧舞台占满整个工作区 */
+.app.sb-collapsed .sidebar,
+.app.sb-collapsed .sb-resize-handle {
+  display: none;
+}
+
+/* v33.2：左侧账号栏右边缘拖拽调宽分割条（透明、好抓、悬停轻微高亮） */
+.sb-resize-handle {
+  flex: 0 0 5px;
+  width: 5px;
+  margin-left: -5px;
+  position: relative;
+  z-index: 25;
+  cursor: col-resize;
+  touch-action: none;
+}
+.sb-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 1.5px;
+  width: 2px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+.sb-resize-handle:hover::after,
+body.sb-resizing .sb-resize-handle::after {
+  background: var(--accent);
+  opacity: 0.75;
+}
+body.sb-resizing,
+body.sb-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
 }
 
 .sb-header {
@@ -4640,9 +4682,9 @@ select {
 
 /* responsive tweaks */
 @media (max-width: 1120px) {
-  .sidebar {
-    width: 244px;
-    flex-basis: 244px;
+  /* v33.2：只有用户未手动调宽时才用 244px 窄窗口默认宽度，不覆盖用户拖拽后的宽度 */
+  .app[data-sb-custom="0"] {
+    --sb-width: 244px;
   }
 
   .detail-drawer {
@@ -4991,16 +5033,17 @@ select {
   background: rgba(52, 199, 89, 0.16);
 }
 .sb-mode-badge.web {
-  color: #5b6b82;
-  background: rgba(120, 140, 170, 0.15);
+  /* v33.2：「网页」小徽标改为蓝色风格，与绿色「协议」徽标对应统一 */
+  color: #0060df;
+  background: rgba(0, 122, 255, 0.14);
 }
 :root[data-theme="dark"] .sb-mode-badge.proto {
   color: #30d158;
   background: rgba(48, 209, 88, 0.18);
 }
 :root[data-theme="dark"] .sb-mode-badge.web {
-  color: #9db1cc;
-  background: rgba(140, 165, 200, 0.18);
+  color: #64a8ff;
+  background: rgba(10, 132, 255, 0.24);
 }
 /* 侧栏悬停操作条：协议聊天（绿）/ 网页浏览器（蓝） */
 .sb-op.proto-chat {
@@ -5323,4 +5366,397 @@ select {
 .ui-warn ul {
   margin: 4px 0 0 16px;
   padding: 0;
+}
+
+/* ================= v33.2 Helm：侧栏竖条/网页徽标/立即测速/响应式宽度/全屏折叠/拖拽附件/协议缓存 ================= */
+
+/* 1) 侧栏账号行左侧竖条：协议绿（舞台/分屏打开）/ 网页蓝（仅独立浏览器窗口运行中）/ 浅灰选中底色（网页窗口未开） */
+.sb-row.open.lit-proto {
+  background: rgba(52, 199, 89, 0.1);
+}
+.sb-row.open.lit-proto::before {
+  background: var(--green);
+}
+.sb-row.open.lit-web {
+  background: rgba(0, 122, 255, 0.1);
+}
+.sb-row.open.lit-web::before {
+  background: var(--accent);
+}
+.sb-row.sel {
+  background: rgba(120, 120, 128, 0.14);
+}
+.sb-row.sel:hover {
+  background: rgba(120, 120, 128, 0.2);
+}
+:root[data-theme="dark"] .sb-row.open.lit-proto {
+  background: rgba(48, 209, 88, 0.16);
+}
+:root[data-theme="dark"] .sb-row.open.lit-web {
+  background: rgba(10, 132, 255, 0.22);
+}
+:root[data-theme="dark"] .sb-row.sel {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+/* 3) 侧栏顶部「立即测速」按钮：测速期间图标旋转 + 高亮 */
+.sb-speed-btn.testing svg {
+  animation: sb-speed-spin 0.9s linear infinite;
+}
+@keyframes sb-speed-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 2/4) 额度条中等/极窄态文本切换 */
+.qs-text-mid {
+  display: none;
+}
+
+/* 5) 协议聊天媒体卡片拖拽 */
+.media-drag-source {
+  cursor: grab;
+  -webkit-user-drag: element;
+  user-select: none;
+}
+.media-thumb-wrap.media-drag-source img,
+.media-doc-card.media-drag-source {
+  cursor: grab;
+}
+.composer {
+  position: relative;
+}
+.composer.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+  border-radius: 12px;
+  background: rgba(0, 122, 255, 0.06);
+}
+
+/* 7) 设置 → 协议缓存 */
+.mc-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+.mc-stat {
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--bg-hover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.mc-stat-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.mc-stat-value {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.mc-stat-sub {
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.mc-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.mc-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+}
+.mc-file-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+}
+.mc-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--divider);
+  min-width: 0;
+}
+.mc-file-row:last-child {
+  border-bottom: none;
+}
+.mc-file-row:hover {
+  background: var(--bg-hover);
+}
+.mc-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.mc-cat {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  font-weight: 650;
+  padding: 2px 5px;
+  border-radius: 4px;
+  line-height: 1.3;
+}
+.mc-cat.image {
+  color: #0060df;
+  background: rgba(0, 122, 255, 0.14);
+}
+.mc-cat.document {
+  color: #248a3d;
+  background: rgba(52, 199, 89, 0.16);
+}
+.mc-cat.other {
+  color: #6b5b95;
+  background: rgba(120, 110, 160, 0.16);
+}
+:root[data-theme="dark"] .mc-cat.image {
+  color: #64a8ff;
+  background: rgba(10, 132, 255, 0.24);
+}
+:root[data-theme="dark"] .mc-cat.document {
+  color: #30d158;
+  background: rgba(48, 209, 88, 0.2);
+}
+:root[data-theme="dark"] .mc-cat.other {
+  color: #b9a8e8;
+  background: rgba(150, 135, 200, 0.22);
+}
+.mc-file-meta {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.mc-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* 9-2) 左侧账号栏响应式精简显示（容器查询按左栏实际宽度） */
+@container sb (max-width: 249px) {
+  .sb-row .sb-time,
+  .sb-row .sb-preview {
+    display: none;
+  }
+  .sb-row .qs-text-full,
+  .sb-row .qs-reset {
+    display: none;
+  }
+  .sb-row .qs-text-mid {
+    display: inline;
+  }
+  .sb-header {
+    gap: 4px;
+    padding: 10px 8px 6px;
+  }
+  .sb-tool-btn {
+    width: 28px;
+    height: 28px;
+  }
+}
+
+@container sb (max-width: 179px) {
+  .sb-header {
+    padding: 8px 6px 4px;
+    gap: 4px;
+  }
+  .sb-search {
+    padding: 0 6px;
+    gap: 4px;
+  }
+  .sb-search input {
+    font-size: 11.5px;
+  }
+  .sb-tool-btn.sb-batch-btn,
+  .sb-tool-btn.sb-speed-btn {
+    display: none;
+  }
+  .sb-section-head {
+    padding: 0 4px;
+  }
+  .sb-row {
+    padding: 7px 4px 7px 6px;
+    gap: 6px;
+  }
+  .sb-row .sb-time,
+  .sb-row .sb-preview,
+  .sb-row .qs-reset,
+  .sb-row .sb-mode-badge,
+  .sb-row .sb-lat,
+  .sb-row .sb-row-ops {
+    display: none;
+  }
+  .sb-row .qs-text {
+    display: none;
+  }
+  .sb-row .qs-strip {
+    gap: 0;
+  }
+  .sb-row .qs-track {
+    width: 100%;
+    flex: 1 1 auto;
+    height: 3px;
+  }
+  .sb-row .sb-name {
+    font-size: 12.5px;
+  }
+  .sb-row .avatar {
+    width: 30px !important;
+    height: 30px !important;
+  }
+  .sb-gear-btn span {
+    display: none;
+  }
+}
+
+/* v33.2：指纹内核 → 快捷隐藏界面元素（折叠下拉面板） */
+.ui-quick-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--divider);
+  background: var(--bg-hover);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.ui-quick-toggle:hover {
+  border-color: var(--accent);
+}
+.ui-quick-toggle.open {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.ui-quick-caret {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.ui-quick-panel {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-hover);
+}
+
+/* v33.2：拖拽媒体卡片时禁用文本选择 */
+body.helm-media-dragging,
+body.helm-media-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* v33.2：左栏右边缘悬停浮出「收起账号栏」胶囊按钮 — Apple / macOS 极简毛玻璃把手（平时隐形不挡内容） */
+.sb-edge-btn {
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 18px;
+  height: 46px;
+  padding: 0;
+  border-radius: 999px;
+  border: 0.5px solid rgba(0, 0, 0, 0.12);
+  background: rgba(255, 255, 255, 0.72);
+  -webkit-backdrop-filter: saturate(180%) blur(14px);
+  backdrop-filter: saturate(180%) blur(14px);
+  color: #3a3a3c;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(255, 255, 255, 0.65) inset;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%) scale(0.86);
+  transition: opacity 0.18s ease, transform 0.18s ease, background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+  z-index: 26;
+}
+.sb-resize-handle:hover .sb-edge-btn,
+.sb-resize-handle:focus-within .sb-edge-btn,
+.sb-expand-edge:hover .sb-edge-btn,
+.sb-expand-edge:focus-within .sb-edge-btn {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(-50%) scale(1);
+}
+.sb-edge-btn:hover {
+  background: rgba(255, 255, 255, 0.94);
+  color: var(--accent);
+  border-color: rgba(0, 122, 255, 0.28);
+}
+.sb-edge-btn:active {
+  transform: translateY(-50%) scale(0.94);
+}
+:root[data-theme="dark"] .sb-edge-btn {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(58, 58, 60, 0.72);
+  color: #f5f5f7;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.14) inset;
+}
+:root[data-theme="dark"] .sb-edge-btn:hover {
+  background: rgba(78, 78, 82, 0.92);
+  color: #64a8ff;
+  border-color: rgba(100, 168, 255, 0.4);
+}
+
+/* v33.2：左栏折叠后 — 工作区最左边缘极窄隐形感应区（不占布局宽度、不遮挡右侧屏幕），悬停浮出 ▶ 展开按钮 */
+.sb-expand-edge {
+  position: relative;
+  flex: 0 0 6px;
+  width: 6px;
+  margin-right: -6px;
+  z-index: 26;
+}
+.sb-expand-edge::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2px;
+  height: 42px;
+  border-radius: 999px;
+  background: rgba(120, 120, 128, 0.32);
+  transition: background 0.18s ease, opacity 0.18s ease;
+}
+.sb-expand-edge:hover::after {
+  background: var(--accent);
+}
+.sb-expand-edge .sb-edge-btn {
+  left: 3px;
+  width: 18px;
+  height: 46px;
 }
