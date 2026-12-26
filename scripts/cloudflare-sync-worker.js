@@ -17,8 +17,11 @@
  *        DELETE /v1/room/<roomId>            v35.2 清空房间数据（需房间 token 校验；保留 proof 防止他人抢占房间）
  *
  *   v35.2 分块存储：Durable Object SQLite 存储单值上限约 8MB，超过 CHUNK_CHARS（2MB 字符）的密文
- *   拆成 chunk:0..chunk:N 多块逐块写入，另存 manifest（块数 / 总长度 / 元数据）；GET 时按 manifest
- *   拼接还原。仍兼容读取旧版单值 ciphertext。另对 403 口令校验失败做滑动窗口限流（60 秒内 8 次）。
+ *   拆成多块逐块写入，另存 manifest（块数 / 总长度 / 元数据）；GET 时按 manifest 拼接还原。
+ *   v35.4（H2）代号分块：每次推送使用单调递增的 generation（代号），新块写到 chunk:<gen>:<i>，
+ *   全部新块写完后再原子切换 manifest，最后清理旧代号块。中断/并发拉取时 manifest 始终指向
+ *   一份完整快照，彻底避免新旧块混包。仍兼容读取 v35.2 的 chunk:i 与旧版单值 ciphertext。
+ *   另对 403 口令校验失败做滑动窗口限流（60 秒内 8 次）。
  *        GET  /v1/ws?room=<roomId>&token=... WebSocket 长连接：欢迎/有新快照时推送 { type: "updated", updatedAt, deviceId }，
  *                                            客户端收到后再走 HTTP 拉取密文（避免 WebSocket 单帧 1MiB 限制）
  *        WebSocket 客户端→服务端：{ type: "hello", deviceId }、{ type: "ping" }
@@ -86,7 +89,7 @@ export default {
       return json(200, {
         ok: true,
         service: "helm-cf-sync",
-        version: 2,
+        version: 3,
         chunkChars: CHUNK_CHARS,
         hint: "Helm Cloudflare 实时同步 Worker 运行中；请在 Helm 同步设置里填写本 Worker 地址与房间加密口令。",
         time: Date.now(),
@@ -133,14 +136,18 @@ export class HelmSyncRoom {
       if (chunkCount === 0) {
         return { ciphertext: "", ...meta, broken: totalChars > 0 };
       }
+      // v35.4（H2）：manifest.generation 存在时读取代号分块 chunk:<gen>:<i>；旧版 v35.2 manifest 没有
+      // generation，继续读 chunk:<i>，升级无缝兼容。
+      const hasGeneration = manifest.generation !== undefined && manifest.generation !== null;
+      const genPrefix = hasGeneration ? `chunk:${String(manifest.generation)}:` : "chunk:";
       const keys = [];
-      for (let i = 0; i < chunkCount; i++) keys.push(`chunk:${i}`);
+      for (let i = 0; i < chunkCount; i++) keys.push(`${genPrefix}${i}`);
       const stored = await this.ctx.storage.get(keys);
       const get = (k) => (stored && stored.get ? stored.get(k) : undefined);
       const parts = [];
       let total = 0;
       for (let i = 0; i < chunkCount; i++) {
-        const part = get(`chunk:${i}`);
+        const part = get(`${genPrefix}${i}`);
         if (typeof part !== "string") {
           // 分块不完整（写入中断等）：按“无快照”返回，避免把半份密文交给客户端解密。
           return { ciphertext: "", ...meta, broken: true };
@@ -340,21 +347,31 @@ export class HelmSyncRoom {
       const deviceName = typeof body.deviceName === "string" ? body.deviceName.slice(0, 120) : "";
       const platform = typeof body.platform === "string" ? body.platform.slice(0, 32) : "";
       const prevManifest = await this.ctx.storage.get(MANIFEST_KEY);
-      const prevChunks =
-        prevManifest && typeof prevManifest === "object"
-          ? Math.max(0, Math.floor(Number(prevManifest.chunkCount) || 0))
-          : 0;
+      const prevHasManifest = prevManifest && typeof prevManifest === "object";
+      const prevChunks = prevHasManifest
+        ? Math.max(0, Math.floor(Number(prevManifest.chunkCount) || 0))
+        : 0;
+      const prevHasGen =
+        prevHasManifest && prevManifest.generation !== undefined && prevManifest.generation !== null;
+      const prevGenPrefix = prevHasGen ? `chunk:${String(prevManifest.generation)}:` : "chunk:";
       const chunkCount = Math.max(1, Math.ceil(ciphertext.length / CHUNK_CHARS));
       if (chunkCount > MAX_CHUNKS) {
         return json(413, { ok: false, error: "ciphertext_too_large" });
       }
-      // 逐块写入（每块 ≤ CHUNK_CHARS 字符，远低于 SQLite 8MB 单值上限）。
+      // v35.4（H2）：单调递增代号（至少比上一代大 1，也至少是当前毫秒时间戳）。
+      const prevGenNum = prevHasGen ? Number(prevManifest.generation) : 0;
+      let generation = Math.max(Date.now(), Number.isFinite(prevGenNum) ? prevGenNum + 1 : 0);
+      if (!Number.isSafeInteger(generation) || generation <= 0) generation = Date.now();
+      const genPrefix = `chunk:${generation}:`;
+      // 1) 先把新代号的全部块写完（此阶段 manifest 仍指向旧快照，GET 永远读到完整旧快照）。
       for (let i = 0; i < chunkCount; i++) {
         const part = ciphertext.slice(i * CHUNK_CHARS, (i + 1) * CHUNK_CHARS);
-        await this.ctx.storage.put(`chunk:${i}`, part);
+        await this.ctx.storage.put(`${genPrefix}${i}`, part);
       }
+      // 2) 全部新块写完后，再原子切换 manifest（单次 put）指向新代号。
       await this.ctx.storage.put(MANIFEST_KEY, {
-        version: 2,
+        version: 3,
+        generation,
         chunkCount,
         totalChars: ciphertext.length,
         updatedAt,
@@ -362,12 +379,23 @@ export class HelmSyncRoom {
         deviceName,
         platform,
       });
-      // 清理比本次多余的旧块与旧版单值快照，释放 Durable Object 存储。
+      // 3) 最后清理旧代号块、中断残留的其它代号块与旧版单值快照，释放 Durable Object 存储。
       const staleKeys = [];
-      for (let i = chunkCount; i < prevChunks; i++) staleKeys.push(`chunk:${i}`);
-      staleKeys.push("ciphertext");
+      for (let i = 0; i < prevChunks; i++) staleKeys.push(`${prevGenPrefix}${i}`);
+      staleKeys.push("ciphertext", "updatedAt", "deviceId", "deviceName", "platform");
       try {
-        await this.ctx.storage.delete(staleKeys);
+        if (typeof this.ctx.storage.list === "function") {
+          const listed = await this.ctx.storage.list({ prefix: "chunk:" });
+          for (const key of listed.keys()) {
+            if (!key.startsWith(genPrefix)) staleKeys.push(key);
+          }
+        }
+      } catch {
+        // 列目录失败时仍按旧 manifest 清理
+      }
+      try {
+        const uniqueStale = [...new Set(staleKeys)];
+        if (uniqueStale.length) await this.ctx.storage.delete(uniqueStale);
       } catch {
         // 清理失败不影响本次写入结果
       }
@@ -375,16 +403,25 @@ export class HelmSyncRoom {
         { type: "updated", updatedAt, deviceId, deviceName, platform, size: ciphertext.length },
         deviceId
       );
-      return json(200, { ok: true, updatedAt, size: ciphertext.length, chunks: chunkCount });
+      return json(200, {
+        ok: true,
+        updatedAt,
+        size: ciphertext.length,
+        chunks: chunkCount,
+        generation,
+      });
     }
 
     if (request.method === "DELETE") {
       // v35.2：清空房间数据（保留 proof，房间仍绑定原口令，防他人抢占）。
       const manifest = await this.ctx.storage.get(MANIFEST_KEY);
-      const prevChunks =
-        manifest && typeof manifest === "object"
-          ? Math.max(0, Math.min(MAX_CHUNKS + 4, Math.floor(Number(manifest.chunkCount) || 0)))
-          : 0;
+      const prevHasManifest = manifest && typeof manifest === "object";
+      const prevChunks = prevHasManifest
+        ? Math.max(0, Math.min(MAX_CHUNKS + 4, Math.floor(Number(manifest.chunkCount) || 0)))
+        : 0;
+      const prevHasGen =
+        prevHasManifest && manifest.generation !== undefined && manifest.generation !== null;
+      const prevGenPrefix = prevHasGen ? `chunk:${String(manifest.generation)}:` : "chunk:";
       const keys = [
         MANIFEST_KEY,
         "ciphertext",
@@ -393,8 +430,16 @@ export class HelmSyncRoom {
         "deviceName",
         "platform",
       ];
-      for (let i = 0; i < prevChunks; i++) keys.push(`chunk:${i}`);
-      await this.ctx.storage.delete(keys);
+      for (let i = 0; i < prevChunks; i++) keys.push(`${prevGenPrefix}${i}`);
+      try {
+        if (typeof this.ctx.storage.list === "function") {
+          const listed = await this.ctx.storage.list({ prefix: "chunk:" });
+          for (const key of listed.keys()) keys.push(key);
+        }
+      } catch {
+        // 列目录失败时仍按 manifest 清理
+      }
+      await this.ctx.storage.delete([...new Set(keys)]);
       this.broadcast({ type: "cleared", by: (url.searchParams.get("deviceId") || "").trim().slice(0, 80) });
       return json(200, { ok: true, cleared: true });
     }

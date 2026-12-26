@@ -107,6 +107,15 @@ function makeRoomEnv() {
                 }
                 return true;
               },
+              list: async (opts = {}) => {
+                const prefix = typeof opts?.prefix === "string" ? opts.prefix : "";
+                const out = new Map();
+                for (const [k, v] of store.entries()) {
+                  if (prefix && !k.startsWith(prefix)) continue;
+                  out.set(k, v);
+                }
+                return out;
+              },
             },
             getWebSockets: () => sockets.slice(),
             acceptWebSocket: (ws) => {
@@ -321,7 +330,7 @@ function bigCiphertext(chars) {
   return out.slice(0, chars);
 }
 
-test("v35.2 chunked storage splits >2MB ciphertext, GET reassembles verbatim, old chunks cleaned", async () => {
+test("v35.2/v35.4 chunked storage splits >2MB ciphertext, GET reassembles verbatim, old generation chunks cleaned", async () => {
   const env = makeRoomEnv();
   const big = bigCiphertext(5 * 1024 * 1024 + 123); // 5MB+ → 3 块
   const post = await worker.fetch(
@@ -335,6 +344,7 @@ test("v35.2 chunked storage splits >2MB ciphertext, GET reassembles verbatim, ol
   const postBody = await post.json();
   assert.equal(postBody.ok, true);
   assert.equal(postBody.chunks, 3);
+  assert.ok(Number.isSafeInteger(postBody.generation) && postBody.generation > 0);
 
   const store = env.HELM_SYNC_ROOM._rooms.get(ROOM).store;
   // 每块单独一行，且单块远低于 SQLite 8MB 单值上限；旧单值 ciphertext 键已不存在。
@@ -343,11 +353,14 @@ test("v35.2 chunked storage splits >2MB ciphertext, GET reassembles verbatim, ol
   const manifest = store.get("manifest");
   assert.equal(manifest.chunkCount, 3);
   assert.equal(manifest.totalChars, big.length);
+  assert.equal(manifest.generation, postBody.generation);
   for (let i = 0; i < 3; i++) {
-    const part = store.get(`chunk:${i}`);
+    const part = store.get(`chunk:${manifest.generation}:${i}`);
     assert.equal(typeof part, "string");
     assert.ok(part.length <= 2 * 1024 * 1024, "chunk must stay <= 2MB chars");
   }
+  // v35.4：新代号分块不再写旧的无代号 chunk:i 键。
+  assert.equal(store.has("chunk:0"), false);
 
   const get = await worker.fetch(
     makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }),
@@ -359,7 +372,7 @@ test("v35.2 chunked storage splits >2MB ciphertext, GET reassembles verbatim, ol
   assert.equal(body.ciphertext, big);
   assert.equal(body.updatedAt, 500);
 
-  // 再推一份更小的（1 块）→ 旧的 chunk:1 / chunk:2 必须被清理
+  // 再推一份更小的（1 块）→ 代号递增，旧代号的 3 块全部被清理
   const small = bigCiphertext(1024 * 1024);
   const post2 = await worker.fetch(
     makeRequest("POST", `${BASE}/v1/room/${ROOM}`, {
@@ -369,15 +382,142 @@ test("v35.2 chunked storage splits >2MB ciphertext, GET reassembles verbatim, ol
     env
   );
   assert.equal(post2.status, 200);
-  assert.equal((await post2.json()).chunks, 1);
-  assert.equal(store.has("chunk:0"), true);
-  assert.equal(store.has("chunk:1"), false);
-  assert.equal(store.has("chunk:2"), false);
+  const post2Body = await post2.json();
+  assert.equal(post2Body.chunks, 1);
+  assert.ok(post2Body.generation > postBody.generation, "generation must increase monotonically");
+  const manifest2 = store.get("manifest");
+  assert.equal(manifest2.generation, post2Body.generation);
+  assert.equal(store.has(`chunk:${manifest2.generation}:0`), true);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(store.has(`chunk:${postBody.generation}:${i}`), false);
+  }
   const get2 = await worker.fetch(
     makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }),
     env
   );
   assert.equal((await get2.json()).ciphertext, small);
+});
+
+test("v35.4 interrupted/concurrent write never mixes chunks: manifest still points to the last complete generation", async () => {
+  const env = makeRoomEnv();
+  const first = bigCiphertext(3 * 1024 * 1024); // gen1: 2 块
+  await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}`, {
+      token: TOKEN_A,
+      body: JSON.stringify({ ciphertext: first, updatedAt: 1000, deviceId: "dev-a" }),
+    }),
+    env
+  );
+  const store = env.HELM_SYNC_ROOM._rooms.get(ROOM).store;
+  const gen1 = store.get("manifest").generation;
+
+  // 模拟一次被中断的新推送：新代号的第 0 块写进去了，第 1 块没写完，manifest 还没切换。
+  store.set("chunk:999999999999:0", "HALF_WRITTEN_NEW_GENERATION");
+  store.set("chunk:999999999999:1", "INCOMPLETE");
+
+  const get = await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }),
+    env
+  );
+  const body = await get.json();
+  assert.equal(body.hasSnapshot, true);
+  assert.equal(body.ciphertext, first, "GET must ignore orphan generation chunks and return the intact snapshot");
+  assert.equal(store.get("manifest").generation, gen1);
+
+  // 下一次成功推送会把残缺代号块一并清理，manifest 切到新代号。
+  const second = bigCiphertext(1024 * 1024);
+  const res = await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}`, {
+      token: TOKEN_A,
+      body: JSON.stringify({ ciphertext: second, updatedAt: 2000, deviceId: "dev-b" }),
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const gen2 = store.get("manifest").generation;
+  assert.ok(gen2 > gen1);
+  assert.equal(store.has("chunk:999999999999:0"), false);
+  assert.equal(store.has("chunk:999999999999:1"), false);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(store.has(`chunk:${gen1}:${i}`), false);
+  }
+  const get2 = await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }),
+    env
+  );
+  assert.equal((await get2.json()).ciphertext, second);
+});
+
+test("v35.4 manifest pointing at an incomplete generation returns no snapshot (never half ciphertext)", async () => {
+  const env = makeRoomEnv();
+  await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }),
+    env
+  );
+  const store = env.HELM_SYNC_ROOM._rooms.get(ROOM).store;
+  store.set("manifest", {
+    version: 3,
+    generation: 123456,
+    chunkCount: 2,
+    totalChars: 400,
+    updatedAt: 50,
+    deviceId: "dev-a",
+    deviceName: "",
+    platform: "windows",
+  });
+  store.set("chunk:123456:0", "A".repeat(200));
+  const get = await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }),
+    env
+  );
+  const body = await get.json();
+  assert.equal(body.hasSnapshot, false);
+  assert.equal(body.ciphertext, null);
+});
+
+test("v35.4 legacy v35.2 chunk:i manifest (no generation) stays readable and upgrades on next POST", async () => {
+  const env = makeRoomEnv();
+  await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }),
+    env
+  );
+  const store = env.HELM_SYNC_ROOM._rooms.get(ROOM).store;
+  store.set("manifest", {
+    version: 2,
+    chunkCount: 2,
+    totalChars: 6,
+    updatedAt: 80,
+    deviceId: "old-dev",
+    deviceName: "OLD",
+    platform: "windows",
+  });
+  store.set("chunk:0", "ABC");
+  store.set("chunk:1", "DEF");
+  const get = await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }),
+    env
+  );
+  const body = await get.json();
+  assert.equal(body.hasSnapshot, true);
+  assert.equal(body.ciphertext, "ABCDEF");
+
+  const post = await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}`, {
+      token: TOKEN_A,
+      body: JSON.stringify({ ciphertext: "NEWDATA", updatedAt: 90, deviceId: "new-dev" }),
+    }),
+    env
+  );
+  assert.equal(post.status, 200);
+  const gen = store.get("manifest").generation;
+  assert.ok(gen > 0);
+  assert.equal(store.has("chunk:0"), false);
+  assert.equal(store.has("chunk:1"), false);
+  const get2 = await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }),
+    env
+  );
+  assert.equal((await get2.json()).ciphertext, "NEWDATA");
 });
 
 test("v35.2 legacy single-key snapshot remains readable after upgrade", async () => {
@@ -436,8 +576,7 @@ test("v35.2 DELETE /v1/room requires room token and clears chunks/manifest but k
   assert.equal(body.ciphertext, null);
   const store = env.HELM_SYNC_ROOM._rooms.get(ROOM).store;
   assert.equal(store.has("manifest"), false);
-  assert.equal(store.has("chunk:0"), false);
-  assert.equal(store.has("chunk:1"), false);
+  assert.equal([...store.keys()].some((k) => k.startsWith("chunk:")), false);
   // proof 保留：另一口令仍然进不来（房间不会被抢占）
   const other = await worker.fetch(
     makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_B }),
