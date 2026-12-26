@@ -79,9 +79,9 @@ struct MainWindowStateFile {
 }
 
 #[cfg(desktop)]
-const MAIN_WINDOW_MIN_W: f64 = 760.0;
+const MAIN_WINDOW_MIN_W: f64 = 480.0;
 #[cfg(desktop)]
-const MAIN_WINDOW_MIN_H: f64 = 520.0;
+const MAIN_WINDOW_MIN_H: f64 = 400.0;
 
 #[cfg(desktop)]
 fn main_window_state_path(app_data_dir: &std::path::Path) -> std::path::PathBuf {
@@ -2213,6 +2213,32 @@ async fn delete_custom_provider(
     return Err("仅账号管理页可以删除自定义站点".to_string());
   }
   mgr.delete_custom_provider(&app, &provider_id).await
+}
+
+#[tauri::command]
+async fn update_custom_provider(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  name: String,
+  short_name: Option<String>,
+  entry_url: String,
+  allowed_hosts: Option<Vec<String>>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改自定义站点".to_string());
+  }
+  mgr
+    .update_custom_provider(
+      &app,
+      &provider_id,
+      &name,
+      short_name.as_deref(),
+      &entry_url,
+      allowed_hosts.unwrap_or_default(),
+    )
+    .await
 }
 
 #[derive(serde::Serialize)]
@@ -4747,7 +4773,7 @@ pub fn run() {
           .title(APP_TITLE)
           .inner_size(win_size.0, win_size.1)
           .position(win_pos.0, win_pos.1)
-          .min_inner_size(760.0, 520.0);
+          .min_inner_size(480.0, 400.0);
         #[cfg(target_os = "macos")]
         let main_window_builder = main_window_builder
           .title_bar_style(tauri::TitleBarStyle::Overlay)
@@ -5169,6 +5195,7 @@ pub fn run() {
       undo_ai_note_action,
       add_custom_provider,
       delete_custom_provider,
+      update_custom_provider,
       update_webdav_auto_sync,
       update_cloud_sync_config,
       export_cloud_sync_config_qr,

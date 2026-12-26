@@ -1625,6 +1625,7 @@ mod stub {
     _url: &str,
     _profile_dir: Option<&std::path::Path>,
     _proxy_url: Option<&url::Url>,
+    _provider_id: Option<&str>,
   ) -> Result<bool, String> {
     Ok(false)
   }
@@ -2139,6 +2140,12 @@ mod imp {
   const WM_ENTERSIZEMOVE: u32 = 0x0231;
   const WM_EXITSIZEMOVE: u32 = 0x0232;
   const WM_SIZING: u32 = 0x0214;
+  /// v35.1：子窗口补挂最大化按钮命中透传子类用的消息常量。
+  const WM_PARENTNOTIFY: u32 = 0x0210;
+  const WM_NCHITTEST: u32 = 0x0084;
+  const HTTRANSPARENT: isize = -1;
+  /// v35.1：子窗口轻量子类化 id（与主窗口 0x4650_444B 区分）。
+  const CHILD_SUBCLASS_ID_MAXHIT: usize = 0x4650_4348;
   /// v28（问题 #3）：优雅关闭消息，让 Chromium 正常退出并把内存 Cookie 刷入 SQLite。
   const WM_CLOSE: u32 = 0x0010;
 
@@ -2271,6 +2278,8 @@ mod imp {
     url: String,
     profile_dir: Option<PathBuf>,
     proxy_url: Option<String>,
+    /// v35.1：授权窗口所属平台（cue / hark / dot / gemini 等）——海外平台重启窗口时同样追加 `--lang=en-US`。
+    provider_id: Option<String>,
   }
 
   struct SharedState {
@@ -2700,6 +2709,22 @@ mod imp {
     cmd.arg("--disable-backgrounding-occluded-windows");
     cmd.arg("--disable-renderer-backgrounding");
     cmd.arg("--disable-component-update");
+  }
+
+  /// v35.1：海外平台（cue / hark / muse / dot / gemini）拉起 Moltskin 指纹浏览器时统一追加 `--lang=en-US`，
+  /// 让网页端 `Accept-Language` / `navigator.language` 与协议端 en-US 请求头 100% 对齐；
+  /// 小豆（xiaodou）是国内平台，保持中文（不追加该参数）。绝不改动任何 `--moltskin-*` 指纹参数。
+  fn provider_uses_overseas_lang(provider_id: &str) -> bool {
+    matches!(
+      provider_id.trim().to_ascii_lowercase().as_str(),
+      "cue" | "hark" | "muse" | "dot" | "gemini"
+    )
+  }
+
+  fn append_overseas_lang_arg(cmd: &mut Command, provider_id: Option<&str>) {
+    if provider_id.is_some_and(provider_uses_overseas_lang) {
+      cmd.arg("--lang=en-US");
+    }
   }
 
   /// v26：Moltskin 159 指纹与反检测启动参数（基于账号 FP # 种子确定性派生、每账号独立且稳定）。
@@ -4198,6 +4223,7 @@ mod imp {
     url: &str,
     profile_dir: Option<&Path>,
     proxy_url: Option<&url::Url>,
+    provider_id: Option<&str>,
   ) -> Result<bool, String> {
     let clean_uuid = uuid.trim();
     let clean_url = url.trim();
@@ -4229,6 +4255,7 @@ mod imp {
           url: clean_url.to_string(),
           profile_dir: profile_dir.map(|p| p.to_path_buf()),
           proxy_url: proxy_url.map(|p| p.to_string()),
+          provider_id: provider_id.map(|p| p.to_string()),
         },
       );
     }
@@ -4262,6 +4289,8 @@ mod imp {
     append_moltskin_base_args(&mut cmd, &external_dir);
     append_moltskin_fingerprint_args(&mut cmd, seed);
     append_moltskin_disable_features(&mut cmd);
+    // v35.1：海外平台（cue / hark / muse / dot / gemini）授权窗口同样统一 `--lang=en-US`（小豆保持中文）。
+    append_overseas_lang_arg(&mut cmd, provider_id);
     cmd.arg("--disable-sync");
     cmd.arg("--hide-crash-restore-bubble");
     cmd.arg("--disable-crash-reporter");
@@ -4448,6 +4477,7 @@ mod imp {
       &spec.url,
       spec.profile_dir.as_deref(),
       proxy.as_ref(),
+      spec.provider_id.as_deref(),
     ) {
       Ok(true) => Ok(native),
       Ok(false) => {
@@ -6385,7 +6415,7 @@ mod imp {
   // WS_THICKFRAME 的窗口会直接忽略 WM_NCLBUTTONDOWN(HTLEFT..HTBOTTOMRIGHT) 的系统缩放请求
   // （“箭头出来了但拖不动”）。为不改窗口样式/不破坏无边框圆角外观，这里改为按鼠标位移直接
   // SetWindowPos：按住边缘 → 记下窗口矩形与起始光标；每次 mousemove → 按光标位移重算四条边
-  // （对边锚定、最小 760×520 逻辑尺寸）；松手 → 结束。SetWindowPos 可跨线程调用，无需主线程模态循环。
+  // （对边锚定、最小 480×400 逻辑尺寸，与主窗口 min_inner_size 一致）；松手 → 结束。SetWindowPos 可跨线程调用，无需主线程模态循环。
   #[derive(Clone)]
   struct ResizeDragState {
     hwnd: isize,
@@ -6431,8 +6461,9 @@ mod imp {
       let mut pt = Point { x: 0, y: 0 };
       let _ = GetCursorPos(&mut pt);
       let dpi = GetDpiForWindow(hwnd as Hwnd).max(96) as f64 / 96.0;
-      let min_w = (760.0 * dpi).round().max(400.0) as i32;
-      let min_h = (520.0 * dpi).round().max(300.0) as i32;
+      // v35.1：最小尺寸与主窗口 min_inner_size 同步放宽到 480×400 逻辑 px（Win11 分屏格子能严丝合缝）。
+      let min_w = (480.0 * dpi).round().max(320.0) as i32;
+      let min_h = (400.0 * dpi).round().max(240.0) as i32;
       if let Ok(mut slot) = resize_drag_slot().lock() {
         *slot = Some(ResizeDragState {
           hwnd,
@@ -6902,6 +6933,8 @@ mod imp {
   /// SetWindowPos，纯移动（拖动）时零延迟跟手，不等待 33ms 轮询。
   /// v17：纯拖动保持 0 延迟；尺寸拖拽期间（SIZE_DRAG_ACTIVE）不跟、已隐藏，避免旧裁剪叠画重影。
   fn sync_docked_targets_now(main: Hwnd) {
+    // v35.1：每次几何同步顺便给新创建的 WebView2 子窗口补挂「最大化按钮命中透传」子类（幂等、开销极小）。
+    install_child_subclasses(main as isize);
     if SIZE_DRAG_ACTIVE.load(Ordering::SeqCst) {
       return;
     }
@@ -6983,10 +7016,21 @@ mod imp {
           sync_docked_targets_now(hwnd);
         }
       }
-      WM_MOVE | WM_MOVING | WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED | WM_SIZE => {
+      WM_MOVE | WM_MOVING | WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
         if !SIZE_DRAG_ACTIVE.load(Ordering::SeqCst) {
           sync_docked_targets_now(hwnd);
         }
+      }
+      WM_SIZE => {
+        if !SIZE_DRAG_ACTIVE.load(Ordering::SeqCst) {
+          sync_docked_targets_now(hwnd);
+        }
+        // v35.1：窗口大小变化时 WebView2 可能重建子窗口，补挂子类。
+        install_child_subclasses(hwnd as isize);
+      }
+      // v35.1：子窗口创建/销毁通知 —— 新出现的 WebView2 子窗口立即补挂「最大化按钮命中透传」子类。
+      WM_PARENTNOTIFY => {
+        install_child_subclasses(hwnd as isize);
       }
       // v33.0：鼠标悬停右上角「□」最大化按钮时返回 HTMAXBUTTON(9) —— Win11 原生弹出 Snap Layouts 分屏布局框。
       0x0084 /* WM_NCHITTEST */ => {
@@ -7005,6 +7049,62 @@ mod imp {
         return 0;
       }
       _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+  }
+
+  /// v35.1：给 main_hwnd 下所有子窗口补挂轻量子类（Chrome_WidgetWin_0 / Chrome_WidgetWin_1 /
+  /// Chrome_RenderWidgetHostHWND 等 WebView2 子窗口）。可反复调用：SetWindowSubclass 对同一
+  /// (proc, id) 幂等（只刷新 dwRefData），不会重复链式挂接。
+  fn install_child_subclasses(main_hwnd: isize) {
+    if main_hwnd == 0 {
+      return;
+    }
+    unsafe {
+      let main = main_hwnd as Hwnd;
+      if IsWindow(main) == 0 {
+        return;
+      }
+      EnumChildWindows(main, Some(fp_child_maxhit_enum_proc), main_hwnd);
+    }
+  }
+
+  unsafe extern "system" fn fp_child_maxhit_enum_proc(child: Hwnd, lparam: isize) -> Bool {
+    if !child.is_null() {
+      SetWindowSubclass(
+        child,
+        fp_child_maxhit_subclass_proc,
+        CHILD_SUBCLASS_ID_MAXHIT,
+        lparam as usize,
+      );
+    }
+    1 // 继续枚举
+  }
+
+  /// v35.1：子窗口 WM_NCHITTEST —— 鼠标落在右上角「□」最大化按钮区域时返回 HTTRANSPARENT(-1)，
+  /// 使 Windows 把命中测试透传给外层 main_hwnd（其子类返回 HTMAXBUTTON(9) → 原生 Snap Layouts，
+  /// 左键点击由外层子类 toggle_main_maximize 切换最大化 / 还原）。其余位置与消息原样交给 DefSubclassProc。
+  unsafe extern "system" fn fp_child_maxhit_subclass_proc(
+    hwnd: Hwnd,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    _u_id_subclass: usize,
+    dw_ref_data: usize,
+  ) -> isize {
+    if msg == WM_NCHITTEST {
+      let main = if dw_ref_data != 0 {
+        dw_ref_data as Hwnd
+      } else {
+        MAIN_SUBCLASS_HWND.load(Ordering::SeqCst) as Hwnd
+      };
+      if !main.is_null() {
+        let x = (lparam & 0xFFFF) as i16 as i32;
+        let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+        if max_button_hit_test(main, x, y) {
+          return HTTRANSPARENT;
+        }
+      }
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
   }
@@ -7068,6 +7168,8 @@ mod imp {
       return;
     }
     if MAIN_SUBCLASS_HWND.load(Ordering::SeqCst) == main_hwnd {
+      // v35.1：主窗口子类已装过时也补挂一次子窗口（WebView2 子窗口可能晚于主窗口出现）。
+      install_child_subclasses(main_hwnd);
       return;
     }
     unsafe {
@@ -7077,6 +7179,7 @@ mod imp {
       SetWindowSubclass(main_hwnd as Hwnd, fp_main_subclass_proc, 0x4650_444B, 0);
     }
     MAIN_SUBCLASS_HWND.store(main_hwnd, Ordering::SeqCst);
+    install_child_subclasses(main_hwnd);
   }
 
   /// 非 detached 贴靠状态下把外部 chrome.exe 主窗口设为「主窗口拥有的顶层窗口」：
@@ -11610,6 +11713,8 @@ mod imp {
     // v26：Moltskin 指纹与反检测参数（由账号 FP # 种子确定性派生；不传 --moltskin-screen-metrics）。
     append_moltskin_fingerprint_args(&mut cmd, seed);
     append_moltskin_disable_features(&mut cmd);
+    // v35.1：海外平台（cue / hark / muse / dot / gemini）统一 `--lang=en-US`，与协议端 en-US 请求头对齐；小豆保持中文。
+    append_overseas_lang_arg(&mut cmd, Some(provider_id));
     // 单屏普通网页绝不带 --remote-debugging-port（只在确实需要 CDP 的分屏/自动审批/Cookie 注入时开启）。
     if use_cdp {
       cmd.arg(format!("--remote-debugging-port={port}"));

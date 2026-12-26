@@ -2273,6 +2273,21 @@ mod desktop_runtime {
   static CHAINED_ACCOUNT_URLS: OnceLock<std::sync::RwLock<HashMap<String, Url>>> =
     OnceLock::new();
   static RELAY_LOCAL_URL: OnceLock<std::sync::RwLock<Option<Url>>> = OnceLock::new();
+  /// v35.1：最近一次 sync_runtime 拿到的 AppHandle（看门狗自动拉起恢复后也用它通知前端补测延迟）。
+  static LATENCY_REFRESH_APP: OnceLock<AppHandle> = OnceLock::new();
+
+  /// v35.1：sing-box 启动 / 端口监听就绪后 emit `fp-proxy-latency` 并带 `force: true`，
+  /// 让侧栏立即对已配置代理的账号在后台补测一次（前端收到 force 会跳过 5 分钟缓存重测）。
+  fn emit_proxy_latency_force(app: &AppHandle, source: &str) {
+    let ts = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_millis() as u64)
+      .unwrap_or(0);
+    let _ = app.emit(
+      "fp-proxy-latency",
+      serde_json::json!({ "ts": ts, "force": true, "source": source }),
+    );
+  }
 
   pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -2474,6 +2489,10 @@ mod desktop_runtime {
                 }
                 if swapped {
                   eprintln!("[sing-box] 检测到核心进程退出，已自动拉起恢复监听");
+                  // v35.1：看门狗恢复监听后同样通知前端强制补测一次代理延迟。
+                  if let Some(app) = LATENCY_REFRESH_APP.get() {
+                    emit_proxy_latency_force(app, "singbox-watchdog");
+                  }
                   backoff_secs = 15;
                   consecutive_failures = 0;
                   last_healthy = std::time::Instant::now();
@@ -2777,6 +2796,7 @@ mod desktop_runtime {
   ) -> Result<(), String> {
     let _sync_guard = SYNC_LOCK.lock().await;
     SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+    let _ = LATENCY_REFRESH_APP.set(app.clone());
 
     let mut flat_items: Vec<(String, &SubscriptionNode, bool)> = Vec::new();
     for pool in pools {
@@ -3051,6 +3071,8 @@ mod desktop_runtime {
       let _ = std::fs::remove_file(&old.config_path);
     }
     ensure_watchdog_started();
+    // v35.1：sing-box 端口监听已就绪 → 通知前端强制补测一次代理延迟（侧栏 `--` 自动刷新为真实毫秒数）。
+    emit_proxy_latency_force(app, "singbox-ready");
 
     Ok(())
   }
