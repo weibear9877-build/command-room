@@ -1,4 +1,4 @@
-import { useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import type {
   AccountKey,
   AccountRecord,
@@ -8,6 +8,7 @@ import type {
   ManagerSnapshot,
   NotificationClickTarget,
   AccountProxyHealthResult,
+  AccountProxyLatency,
 } from "../types";
 import * as api from "./ipc";
 import { applyTheme, loadSavedTheme, type ThemeMode } from "./theme";
@@ -55,6 +56,8 @@ export interface AppState {
   theme: ThemeMode;
   cueAvatarPrefs: Record<string, string>;
   proxyHealth: Record<string, AccountProxyHealthResult>;
+  /** v33.1: 侧栏账号行代理延迟徒章（key = `${providerId}:${uuid}`，后端按唯一节点去重低频探测）。 */
+  proxyLatency: Record<string, AccountProxyLatency>;
   unread: Record<string, number>;
   authNotice: string | null;
   switchingKey: AccountKey | null;
@@ -145,6 +148,7 @@ let state: AppState = {
   theme: loadSavedTheme(),
   cueAvatarPrefs: loadCueAgentAvatarPrefs(),
   proxyHealth: {},
+  proxyLatency: {},
   unread: loadUnread(),
   authNotice: null,
   switchingKey: null,
@@ -152,6 +156,71 @@ let state: AppState = {
 };
 
 const listeners = new Set<() => void>();
+
+// ---------- v33.1: sidebar proxy latency badges (deduped backend probes; low-frequency refresh) ----------
+let latencyRefreshInflight = false;
+
+/** v33.1：拉取一次账号代理延迟快照（只读后端缓存；未测过的节点由后端后台异步去重探测，不阻塞）。
+ *  只有内容真的变了才 setState，避免无意义的侧栏重绘。 */
+export async function refreshProxyLatencies(): Promise<void> {
+  if (latencyRefreshInflight) return;
+  latencyRefreshInflight = true;
+  try {
+    const list = await api.getAccountProxyLatencies();
+    const prev = state.proxyLatency;
+    const next: Record<string, AccountProxyLatency> = {};
+    let changed = false;
+    for (const item of list) {
+      const key = `${item.providerId}:${item.uuid}`;
+      const old = prev[key];
+      if (old && old.status === item.status && old.latencyMs === item.latencyMs) {
+        next[key] = old;
+      } else {
+        next[key] = item;
+        changed = true;
+      }
+    }
+    if (!changed && Object.keys(prev).length !== Object.keys(next).length) changed = true;
+    if (changed) setState({ proxyLatency: next });
+  } catch {
+    // 非致命：徒章保持上一次状态
+  } finally {
+    latencyRefreshInflight = false;
+  }
+}
+
+const PROXY_LATENCY_REFRESH_MS = 90_000;
+
+/** v33.1：订阅后端探测完成事件 `fp-proxy-latency` + 低频 90 秒刷新；账号/代理配置变动时立即刷一次。 */
+export function useProxyLatencyWatcher(): void {
+  const sig = useStore((s) => {
+    const accs = s.snapshot?.accounts ?? [];
+    const pools = s.snapshot?.proxyPools ?? [];
+    let out = "";
+    for (const a of accs) {
+      out += `${a.providerId}:${a.uuid}:${a.proxyPoolId ?? ""}:${a.proxyPoolNodeId ?? ""}:${a.proxyUrl ?? ""}:${a.proxyViaRelay ? 1 : 0}:${a.proxySessionNonce ?? ""};`;
+    }
+    out += "#";
+    for (const p of pools) out += `${p.id}:${p.proxies.length}:${(p.subscriptionNodes ?? []).length};`;
+    return out;
+  });
+  useEffect(() => {
+    if (!sig || sig === "#") return;
+    let disposed = false;
+    void refreshProxyLatencies();
+    const unlistenPromise = onEvent("fp-proxy-latency", () => {
+      if (!disposed) void refreshProxyLatencies();
+    });
+    const timer = window.setInterval(() => {
+      if (!disposed) void refreshProxyLatencies();
+    }, PROXY_LATENCY_REFRESH_MS);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      void unlistenPromise.then((fn) => fn()).catch(() => {});
+    };
+  }, [sig]);
+}
 
 export function getState(): AppState {
   return state;

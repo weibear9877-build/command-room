@@ -34,6 +34,12 @@ import type {
   UpdateProgressEvent,
   XiaodouQrPollResult,
   XiaodouQrStartResult,
+  AccountProxyLatency,
+  FpBrowserUiApplyResult,
+  FpBrowserUiPrefsState,
+  FpBrowserUiSaveResult,
+  FpUiTemplateResult,
+  FpWindowLayoutPref,
 } from "../types";
 
 const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
@@ -311,6 +317,16 @@ export const scanOldFpKernels = () => call<OldKernelScan>("scan_old_fp_kernels")
 export const removeOldFpKernels = () => call<OldKernelRemoveResult>("remove_old_fp_kernels");
 export const listFpKernels = () => call<InstalledKernelList>("list_fp_kernels");
 export const switchFpKernel = (path: string) => call<InstalledKernelList>("switch_fp_kernel", { path });
+export const getFpWindowLayoutPref = () => call<FpWindowLayoutPref>("get_fp_window_layout_pref");
+export const setFpWindowLayoutPref = (pref: FpWindowLayoutPref) =>
+  call<FpWindowLayoutPref>("set_fp_window_layout_pref", { pref });
+export const getFpBrowserUiPrefs = () => call<FpBrowserUiPrefsState>("get_fp_browser_ui_prefs");
+export const saveFpBrowserUiPrefs = (overrides: Record<string, unknown>) =>
+  call<FpBrowserUiSaveResult>("save_fp_browser_ui_prefs", { overrides });
+export const extractFpBrowserUiTemplate = (uuid: string) =>
+  call<FpUiTemplateResult>("extract_fp_browser_ui_template", { uuid });
+export const applyFpBrowserUiPrefsToAll = () => call<FpBrowserUiApplyResult>("apply_fp_browser_ui_prefs_to_all");
+export const getAccountProxyLatencies = () => call<AccountProxyLatency[]>("get_account_proxy_latencies");
 
 // ---------- fingerprint browser windows ----------
 export const getFpAccountState = (uuid: string, auth = false) =>
@@ -384,6 +400,7 @@ type EventMap = {
   "fp-layout-resync": { uuid: string };
   "fp-auth-redocked": { uuid: string };
   "fp-kernel-progress": FpKernelProgressPayload;
+  "fp-proxy-latency": { ts: number };
   "proxy-pool-node-test": ProxyPoolNodeTestProgressPayload;
   "update-progress": UpdateProgressEvent;
   "ai-reply-notify": AiReplyNotificationPayload;
