@@ -94,6 +94,7 @@
     "allow-undo-ai-note-action",
     "allow-add-custom-provider",
     "allow-delete-custom-provider",
+    "allow-update-custom-provider",
     "allow-update-webdav-auto-sync",
     "allow-update-cloud-sync-config",
     "allow-export-cloud-sync-config-qr",
