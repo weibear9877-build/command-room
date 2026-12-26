@@ -369,7 +369,7 @@ jobs:
     # v35：macos-15（arm64）近期长期排队无法分配机器，改用同代 Intel 标准托管机（4 核 / 14GB），
     # 仍用 rustc aarch64-apple-ios 交叉编译 + xcodebuild ARCHS=arm64 产出 arm64 未签名 IPA。
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
@@ -431,9 +431,22 @@ jobs:
           workspaces: ./src-tauri -> target
       - name: Ensure iOS CLI dependencies
         run: |
-          for pkg in xcodegen libimobiledevice cocoapods; do
-            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
-          done
+          # v35：未签名 IPA 只真正需要 xcodegen（本项目不使用 CocoaPods / libimobiledevice）。
+          # macos-15-intel 属于 Intel Tier-3 镜像，Homebrew 不再提供 bottle，安装 cocoapods 会从源码编译 llvm / ruby 数小时，
+          # 所以改用 XcodeGen 官方预编译包（几秒装好），brew 仅作兜底。
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            tmp="$(mktemp -d)"
+            if curl -fsSL -o "$tmp/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip \
+              && unzip -q "$tmp/xcodegen.zip" -d "$tmp" \
+              && [ -f "$tmp/xcodegen/bin/xcodegen" ]; then
+              sudo bash "$tmp/xcodegen/install.sh" /usr/local
+              sudo chmod +x /usr/local/bin/xcodegen
+            else
+              export HOMEBREW_NO_AUTO_UPDATE=1
+              brew install xcodegen
+            fi
+          fi
+          xcodegen --version
       - run: npm ci
       - name: Build unsigned iOS IPA
         env:
