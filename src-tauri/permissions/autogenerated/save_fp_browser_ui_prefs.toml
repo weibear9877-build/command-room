@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-fp-browser-ui-prefs"
+description = "Enables the save_fp_browser_ui_prefs command without any pre-configured scope."
+commands.allow = ["save_fp_browser_ui_prefs"]
+
+[[permission]]
+identifier = "deny-save-fp-browser-ui-prefs"
+description = "Denies the save_fp_browser_ui_prefs command without any pre-configured scope."
+commands.deny = ["save_fp_browser_ui_prefs"]

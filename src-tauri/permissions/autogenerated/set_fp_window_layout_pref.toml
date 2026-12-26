@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-fp-window-layout-pref"
+description = "Enables the set_fp_window_layout_pref command without any pre-configured scope."
+commands.allow = ["set_fp_window_layout_pref"]
+
+[[permission]]
+identifier = "deny-set-fp-window-layout-pref"
+description = "Denies the set_fp_window_layout_pref command without any pre-configured scope."
+commands.deny = ["set_fp_window_layout_pref"]

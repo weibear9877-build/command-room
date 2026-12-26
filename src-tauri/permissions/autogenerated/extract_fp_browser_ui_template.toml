@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-extract-fp-browser-ui-template"
+description = "Enables the extract_fp_browser_ui_template command without any pre-configured scope."
+commands.allow = ["extract_fp_browser_ui_template"]
+
+[[permission]]
+identifier = "deny-extract-fp-browser-ui-template"
+description = "Denies the extract_fp_browser_ui_template command without any pre-configured scope."
+commands.deny = ["extract_fp_browser_ui_template"]
