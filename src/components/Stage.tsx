@@ -91,6 +91,10 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
   const pill = quotaPillText(acc);
   const supportsMode = supportsLightweightMode(acc, platform);
   const running = Boolean(fp.state?.running);
+  // v35.5：Cue / Dot / Gemini 只有协议登录、没有可打开的网页窗口——状态卡主按钮改为直接拉起/置顶
+  // Moltskin 登录授权窗（startCueBrowserLogin / startDotBrowserLogin / startGeminiBrowserLogin），
+  // 不再调用 ensureFpAccountRunning（避免报「该账号只有协议模式，没有可打开的网页窗口」）。
+  const isAuthWindowProvider = acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini";
   const [busy, setBusy] = useState<"" | "open" | "sleep" | "rotate">("");
   const [launching, setLaunching] = useState(false);
   // v35.3：「我已登录，同步 Cookie / 切协议」按钮状态 + 内联提示
@@ -129,6 +133,18 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
     setBusy("open");
     setLaunching(true);
     try {
+      if (isAuthWindowProvider) {
+        // v35.5：Cue / Dot / Gemini 直接打开或置顶 Moltskin 登录授权窗（后端登记等待状态 → AuthWaitStage）。
+        if (acc.providerId === "cue") {
+          acceptSnapshot(await api.startCueBrowserLogin(acc.uuid));
+        } else if (acc.providerId === "dot") {
+          acceptSnapshot(await api.startDotBrowserLogin(acc.uuid));
+        } else {
+          acceptSnapshot(await api.startGeminiBrowserLogin(acc.uuid));
+        }
+        fp.reload();
+        return;
+      }
       await api.ensureFpAccountRunning(acc.providerId, acc.uuid, true);
       fp.reload();
     } catch (err) {
@@ -329,7 +345,7 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
           <div className="wsc-actions">
             <button type="button" className="btn primary wsc-open" disabled={busy !== ""} onClick={() => void openOrFocus()}>
               {status === "launching" ? <Spinner size={13} /> : <Icon name="globe" size={15} />}
-              {t("打开 / 置顶浏览器窗口")}
+              {isAuthWindowProvider ? t("打开登录授权窗口") : t("打开 / 置顶浏览器窗口")}
             </button>
             <div className="wsc-sub-actions">
               {canSyncLoginCookies ? (
@@ -343,9 +359,11 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
                   {syncingLogin ? t("同步中…") : t("我已登录，同步 Cookie / 切协议")}
                 </button>
               ) : null}
-              <button type="button" className="btn" disabled={busy !== "" || !running} onClick={() => void sleepNow()}>
-                {t("休眠释放内存")}
-              </button>
+              {!isAuthWindowProvider ? (
+                <button type="button" className="btn" disabled={busy !== "" || !running} onClick={() => void sleepNow()}>
+                  {t("休眠释放内存")}
+                </button>
+              ) : null}
               <button type="button" className="btn" disabled={busy !== ""} onClick={() => void rotateSeed()}>
                 {t("换新指纹")}
               </button>

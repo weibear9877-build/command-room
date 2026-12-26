@@ -151,6 +151,15 @@ export function KernelModal() {
   const [cacheRes, setCacheRes] = useState<FpCacheClearResult | null>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  // v35.5：所有内核操作按钮先弹正面居中确认框；执行结果也在正面居中弹窗展示（独立 fixed 遮罩层）。
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    run: () => void;
+  } | null>(null);
+  const [resultDialog, setResultDialog] = useState<{ ok: boolean; title: string; message: string } | null>(null);
   const [progress, setProgress] = useState<FpKernelProgressPayload | null>(null);
   // v35.2：自动隐藏进度条的定时器句柄，卸载 / 重复触发时清理，避免泄漏与卸载后 setState。
   const progressTimerRef = useRef<number | undefined>(undefined);
@@ -432,6 +441,7 @@ export function KernelModal() {
       await fn();
     } catch (err) {
       setError(String(err));
+      setResultDialog({ ok: false, title: t("操作失败"), message: String(err) });
     } finally {
       setBusy(null);
     }
@@ -441,7 +451,9 @@ export function KernelModal() {
     runAction("install", async () => {
       const out = await api.installFpKernel();
       setStatus(out);
-      setMessage(t("指纹内核已安装：{0}", kernelLabel(out)));
+      const msg = t("指纹内核已安装：{0}", kernelLabel(out));
+      setMessage(msg);
+      setResultDialog({ ok: true, title: t("指纹内核安装完成"), message: msg });
       await refreshKernels();
       await refreshScan();
     });
@@ -451,9 +463,12 @@ export function KernelModal() {
       const out = await api.importFpKernelZip();
       if (out) {
         setStatus(out);
-        setMessage(t("已导入指纹内核：{0}", kernelLabel(out)));
+        const msg = t("已导入指纹内核：{0}", kernelLabel(out));
+        setMessage(msg);
+        setResultDialog({ ok: true, title: t("指纹内核导入完成"), message: msg });
       } else {
         setMessage(t("已取消导入"));
+        setResultDialog({ ok: true, title: t("手动导入 zip"), message: t("已取消导入") });
       }
       await refreshKernels();
       await refreshScan();
@@ -463,6 +478,11 @@ export function KernelModal() {
     runAction("cache", async () => {
       const out = await api.clearFpBrowserCache();
       setCacheRes(out);
+      const lines = [t("已扫描 {0} 个账号，释放 {1}", out.accounts, formatFileBytes(out.freedBytes) || "0KB")];
+      if (out.skipped > 0) {
+        lines.push(t("另有 {0} 个文件正被运行中的内核占用已跳过；关闭该账号窗口或重启软件后会自动再次清理。", out.skipped));
+      }
+      setResultDialog({ ok: true, title: t("内核缓存清理完成"), message: lines.join("\n") });
     });
 
   const cleanOld = () =>
@@ -470,6 +490,17 @@ export function KernelModal() {
       const out = await api.removeOldFpKernels();
       setRemoveRes(out);
       setScan(out.scan);
+      const lines: string[] = [];
+      if (out.removed.length > 0) {
+        lines.push(t("已删除 {0} 项旧内核残留，释放 {1}", out.removed.length, formatFileBytes(out.freedBytes) || "0KB"));
+        lines.push(out.removed.map((d) => d.name).join("、"));
+      } else {
+        lines.push(t("未发现可删的旧内核残留"));
+      }
+      if (out.skipped.length > 0) {
+        lines.push(t("有 {0} 项正在使用或无法删除已跳过", out.skipped.length));
+      }
+      setResultDialog({ ok: true, title: t("旧内核清理完成"), message: lines.join("\n") });
       await refreshKernels();
     });
 
@@ -479,8 +510,35 @@ export function KernelModal() {
     setUpdateError("");
     void api
       .checkFpKernelUpdate()
-      .then((info) => setUpdate(info))
-      .catch((err) => setUpdateError(String(err)))
+      .then((info) => {
+        setUpdate(info);
+        const current = info.currentLabel || versionLabel;
+        const latest =
+          [info.assetVersion ? `Moltskin ${info.assetVersion}` : "", info.assetTag ? `(${info.assetTag})` : ""]
+            .filter(Boolean)
+            .join(" ") ||
+          info.assetName ||
+          "-";
+        if (info.updateAvailable) {
+          const lines = [
+            t("当前版本：{0}", current),
+            t("最新版本：{0}", latest),
+            info.assetName ? t("更新包：{0}{1}", info.assetName, info.sizeBytes > 0 ? ` · ${formatFileBytes(info.sizeBytes)}` : "") : "",
+            t("可在页面下方点「下载并安装此版本」升级；是否升级完全由你决定。"),
+          ].filter(Boolean);
+          setResultDialog({ ok: true, title: t("发现新内核版本"), message: lines.join("\n") });
+        } else {
+          setResultDialog({
+            ok: true,
+            title: t("已是最新内核"),
+            message: t("当前版本：{0}，已是最新，无需更新。", current),
+          });
+        }
+      })
+      .catch((err) => {
+        setUpdateError(String(err));
+        setResultDialog({ ok: false, title: t("检查更新失败"), message: String(err) });
+      })
       .finally(() => setUpdateChecking(false));
   };
 
@@ -494,7 +552,9 @@ export function KernelModal() {
       });
       setStatus(out);
       setUpdate(null);
-      setMessage(t("指纹内核已更新：{0}", kernelLabel(out)));
+      const msg = t("指纹内核已更新：{0}", kernelLabel(out));
+      setMessage(msg);
+      setResultDialog({ ok: true, title: t("指纹内核更新完成"), message: msg });
       await refreshKernels();
       await refreshScan();
     });
@@ -505,12 +565,16 @@ export function KernelModal() {
       setKernels(list);
       const st = await api.checkFpKernelStatus();
       setStatus(st);
-      setMessage(t("已切换当前内核：{0}", list.activeLabel || kernelLabel(st)));
+      const msg = t("已切换当前内核：{0}", list.activeLabel || kernelLabel(st));
+      setMessage(msg);
+      setResultDialog({ ok: true, title: t("内核切换完成"), message: msg });
     });
 
   const oldDirs = scan?.oldDirs ?? [];
   const legacy = scan?.legacyDataDir ?? null;
   const hasOld = oldDirs.length > 0 || Boolean(legacy);
+  const oldItemCount = oldDirs.length + (legacy ? 1 : 0);
+  const oldFreedBytes = (scan?.oldTotalBytes ?? 0) + (scan?.legacyDataBytes ?? 0);
   const disabled = Boolean(busy) || !supported;
 
   return (
@@ -894,9 +958,19 @@ export function KernelModal() {
                 </div>
                 <button
                   type="button"
-                  className={`btn sm ${k.active ? "" : "primary"}`}
+                  className="btn sm"
                   disabled={disabled || k.active}
-                  onClick={() => void switchKernel(k.path)}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: t("确认切换内核"),
+                      message: t(
+                        "将把当前使用的指纹内核切换为「{0}」。只改当前内核选择，绝不动账号资料、Cookie、代理、时区与 FP # 种子。确定继续？",
+                        k.label
+                      ),
+                      confirmLabel: t("确认切换"),
+                      run: () => void switchKernel(k.path),
+                    })
+                  }
                 >
                   {busy === "switch" ? t("切换中…") : k.active ? t("当前使用") : t("切换到此内核")}
                 </button>
@@ -914,7 +988,21 @@ export function KernelModal() {
             <div className="card-title">{t("自动下载内核")}</div>
             <div className="card-sub">{t("从官方 Release 直链自动下载并安装默认内核（若已有旧内核，会自动改名保留为可切换备份）")}</div>
           </div>
-          <button type="button" className="btn primary" disabled={disabled} onClick={() => void install()}>
+          <button
+            type="button"
+            className="btn"
+            disabled={disabled}
+            onClick={() =>
+              setPendingConfirm({
+                title: installed ? t("确认重新下载安装内核") : t("确认自动下载内核"),
+                message: t(
+                  "将从官方 Release 直链下载默认指纹内核（Moltskin 159）并安装；若已有旧内核，会自动改名保留为可切换备份。不会影响账号资料、Cookie、登录态、配置与 FP # 种子。确定继续？"
+                ),
+                confirmLabel: t("确认下载安装"),
+                run: () => void install(),
+              })
+            }
+          >
             {busy === "install" ? t("下载安装中…") : installed && !status?.needs_upgrade ? t("重新下载安装") : t("自动下载内核")}
           </button>
         </div>
@@ -923,7 +1011,21 @@ export function KernelModal() {
             <div className="card-title">{t("手动导入 zip")}</div>
             <div className="card-sub">{t("直接选择本地已下载好的内核 zip 导入安装（自动识别版本；旧内核自动保留为可切换备份）")}</div>
           </div>
-          <button type="button" className="btn" disabled={disabled} onClick={() => void importZip()}>
+          <button
+            type="button"
+            className="btn"
+            disabled={disabled}
+            onClick={() =>
+              setPendingConfirm({
+                title: t("确认手动导入内核 zip"),
+                message: t(
+                  "将选择一个本地已下载好的内核 zip 导入安装（自动识别版本；旧内核自动保留为可切换备份）。不会影响账号资料、Cookie、登录态、配置与 FP # 种子。确定继续？"
+                ),
+                confirmLabel: t("选择 zip 并导入"),
+                run: () => void importZip(),
+              })
+            }
+          >
             {busy === "import" ? t("导入中…") : t("手动导入 zip")}
           </button>
         </div>
@@ -932,16 +1034,48 @@ export function KernelModal() {
             <div className="card-title">{t("一键清内核缓存")}</div>
             <div className="card-sub">{t("仅清理各账号内核里可重新生成的组件/缓存垃圾（如 SODA、component_crx_cache、ShaderCache 等），绝不碰 Cookie、登录态、指纹种子与配置；协议聊天缓存请到左侧「协议缓存」管理")}</div>
           </div>
-          <button type="button" className="btn" disabled={disabled} onClick={() => void clearCache()}>
+          <button
+            type="button"
+            className="btn"
+            disabled={disabled}
+            onClick={() =>
+              setPendingConfirm({
+                title: t("确认清理内核缓存"),
+                message: t(
+                  "将扫描各账号的指纹内核资料目录，仅清理可重新生成的组件 / 缓存垃圾（如 SODA、component_crx_cache、ShaderCache 等）；绝不碰 Cookie、登录态、指纹种子与配置。确定继续？"
+                ),
+                confirmLabel: t("确认清理"),
+                run: () => void clearCache(),
+              })
+            }
+          >
             {busy === "cache" ? t("清理中…") : t("一键清内核缓存")}
           </button>
         </div>
         <div className="kernel-action">
           <div className="kernel-action-info">
             <div className="card-title">{t("一键清理旧内核")}</div>
-            <div className="card-sub">{t("自动保护当前在用内核，仅清理 %LOCALAPPDATA% 下其他旧内核前缀目录（apostate-* / fingerprint-chromium* / moltskin-*）及旧叠号目录，绝不误删其他软件和 com.commandroom.app 数据")}</div>
+            <div className="card-sub">{t("自动保护当前在用内核，仅清理 %LOCALAPPDATA% 下其他旧内核前缀目录（apostate-* / fingerprint-chromium* / moltskin-*）及旧版数据目录，绝不误删其他软件和 com.commandroom.app 数据")}</div>
           </div>
-          <button type="button" className="btn danger" disabled={disabled || scanLoading} onClick={() => void cleanOld()}>
+          <button
+            type="button"
+            className="btn"
+            disabled={disabled || scanLoading}
+            onClick={() =>
+              setPendingConfirm({
+                title: t("确认清理旧内核"),
+                message: hasOld
+                  ? t(
+                      "将清理 %LOCALAPPDATA% 下 {0} 项旧内核残留（apostate-* / fingerprint-chromium* / moltskin-* 及旧版数据目录），预计释放 {1}。当前在用内核与 com.commandroom.app 的指纹 / Cookie / 配置全部保留，确定继续？",
+                      oldItemCount,
+                      formatFileBytes(oldFreedBytes) || "0KB"
+                    )
+                  : t("当前未发现可清理的旧内核残留，仍要执行一次清理扫描吗？当前在用内核与 com.commandroom.app 的全部指纹 / Cookie / 配置都会保留。"),
+                confirmLabel: t("确认清理"),
+                run: () => void cleanOld(),
+              })
+            }
+          >
             {busy === "remove" ? t("清理中…") : t("一键清理旧内核")}
           </button>
         </div>
@@ -950,7 +1084,21 @@ export function KernelModal() {
             <div className="card-title">{t("检查内核更新")}</div>
             <div className="card-sub">{t("查询 Moltskin-Browser 最新 Release 的 Windows 独立内核资产，只做查询并展示更新内容与版本对比；是否升级完全由你决定")}</div>
           </div>
-          <button type="button" className="btn" disabled={disabled || updateChecking} onClick={checkUpdate}>
+          <button
+            type="button"
+            className="btn"
+            disabled={disabled || updateChecking}
+            onClick={() =>
+              setPendingConfirm({
+                title: t("确认检查内核更新"),
+                message: t(
+                  "将联网查询 Moltskin-Browser 最新 Release 的 Windows 独立内核资产，只做查询并展示更新内容与版本对比；不会自动下载或安装，是否升级完全由你决定。确定继续？"
+                ),
+                confirmLabel: t("确认检查"),
+                run: checkUpdate,
+              })
+            }
+          >
             {updateChecking ? t("检查中…") : t("检查更新")}
           </button>
         </div>
@@ -989,7 +1137,23 @@ export function KernelModal() {
           <pre className="kernel-notes">{(update.notes || "").trim() || t("（该 Release 未附带更新说明）")}</pre>
           {update.updateAvailable && update.downloadUrl && update.assetName ? (
             <div className="kernel-update-actions">
-              <button type="button" className="btn primary" disabled={disabled} onClick={() => void installUpdate()}>
+              <button
+                type="button"
+                className="btn"
+                disabled={disabled}
+                onClick={() =>
+                  setPendingConfirm({
+                    title: t("确认下载并安装此版本"),
+                    message: t(
+                      "将下载并安装新内核版本（{0}，{1}），安装后旧内核自动保留为可切换备份；不会影响账号资料、Cookie、登录态、配置与 FP # 种子。确定继续？",
+                      update.assetTag || update.assetVersion || update.assetName,
+                      update.assetName || "-"
+                    ),
+                    confirmLabel: t("确认下载安装"),
+                    run: () => void installUpdate(),
+                  })
+                }
+              >
                 {busy === "update" ? t("下载安装中…") : t("下载并安装此版本（{0}）", update.assetTag || update.assetVersion || update.assetName)}
               </button>
             </div>
@@ -1052,6 +1216,55 @@ export function KernelModal() {
       ) : null}
       {message ? <div className="result-box">{tBackend(message)}</div> : null}
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}
+
+      {/* v35.5：正面居中确认框（独立 fixed 遮罩层，永远盖在设置弹窗最上方，不被滚动区遮住） */}
+      {pendingConfirm ? (
+        <div className="helm-front-overlay" role="presentation">
+          <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={pendingConfirm.title}>
+            <div className={`helm-front-title ${pendingConfirm.danger ? "is-error" : ""}`}>{pendingConfirm.title}</div>
+            <div className="helm-front-msg">{pendingConfirm.message}</div>
+            <div className="helm-front-actions">
+              <button
+                type="button"
+                className="btn sm"
+                disabled={Boolean(busy)}
+                onClick={() => setPendingConfirm(null)}
+              >
+                {t("取消")}
+              </button>
+              <button
+                type="button"
+                className={`btn sm ${pendingConfirm.danger ? "danger" : ""}`}
+                disabled={Boolean(busy)}
+                onClick={() => {
+                  const c = pendingConfirm;
+                  setPendingConfirm(null);
+                  c.run();
+                }}
+              >
+                {pendingConfirm.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* v35.5：正面居中结果弹窗（扫描账号数 / 释放空间 / 跳过占用提示 / 更新检查结果等） */}
+      {resultDialog ? (
+        <div className="helm-front-overlay" role="presentation">
+          <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={resultDialog.title}>
+            <div className={`helm-front-title ${resultDialog.ok ? "is-ok" : "is-error"}`}>{resultDialog.title}</div>
+            <div className="helm-front-msg" style={{ whiteSpace: "pre-line" }}>
+              {resultDialog.ok ? resultDialog.message : tBackend(resultDialog.message)}
+            </div>
+            <div className="helm-front-actions">
+              <button type="button" className="btn sm primary" onClick={() => setResultDialog(null)} autoFocus>
+                {t("确定")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import type { AccountKey, GroupChatRecord } from "../types";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, closeModal, useStore } from "../lib/store";
+import { acceptSnapshot, closeModal, closeConfirm, useStore } from "../lib/store";
 import { localizeAccountAlias } from "../lib/quota";
 import { AccountAvatar, Modal } from "./common";
 import { t, tBackend } from "../i18n";
@@ -114,39 +114,42 @@ export function GroupModal({ group }: { group?: GroupChatRecord }) {
 }
 
 export function ConfirmModal() {
-  const modal = useStore((s) => s.modal);
-  const [busy, setBusy] = useState(false);
-  if (modal.kind !== "confirm") return null;
-  const m = modal;
+  const confirm = useStore((s) => s.confirm);
+  if (!confirm) return null;
+  const m = confirm;
   return (
-    <Modal onClose={closeModal} width={400} dismissable={!busy}>
-      <div className="modal-head">
-        <div className="modal-title">{m.title}</div>
+    <div
+      className="modal-scrim helm-confirm-scrim"
+      role="presentation"
+      onMouseDown={(ev) => {
+        if (ev.target === ev.currentTarget) closeConfirm();
+      }}
+    >
+      <div className="modal-card helm-confirm-card" role="alertdialog" aria-modal="true" aria-label={m.title}>
+        <div className="modal-head">
+          <div className="modal-title">{m.title}</div>
+        </div>
+        <div className="modal-body">
+          <div className="confirm-msg">{m.message}</div>
+        </div>
+        <div className="modal-foot">
+          <button type="button" className="btn" onClick={closeConfirm}>
+            {t("取消")}
+          </button>
+          <button
+            type="button"
+            className={`btn ${m.danger ? "danger" : "primary"}`}
+            onClick={() => {
+              const run = m.onConfirm;
+              // 先关闭确认层（底下的设置 / 管理弹窗原样保留），再执行确认后的操作。
+              closeConfirm();
+              run();
+            }}
+          >
+            {m.confirmLabel}
+          </button>
+        </div>
       </div>
-      <div className="modal-body">
-        <div className="confirm-msg">{m.message}</div>
-      </div>
-      <div className="modal-foot">
-        <button type="button" className="btn" onClick={closeModal} disabled={busy}>
-          {t("取消")}
-        </button>
-        <button
-          type="button"
-          className={`btn ${m.danger ? "danger" : "primary"}`}
-          disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            try {
-              m.onConfirm();
-            } finally {
-              setBusy(false);
-              closeModal();
-            }
-          }}
-        >
-          {m.confirmLabel}
-        </button>
-      </div>
-    </Modal>
+    </div>
   );
 }

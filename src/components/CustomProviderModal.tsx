@@ -2,6 +2,7 @@ import { useState } from "react";
 import * as api from "../lib/ipc";
 import { acceptSnapshot, closeModal } from "../lib/store";
 import { Modal } from "./common";
+import { LaunchLangField } from "./LaunchLangField";
 import { t, tBackend } from "../i18n";
 
 function splitHosts(raw: string): string[] {
@@ -22,6 +23,8 @@ export function CustomProviderModal() {
   const [shortName, setShortName] = useState("");
   const [entryUrl, setEntryUrl] = useState("");
   const [allowedHosts, setAllowedHosts] = useState("");
+  // v35.5：「新增自定义平台」同样提供统一五档「语言」控件（默认跟随系统）。
+  const [launchLang, setLaunchLang] = useState("system");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -37,6 +40,7 @@ export function CustomProviderModal() {
         shortName: shortName.trim() || null,
         entryUrl: entryUrl.trim(),
         allowedHosts: splitHosts(allowedHosts),
+        launchLang,
       });
       acceptSnapshot(snap);
       closeModal();
@@ -101,6 +105,15 @@ export function CustomProviderModal() {
             onChange={(ev) => setAllowedHosts(ev.target.value)}
           />
         </label>
+        <div className="field">
+          <span className="field-label">{t("语言")}</span>
+          <LaunchLangField
+            ariaLabel={t("语言")}
+            value={launchLang}
+            disabled={busy}
+            onChange={setLaunchLang}
+          />
+        </div>
       </div>
       <div className="modal-foot">
         <button type="button" className="btn" disabled={busy} onClick={closeModal}>

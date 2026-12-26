@@ -11,7 +11,9 @@ import {
   useStore,
 } from "../lib/store";
 import { localizeAccountAlias } from "../lib/quota";
-import { Modal, ProviderLogo, Segmented } from "./common";
+import { Modal, ProviderLogo } from "./common";
+import { LaunchLangField } from "./LaunchLangField";
+import { effectiveProviderLaunchLang } from "../lib/launchLang";
 import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
 
@@ -23,26 +25,19 @@ type EditingDraft = {
   shortName: string;
   entryUrl: string;
   allowedHosts: string;
-  launchLang: "en" | "system";
+  /** v35.5：统一五档语言（system / proxy / en-US / ja-JP / 手填 BCP-47 语言码）。 */
+  launchLang: string;
 };
 
-// v35.3：每平台「浏览器启动语言」——默认：AI 协议平台（cue/hark/muse/dot/gemini）英文（--lang=en-US），
-// 其他平台（outlook / 自定义平台 / xiaodou 等）跟随系统；手动切换的结果保存在 snapshot.settings.providerLaunchLang。
-const AI_DEFAULT_EN_PROVIDERS = new Set(["cue", "hark", "muse", "dot", "gemini"]);
-
-function defaultLaunchLang(providerId: string, isCustom: boolean): "en" | "system" {
-  if (isCustom || providerId.startsWith("custom-")) return "system";
-  return AI_DEFAULT_EN_PROVIDERS.has(providerId) ? "en" : "system";
-}
-
+// v35.5：每平台「语言」五档（跟随系统 / 跟随代理 / 英文 / 日文 / 手填）——默认：AI 协议平台
+// （cue/hark/muse/dot/gemini）英文 en-US，其他平台（outlook / 自定义平台 / xiaodou 等）跟随系统；
+// 手动切换的结果保存在 snapshot.settings.providerLaunchLang（见 lib/launchLang.ts）。
 function effectiveLaunchLang(
   providerId: string,
   isCustom: boolean,
   map: Record<string, string> | undefined
-): "en" | "system" {
-  const v = map?.[providerId];
-  if (v === "en" || v === "system") return v;
-  return defaultLaunchLang(providerId, isCustom);
+): string {
+  return effectiveProviderLaunchLang(providerId, isCustom, map);
 }
 
 function isCustomProvider(p: ProviderInfo): boolean {
@@ -479,21 +474,15 @@ export function ManageModal() {
                         onChange={(ev) => setEditing({ ...editing, allowedHosts: ev.target.value })}
                       />
                     </label>
-                    {/* v35.3：紧接「允许域名」下面一行 —— 浏览器启动语言（跟随系统 / 英文），跟站点信息一起保存 */}
+                    {/* v35.5：紧接「允许域名」下面一行 —— 统一五档「语言」控件（跟随系统 | 跟随代理 | 英文 | 日文 | 手填） */}
                     <div className="field">
-                      <span className="field-label">{t("浏览器启动语言")}</span>
-                      <Segmented<"en" | "system">
-                        ariaLabel={t("浏览器启动语言")}
+                      <span className="field-label">{t("语言")}</span>
+                      <LaunchLangField
+                        ariaLabel={t("语言")}
                         value={editing.launchLang}
+                        disabled={editBusy}
                         onChange={(v) => setEditing({ ...editing, launchLang: v })}
-                        options={[
-                          { value: "system", label: t("跟随系统") },
-                          { value: "en", label: t("英文（en-US）") },
-                        ]}
                       />
-                      <span className="field-hint">
-                        {t("英文：拉起该平台的 Moltskin 指纹浏览器时追加 --lang=en-US；跟随系统：不追加参数（中文系统即中文启动）。重启永久保留。")}
-                      </span>
                     </div>
                     <div className="manage-edit-actions">
                       <button type="button" className="btn sm" disabled={editBusy} onClick={() => setEditing(null)}>

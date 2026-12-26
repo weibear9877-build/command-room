@@ -515,7 +515,7 @@ function AccountContextMenu({
           onClose();
           confirmAction(
             t("移除账号"),
-            t("确定移除「{0}」吗？只会从指挥室移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
+            t("确定移除「{0}」吗？只会从 Helm 移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
             t("移除"),
             true,
             () => {
@@ -850,7 +850,7 @@ export function Sidebar() {
   const handleRemove = useCallback((acc: AccountRecord) => {
     confirmAction(
       t("移除账号"),
-      t("确定移除「{0}」吗？只会从指挥室移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
+      t("确定移除「{0}」吗？只会从 Helm 移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
       t("移除"),
       true,
       () => {
@@ -1210,7 +1210,7 @@ export function Sidebar() {
                 if (accs.length === 0) return;
                 confirmAction(
                   t("批量移除账号"),
-                  t("确定移除选中的 {0} 个账号吗？只会从指挥室移除，不会删除远端平台账号，且无法撤销。", accs.length),
+                  t("确定移除选中的 {0} 个账号吗？只会从 Helm 移除，不会删除远端平台账号，且无法撤销。", accs.length),
                   t("移除 {0} 个账号", accs.length),
                   true,
                   () => {

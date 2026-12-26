@@ -568,6 +568,130 @@ const MessageBubble = React.memo(function MessageBubble({
   );
 });
 
+// ---------- memoized row (v35.5) ----------
+// 后端每次快照都会重建消息对象（JSON 反序列化），因此按字段比较：消息内容 / 状态 / 媒体 / 审批未变的
+// 已定稿历史消息行直接跳过重绘；流式中只有正文增长的末条消息会重绘，避免全列表掉帧。
+interface MessageRowProps {
+  msg: GroupChatMessage;
+  showDivider: boolean;
+  providerId: string;
+  accountUuid: string;
+  variant: "direct" | "group";
+  displayName: string;
+  avatar: React.ReactNode;
+  cueAgents?: CueAgentProfile[];
+  cueActiveAgent?: CueAgentProfile;
+  compact?: boolean;
+  onCancel?: (msgId: string) => void;
+  onRetry?: (msgId: string) => void;
+  onApproval?: (msgId: string, decision: string, inputText?: string | null) => void;
+  onSyncGroupReply?: (msgId: string) => void;
+  onResend?: (msg: GroupChatMessage) => void;
+  approvalBusy?: boolean;
+}
+
+function sameMessage(a: GroupChatMessage, b: GroupChatMessage): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.role !== b.role ||
+    a.content !== b.content ||
+    a.status !== b.status ||
+    (a.error ?? null) !== (b.error ?? null) ||
+    (a.senderName ?? "") !== (b.senderName ?? "") ||
+    a.createdAtMs !== b.createdAtMs ||
+    (a.media?.length ?? 0) !== (b.media?.length ?? 0)
+  ) {
+    return false;
+  }
+  if (a.media && b.media && a.media.length > 0) {
+    for (let i = 0; i < a.media.length; i += 1) {
+      const ma = a.media[i];
+      const mb = b.media[i];
+      if (
+        ma.kind !== mb.kind ||
+        ma.url !== mb.url ||
+        (ma.name ?? "") !== (mb.name ?? "") ||
+        (ma.mimeType ?? "") !== (mb.mimeType ?? "") ||
+        (ma.localPath ?? "") !== (mb.localPath ?? "") ||
+        (ma.sizeBytes ?? null) !== (mb.sizeBytes ?? null)
+      ) {
+        return false;
+      }
+    }
+  }
+  const pa = a.pendingApproval ?? null;
+  const pb = b.pendingApproval ?? null;
+  if ((pa === null) !== (pb === null)) return false;
+  if (pa && pb && JSON.stringify(pa) !== JSON.stringify(pb)) return false;
+  return true;
+}
+
+const MessageRow = React.memo(
+  function MessageRow({
+    msg,
+    showDivider,
+    providerId,
+    accountUuid,
+    variant,
+    displayName,
+    avatar,
+    cueAgents,
+    cueActiveAgent,
+    compact,
+    onCancel,
+    onRetry,
+    onApproval,
+    onSyncGroupReply,
+    onResend,
+    approvalBusy,
+  }: MessageRowProps) {
+    return (
+      <React.Fragment>
+        {showDivider ? (
+          <div className="chat-time-divider">
+            <span>{formatChatDividerTime(msg.createdAtMs)}</span>
+          </div>
+        ) : null}
+        <MessageBubble
+          msg={msg}
+          providerId={providerId}
+          accountUuid={accountUuid}
+          variant={variant}
+          displayName={displayName}
+          avatar={avatar}
+          cueAgents={cueAgents}
+          cueActiveAgent={cueActiveAgent}
+          compact={compact}
+          onCancel={onCancel}
+          onRetry={onRetry}
+          onApproval={onApproval}
+          onSyncGroupReply={onSyncGroupReply}
+          onResend={onResend}
+          approvalBusy={approvalBusy}
+        />
+      </React.Fragment>
+    );
+  },
+  (prev, next) =>
+    prev.showDivider === next.showDivider &&
+    prev.providerId === next.providerId &&
+    prev.accountUuid === next.accountUuid &&
+    prev.variant === next.variant &&
+    prev.displayName === next.displayName &&
+    prev.avatar === next.avatar &&
+    prev.cueAgents === next.cueAgents &&
+    prev.cueActiveAgent === next.cueActiveAgent &&
+    prev.compact === next.compact &&
+    prev.onCancel === next.onCancel &&
+    prev.onRetry === next.onRetry &&
+    prev.onApproval === next.onApproval &&
+    prev.onSyncGroupReply === next.onSyncGroupReply &&
+    prev.onResend === next.onResend &&
+    prev.approvalBusy === next.approvalBusy &&
+    sameMessage(prev.msg, next.msg)
+);
+
 // ---------- message list ----------
 export interface MessageListProps {
   snapshot: ManagerSnapshot;
@@ -626,6 +750,7 @@ export function MessageList({
   const ownerRef = useRef(owner);
   const atBottomRef = useRef(true);
   const prevCountRef = useRef(0);
+  const prevTailRef = useRef("");
 
   // reset pagination when switching chat / topic
   useEffect(() => {
@@ -639,6 +764,13 @@ export function MessageList({
       setOlderCursor((cur) => (cur > historyStart ? cur : historyStart));
     }
   }, [owner, historyStart]);
+
+  // v35.5：快照每次反序列化都会重建 cueAgents / cueActiveAgent 数组与对象；按内容签名稳定引用，
+  // 让 React.memo 的历史消息行在流式刷新时真正跳过重绘。
+  const cueAgentsSig = cueAgents ? JSON.stringify(cueAgents) : "";
+  const cueAgentsStable = useMemo(() => cueAgents, [cueAgentsSig]);
+  const cueActiveSig = cueActiveAgent ? JSON.stringify(cueActiveAgent) : "";
+  const cueActiveStable = useMemo(() => cueActiveAgent, [cueActiveSig]);
 
   const q = searchQuery.trim().toLowerCase();
   const filtered = useMemo(() => {
@@ -655,17 +787,25 @@ export function MessageList({
 
   const remainingOlder = (q ? 0 : windowed.hiddenOlder) + (q ? 0 : olderCursor);
 
-  // scroll handling
+  // scroll handling（v35.5：把最后一条消息正文长度 / 状态变化纳入顺滑贴底——流式输出时持续跟随）
+  const tailMsg = filtered.length > 0 ? filtered[filtered.length - 1] : null;
+  const tailLen = tailMsg ? (tailMsg.content?.length ?? 0) : 0;
+  const tailStatus = tailMsg?.status ?? "";
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const prevCount = prevCountRef.current;
     prevCountRef.current = filtered.length;
-    if (filtered.length > prevCount || atBottomRef.current) {
+    const tailId = tailMsg?.id ?? "";
+    const tailKey = `${tailId}:${tailLen}:${tailStatus}`;
+    const prevTail = prevTailRef.current;
+    prevTailRef.current = tailKey;
+    const tailGrew = prevTail !== "" && prevTail.split(":")[0] === tailId && prevTail !== tailKey;
+    if (filtered.length > prevCount || atBottomRef.current || tailGrew) {
       el.scrollTop = el.scrollHeight;
       atBottomRef.current = true;
     }
-  }, [filtered.length, owner, typingRow]);
+  }, [filtered.length, owner, typingRow, tailMsg?.id, tailLen, tailStatus]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -742,30 +882,25 @@ export function MessageList({
         const showDivider = shouldShowChatTimeDivider(prevMs, msg.createdAtMs);
         prevMs = msg.createdAtMs;
         return (
-          <React.Fragment key={msg.id}>
-            {showDivider ? (
-              <div className="chat-time-divider">
-                <span>{formatChatDividerTime(msg.createdAtMs)}</span>
-              </div>
-            ) : null}
-            <MessageBubble
-              msg={msg}
-              providerId={providerId}
-              accountUuid={accountUuid}
-              variant={variant}
-              displayName={displayName}
-              avatar={avatar}
-              cueAgents={cueAgents}
-              cueActiveAgent={cueActiveAgent}
-              compact={compact}
-              onCancel={onCancel}
-              onRetry={onRetry}
-              onApproval={onApproval}
-              onSyncGroupReply={onSyncGroupReply}
-              onResend={onResend}
-              approvalBusy={approvalBusy}
-            />
-          </React.Fragment>
+          <MessageRow
+            key={msg.id}
+            msg={msg}
+            showDivider={showDivider}
+            providerId={providerId}
+            accountUuid={accountUuid}
+            variant={variant}
+            displayName={displayName}
+            avatar={avatar}
+            cueAgents={cueAgentsStable}
+            cueActiveAgent={cueActiveStable}
+            compact={compact}
+            onCancel={onCancel}
+            onRetry={onRetry}
+            onApproval={onApproval}
+            onSyncGroupReply={onSyncGroupReply}
+            onResend={onResend}
+            approvalBusy={approvalBusy}
+          />
         );
       })}
       {typingRow}

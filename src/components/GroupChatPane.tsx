@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { DirectUploadAttachment, GroupChatMessage, GroupChatRecord, ManagerSnapshot } from "../types";
 import * as api from "../lib/ipc";
 import { acceptSnapshot, clearStage, confirmAction, notifyInlineError, setModal, toggleDetailDrawer } from "../lib/store";
@@ -53,67 +53,92 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
     setSearchQuery("");
   }, [group.id]);
 
-  const doSend = async (text: string, attachments: DirectUploadAttachment[]) => {
-    setSending(true);
-    setError("");
-    try {
-      const snap = await api.sendGroupMessage({
-        groupId: group.id,
-        content: text,
-        targetMembers: null,
-        autoChannels: null,
-        attachments: attachments.length > 0 ? attachments : undefined,
-        replyToId: null,
-      });
-      acceptSnapshot(snap);
-    } catch (err) {
-      setError(String(err));
-      notifyInlineError(err);
-      throw err;
-    } finally {
-      setSending(false);
-    }
-  };
+  // v35.5：回调引用稳定，配合 MessageList 的 React.memo 历史消息行（流式刷新不重绘已定稿行）。
+  const groupId = group.id;
+  const doSend = useCallback(
+    async (text: string, attachments: DirectUploadAttachment[]) => {
+      setSending(true);
+      setError("");
+      try {
+        const snap = await api.sendGroupMessage({
+          groupId,
+          content: text,
+          targetMembers: null,
+          autoChannels: null,
+          attachments: attachments.length > 0 ? attachments : undefined,
+          replyToId: null,
+        });
+        acceptSnapshot(snap);
+      } catch (err) {
+        setError(String(err));
+        notifyInlineError(err);
+        throw err;
+      } finally {
+        setSending(false);
+      }
+    },
+    [groupId]
+  );
 
-  const stop = async () => {
+  const stop = useCallback(async () => {
     try {
-      acceptSnapshot(await api.stopGroupRelay(group.id));
-    } catch (err) {
-      notifyInlineError(err);
-    }
-  };
-
-  const retry = async (msgId: string) => {
-    try {
-      acceptSnapshot(await api.retryGroupMessage(group.id, msgId));
+      acceptSnapshot(await api.stopGroupRelay(groupId));
     } catch (err) {
       notifyInlineError(err);
     }
-  };
+  }, [groupId]);
 
-  const approve = async (msgId: string, decision: string, inputText?: string | null) => {
-    if (approvalBusy) return;
-    setApprovalBusy(true);
-    try {
-      acceptSnapshot(await api.resolveGroupApproval(group.id, msgId, decision, inputText ?? null));
-    } catch (err) {
-      notifyInlineError(err);
-    } finally {
-      setApprovalBusy(false);
-    }
-  };
+  const retry = useCallback(
+    async (msgId: string) => {
+      try {
+        acceptSnapshot(await api.retryGroupMessage(groupId, msgId));
+      } catch (err) {
+        notifyInlineError(err);
+      }
+    },
+    [groupId]
+  );
 
-  const syncReply = async (msgId: string) => {
-    try {
-      acceptSnapshot(await api.syncGroupMessageReply(group.id, msgId));
-    } catch (err) {
-      notifyInlineError(err);
-    }
-  };
+  const approve = useCallback(
+    async (msgId: string, decision: string, inputText?: string | null) => {
+      if (approvalBusy) return;
+      setApprovalBusy(true);
+      try {
+        acceptSnapshot(await api.resolveGroupApproval(groupId, msgId, decision, inputText ?? null));
+      } catch (err) {
+        notifyInlineError(err);
+      } finally {
+        setApprovalBusy(false);
+      }
+    },
+    [groupId, approvalBusy]
+  );
 
-  const resend = (msg: GroupChatMessage) => {
-    void doSend(msg.content, []).catch(() => {});
-  };
+  const syncReply = useCallback(
+    async (msgId: string) => {
+      try {
+        acceptSnapshot(await api.syncGroupMessageReply(groupId, msgId));
+      } catch (err) {
+        notifyInlineError(err);
+      }
+    },
+    [groupId]
+  );
+
+  const resend = useCallback(
+    (msg: GroupChatMessage) => {
+      void doSend(msg.content, []).catch(() => {});
+    },
+    [doSend]
+  );
+  const onCancelMsg = useCallback((_msgId: string) => void stop(), [stop]);
+  const onRetryMsg = useCallback((id: string) => void retry(id), [retry]);
+  const onApproveMsg = useCallback(
+    (id: string, decision: string, inputText?: string | null) => void approve(id, decision, inputText),
+    [approve]
+  );
+  const onSyncReplyMsg = useCallback((id: string) => void syncReply(id), [syncReply]);
+  const groupAvatar = useMemo(() => <Icon name="group" size={16} />, []);
 
   const exportMd = async () => {
     if (messages.length === 0) return;
@@ -261,15 +286,15 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
         accountUuid={group.id}
         variant="group"
         displayName={group.name}
-        avatar={<Icon name="group" size={16} />}
+        avatar={groupAvatar}
         searchQuery={searchQuery}
         typingRow={typingRow}
         emptyTitle={t("开始和 {0} 位 AI 成员协同", group.members.length)}
         emptyDesc={t("直接发送消息即可让全部成员并行/按工作流派发回复；所有协议与网页账号都可以混编入群。")}
-        onCancel={() => void stop()}
-        onRetry={(id) => void retry(id)}
-        onApproval={(id, decision, inputText) => void approve(id, decision, inputText)}
-        onSyncGroupReply={(id) => void syncReply(id)}
+        onCancel={onCancelMsg}
+        onRetry={onRetryMsg}
+        onApproval={onApproveMsg}
+        onSyncGroupReply={onSyncReplyMsg}
         onResend={resend}
         approvalBusy={approvalBusy}
       />

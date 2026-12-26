@@ -4,6 +4,8 @@ import * as api from "../lib/ipc";
 import { acceptSnapshot, closeModal, confirmAction, useStore } from "../lib/store";
 import { forceResyncCurrentFp } from "../lib/fp";
 import { Modal, Segmented } from "./common";
+import { LaunchLangField } from "./LaunchLangField";
+import { effectiveProviderLaunchLang } from "../lib/launchLang";
 import { t, tBackend } from "../i18n";
 
 type ProxyMode = "direct" | "manual" | "pool";
@@ -54,6 +56,16 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
     const mode = detectTimezoneMode(account?.timezone);
     return mode === "manual" ? sanitizeTimezone(account?.timezone) : "";
   });
+  // v35.5：统一五档「语言」控件（账号级优先于平台级；未单独设置时显示平台当前生效值）。
+  const [launchLang, setLaunchLang] = useState<string>(
+    () =>
+      account?.launchLang?.trim() ||
+      effectiveProviderLaunchLang(
+        providerId,
+        providerId.startsWith("custom-") || Boolean(snapshot?.customProviders?.some((c) => c.id === providerId)),
+        snapshot?.settings.providerLaunchLang
+      )
+  );
   const [rawCookies, setRawCookies] = useState("");
   const [importCookies, setImportCookies] = useState("");
   const [saving, setSaving] = useState(false);
@@ -93,6 +105,12 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
       const tzMode = detectTimezoneMode(acc.timezone);
       setTimezoneMode(tzMode);
       setTimezone(tzMode === "manual" ? sanitizeTimezone(acc.timezone) : "");
+      const isCustomProv =
+        acc.providerId.startsWith("custom-") || Boolean(snap?.customProviders?.some((c) => c.id === acc.providerId));
+      setLaunchLang(
+        acc.launchLang?.trim() ||
+          effectiveProviderLaunchLang(acc.providerId, isCustomProv, snap?.settings.providerLaunchLang)
+      );
     }
     // v35.3：编辑已有账号（Windows）时挂载即拉取指纹种子，在弹窗内直接展示。
     setFpSeed(null);
@@ -203,6 +221,7 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
         alias: alias.trim(),
         proxyUrl: proxyMode === "manual" ? proxyUrl.trim() : "",
         timezone: resolvedTimezone,
+        launchLang,
         proxyPoolId: proxyMode === "pool" ? poolId || undefined : undefined,
         proxyPoolNodeId: proxyMode === "pool" ? poolNodeId || undefined : undefined,
       };
@@ -212,6 +231,7 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           alias: common.alias,
           proxyUrl: common.proxyUrl,
           timezone: common.timezone,
+          launchLang: common.launchLang,
           rawCookies: rawCookies.trim() || undefined,
           proxyPoolId: common.proxyPoolId,
           proxyPoolNodeId: common.proxyPoolNodeId,
@@ -224,6 +244,7 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           alias: common.alias,
           proxyUrl: common.proxyUrl,
           timezone: common.timezone,
+          launchLang: common.launchLang,
           proxyPoolId: proxyMode === "pool" ? poolId ?? "" : "",
           proxyPoolNodeId: proxyMode === "pool" ? poolNodeId ?? "" : "",
         });
@@ -375,6 +396,20 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           </div>
         ) : null}
 
+        {proxyMode !== "direct" ? (
+          <div className="proxy-test-row">
+            <button type="button" className="btn sm" disabled={testing || saving} onClick={() => void testProxy()}>
+              {testing ? t("测速中…") : t("测试代理连通性")}
+            </button>
+            {testRes ? (
+              <span className={`test-result ${testRes.ok ? "ok" : "err"}`}>
+                {testRes.ok ? t("连通 · {0} ms", testRes.latencyMs) : t("失败：{0}", testRes.message)}
+                {testRes.exitIp ? ` · ${testRes.exitIp}${testRes.exitLocation ? ` (${testRes.exitLocation})` : ""}` : ""}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="field">
           <span className="field-label">{t("时区")}</span>
           <Segmented<TimezoneMode>
@@ -425,19 +460,16 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           )}
         </div>
 
-        {proxyMode !== "direct" ? (
-          <div className="proxy-test-row">
-            <button type="button" className="btn sm" disabled={testing || saving} onClick={() => void testProxy()}>
-              {testing ? t("测速中…") : t("测试代理连通性")}
-            </button>
-            {testRes ? (
-              <span className={`test-result ${testRes.ok ? "ok" : "err"}`}>
-                {testRes.ok ? t("连通 · {0} ms", testRes.latencyMs) : t("失败：{0}", testRes.message)}
-                {testRes.exitIp ? ` · ${testRes.exitIp}${testRes.exitLocation ? ` (${testRes.exitLocation})` : ""}` : ""}
-              </span>
-            ) : null}
-          </div>
-        ) : null}
+        {/* v35.5：统一五档「语言」控件（跟随系统 | 跟随代理 | 英文 | 日文 | 手填），位于时区下方；账号级设置优先于平台级设置 */}
+        <div className="field">
+          <span className="field-label">{t("语言")}</span>
+          <LaunchLangField
+            ariaLabel={t("语言")}
+            value={launchLang}
+            disabled={saving}
+            onChange={setLaunchLang}
+          />
+        </div>
 
         {/* v35.3：指纹种子与「换新指纹」——不用退出「账号设置」弹窗就能看指纹、换指纹 */}
         {!creating && account && snapshot.platform === "windows" ? (

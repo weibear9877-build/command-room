@@ -381,6 +381,10 @@ function MediaCachePane() {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [pendingClear, setPendingClear] = useState<"image" | "document" | "other" | "all" | null>(null);
+  // v35.5：正面居中确认框（保存上限并清理 / 删除所选）+ 居中结果弹窗（所有清理、删除类操作）。
+  const [pendingSaveLimits, setPendingSaveLimits] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState(false);
+  const [resultModal, setResultModal] = useState<{ ok: boolean; title: string; message: string } | null>(null);
   // v35：协议缓存文件「点击直接预览」状态
   const [previewFile, setPreviewFile] = useState<MediaCacheFileItem | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -513,31 +517,101 @@ function MediaCachePane() {
         setError(t("请输入大于 0 的文件数量上限与总容量上限"));
         return;
       }
+      if (!overview) return;
+      const beforeFiles = overview.totalFiles;
+      const beforeBytes = overview.totalBytes;
       const ov = await api.updateMediaCacheLimits(mf, ms);
       applyOverview(ov);
       await reloadFiles(filter, true);
-      setNotice(t("已保存上限并立即清理：当前 {0} 个文件，共 {1}", ov.totalFiles, formatFileBytes(ov.totalBytes) || "0KB"));
+      const cleanedFiles = Math.max(0, beforeFiles - ov.totalFiles);
+      const cleanedBytes = Math.max(0, beforeBytes - ov.totalBytes);
+      const msg = t(
+        "已保存上限并立即清理：清理了 {0} 个文件，释放 {1}（当前 {2} 个文件，共 {3}）",
+        cleanedFiles,
+        formatFileBytes(cleanedBytes) || "0KB",
+        ov.totalFiles,
+        formatFileBytes(ov.totalBytes) || "0KB"
+      );
+      setNotice(msg);
+      setPendingSaveLimits(false);
+      setResultModal({ ok: true, title: t("保存上限并立即清理完成"), message: msg });
     });
 
-  const doClearCategory = (category: "image" | "document" | "other" | "all") =>
-    run("clear", async () => {
+  const categoryLabel = (category: "image" | "document" | "other" | "all") =>
+    category === "image"
+      ? t("图片")
+      : category === "document"
+        ? t("文档")
+        : category === "other"
+          ? t("其他文件")
+          : t("全部缓存");
+
+  const doClearCategory = async (category: "image" | "document" | "other" | "all") => {
+    if (busy || !overview) return;
+    const targetCount = category === "all" ? overview.totalFiles : overview[category].count;
+    const targetBytes = category === "all" ? overview.totalBytes : overview[category].bytes;
+    const label = categoryLabel(category);
+    setPendingClear(null);
+    setBusy("clear");
+    setError("");
+    setNotice("");
+    try {
       const ov = await api.clearMediaCacheCategory(category);
-      setPendingClear(null);
       applyOverview(ov);
       await reloadFiles(filter, false);
-      setNotice(t("清理完成：当前 {0} 个文件，共 {1}", ov.totalFiles, formatFileBytes(ov.totalBytes) || "0KB"));
-    });
+      const msg = t(
+        "已清理「{0}」共 {1} 个文件，释放 {2}（当前剩余 {3} 个文件，共 {4}）",
+        label,
+        targetCount,
+        formatFileBytes(targetBytes) || "0KB",
+        ov.totalFiles,
+        formatFileBytes(ov.totalBytes) || "0KB"
+      );
+      setNotice(msg);
+      setResultModal({ ok: true, title: t("清理完成"), message: msg });
+    } catch (err) {
+      setError(String(err));
+      setResultModal({ ok: false, title: t("清理失败"), message: String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
 
-  const deleteSelected = () =>
-    run("delete", async () => {
-      const names = Array.from(selected);
-      if (names.length === 0) return;
+  const deleteSelected = async () => {
+    if (busy) return;
+    const names = Array.from(selected);
+    if (names.length === 0) {
+      setPendingDelete(false);
+      return;
+    }
+    const targetBytes = files
+      .filter((f) => selected.has(f.filename))
+      .reduce((sum, f) => sum + (f.sizeBytes || 0), 0);
+    setPendingDelete(false);
+    setBusy("delete");
+    setError("");
+    setNotice("");
+    try {
       const ov = await api.deleteMediaCacheFiles(names);
       setSelected(new Set());
       applyOverview(ov);
       await reloadFiles(filter, false);
-      setNotice(t("已删除所选 {0} 个文件", names.length));
-    });
+      const msg = t(
+        "已删除所选 {0} 个文件，释放 {1}（当前剩余 {2} 个文件，共 {3}）",
+        names.length,
+        formatFileBytes(targetBytes) || "0KB",
+        ov.totalFiles,
+        formatFileBytes(ov.totalBytes) || "0KB"
+      );
+      setNotice(msg);
+      setResultModal({ ok: true, title: t("删除完成"), message: msg });
+    } catch (err) {
+      setError(String(err));
+      setResultModal({ ok: false, title: t("删除失败"), message: String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
 
   const toggleSelected = (name: string) => {
     setSelected((prev) => {
@@ -621,9 +695,9 @@ function MediaCachePane() {
         </div>
         <div className="kv-row">
           <span className="kv-label">{t("最大文件数量上限")}</span>
-          <div className="row-input">
+          <div className="row-input mc-limit-row">
             <input
-              className="input wl-num"
+              className="input wl-num mc-limit-num"
               type="number"
               min={10}
               max={100000}
@@ -631,14 +705,14 @@ function MediaCachePane() {
               onChange={(ev) => setMaxFiles(ev.target.value)}
               disabled={Boolean(busy)}
             />
-            <span className="wl-label">{t("个（默认 400）")}</span>
+            <span className="wl-label mc-limit-unit">{t("个（默认 400）")}</span>
           </div>
         </div>
         <div className="kv-row">
           <span className="kv-label">{t("最大总容量上限")}</span>
-          <div className="row-input">
+          <div className="row-input mc-limit-row">
             <input
-              className="input wl-num"
+              className="input wl-num mc-limit-num"
               type="number"
               min={1}
               max={100000}
@@ -646,12 +720,12 @@ function MediaCachePane() {
               onChange={(ev) => setMaxSizeMb(ev.target.value)}
               disabled={Boolean(busy)}
             />
-            <span className="wl-label">{t("MB（默认 300）")}</span>
+            <span className="wl-label mc-limit-unit">{t("MB（默认 300）")}</span>
           </div>
         </div>
         <div className="pane-top-row">
           <span className="field-hint">{t("保存后持久化并立即按新上限清理最旧的文件（保留最近 10 分钟内的文件，避免正在读取的文件被打断）")}</span>
-          <button type="button" className="btn primary" disabled={Boolean(busy)} onClick={() => void saveLimits()}>
+          <button type="button" className="btn primary" disabled={Boolean(busy)} onClick={() => setPendingSaveLimits(true)}>
             {busy === "limits" ? t("保存中…") : t("保存上限并立即清理")}
           </button>
         </div>
@@ -673,18 +747,6 @@ function MediaCachePane() {
             {t("清空全部缓存")}
           </button>
         </div>
-        {pendingClear ? (
-          <div className="mc-toolbar">
-            <span className="inline-error">{clearLabel(pendingClear)}</span>
-            <button type="button" className="btn sm danger" disabled={Boolean(busy)} onClick={() => void doClearCategory(pendingClear)}>
-              {busy === "clear" ? t("清理中…") : t("确认清理")}
-            </button>
-            <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => setPendingClear(null)}>
-              {t("取消")}
-            </button>
-          </div>
-        ) : null}
-
         <div className="mc-toolbar">
           <div className="mc-filters">
             {(["all", "image", "document", "other"] as const).map((f) => (
@@ -706,7 +768,7 @@ function MediaCachePane() {
           >
             {allChecked ? t("取消全选") : t("全选")}
           </button>
-          <button type="button" className="btn sm danger" disabled={Boolean(busy) || selected.size === 0} onClick={() => void deleteSelected()}>
+          <button type="button" className="btn sm danger" disabled={Boolean(busy) || selected.size === 0} onClick={() => setPendingDelete(true)}>
             {busy === "delete" ? t("删除中…") : t("删除所选（{0}）", selected.size)}
           </button>
           <span className="field-hint">{t("共 {0} 个文件", files.length)}</span>
@@ -741,6 +803,92 @@ function MediaCachePane() {
 
       {notice ? <div className="result-box">{notice}</div> : null}
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}
+
+      {/* v35.5：正面居中确认框（独立 fixed 遮罩层，不被滚动容器裁切/滚出视野） */}
+      {pendingClear ? (
+        <div className="helm-front-overlay" role="presentation">
+          <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={clearLabel(pendingClear)}>
+            <div className="helm-front-title is-error">{clearLabel(pendingClear)}</div>
+            <div className="helm-front-msg">
+              {t(
+                "将删除「{0}」共 {1} 个缓存文件，释放 {2}。此操作不可恢复，确定继续？",
+                categoryLabel(pendingClear),
+                pendingClear === "all" ? overview.totalFiles : overview[pendingClear].count,
+                formatFileBytes(pendingClear === "all" ? overview.totalBytes : overview[pendingClear].bytes) || "0KB"
+              )}
+            </div>
+            <div className="helm-front-actions">
+              <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => setPendingClear(null)}>
+                {t("取消")}
+              </button>
+              <button type="button" className="btn sm danger" disabled={Boolean(busy)} onClick={() => void doClearCategory(pendingClear)}>
+                {busy === "clear" ? t("清理中…") : t("确认清理")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {pendingDelete ? (
+        <div className="helm-front-overlay" role="presentation">
+          <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={t("确认删除所选")}>
+            <div className="helm-front-title is-error">{t("确认删除所选")}</div>
+            <div className="helm-front-msg">
+              {t(
+                "将删除所选的 {0} 个缓存文件，释放 {1}。此操作不可恢复，确定继续？",
+                selected.size,
+                formatFileBytes(
+                  files.filter((f) => selected.has(f.filename)).reduce((sum, f) => sum + (f.sizeBytes || 0), 0)
+                ) || "0KB"
+              )}
+            </div>
+            <div className="helm-front-actions">
+              <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => setPendingDelete(false)}>
+                {t("取消")}
+              </button>
+              <button type="button" className="btn sm danger" disabled={Boolean(busy)} onClick={() => void deleteSelected()}>
+                {busy === "delete" ? t("删除中…") : t("确认删除")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {pendingSaveLimits ? (
+        <div className="helm-front-overlay" role="presentation">
+          <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={t("确认保存上限并清理")}>
+            <div className="helm-front-title">{t("确认保存上限并清理")}</div>
+            <div className="helm-front-msg">
+              {t(
+                "将保存新的文件数量上限（{0} 个）与总容量上限（{1} MB），并立即按新上限清理最旧的文件（保留最近 10 分钟内的文件，当前共 {2} 个文件 / {3}）。确定继续？",
+                maxFiles,
+                maxSizeMb,
+                overview.totalFiles,
+                formatFileBytes(overview.totalBytes) || "0KB"
+              )}
+            </div>
+            <div className="helm-front-actions">
+              <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => setPendingSaveLimits(false)}>
+                {t("取消")}
+              </button>
+              <button type="button" className="btn sm primary" disabled={Boolean(busy)} onClick={() => void saveLimits()}>
+                {busy === "limits" ? t("保存中…") : t("确认执行")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {resultModal ? (
+        <div className="helm-front-overlay" role="presentation">
+          <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={resultModal.title}>
+            <div className={`helm-front-title ${resultModal.ok ? "is-ok" : "is-error"}`}>{resultModal.title}</div>
+            <div className="helm-front-msg">{resultModal.ok ? resultModal.message : tBackend(resultModal.message)}</div>
+            <div className="helm-front-actions">
+              <button type="button" className="btn sm primary" onClick={() => setResultModal(null)} autoFocus>
+                {t("确定")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {previewFile ? (
         <Modal
@@ -808,8 +956,12 @@ function OptimizePane() {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ convertedToProtocol: number; closedChrome: number; closedWarmViews: number } | null>(null);
   const [error, setError] = useState("");
+  // v35.5：正面居中确认框 + 居中结果弹窗（独立 fixed 遮罩层，永远盖在设置弹窗正上方，不被滚动区遮住）。
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [resultOpen, setResultOpen] = useState(false);
   const run = async () => {
     if (busy) return;
+    setConfirmOpen(false);
     setBusy(true);
     setError("");
     setResult(null);
@@ -821,8 +973,10 @@ function OptimizePane() {
         closedChrome: out.closedChrome,
         closedWarmViews: out.closedWarmViews,
       });
+      setResultOpen(true);
     } catch (err) {
       setError(String(err));
+      setResultOpen(true);
     } finally {
       setBusy(false);
     }
@@ -838,7 +992,7 @@ function OptimizePane() {
         </div>
         <div className="pane-top-row">
           <span className="field-hint">{t("可转协议与仅关内核的账号会按平台自动区分处理")}</span>
-          <button type="button" className="btn primary" disabled={busy} onClick={() => void run()}>
+          <button type="button" className="btn primary" disabled={busy} onClick={() => setConfirmOpen(true)}>
             {busy ? t("处理中…") : t("一键全转协议 / 全优化")}
           </button>
         </div>
@@ -857,6 +1011,57 @@ function OptimizePane() {
         ) : null}
         {error ? <div className="inline-error">{tBackend(error)}</div> : null}
       </div>
+      {confirmOpen ? (
+        <div className="helm-front-overlay" role="presentation">
+          <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={t("确认后台优化")}>
+            <div className="helm-front-title">{t("确认后台优化")}</div>
+            <div className="helm-front-msg">
+              {t(
+                "将把非主屏账号的后台 Chrome 内核安全关闭，并把可转协议的账号（Hark / Muse）切到内置协议以释放内存。主屏显示的账号保持不变，不会清除任何 Cookie、资料、登录态与指纹。确定继续？"
+              )}
+            </div>
+            <div className="helm-front-actions">
+              <button type="button" className="btn sm" disabled={busy} onClick={() => setConfirmOpen(false)}>
+                {t("取消")}
+              </button>
+              <button type="button" className="btn sm primary" disabled={busy} onClick={() => void run()}>
+                {t("确认执行")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {resultOpen ? (
+        <div className="helm-front-overlay" role="presentation">
+          <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={t("后台优化结果")}>
+            <div className={`helm-front-title ${error ? "is-error" : "is-ok"}`}>
+              {error ? t("后台优化失败") : t("后台优化完成")}
+            </div>
+            <div className="helm-front-msg">
+              {error
+                ? tBackend(error)
+                : result
+                  ? t(
+                      "已将 {0} 个账号转为协议，释放 {1} 个后台内核，关闭 {2} 个后台网页视图",
+                      result.convertedToProtocol,
+                      result.closedChrome,
+                      result.closedWarmViews
+                    )
+                  : t("后台优化已完成")}
+            </div>
+            <div className="helm-front-actions">
+              <button
+                type="button"
+                className="btn sm primary"
+                onClick={() => setResultOpen(false)}
+                autoFocus
+              >
+                {t("确定")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -884,7 +1089,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v35.4</div>
+          <div className="settings-nav-footer">Helm v35.5</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

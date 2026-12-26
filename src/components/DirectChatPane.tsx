@@ -115,6 +115,9 @@ export function DirectChatPane({
   // v35.2：按回车发送时先乐观上屏的用户气泡（id 以 optimistic- 开头），后端 acceptSnapshot
   // 返回正式消息后对齐正式 ID；发送失败则回滚移除。
   const [optimistic, setOptimistic] = useState<GroupChatMessage[]>([]);
+  // v35.5：发送瞬间秒出的 AI「思考中…」占位气泡（id 以 optimistic-thinking- 开头）；
+  // 后端真实快照（正式用户气泡 + AI 思考/回复气泡）到达时无缝接管，发送失败一起回滚。
+  const [thinkingPlaceholder, setThinkingPlaceholder] = useState<{ id: string; userText: string } | null>(null);
   const topicsRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -165,6 +168,7 @@ export function DirectChatPane({
   // 切换账号/清空当前对话时丢掉残留的乐观气泡
   useEffect(() => {
     setOptimistic([]);
+    setThinkingPlaceholder(null);
   }, [acc.uuid, acc.providerId, chat?.activeTopicId]);
 
   const doSend = async (text: string, attachments: DirectUploadAttachment[]) => {
@@ -195,6 +199,9 @@ export function DirectChatPane({
       }),
     };
     setOptimistic((prev) => [...prev, optimisticMessage]);
+    // v35.5：紧跟一条乐观 AI「思考中…」占位气泡，发送瞬间就能看到 AI 在思考。
+    const thinkingId = `optimistic-thinking-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    setThinkingPlaceholder({ id: thinkingId, userText: text });
     try {
       const snap = await api.sendDirectMessage({
         providerId: acc.providerId,
@@ -202,12 +209,20 @@ export function DirectChatPane({
         content: text,
         attachments: attachments.length > 0 ? attachments : undefined,
       });
-      // 后端已接受并写入正式消息：先移除本次乐观气泡，再用正式快照对齐正式 ID。
+      // 后端已接受并写入正式消息：先移除本次乐观用户气泡，再用正式快照对齐正式 ID。
       setOptimistic((prev) => prev.filter((m) => m.id !== tempId));
       acceptSnapshot(snap);
+      // 若正式快照里已经出现 AI 思考/回复气泡，占位立即退场；否则保留占位直到下一份真实快照接管。
+      const pidForChat = acc.providerId;
+      const chatNow = (snap.cueDirectChats ?? []).find(
+        (c) => (c.providerId ?? "cue") === pidForChat && c.accountUuid === acc.uuid
+      );
+      const tailMsg = chatNow?.messages?.[chatNow.messages.length - 1];
+      if (tailMsg && tailMsg.role !== "user") setThinkingPlaceholder(null);
     } catch (err) {
-      // 失败回滚：移除乐观气泡，Composer 也会把草稿与附件还原回输入框。
+      // 失败回滚：移除乐观用户气泡与「思考中…」占位气泡，Composer 也会把草稿与附件还原回输入框。
       setOptimistic((prev) => prev.filter((m) => m.id !== tempId));
+      setThinkingPlaceholder(null);
       setStageError(String(err));
       notifyInlineError(err);
       throw err;
@@ -216,35 +231,50 @@ export function DirectChatPane({
     }
   };
 
-  const cancel = async (msgId: string) => {
-    if (!msgId) return;
-    try {
-      acceptSnapshot(await api.cancelDirectMessage(acc.providerId, acc.uuid, msgId));
-    } catch (err) {
-      notifyInlineError(err);
-    }
-  };
-  const retry = async (msgId: string) => {
-    try {
-      acceptSnapshot(await api.retryDirectMessage(acc.providerId, acc.uuid, msgId));
-    } catch (err) {
-      notifyInlineError(err);
-    }
-  };
-  const approve = async (msgId: string, decision: string) => {
-    if (approvalBusy) return;
-    setApprovalBusy(true);
-    try {
-      acceptSnapshot(await api.resolveDirectApproval(acc.providerId, acc.uuid, msgId, decision));
-    } catch (err) {
-      notifyInlineError(err);
-    } finally {
-      setApprovalBusy(false);
-    }
-  };
-  const resend = (msg: GroupChatMessage) => {
-    void doSend(msg.content, []).catch(() => {});
-  };
+  // v35.5：回调保持引用稳定，配合 MessageList 的 React.memo 历史消息行（流式刷新不重绘已定稿行）。
+  const cancel = useCallback(
+    async (msgId: string) => {
+      if (!msgId || msgId.startsWith("optimistic-")) return;
+      try {
+        acceptSnapshot(await api.cancelDirectMessage(acc.providerId, acc.uuid, msgId));
+      } catch (err) {
+        notifyInlineError(err);
+      }
+    },
+    [acc.providerId, acc.uuid]
+  );
+  const retry = useCallback(
+    async (msgId: string) => {
+      if (msgId.startsWith("optimistic-")) return;
+      try {
+        acceptSnapshot(await api.retryDirectMessage(acc.providerId, acc.uuid, msgId));
+      } catch (err) {
+        notifyInlineError(err);
+      }
+    },
+    [acc.providerId, acc.uuid]
+  );
+  const approve = useCallback(
+    async (msgId: string, decision: string) => {
+      if (approvalBusy) return;
+      setApprovalBusy(true);
+      try {
+        acceptSnapshot(await api.resolveDirectApproval(acc.providerId, acc.uuid, msgId, decision));
+      } catch (err) {
+        notifyInlineError(err);
+      } finally {
+        setApprovalBusy(false);
+      }
+    },
+    [acc.providerId, acc.uuid, approvalBusy]
+  );
+  const resend = useCallback(
+    (msg: GroupChatMessage) => {
+      void doSend(msg.content, []).catch(() => {});
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [acc.providerId, acc.uuid]
+  );
 
   const exportMd = async () => {
     if (allMessages.length === 0) return;
@@ -321,24 +351,41 @@ export function DirectChatPane({
   const activeTopicTitle = chat?.activeTopicTitle?.trim() || t("当前对话");
   const canNewTopic = allMessages.length > 0 || Boolean(chat?.threadUrl);
 
-  const bubbleAvatar: React.ReactNode = isCue ? (
-    (() => {
-      const av = activeCueAgent;
-      return (
-        <CueAgentAvatar
-          prefs={cueAvatarPrefs}
-          uid={av?.agentUid}
-          name={av?.name ?? displayName}
-          isManus={av?.isManus}
-          official={{ iconType: av?.iconType, icon: av?.icon, avatarUrl: av?.avatarUrl }}
-          size={28}
-        />
-      );
-    })()
-  ) : acc.avatarUrl ? (
-    <img src={acc.avatarUrl} alt="" className="msg-avatar-img" />
-  ) : (
-    <ProviderLogo provider={provider} size={22} />
+  // v35.5：头像节点用 useMemo 保持引用稳定，避免流式刷新时所有历史消息行因 avatar 新引用而重绘。
+  // 依赖签名串（而不是对象引用）：快照每次反序列化都会重建 cueAgents/provider 对象，签名相同即复用同一节点。
+  const avatarSig = JSON.stringify([
+    isCue,
+    activeCueAgent ?? null,
+    displayName,
+    acc.avatarUrl ?? "",
+    cueAvatarPrefs,
+    provider?.id ?? "",
+    provider?.name ?? "",
+    provider?.shortName ?? "",
+  ]);
+  const bubbleAvatar: React.ReactNode = useMemo(
+    () =>
+      isCue ? (
+        (() => {
+          const av = activeCueAgent;
+          return (
+            <CueAgentAvatar
+              prefs={cueAvatarPrefs}
+              uid={av?.agentUid}
+              name={av?.name ?? displayName}
+              isManus={av?.isManus}
+              official={{ iconType: av?.iconType, icon: av?.icon, avatarUrl: av?.avatarUrl }}
+              size={28}
+            />
+          );
+        })()
+      ) : acc.avatarUrl ? (
+        <img src={acc.avatarUrl} alt="" className="msg-avatar-img" />
+      ) : (
+        <ProviderLogo provider={provider} size={22} />
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [avatarSig]
   );
 
   const typingRow = typing ? (
@@ -384,8 +431,42 @@ export function DirectChatPane({
     if (visibleOptimistic !== optimistic) setOptimistic(visibleOptimistic);
   }, [visibleOptimistic, optimistic]);
 
-  // v35.2：把尚未落库的乐观用户气泡接在真实消息末尾（按时间顺序）。
-  const messages = visibleOptimistic.length > 0 ? [...allMessages, ...visibleOptimistic] : allMessages;
+  // v35.5：「思考中…」占位气泡：若正式快照中已出现对应的 AI 思考/回复气泡则立即隐藏，由真实消息无缝接管。
+  const visibleThinking = useMemo(() => {
+    if (!thinkingPlaceholder) return null;
+    const tail = allMessages.slice(-8);
+    let userIdx = -1;
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      const m = tail[i];
+      if (m.role === "user" && (m.content ?? "").trim() === thinkingPlaceholder.userText.trim()) {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx >= 0 && tail.slice(userIdx + 1).some((m) => m.role !== "user")) return null;
+    const placeholder: GroupChatMessage = {
+      id: thinkingPlaceholder.id,
+      role: "assistant",
+      sender: null,
+      senderName: "",
+      content: "",
+      createdAtMs: Date.now(),
+      status: "sending",
+      targets: [],
+      error: null,
+      media: [],
+    };
+    return placeholder;
+  }, [allMessages, thinkingPlaceholder]);
+  useEffect(() => {
+    if (thinkingPlaceholder && visibleThinking === null) setThinkingPlaceholder(null);
+  }, [thinkingPlaceholder, visibleThinking]);
+
+  // v35.2：把尚未落库的乐观用户气泡接在真实消息末尾（按时间顺序）；v35.5 紧跟 AI「思考中…」占位气泡。
+  const messages =
+    visibleOptimistic.length > 0 || visibleThinking
+      ? [...allMessages, ...visibleOptimistic, ...(visibleThinking ? [visibleThinking] : [])]
+      : allMessages;
 
   const body = (
     <>
