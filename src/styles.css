@@ -6744,38 +6744,28 @@ body.helm-media-dragging * {
 }
 
 /* ================= v35.3：平台启动语言 / 账号设置指纹种子 / 登录 Cookie 同步提示 ================= */
-/* 「管理账号与平台」：每个平台行右侧的「启动语言」切换 */
-.manage-lang {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-  flex: 0 0 auto;
-}
-.manage-lang + .manage-platform-ops {
-  margin-left: 0;
-}
-.manage-lang-label {
-  font-size: 10.5px;
-  color: var(--text-3);
-  white-space: nowrap;
-}
-.manage-lang .mac-seg {
-  padding: 1px;
-  border-radius: 7px;
-}
-.manage-lang .mac-seg-btn {
-  height: 20px;
-  padding: 0 7px;
-  font-size: 10.5px;
-}
-.manage-lang-busy {
-  font-size: 10.5px;
-  color: var(--text-3);
-  white-space: nowrap;
-}
 .manage-edit .field .field-hint {
   margin-top: 2px;
+}
+/* v35.4：内置平台「编辑」面板——站点信息只读展示（清晰的只读观感，不改其协议接口与 Cookie 规则） */
+.manage-edit.is-readonly .input[readonly] {
+  opacity: 1;
+  color: var(--text-2);
+  -webkit-text-fill-color: var(--text-2);
+  background: var(--bg-canvas);
+  cursor: default;
+}
+.manage-edit-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.manage-edit-hint .tag {
+  flex: 0 0 auto;
 }
 
 /* 「账号设置」弹窗：指纹种子 + 换新指纹 */

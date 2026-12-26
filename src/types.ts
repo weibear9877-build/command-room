@@ -18,6 +18,8 @@ export interface ProviderInfo {
   callbackOrigins: string[];
   verifiedMethods: string[];
   isCustom?: boolean;
+  /** v35.4：该平台允许的域名（内置平台只读展示用）。 */
+  allowedHosts?: string[];
 }
 
 export type CloudSyncProvider =
