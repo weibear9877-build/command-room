@@ -6,6 +6,7 @@ import {
   closeModal,
   notifyInlineError,
   restoreAllHiddenProviders,
+  setModal,
   setProviderHidden,
   useStore,
 } from "../lib/store";
@@ -269,30 +270,6 @@ export function ManageModal() {
       </div>
       <div className="modal-body manage-body">
         {error ? <div className="inline-error">{tBackend(error)}</div> : null}
-        {confirm ? (
-          <div className="manage-confirm" role="alertdialog" aria-label={confirm.title}>
-            <div className="manage-confirm-title">{confirm.title}</div>
-            <div className="manage-confirm-msg">{confirm.message}</div>
-            <div className="manage-confirm-actions">
-              <button type="button" className="btn sm" disabled={busy} onClick={() => setConfirm(null)}>
-                {t("取消")}
-              </button>
-              <button
-                type="button"
-                className={`btn sm ${confirm.danger ? "danger" : "primary"}`}
-                disabled={busy}
-                onClick={() => {
-                  const c = confirm;
-                  setConfirm(null);
-                  c.run();
-                }}
-              >
-                {confirm.confirmLabel}
-              </button>
-            </div>
-          </div>
-        ) : null}
-
         <div className="manage-note">
           {t("隐藏平台只会从左侧列表与「+」新增菜单里收起（账号与数据完整保留），随时可在这里点「恢复显示」。")}
         </div>
@@ -309,6 +286,15 @@ export function ManageModal() {
             </button>
             <button type="button" className="link-btn" onClick={() => setChecked(new Set())}>
               {t("取消选择")}
+            </button>
+            {/* v35.2：顶部工具栏「新增自定义平台」——打开统一的新增表单弹窗（CustomProviderModal） */}
+            <button
+              type="button"
+              className="btn sm"
+              disabled={busy || editBusy}
+              onClick={() => setModal({ kind: "customProvider" })}
+            >
+              <Icon name="plus" size={12} /> {t("新增自定义平台")}
             </button>
             <button
               type="button"
@@ -480,6 +466,31 @@ export function ManageModal() {
           })}
         </div>
       </div>
+      {confirm ? (
+        <div className="manage-confirm-overlay" role="presentation">
+          <div className="manage-confirm" role="alertdialog" aria-modal="true" aria-label={confirm.title}>
+            <div className="manage-confirm-title">{confirm.title}</div>
+            <div className="manage-confirm-msg">{confirm.message}</div>
+            <div className="manage-confirm-actions">
+              <button type="button" className="btn sm" disabled={busy} onClick={() => setConfirm(null)}>
+                {t("取消")}
+              </button>
+              <button
+                type="button"
+                className={`btn sm ${confirm.danger ? "danger" : "primary"}`}
+                disabled={busy}
+                onClick={() => {
+                  const c = confirm;
+                  setConfirm(null);
+                  c.run();
+                }}
+              >
+                {confirm.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
       <div className="modal-foot">
         {anyHidden ? (
           <button

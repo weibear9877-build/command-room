@@ -43,16 +43,18 @@ export function TitleBar() {
       <div className="titlebar-drag-space wx-drag-region" aria-hidden="true" />
       <div className="titlebar-right">
         {isWindows && snapshot && !snapshot.activeGroupId ? (
-          <Segmented
-            ariaLabel={t("多开分屏布局")}
-            value={splitMode}
-            onChange={(v) => setSplitMode(v as 1 | 2 | 4)}
-            options={[
-              { value: 1, label: t("单屏"), title: t("单屏") },
-              { value: 2, label: t("2分屏"), title: t("2分屏") },
-              { value: 4, label: t("4分屏"), title: t("4分屏") },
-            ]}
-          />
+          <span className="titlebar-split-seg">
+            <Segmented
+              ariaLabel={t("多开分屏布局")}
+              value={splitMode}
+              onChange={(v) => setSplitMode(v as 1 | 2 | 4)}
+              options={[
+                { value: 1, label: t("单屏"), title: t("单屏") },
+                { value: 2, label: t("2分屏"), title: t("2分屏") },
+                { value: 4, label: t("4分屏"), title: t("4分屏") },
+              ]}
+            />
+          </span>
         ) : null}
         {showTo2 ? (
           <button

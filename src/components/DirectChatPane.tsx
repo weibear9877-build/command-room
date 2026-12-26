@@ -112,6 +112,9 @@ export function DirectChatPane({
   const [searchQuery, setSearchQuery] = useState("");
   const [topicsOpen, setTopicsOpen] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
+  // v35.2：按回车发送时先乐观上屏的用户气泡（id 以 optimistic- 开头），后端 acceptSnapshot
+  // 返回正式消息后对齐正式 ID；发送失败则回滚移除。
+  const [optimistic, setOptimistic] = useState<GroupChatMessage[]>([]);
   const topicsRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -159,9 +162,39 @@ export function DirectChatPane({
   const routeShort = shortRoute(routeLabel, poolSummary?.pinnedNodeIndex ?? null);
   const resetShort = formatCompactSidebarReset(acc.quotaDetail?.planSubtext ?? null);
 
+  // 切换账号/清空当前对话时丢掉残留的乐观气泡
+  useEffect(() => {
+    setOptimistic([]);
+  }, [acc.uuid, acc.providerId, chat?.activeTopicId]);
+
   const doSend = async (text: string, attachments: DirectUploadAttachment[]) => {
     setSending(true);
     setStageError("");
+    const tempId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    // v35.2 乐观上屏：用户气泡立即出现（含附件缩略信息），输入框由 Composer 在提交前清空。
+    const optimisticMessage: GroupChatMessage = {
+      id: tempId,
+      role: "user",
+      sender: null,
+      senderName: "",
+      content: text,
+      createdAtMs: Date.now(),
+      status: "done",
+      targets: [],
+      error: null,
+      media: attachments.map((att, idx) => {
+        const isImage = Boolean(att.mimeType?.startsWith("image/"));
+        return {
+          kind: isImage ? "image" : "file",
+          // 图片才内联 data URL 立即预览；其余文件只显示文件名（避免把大文件塞进内存）。
+          url: isImage ? `data:${att.mimeType || "image/png"};base64,${att.dataBase64}` : "",
+          mimeType: att.mimeType || null,
+          name: att.name || `attachment-${idx + 1}`,
+          sizeBytes: att.size ?? null,
+        };
+      }),
+    };
+    setOptimistic((prev) => [...prev, optimisticMessage]);
     try {
       const snap = await api.sendDirectMessage({
         providerId: acc.providerId,
@@ -169,8 +202,12 @@ export function DirectChatPane({
         content: text,
         attachments: attachments.length > 0 ? attachments : undefined,
       });
+      // 后端已接受并写入正式消息：先移除本次乐观气泡，再用正式快照对齐正式 ID。
+      setOptimistic((prev) => prev.filter((m) => m.id !== tempId));
       acceptSnapshot(snap);
     } catch (err) {
+      // 失败回滚：移除乐观气泡，Composer 也会把草稿与附件还原回输入框。
+      setOptimistic((prev) => prev.filter((m) => m.id !== tempId));
       setStageError(String(err));
       notifyInlineError(err);
       throw err;
@@ -318,7 +355,8 @@ export function DirectChatPane({
     </div>
   ) : null;
 
-  const messages = allMessages;
+  // v35.2：把尚未落库的乐观用户气泡接在真实消息末尾（按时间顺序）。
+  const messages = optimistic.length > 0 ? [...allMessages, ...optimistic] : allMessages;
 
   const body = (
     <>

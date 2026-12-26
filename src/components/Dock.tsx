@@ -135,6 +135,18 @@ export function Dock() {
                   <Icon name="group" size={15} />
                   <span>{t("发起多 AI 群聊")}</span>
                 </button>
+                {/* v35.2：Dock 菜单同样提供「新增自定义平台」入口（复用同一个 CustomProviderModal 表单） */}
+                <button
+                  type="button"
+                  className="ctx-item dock-add-custom-provider"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void setModal({ kind: "customProvider" });
+                  }}
+                >
+                  <Icon name="plus" size={15} />
+                  <span>{t("新增自定义平台")}</span>
+                </button>
                 {[...dockProviders, ...moreProviders].map((p) => (
                   <button
                     key={p.id}

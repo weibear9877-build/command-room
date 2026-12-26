@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   FpBrowserUiPrefsState,
   FpCacheClearResult,
@@ -152,6 +152,8 @@ export function KernelModal() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [progress, setProgress] = useState<FpKernelProgressPayload | null>(null);
+  // v35.2：自动隐藏进度条的定时器句柄，卸载 / 重复触发时清理，避免泄漏与卸载后 setState。
+  const progressTimerRef = useRef<number | undefined>(undefined);
 
   // v33.1：默认窗口位置与大小
   const [layoutDraft, setLayoutDraft] = useState<FpWindowLayoutPref | null>(null);
@@ -204,19 +206,37 @@ export function KernelModal() {
     void refreshKernels();
     void refreshScan();
     let unlisten: (() => void) | null = null;
+    let disposed = false;
+    const scheduleClearProgress = (delay: number) => {
+      if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
+      progressTimerRef.current = window.setTimeout(() => {
+        progressTimerRef.current = undefined;
+        if (!disposed) setProgress(null);
+      }, delay);
+    };
     void onEvent("fp-kernel-progress", (evt) => {
+      if (disposed) return;
       setProgress(evt);
       if (evt.stage === "done") {
         void api.checkFpKernelStatus().then(setStatus).catch(() => {});
-        window.setTimeout(() => setProgress(null), 2400);
+        scheduleClearProgress(2400);
       } else if (evt.stage === "error") {
         setError(evt.message || t("指纹内核安装失败"));
-        window.setTimeout(() => setProgress(null), 400);
+        scheduleClearProgress(400);
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      disposed = true;
+      if (progressTimerRef.current) {
+        window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = undefined;
+      }
       if (unlisten) unlisten();
     };
   }, [refreshKernels, refreshScan]);

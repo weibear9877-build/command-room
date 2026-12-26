@@ -13,6 +13,8 @@ import {
   lookupCachedMediaUrl,
   peekCachedMediaUrl,
   rememberCachedMediaUrl,
+  releaseMediaBlobUrl,
+  retainMediaBlobUrl,
   type HelmMediaDragPayload,
 } from "../lib/media";
 import { formatChatDividerTime, formatFileBytes, shouldShowChatTimeDivider } from "../lib/format";
@@ -71,12 +73,22 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
   const broken = item.url.includes("/device-attachments/attachment:") || item.url.startsWith("attachment:");
   const suppressClickRef = useRef(false);
   const dragStateRef = useRef<{ startX: number; startY: number; active: boolean; pointerId: number } | null>(null);
+  // v35.2：拖拽期间挂在 window 上的 pointermove/up/cancel 监听，在组件卸载时兜底清理（切账号 / 关分屏不泄漏）。
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!localPath) return;
+    // v35.2：挂载期间 +1 引用，卸载时 -1（引用计数防 LRU 提前 revoke 正在显示的图片）。
+    retainMediaBlobUrl(localPath);
     if (peekCachedMediaUrl(localPath)) {
       setSrc(peekCachedMediaUrl(localPath)!);
-      return;
+      return () => releaseMediaBlobUrl(localPath);
     }
     let alive = true;
     void getOrCreateMediaBlobUrl(localPath)
@@ -86,6 +98,7 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
       .catch(() => {});
     return () => {
       alive = false;
+      releaseMediaBlobUrl(localPath);
     };
   }, [localPath]);
 
@@ -141,7 +154,9 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
         // ignore
       }
       dragStateRef.current = null;
+      dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = finish;
     const onMove = (e: PointerEvent) => {
       const cur = dragStateRef.current;
       if (!cur || e.pointerId !== cur.pointerId) return;

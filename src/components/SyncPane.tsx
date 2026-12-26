@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, useStore } from "../lib/store";
+import { acceptSnapshot, confirmAction, useStore } from "../lib/store";
 import type {
   AppSettings,
   CloudSyncRequestConfig,
@@ -118,7 +118,7 @@ function CloudflareSyncCard() {
         <input
           className="input grow"
           type="password"
-          placeholder={t("两端填同一个口令（至少 4 个字符）")}
+          placeholder={t("两端填同一个口令（新口令至少 10 个字符，旧口令可沿用）")}
           value={pass}
           disabled={Boolean(busy)}
           onChange={(ev) => setPass(ev.target.value)}
@@ -163,6 +163,27 @@ function CloudflareSyncCard() {
           }
         >
           {busy === "now" ? t("同步中…") : t("立即同步")}
+        </button>
+        <button
+          type="button"
+          className="btn danger-outline"
+          disabled={Boolean(busy) || !url.trim() || pass.trim().length < 4}
+          onClick={() => {
+            confirmAction(
+              t("清空云端房间数据"),
+              t("确定清空 Cloudflare 云端房间里的同步快照吗？只清理云端（Worker 端）密文，本机数据不受影响，且无法撤销；房间仍绑定当前口令。"),
+              t("清空云端"),
+              true,
+              () => {
+                void run("clear", async () => {
+                  acceptSnapshot(await api.cfSyncClearRoom());
+                  setNotice(t("已清空云端房间数据（本机数据未受影响）"));
+                });
+              }
+            );
+          }}
+        >
+          {busy === "clear" ? t("清空中…") : t("清空云端房间数据")}
         </button>
         <span className="field-hint">{t("上次同步：{0}", fmtTime(status?.lastSyncAtMs || 0))}</span>
       </div>
@@ -299,7 +320,7 @@ function GoogleDriveCard() {
         <input
           className="input grow"
           type="password"
-          placeholder={t("至少 4 个字符（所有设备填同一个）")}
+          placeholder={t("至少 10 个字符（所有设备填同一个，旧口令可沿用）")}
           value={pass}
           disabled={Boolean(busy)}
           onChange={(ev) => setPass(ev.target.value)}
@@ -522,7 +543,7 @@ function LanSyncCard() {
       <div className="sync-actions">
         <input
           className="input sync-pass-input"
-          placeholder={t("分享口令（选填，留空自动生成）")}
+          placeholder={t("分享口令（选填，至少 10 个字符，留空自动生成）")}
           value={sharePass}
           disabled={Boolean(busy)}
           onChange={(ev) => setSharePass(ev.target.value)}
@@ -668,7 +689,7 @@ function BackupFileCard() {
         <input
           className="input grow"
           type="password"
-          placeholder={t("至少 4 个字符")}
+          placeholder={t("至少 10 个字符")}
           value={pass}
           disabled={Boolean(busy)}
           onChange={(ev) => setPass(ev.target.value)}

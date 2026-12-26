@@ -243,16 +243,25 @@ const AccountRow = React.memo(function AccountRow({
       <div className="sb-row-main">
         <div className="sb-row-top">
           <span className="sb-name">{localizeAccountAlias(acc.alias)}</span>
-          <span
-            className={`sb-mode-badge ${modeKind}`}
-            title={modeKind === "proto" ? t("当前为协议模式（原生协议聊天）") : t("当前为网页模式（独立指纹浏览器窗口）")}
-          >
-            {modeKind === "proto" ? t("协议") : t("网页")}
+          {/* v35.2：右侧统一徽标簇（协议/网页 + 延迟 + 时间），等宽徽标与等宽数字纵向对齐；无时间时不留空位，直接紧贴最右 */}
+          <span className="sb-row-meta">
+            <span
+              className={`sb-mode-badge ${modeKind}`}
+              title={modeKind === "proto" ? t("当前为协议模式（原生协议聊天）") : t("当前为网页模式（独立指纹浏览器窗口）")}
+            >
+              {modeKind === "proto" ? t("协议") : t("网页")}
+            </span>
+            {latency ? <LatencyBadge latency={latency} /> : null}
+            {timeText ? <span className="sb-time">{timeText}</span> : null}
           </span>
-          {latency ? <LatencyBadge latency={latency} /> : null}
-          {timeText ? <span className="sb-time">{timeText}</span> : null}
         </div>
-        {preview ? <div className={`sb-preview ${previewWarn ? "warn" : ""}`}>{preview}</div> : null}
+        {preview || unread > 0 ? (
+          <div className={`sb-preview ${previewWarn ? "warn" : ""}`}>
+            <span className="sb-preview-text">{preview}</span>
+            {/* v35.2：未读蓝色角标移到第二行预览文字末尾，不再占用第一行右侧徽标宽度 */}
+            {unread > 0 ? <span className="sb-unread">{unread > 99 ? "99+" : unread}</span> : null}
+          </div>
+        ) : null}
         {presence.state !== "offline" ? (
           <div
             className="qs-hover-zone"
@@ -263,7 +272,6 @@ const AccountRow = React.memo(function AccountRow({
           </div>
         ) : null}
       </div>
-      {unread > 0 ? <span className="sb-unread">{unread > 99 ? "99+" : unread}</span> : null}
       {!batchMode ? (
         <span className="sb-row-ops" onClick={(ev) => ev.stopPropagation()}>
           {canOpenProtocol ? (
@@ -354,12 +362,16 @@ const GroupRow = React.memo(function GroupRow({ snapshot, group, active, preview
       <div className="sb-row-main">
         <div className="sb-row-top">
           <span className="sb-name">{group.name}</span>
-          {timeText ? <span className="sb-time">{timeText}</span> : null}
+          <span className="sb-row-meta">
+            {timeText ? <span className="sb-time">{timeText}</span> : null}
+          </span>
         </div>
-        <div className="sb-preview">{preview}</div>
+        <div className="sb-preview">
+          <span className="sb-preview-text">{preview}</span>
+          {unread > 0 ? <span className="sb-unread">{unread > 99 ? "99+" : unread}</span> : null}
+        </div>
         <div className="sb-group-meta">{t("{0} 个成员", group.members.length)}</div>
       </div>
-      {unread > 0 ? <span className="sb-unread">{unread > 99 ? "99+" : unread}</span> : null}
       <span className="sb-row-ops" onClick={(ev) => ev.stopPropagation()}>
         <button type="button" className={`sb-op ${pinned ? "active" : ""}`} title={pinned ? t("取消置顶") : t("置顶会话")} onClick={() => onTogglePin(id)}>
           <Icon name="pin" size={13} />
@@ -567,6 +579,17 @@ function QuickAddMenu({
         </button>
       ))}
       <div className="ctx-sep" />
+      {/* v35.2：补回「新增自定义平台」入口（复用统一表单弹窗 CustomProviderModal） */}
+      <button
+        type="button"
+        className="ctx-item quick-add-custom-provider"
+        onClick={() => {
+          onClose();
+          void setModal({ kind: "customProvider" });
+        }}
+      >
+        <Icon name="plus" size={14} /> {t("新增自定义平台")}
+      </button>
       {/* v35.1：管理账号与平台 —— 批量删除账号 / 编辑删除自定义平台 / 隐藏恢复内置平台 */}
       <button
         type="button"
@@ -611,6 +634,13 @@ export function Sidebar() {
   const [quotaHover, setQuotaHover] = useState<QuotaHoverState | null>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
   const sidebarRef = useRef<HTMLElement | null>(null);
+  // v35.2：卸载时清理额度悬停定时器，避免组件已卸载后回调 setState / 泄漏。
+  useEffect(() => {
+    return () => {
+      if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+      hoverTimer.current = undefined;
+    };
+  }, []);
   // v32.3: drag account row → another row (same group = swap order via backend reorder_accounts)
   // or → split slot (SplitLayout accepts the drop).
   const [draggingKey, setDraggingKey] = useState("");
@@ -1131,7 +1161,8 @@ export function Sidebar() {
               >
                 {t("全选")}
               </button>
-              <button type="button" className="link-btn" onClick={() => setChecked(new Set())}>
+              {/* v35.2：点「取消」要同时清空勾选并退出 batchMode 收起底栏（原只 setChecked 清空，底栏关不掉） */}
+              <button type="button" className="link-btn" onClick={() => exitBatch()}>
                 {t("取消")}
               </button>
             </div>
