@@ -196,7 +196,7 @@ impl SessionManager {
           && !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header))
     };
     if missing_auth {
-      return Err("该账号登录态缺失或已过期，请先在指挥室中重新登录".to_string());
+      return Err("该账号登录态缺失或已过期，请先在Helm中重新登录".to_string());
     }
 
     let outcome = tokio::select! {

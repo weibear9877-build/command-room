@@ -2359,11 +2359,11 @@ impl SessionManager {
         "Enable system notifications or a notification sound.",
       ).to_string());
     }
-    let title = self.notification_text("指挥室 · 通知测试", "指挥室 · Test notification");
+    let title = self.notification_text("Helm · 通知测试", "Helm · Test notification");
     let body = self.notification_text("AI 回复通知已启用", "AI reply notifications are enabled.");
     let permission_error = self.notification_text(
-      "系统通知权限未授予，请在系统设置中允许「指挥室」发送通知",
-      "Allow notifications for 指挥室 in your system settings.",
+      "系统通知权限未授予，请在系统设置中允许「Helm」发送通知",
+      "Allow notifications for Helm in your system settings.",
     );
     let send_error = self.notification_text("发送测试通知失败", "Failed to send test notification");
     let task_error = self.notification_text("通知任务异常", "Notification task failed");
@@ -4489,7 +4489,7 @@ impl SessionManager {
     let (logs, log_lines) = crate::observability::read_sanitized_logs(256 * 1024);
     let meta_pretty = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".to_string());
     let bundle = format!(
-      "=== Command Room Diagnostic Bundle ===\nGeneratedAtMs: {}\nSummary: {}\n\n--- Environment Meta (Sanitized) ---\n{}\n\n--- Logs (Sanitized) ---\n{}\n",
+      "=== Helm Diagnostic Bundle ===\nGeneratedAtMs: {}\nSummary: {}\n\n--- Environment Meta (Sanitized) ---\n{}\n\n--- Logs (Sanitized) ---\n{}\n",
       now_ms(),
       if clean_summary.is_empty() { "(none)" } else { &clean_summary },
       meta_pretty,

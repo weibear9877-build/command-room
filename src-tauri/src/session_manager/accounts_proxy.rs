@@ -320,6 +320,7 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_launch_lang: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let (snap_opt, _, _, _) = self
       .add_account_inner(
@@ -333,6 +334,7 @@ impl SessionManager {
         raw_proxy_pool_node_id,
         proxy_via_relay,
         true,
+        raw_launch_lang,
       )
       .await?;
     crate::observability::record_feature("account.create");
@@ -352,6 +354,7 @@ impl SessionManager {
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
     switch_and_sync: bool,
+    raw_launch_lang: Option<&str>,
   ) -> Result<(Option<ManagerSnapshot>, AccountKey, String, bool), String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let spec = resolve_provider(&provider_id)
@@ -399,6 +402,11 @@ impl SessionManager {
       && proxy_url.is_some()
       && proxy_via_relay.unwrap_or(false);
     let timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
+    // v35.5：账号级「浏览器启动语言」（None / 空 = 跟随平台默认设置）。
+    let launch_lang = raw_launch_lang
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(crate::fp_browser::normalize_provider_launch_lang);
     let mut proxy_raw = proxy_url.clone().unwrap_or_default();
     // v34：新建账号时若自动补了代理时区，记下 (provider, uuid, 兜底时区) 以便稍后后台探测真实出口 IP 时区
     let mut created_tz_probe: Option<(ProviderId, String, Option<String>)> = None;
@@ -488,6 +496,7 @@ impl SessionManager {
           || (cfg!(target_os = "ios") && (provider_id.is_hark() || provider_id.is_muse())),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
+        launch_lang: launch_lang.clone(),
       };
       // v34：「选代理即自动设为代理的时区，不允许留空」——未手填时区而配了代理时，立即按代理/代理池自动推导时区，
       // 并在随后后台立即探测该代理的真实出口 IP 时区来精准覆盖。
@@ -919,6 +928,7 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_launch_lang: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -946,6 +956,10 @@ impl SessionManager {
     if !alias.is_empty() {
       updated.alias = alias.to_string();
       updated.auto_alias = false;
+    }
+    // v35.5：账号级「浏览器启动语言」（None / 空 = 本次不修改，保持原设置 / 平台默认）。
+    if let Some(raw_lang) = raw_launch_lang.map(str::trim).filter(|s| !s.is_empty()) {
+      updated.launch_lang = Some(crate::fp_browser::normalize_provider_launch_lang(raw_lang));
     }
 
     if let Some(raw_pid) = raw_proxy_pool_id {

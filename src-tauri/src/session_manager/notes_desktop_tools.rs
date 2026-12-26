@@ -32,7 +32,7 @@ fn desktop_webview_request_ids() -> &'static std::sync::Mutex<std::collections::
   IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// v24（安全加固 #1）：原生系统确认弹窗——网页/URL 无法自行确认，只有用户在指挥室弹出的
+/// v24（安全加固 #1）：原生系统确认弹窗——网页/URL 无法自行确认，只有用户在Helm弹出的
 /// 系统级对话框点击「允许执行」才视为批准。
 #[cfg(desktop)]
 async fn confirm_desktop_webview_action_native(app: &AppHandle, message: &str) -> bool {
@@ -41,7 +41,7 @@ async fn confirm_desktop_webview_action_native(app: &AppHandle, message: &str) -
   app
     .dialog()
     .message(message.to_string())
-    .title("指挥室 · 确认电脑操作")
+    .title("Helm · 确认电脑操作")
     .kind(MessageDialogKind::Warning)
     .buttons(MessageDialogButtons::OkCancelCustom(
       "允许执行".to_string(),
@@ -1938,7 +1938,7 @@ impl SessionManager {
         if !need_confirm_labels.is_empty() {
           let confirm_lines = need_confirm_labels.join("；");
           let prompt = format!(
-            "网页「{caller_name}」请求在电脑上执行以下操作：\n\n{confirm_lines}\n\n只有点击「允许执行」才会真正执行；此确认来自指挥室原生系统弹窗，网页自身无法自动批准。"
+            "网页「{caller_name}」请求在电脑上执行以下操作：\n\n{confirm_lines}\n\n只有点击「允许执行」才会真正执行；此确认来自Helm原生系统弹窗，网页自身无法自动批准。"
           );
           confirmed_by_user = confirm_desktop_webview_action_native(app, &prompt).await;
           if !confirmed_by_user {
@@ -2398,6 +2398,7 @@ impl SessionManager {
     raw_short_name: Option<&str>,
     raw_entry_url: &str,
     raw_allowed_hosts: Vec<String>,
+    raw_launch_lang: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let name = raw_name.trim().chars().take(40).collect::<String>();
     if name.is_empty() {
@@ -2448,7 +2449,27 @@ impl SessionManager {
         created_at_ms: now_ms(),
       });
       crate::providers::sync_custom_providers(&locked.store.custom_providers);
-      locked.persist_metadata()?;
+      // v35.5：新增自定义平台时一并保存「语言」设置（跟随系统 / 跟随代理 / 英文 / 日文 / 手填）。
+      let mut launch_lang_saved = false;
+      let prev_launch_lang = locked.store.settings.provider_launch_lang.clone();
+      if let Some(raw_lang) = raw_launch_lang.filter(|s| !s.trim().is_empty()) {
+        locked.store.settings.provider_launch_lang.insert(
+          id.clone(),
+          crate::fp_browser::normalize_provider_launch_lang(raw_lang),
+        );
+        launch_lang_saved = true;
+      }
+      if let Err(err) = locked.persist_metadata() {
+        if launch_lang_saved {
+          locked.store.settings.provider_launch_lang = prev_launch_lang;
+        }
+        return Err(err);
+      }
+      if launch_lang_saved {
+        crate::fp_browser::set_provider_launch_lang_overrides(
+          locked.store.settings.provider_launch_lang.clone(),
+        );
+      }
       self.mark_store_dirty();
       if let Some(pid) = ProviderId::parse(&id) {
         locked.selected_provider_id = pid;
@@ -2606,7 +2627,7 @@ impl SessionManager {
       if let Some(raw_lang) = raw_launch_lang.filter(|s| !s.trim().is_empty()) {
         locked.store.settings.provider_launch_lang.insert(
           provider_id.as_str().to_string(),
-          crate::fp_browser::normalize_provider_launch_lang(raw_lang).to_string(),
+          crate::fp_browser::normalize_provider_launch_lang(raw_lang),
         );
         launch_lang_changed = true;
       }
@@ -2628,9 +2649,9 @@ impl SessionManager {
     Ok(snap)
   }
 
-  /// v35.3：设置某个平台（内置或自定义）的「浏览器启动语言」：`en` = 追加 `--lang=en-US`，
-  /// `system` = 跟随系统语言。持久化到 accounts.json → settings.providerLaunchLang（重启永久保留），
-  /// 并立即同步 fp_browser 内存表，下一次拉起 / 重启 / 授权窗口即按新语言生效。
+  /// v35.5：设置某个平台（内置或自定义）的「浏览器启动语言」五档：
+  /// `system` 跟随系统 / `proxy` 跟随代理出口地区 / `en-US` 英文 / `ja-JP` 日文 / 手填 BCP-47 语言码。
+  /// 持久化到设置（重启永久保留）并立即同步 fp_browser 内存表，下一次拉起 / 重启 / 授权窗口即按新语言生效。
   pub async fn set_provider_launch_lang(
     &self,
     app: &AppHandle,
@@ -2639,7 +2660,7 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider_id)
       .ok_or_else(|| "无效的平台标识".to_string())?;
-    let lang = crate::fp_browser::normalize_provider_launch_lang(raw_lang).to_string();
+    let lang = crate::fp_browser::normalize_provider_launch_lang(raw_lang);
     let label = resolve_provider(&provider_id)
       .map(|s| s.info.short_name)
       .unwrap_or_else(|| provider_id.as_str().to_string());
@@ -2661,11 +2682,7 @@ impl SessionManager {
       );
       locked.notice = Some(format!(
         "已将「{label}」的浏览器启动语言设为{}（下次打开或重启该平台的浏览器窗口生效）",
-        if lang == "en" {
-          "英文 en-US"
-        } else {
-          "跟随系统"
-        }
+        crate::fp_browser::launch_lang_display_label(&lang)
       ));
       Self::snapshot_from_locked(&locked)
     };

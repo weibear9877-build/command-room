@@ -2374,7 +2374,7 @@ impl SessionManager {
     load_gen: &Arc<AtomicU64>,
   ) -> Result<(), String> {
     let _ = load_gen;
-    let (proxy_url, timezone, uuid, profile_dir, entry_url_str) = {
+    let (proxy_url, timezone, launch_lang, uuid, profile_dir, entry_url_str) = {
       let mut locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
         drop(locked);
@@ -2394,9 +2394,17 @@ impl SessionManager {
         .ok_or_else(|| "账号不存在，已阻止加载".to_string())?;
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, account)?;
       let timezone = account.timezone.clone();
+      let launch_lang = account.launch_lang.clone();
       let uuid = Uuid::parse_str(&key.uuid).map_err(|err| format!("非法 UUID: {err}"))?;
       let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      (proxy_url, timezone, uuid, profile_dir, pending_url.unwrap_or(spec.info.entry_url))
+      (
+        proxy_url,
+        timezone,
+        launch_lang,
+        uuid,
+        profile_dir,
+        pending_url.unwrap_or(spec.info.entry_url),
+      )
     };
     let uses_proxy = proxy_url.is_some();
 
@@ -2471,6 +2479,7 @@ impl SessionManager {
             single_narrow,
             false,
             timezone.as_deref(),
+            launch_lang.as_deref(),
           )
           .await?;
         } else {
@@ -2753,7 +2762,7 @@ impl SessionManager {
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    let (profile_dir, entry_url, proxy_url, timezone) = {
+    let (profile_dir, entry_url, proxy_url, timezone, launch_lang) = {
       let locked = self.inner.lock().await;
       let Some(acc) = locked
         .store
@@ -2782,6 +2791,7 @@ impl SessionManager {
         spec.info.entry_url.clone(),
         proxy,
         acc.timezone.clone(),
+        acc.launch_lang.clone(),
       )
     };
     // 已在运行：直接把独立原生窗口带到前台（最小化则恢复）。
@@ -2829,6 +2839,7 @@ impl SessionManager {
       false,
       false,
       timezone.as_deref(),
+      launch_lang.as_deref(),
     )
     .await
     .map_err(|e| format!("拉起指纹浏览器失败：{e}"))?;
@@ -2863,7 +2874,7 @@ impl SessionManager {
       self.recompute_desktop_bounds(app).await;
       return;
     }
-    let (profile_dir, entry_url, proxy_url, webview_label, auto_approve, timezone) = {
+    let (profile_dir, entry_url, proxy_url, webview_label, auto_approve, timezone, launch_lang) = {
       let locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
         return;
@@ -2890,6 +2901,7 @@ impl SessionManager {
         webview_label,
         self.auto_approve.load(Ordering::SeqCst),
         acc.timezone.clone(),
+        acc.launch_lang.clone(),
       )
     };
     let Some(chrome) = crate::fp_browser::resolve_chrome(&profile_dir) else {
@@ -2933,6 +2945,7 @@ impl SessionManager {
       single_narrow,
       false,
       timezone.as_deref(),
+      launch_lang.as_deref(),
     )
     .await
     .is_ok()
