@@ -144,6 +144,7 @@
     "allow-cf-sync-start",
     "allow-cf-sync-stop",
     "allow-cf-sync-sync-now",
+    "allow-cf-sync-clear-room",
     "allow-google-drive-oauth-authorize",
     "allow-self-hosted-sync-auth",
     "allow-self-hosted-sync-list-devices",
