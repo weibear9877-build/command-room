@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DirectUploadAttachment } from "../types";
 import { readFileAsBase64 } from "../lib/format";
+import { resolveDragAttachment, type HelmMediaDragPayload } from "../lib/media";
 import { Icon } from "./Icons";
 import { t } from "../i18n";
 
@@ -42,6 +43,7 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
   const [files, setFiles] = useState<DraftFile[]>(() => draftFiles[draftKey] ?? []);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const keyRef = useRef(draftKey);
   const composingRef = useRef(false);
 
@@ -62,6 +64,53 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
     setFiles(next);
     draftFiles[draftKey] = next;
   };
+
+  // v33.2：把消息里拖过来的媒体卡片（图片 / 文档 / 其他文件）自动挂为待发送附件。
+  const attachMediaPayload = useCallback(
+    async (payload: HelmMediaDragPayload) => {
+      const cur = [...(draftFiles[draftKey] ?? [])];
+      if (cur.length >= 6) {
+        onError?.(t("最多附加 6 个文件"));
+        return;
+      }
+      try {
+        const res = await resolveDragAttachment(payload, providerId);
+        if (!res) {
+          onError?.(t("无法读取该文件，无法挂为附件"));
+          return;
+        }
+        if (res.size > 50 * 1024 * 1024) {
+          onError?.(t("「{0}」超过 50MB，已跳过", res.name));
+          return;
+        }
+        const next: DraftFile = {
+          id: `f${++fileSeq}`,
+          name: res.name,
+          mimeType: res.mimeType,
+          size: res.size,
+          isBinary: res.isBinary,
+          textContent: res.textContent,
+          dataBase64: res.dataBase64,
+        };
+        updateFiles([...(draftFiles[draftKey] ?? []), next]);
+      } catch (err) {
+        onError?.(String(err));
+      }
+    },
+    [draftKey, providerId, onError]
+  );
+
+  // v33.2：接收 MessageList 媒体卡片拖拽松手事件（软件内任意协议聊天 / 群聊输入框）。
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const onAttach = (ev: Event) => {
+      const detail = (ev as CustomEvent<HelmMediaDragPayload>).detail;
+      if (detail) void attachMediaPayload(detail);
+    };
+    el.addEventListener("helm-attach-media", onAttach as EventListener);
+    return () => el.removeEventListener("helm-attach-media", onAttach as EventListener);
+  }, [attachMediaPayload]);
 
   const autoResize = useCallback(() => {
     const el = taRef.current;
@@ -154,7 +203,22 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
   };
 
   return (
-    <div className={`composer ${compact ? "compact" : ""}`}>
+    <div
+      ref={rootRef}
+      className={`composer ${compact ? "compact" : ""}`}
+      data-helm-composer="1"
+      onDragStart={(ev) => ev.preventDefault()}
+      onDragOver={(ev) => {
+        if (ev.dataTransfer?.types?.includes("Files")) ev.preventDefault();
+      }}
+      onDrop={(ev) => {
+        const fl = ev.dataTransfer?.files;
+        if (fl && fl.length > 0) {
+          ev.preventDefault();
+          void addFiles(Array.from(fl));
+        }
+      }}
+    >
       <input
         ref={fileRef}
         type="file"

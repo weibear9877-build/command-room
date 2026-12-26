@@ -36,13 +36,35 @@ const WINDOW_SIZE_PRESETS: Array<{ w: number; h: number; label: string }> = [
   { w: 1024, h: 720, label: "1024×720" },
 ];
 
-// v33.1：常用快捷开关 ↔ Chromium 原生点路径键（与下方高级编辑器共用同一份 overrides）。
-const QUICK_UI_KEYS = {
-  hideTabSearch: "tab_search.pinned_to_tabstrip",
-  showBookmarkBar: "bookmark_bar.show_on_all_tabs",
-  showHomeButton: "browser.show_home_button",
-  showForwardButton: "browser.show_forward_button",
-} as const;
+// v33.2：「快捷隐藏界面元素」↔ Chromium 原生点路径键（与下方高级编辑器共用同一份 overrides）。
+// 口径统一为「隐藏 XXX」：开关开启 = 把该键写为 false（隐藏）；关闭 = true（显示）。
+// 每一项均来自 Chromium 159 的 pref_names（均已避开 PROTECTED_UI_ROOTS 受保护根键，绝不碰指纹/代理/权限/登录键）。
+const QUICK_HIDE_ITEMS: Array<{ key: string; label: string }> = [
+  { key: "tab_search.pinned_to_tabstrip", label: "隐藏「标签页搜索」按钮" },
+  { key: "projects_panel.pinned_to_tabstrip", label: "隐藏「项目」面板入口按钮" },
+  { key: "everything_menu.pinned_to_tabstrip", label: "隐藏「全部功能」菜单按钮" },
+  { key: "bookmark_bar.show_on_all_tabs", label: "隐藏书签栏" },
+  { key: "bookmark_bar.show_tab_groups", label: "隐藏书签栏里的「标签页分组」" },
+  { key: "browser.show_home_button", label: "隐藏主页按钮" },
+  { key: "browser.show_forward_button", label: "隐藏前进按钮" },
+  { key: "ntp.shortcust_visible", label: "隐藏新标签页快捷方式" },
+  { key: "download_bubble.partial_view_enabled", label: "隐藏下载完成气泡" },
+  { key: "side_panel.companion_pinned_to_toolbar", label: "隐藏侧边栏「搜索伴侣」工具按钮" },
+];
+
+/** 快捷隐藏项是否处于「已隐藏」状态（键值为 false）。 */
+function isQuickHidden(overrides: Record<string, unknown>, key: string): boolean {
+  return overrides[key] === false;
+}
+
+/** 当前已开启（已隐藏）的快捷隐藏项数量。 */
+function countQuickHidden(overrides: Record<string, unknown>): number {
+  let n = 0;
+  for (const item of QUICK_HIDE_ITEMS) {
+    if (isQuickHidden(overrides, item.key)) n += 1;
+  }
+  return n;
+}
 
 type UiValueRow = { id: number; key: string; text: string };
 let uiRowSeq = 0;
@@ -151,6 +173,7 @@ export function KernelModal() {
   const [templateUuid, setTemplateUuid] = useState("");
   const [extracting, setExtracting] = useState(false);
   const [advOpen, setAdvOpen] = useState(false);
+  const [quickHideOpen, setQuickHideOpen] = useState(false);
   const [jsonText, setJsonText] = useState("");
   const [jsonErr, setJsonErr] = useState("");
 
@@ -473,7 +496,7 @@ export function KernelModal() {
   return (
     <div className="settings-pane kernel-pane">
       <div className="pane-desc">
-        {t("管理指纹内核（{0}）：下载 / 导入 / 切换 / 清缓存 / 清理旧内核 / 检查更新；所有操作都保留全部指纹、Cookie、登录态与配置。", versionLabel)}
+        {t("管理指纹内核（{0}）：下载 / 导入 / 切换 / 清内核缓存 / 清理旧内核 / 检查更新；所有操作都保留全部指纹、Cookie、登录态与配置。", versionLabel)}
       </div>
 
       <div className="card">
@@ -657,48 +680,35 @@ export function KernelModal() {
           <div className="card-empty">{t("正在读取界面样式…")}</div>
         ) : (
           <>
-            <div className="switch-rows">
-              <label className="switch-row">
-                <span>
-                  {t("隐藏左上角「标签页搜索」按钮")}
-                  <span className="switch-sub ui-inline-key">{QUICK_UI_KEYS.hideTabSearch} = false</span>
-                </span>
-                <Switch
-                  checked={uiOverrides[QUICK_UI_KEYS.hideTabSearch] === false}
-                  onChange={(v) => setOverride(QUICK_UI_KEYS.hideTabSearch, !v)}
-                />
-              </label>
-              <label className="switch-row">
-                <span>
-                  {t("显示书签栏")}
-                  <span className="switch-sub ui-inline-key">{QUICK_UI_KEYS.showBookmarkBar}</span>
-                </span>
-                <Switch
-                  checked={uiOverrides[QUICK_UI_KEYS.showBookmarkBar] === true}
-                  onChange={(v) => setOverride(QUICK_UI_KEYS.showBookmarkBar, v)}
-                />
-              </label>
-              <label className="switch-row">
-                <span>
-                  {t("显示主页按钮")}
-                  <span className="switch-sub ui-inline-key">{QUICK_UI_KEYS.showHomeButton}</span>
-                </span>
-                <Switch
-                  checked={uiOverrides[QUICK_UI_KEYS.showHomeButton] === true}
-                  onChange={(v) => setOverride(QUICK_UI_KEYS.showHomeButton, v)}
-                />
-              </label>
-              <label className="switch-row">
-                <span>
-                  {t("显示前进按钮")}
-                  <span className="switch-sub ui-inline-key">{QUICK_UI_KEYS.showForwardButton}</span>
-                </span>
-                <Switch
-                  checked={uiOverrides[QUICK_UI_KEYS.showForwardButton] === true}
-                  onChange={(v) => setOverride(QUICK_UI_KEYS.showForwardButton, v)}
-                />
-              </label>
-            </div>
+            {/* v33.2：快捷开关统一改写为「隐藏 XXX」口径，并收纳进可展开/收起的折叠下拉面板（平时只占一行） */}
+            <button
+              type="button"
+              className={`ui-quick-toggle ${quickHideOpen ? "open" : ""}`}
+              onClick={() => setQuickHideOpen((v) => !v)}
+              aria-expanded={quickHideOpen}
+            >
+              <span>{t("快捷隐藏界面元素（已开启 {0} 项）", countQuickHidden(uiOverrides))}</span>
+              <span className="ui-quick-caret">{quickHideOpen ? "▴" : "▾"}</span>
+            </button>
+            {quickHideOpen ? (
+              <div className="switch-rows ui-quick-panel">
+                {QUICK_HIDE_ITEMS.map((item) => (
+                  <label className="switch-row" key={item.key}>
+                    <span>
+                      {t(item.label)}
+                      <span className="switch-sub ui-inline-key">{item.key} = false</span>
+                    </span>
+                    <Switch
+                      checked={isQuickHidden(uiOverrides, item.key)}
+                      onChange={(v) => setOverride(item.key, !v)}
+                    />
+                  </label>
+                ))}
+                <div className="card-sub">
+                  {t("开启 = 隐藏对应界面元素（写入 false），关闭 = 显示（写入 true）；每一项都只改 Chromium 原生界面键，不碰指纹、代理、权限与登录态。")}
+                </div>
+              </div>
+            ) : null}
 
             <div className="ui-copy-row">
               <span className="wl-label">{t("从任意账号复制样式")}</span>
@@ -899,11 +909,11 @@ export function KernelModal() {
         </div>
         <div className="kernel-action">
           <div className="kernel-action-info">
-            <div className="card-title">{t("一键清缓存")}</div>
-            <div className="card-sub">{t("仅清理各账号内核里可重新生成的组件/缓存垃圾（如 SODA、component_crx_cache、ShaderCache 等），绝不碰 Cookie、登录态、指纹种子与配置")}</div>
+            <div className="card-title">{t("一键清内核缓存")}</div>
+            <div className="card-sub">{t("仅清理各账号内核里可重新生成的组件/缓存垃圾（如 SODA、component_crx_cache、ShaderCache 等），绝不碰 Cookie、登录态、指纹种子与配置；协议聊天缓存请到左侧「协议缓存」管理")}</div>
           </div>
           <button type="button" className="btn" disabled={disabled} onClick={() => void clearCache()}>
-            {busy === "cache" ? t("清理中…") : t("一键清缓存")}
+            {busy === "cache" ? t("清理中…") : t("一键清内核缓存")}
           </button>
         </div>
         <div className="kernel-action">

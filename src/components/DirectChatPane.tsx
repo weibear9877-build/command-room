@@ -364,7 +364,7 @@ export function DirectChatPane({
       <Composer
         draftKey={`${acc.providerId}:${acc.uuid}`}
         providerId={acc.providerId}
-        placeholder={compact ? t("给 {0} 发消息…", displayName) : t("给 {0} 发消息（支持图片/文件粘贴，Enter 发送，Shift+Enter 换行）", displayName)}
+        placeholder={t("给 {0} 发消息", displayName)}
         sending={sending}
         compact={compact}
         onSend={doSend}

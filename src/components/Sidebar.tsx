@@ -13,11 +13,13 @@ import {
   openSettings,
   parseSplitSlotKey,
   readAccountDragPayload,
+  retestProxyLatencies,
   selectGroup,
   setActiveAccountDrag,
   setModal,
   splitKeyOf,
   switchToAccount,
+  useFpRunningWatcher,
   useProxyLatencyWatcher,
   useStore,
 } from "../lib/store";
@@ -70,7 +72,8 @@ function QuotaStrip({ acc, summary }: { acc: AccountRecord; summary: SidebarQuot
   return (
     <div className="qs-strip" data-quota-uuid={acc.uuid} data-quota-provider={acc.providerId}>
       {bar}
-      <span className="qs-text">{summary.wideText}</span>
+      <span className="qs-text qs-text-full">{summary.wideText}</span>
+      <span className="qs-text qs-text-mid">{summary.narrowText}</span>
       {summary.resetText ? <span className="qs-reset">· {summary.resetText}</span> : null}
     </div>
   );
@@ -114,7 +117,10 @@ interface AccountRowProps {
   acc: AccountRecord;
   provider?: ProviderInfo;
   active: boolean;
-  openOnStage: boolean;
+  /** v33.2：左侧竖条颜色 — 协议账号在右侧舞台/分屏打开 = "proto"（绿）；网页账号独立窗口正在运行 = "web"（蓝）；空 = 不亮条。 */
+  litKind: "proto" | "web" | "";
+  /** v33.2：该账号正在右侧舞台（单屏或 2/4 分屏格）上显示 — 作为浅灰选中底色依据。 */
+  stageSelected: boolean;
   presence: AccountPresence;
   quota: SidebarQuotaSummary | null;
   preview: string;
@@ -155,7 +161,8 @@ const AccountRow = React.memo(function AccountRow({
   acc,
   provider,
   active,
-  openOnStage,
+  litKind,
+  stageSelected,
   presence,
   quota,
   preview,
@@ -191,8 +198,10 @@ const AccountRow = React.memo(function AccountRow({
   const opsDownRef = useRef(false);
   return (
     <div
-      className={`sb-row ${openOnStage ? "open" : ""} ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${dragging ? "dragging" : ""} ${dragOver ? "drag-over" : ""}`}
+      className={`sb-row ${litKind ? `open lit-${litKind}` : ""} ${active ? "active" : ""} ${!litKind && stageSelected ? "sel" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${dragging ? "dragging" : ""} ${dragOver ? "drag-over" : ""}`}
       data-account-key={`${acc.providerId}:${acc.uuid}`}
+      data-mode={modeKind}
+      data-web-running={modeKind === "web" && litKind === "web" ? "1" : "0"}
       draggable={!batchMode}
       onMouseDown={(ev) => {
         opsDownRef.current = Boolean((ev.target as HTMLElement).closest(".sb-row-ops"));
@@ -562,8 +571,12 @@ export function Sidebar() {
   const showDock = useStore((s) => s.showDock);
   const stageCleared = useStore((s) => s.stageCleared);
   const proxyLatency = useStore((s) => s.proxyLatency);
-  // v33.1：侧栏账号行代理延迟徽标 —— 低频（90s）+ 后端探测完成事件刷新，只拉轻量缓存快照。
+  const latencyTesting = useStore((s) => s.proxyLatencyTesting);
+  const fpRunningUuids = useStore((s) => s.fpRunningUuids);
+  // v33.1：侧栏账号行代理延迟徽标 —— 低频（v33.2 起 5 分钟）+ 后端探测完成事件刷新，只拉轻量缓存快照。
   useProxyLatencyWatcher();
+  // v33.2：运行中独立网页窗口（侧栏蓝条）—— 后端事件 + 3 秒低频兜底同步。
+  useFpRunningWatcher();
   const [query, setQuery] = useState("");
   const [pins, setPins] = useState<Set<string>>(() => new Set(loadStringArray(PINNED_KEY)));
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(loadStringArray(COLLAPSED_KEY)));
@@ -745,7 +758,8 @@ export function Sidebar() {
   );
 
   const groupsView = Boolean(snapshot?.activeGroupId);
-  const openKeys = useMemo(() => {
+  // v33.2：右侧舞台当前显示的账号（单屏活跃账号 / 2、4 分屏格里的账号）。
+  const stageKeys = useMemo(() => {
     const keys = new Set<string>();
     if (!snapshot || stageCleared) return keys;
     if (snapshot.platform === "windows" && splitMode > 1 && !groupsView) {
@@ -862,13 +876,19 @@ export function Sidebar() {
     const canOpenWindow = snapshot.platform === "windows" && providerHasWebWindow(acc.providerId);
     const canOpenProtocol = accountSupportsProtocol(acc, snapshot.platform);
     const modeKind: "proto" | "web" = usesNativeDirectStage(acc, snapshot.platform) ? "proto" : "web";
+    const stageSelected = stageKeys.has(key);
+    const webRunning = Boolean(fpRunningUuids[acc.uuid]);
+    // v33.2 左侧竖条：协议账号在右侧舞台/分屏打开 → 绿条；网页账号只有独立 Moltskin 浏览器窗口正在运行 → 蓝条；
+    // 网页窗口未开/已休眠时哪怕舞台正停在它的状态卡上也不亮条，只给浅灰选中底色。
+    const litKind: "proto" | "web" | "" = modeKind === "proto" ? (stageSelected ? "proto" : "") : webRunning ? "web" : "";
     return (
       <AccountRow
         key={`${acc.providerId}:${acc.uuid}`}
         acc={acc}
         provider={provider}
         active={activeKey === key}
-        openOnStage={openKeys.has(key)}
+        litKind={litKind}
+        stageSelected={stageSelected}
         presence={presence}
         quota={quota}
         preview={preview}
@@ -972,11 +992,21 @@ export function Sidebar() {
         </div>
         <button
           type="button"
-          className={`sb-tool-btn ${batchMode ? "active" : ""}`}
+          className={`sb-tool-btn sb-batch-btn ${batchMode ? "active" : ""}`}
           title={batchMode ? t("退出批量") : t("批量管理")}
           onClick={() => (batchMode ? exitBatch() : setBatchMode(true))}
         >
           <Icon name="check" size={15} strokeWidth={2.2} />
+        </button>
+        <button
+          type="button"
+          className={`sb-tool-btn sb-speed-btn ${latencyTesting ? "testing active" : ""}`}
+          title={t("立即检测全部账号代理延迟")}
+          aria-label={t("立即检测全部账号代理延迟")}
+          aria-busy={latencyTesting}
+          onClick={() => void retestProxyLatencies()}
+        >
+          <Icon name="refresh" size={15} strokeWidth={2.1} />
         </button>
         <button
           type="button"

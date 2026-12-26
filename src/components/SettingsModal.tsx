@@ -1,5 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import * as api from "../lib/ipc";
+import { formatFileBytes } from "../lib/format";
+import type { MediaCacheFileItem, MediaCacheOverview } from "../types";
 import {
   acceptSnapshot,
   closeModal,
@@ -27,12 +29,17 @@ import { Icon } from "./Icons";
 import { KernelModal } from "./KernelModal";
 import { ProxyPoolModal } from "./ProxyPoolModal";
 
-const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: "settings" | "sun" | "fingerprint" | "globe" | "bolt" }> = [
+const NAV_ITEMS: Array<{
+  id: SettingsSection;
+  label: string;
+  icon: "settings" | "sun" | "fingerprint" | "globe" | "bolt" | "download";
+}> = [
   { id: "general", label: t("常规"), icon: "settings" },
   { id: "appearance", label: t("外观"), icon: "sun" },
   { id: "kernel", label: t("指纹内核"), icon: "fingerprint" },
   { id: "proxy", label: t("代理池"), icon: "globe" },
   { id: "optimize", label: t("后台优化"), icon: "bolt" },
+  { id: "mediaCache", label: t("协议缓存"), icon: "download" },
 ];
 
 function ProtoFontCard() {
@@ -335,6 +342,330 @@ function AppearancePane() {
   );
 }
 
+// v33.2：设置 → 协议缓存（自定义缓存位置 / 容量总览与上限 / 分类一把清理 / 明细勾选删除）
+function MediaCachePane() {
+  const [overview, setOverview] = useState<MediaCacheOverview | null>(null);
+  const [files, setFiles] = useState<MediaCacheFileItem[]>([]);
+  const [filter, setFilter] = useState<"all" | "image" | "document" | "other">("all");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [maxFiles, setMaxFiles] = useState("400");
+  const [maxSizeMb, setMaxSizeMb] = useState("300");
+  const [busy, setBusy] = useState<string>("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [pendingClear, setPendingClear] = useState<"image" | "document" | "other" | "all" | null>(null);
+
+  const applyOverview = useCallback((ov: MediaCacheOverview) => {
+    setOverview(ov);
+    setMaxFiles(String(ov.maxFiles));
+    setMaxSizeMb(String(ov.maxSizeMb));
+  }, []);
+
+  const reloadFiles = useCallback(async (nextFilter: "all" | "image" | "document" | "other", keepSelection = false) => {
+    try {
+      const list = await api.listMediaCacheFiles(nextFilter);
+      setFiles(list);
+      if (!keepSelection) setSelected(new Set());
+      else setSelected((prev) => new Set([...prev].filter((name) => list.some((f) => f.filename === name))));
+    } catch (err) {
+      setError(String(err));
+    }
+  }, []);
+
+  const reloadAll = useCallback(
+    async (keepSelection = false) => {
+      try {
+        const ov = await api.getMediaCacheOverview();
+        applyOverview(ov);
+        await reloadFiles(filter, keepSelection);
+      } catch (err) {
+        setError(String(err));
+      }
+    },
+    [applyOverview, filter, reloadFiles]
+  );
+
+  useEffect(() => {
+    void reloadAll(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    void reloadFiles(filter, false);
+  }, [filter, reloadFiles]);
+
+  const run = async (tag: string, fn: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(tag);
+    setError("");
+    setNotice("");
+    try {
+      await fn();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const pickDir = () =>
+    run("dir", async () => {
+      const picked = await api.pickMediaCacheDirectory();
+      if (!picked) return;
+      const ov = await api.setMediaCacheDirectory(picked);
+      applyOverview(ov);
+      await reloadFiles(filter, false);
+      setNotice(
+        ov.migratedFiles > 0 || ov.migrateFailedFiles > 0
+          ? t("已切换缓存位置，并自动迁移 {0} 个文件（失败 {1} 个）", ov.migratedFiles, ov.migrateFailedFiles)
+          : t("已切换缓存位置")
+      );
+    });
+
+  const restoreDefaultDir = () =>
+    run("dir", async () => {
+      const ov = await api.setMediaCacheDirectory(null);
+      applyOverview(ov);
+      await reloadFiles(filter, false);
+      setNotice(
+        ov.migratedFiles > 0 || ov.migrateFailedFiles > 0
+          ? t("已恢复默认缓存位置，并自动迁移 {0} 个文件（失败 {1} 个）", ov.migratedFiles, ov.migrateFailedFiles)
+          : t("已恢复默认缓存位置")
+      );
+    });
+
+  const saveLimits = () =>
+    run("limits", async () => {
+      const mf = Math.max(1, Math.floor(Number(maxFiles) || 0));
+      const ms = Math.max(1, Math.floor(Number(maxSizeMb) || 0));
+      if (!Number.isFinite(mf) || !Number.isFinite(ms) || mf <= 0 || ms <= 0) {
+        setError(t("请输入大于 0 的文件数量上限与总容量上限"));
+        return;
+      }
+      const ov = await api.updateMediaCacheLimits(mf, ms);
+      applyOverview(ov);
+      await reloadFiles(filter, true);
+      setNotice(t("已保存上限并立即清理：当前 {0} 个文件，共 {1}", ov.totalFiles, formatFileBytes(ov.totalBytes) || "0KB"));
+    });
+
+  const doClearCategory = (category: "image" | "document" | "other" | "all") =>
+    run("clear", async () => {
+      const ov = await api.clearMediaCacheCategory(category);
+      setPendingClear(null);
+      applyOverview(ov);
+      await reloadFiles(filter, false);
+      setNotice(t("清理完成：当前 {0} 个文件，共 {1}", ov.totalFiles, formatFileBytes(ov.totalBytes) || "0KB"));
+    });
+
+  const deleteSelected = () =>
+    run("delete", async () => {
+      const names = Array.from(selected);
+      if (names.length === 0) return;
+      const ov = await api.deleteMediaCacheFiles(names);
+      setSelected(new Set());
+      applyOverview(ov);
+      await reloadFiles(filter, false);
+      setNotice(t("已删除所选 {0} 个文件", names.length));
+    });
+
+  const toggleSelected = (name: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const allChecked = files.length > 0 && files.every((f) => selected.has(f.filename));
+  const catLabel = (cat: string) => (cat === "image" ? t("图片") : cat === "document" ? t("文档") : t("其他"));
+  const clearLabel = (category: "image" | "document" | "other" | "all") => {
+    switch (category) {
+      case "image":
+        return t("确认清空全部图片？");
+      case "document":
+        return t("确认清空全部文档？");
+      case "other":
+        return t("确认清空全部其他文件？");
+      default:
+        return t("确认清空全部缓存？此操作不可恢复。");
+    }
+  };
+
+  if (!overview) {
+    return (
+      <div className="settings-pane">
+        <div className="card">
+          <div className="card-empty">{t("正在读取协议缓存信息…")}</div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="settings-pane">
+      <div className="card">
+        <div className="card-title">{t("自定义缓存位置")}</div>
+        <div className="card-sub">
+          {t("协议聊天的图片 / 文档 / 其他文件缓存目录；切换目录时自动把原目录已有缓存文件迁移到新目录。")}
+        </div>
+        <div className="kv-row">
+          <span className="kv-label">{t("当前目录")}</span>
+          <div className="row-input grow">
+            <input className="input grow mono" readOnly value={overview.dir} title={overview.dir} />
+            <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => void pickDir()}>
+              {busy === "dir" ? t("迁移中…") : t("选择文件夹…")}
+            </button>
+            <button type="button" className="btn sm" disabled={Boolean(busy) || !overview.isCustom} onClick={() => void restoreDefaultDir()}>
+              {t("恢复默认")}
+            </button>
+          </div>
+        </div>
+        <div className="card-sub mono">{t("默认目录：{0}", overview.defaultDir)}</div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">{t("容量总览与上限设置")}</div>
+        <div className="mc-stats">
+          <div className="mc-stat">
+            <span className="mc-stat-label">{t("总计")}</span>
+            <span className="mc-stat-value">{overview.totalFiles} {t("个文件")}</span>
+            <span className="mc-stat-sub">{formatFileBytes(overview.totalBytes) || "0KB"}</span>
+          </div>
+          <div className="mc-stat">
+            <span className="mc-stat-label">{t("图片")}</span>
+            <span className="mc-stat-value">{overview.image.count}</span>
+            <span className="mc-stat-sub">{formatFileBytes(overview.image.bytes) || "0KB"}</span>
+          </div>
+          <div className="mc-stat">
+            <span className="mc-stat-label">{t("文档")}</span>
+            <span className="mc-stat-value">{overview.document.count}</span>
+            <span className="mc-stat-sub">{formatFileBytes(overview.document.bytes) || "0KB"}</span>
+          </div>
+          <div className="mc-stat">
+            <span className="mc-stat-label">{t("其他文件")}</span>
+            <span className="mc-stat-value">{overview.other.count}</span>
+            <span className="mc-stat-sub">{formatFileBytes(overview.other.bytes) || "0KB"}</span>
+          </div>
+        </div>
+        <div className="kv-row">
+          <span className="kv-label">{t("最大文件数量上限")}</span>
+          <div className="row-input">
+            <input
+              className="input wl-num"
+              type="number"
+              min={10}
+              max={100000}
+              value={maxFiles}
+              onChange={(ev) => setMaxFiles(ev.target.value)}
+              disabled={Boolean(busy)}
+            />
+            <span className="wl-label">{t("个（默认 400）")}</span>
+          </div>
+        </div>
+        <div className="kv-row">
+          <span className="kv-label">{t("最大总容量上限")}</span>
+          <div className="row-input">
+            <input
+              className="input wl-num"
+              type="number"
+              min={1}
+              max={100000}
+              value={maxSizeMb}
+              onChange={(ev) => setMaxSizeMb(ev.target.value)}
+              disabled={Boolean(busy)}
+            />
+            <span className="wl-label">{t("MB（默认 300）")}</span>
+          </div>
+        </div>
+        <div className="pane-top-row">
+          <span className="field-hint">{t("保存后持久化并立即按新上限清理最旧的文件（保留最近 10 分钟内的文件，避免正在读取的文件被打断）")}</span>
+          <button type="button" className="btn primary" disabled={Boolean(busy)} onClick={() => void saveLimits()}>
+            {busy === "limits" ? t("保存中…") : t("保存上限并立即清理")}
+          </button>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">{t("分类清理与部分清理")}</div>
+        <div className="mc-toolbar">
+          <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => setPendingClear("image")}>
+            {t("清空全部图片")}
+          </button>
+          <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => setPendingClear("document")}>
+            {t("清空全部文档")}
+          </button>
+          <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => setPendingClear("other")}>
+            {t("清空全部其他文件")}
+          </button>
+          <button type="button" className="btn sm danger" disabled={Boolean(busy)} onClick={() => setPendingClear("all")}>
+            {t("清空全部缓存")}
+          </button>
+        </div>
+        {pendingClear ? (
+          <div className="mc-toolbar">
+            <span className="inline-error">{clearLabel(pendingClear)}</span>
+            <button type="button" className="btn sm danger" disabled={Boolean(busy)} onClick={() => void doClearCategory(pendingClear)}>
+              {busy === "clear" ? t("清理中…") : t("确认清理")}
+            </button>
+            <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => setPendingClear(null)}>
+              {t("取消")}
+            </button>
+          </div>
+        ) : null}
+
+        <div className="mc-toolbar">
+          <div className="mc-filters">
+            {(["all", "image", "document", "other"] as const).map((f) => (
+              <button
+                key={f}
+                type="button"
+                className={`mac-seg-btn ${filter === f ? "active" : ""}`}
+                onClick={() => setFilter(f)}
+              >
+                {f === "all" ? t("全部") : catLabel(f)}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={files.length === 0}
+            onClick={() => setSelected(allChecked ? new Set() : new Set(files.map((f) => f.filename)))}
+          >
+            {allChecked ? t("取消全选") : t("全选")}
+          </button>
+          <button type="button" className="btn sm danger" disabled={Boolean(busy) || selected.size === 0} onClick={() => void deleteSelected()}>
+            {busy === "delete" ? t("删除中…") : t("删除所选（{0}）", selected.size)}
+          </button>
+          <span className="field-hint">{t("共 {0} 个文件", files.length)}</span>
+        </div>
+
+        <div className="mc-file-list">
+          {files.length === 0 ? (
+            <div className="mc-empty">{t("当前没有符合条件的缓存文件")}</div>
+          ) : (
+            files.map((f) => (
+              <label className="mc-file-row" key={f.filename}>
+                <input type="checkbox" checked={selected.has(f.filename)} onChange={() => toggleSelected(f.filename)} />
+                <span className={`mc-cat ${f.category}`}>{catLabel(f.category)}</span>
+                <span className="mc-file-name" title={f.filename}>
+                  {f.filename}
+                </span>
+                <span className="mc-file-meta">{formatFileBytes(f.sizeBytes) || "0KB"}</span>
+                <span className="mc-file-meta">{f.modifiedMs ? new Date(f.modifiedMs).toLocaleString() : "-"}</span>
+              </label>
+            ))
+          )}
+        </div>
+      </div>
+
+      {notice ? <div className="result-box">{notice}</div> : null}
+      {error ? <div className="inline-error">{tBackend(error)}</div> : null}
+    </div>
+  );
+}
+
 function OptimizePane() {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ convertedToProtocol: number; closedChrome: number; closedWarmViews: number } | null>(null);
@@ -415,7 +746,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v33.1</div>
+          <div className="settings-nav-footer">Helm v33.2</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">
@@ -434,6 +765,7 @@ export function SettingsModal() {
             ) : null}
             {section === "proxy" ? <ProxyPoolModal /> : null}
             {section === "optimize" ? <OptimizePane /> : null}
+            {section === "mediaCache" ? <MediaCachePane /> : null}
           </div>
           {section !== "general" && section !== "proxy" ? (
             <div className="settings-foot-simple">

@@ -276,7 +276,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
       <Composer
         draftKey={`group:${group.id}`}
         providerId="__group__"
-        placeholder={t("给 {0} 发消息（默认全体成员，Enter 发送，Shift+Enter 换行）", group.name)}
+        placeholder={t("给 {0} 发消息", group.name)}
         sending={sending}
         onSend={doSend}
         onError={(m) => setError(m)}

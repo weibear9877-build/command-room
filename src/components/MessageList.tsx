@@ -8,7 +8,13 @@ import type {
 } from "../types";
 import * as api from "../lib/ipc";
 import { notifyInlineError, useStore } from "../lib/store";
-import { getOrCreateMediaBlobUrl, peekCachedMediaUrl } from "../lib/media";
+import {
+  getOrCreateMediaBlobUrl,
+  lookupCachedMediaUrl,
+  peekCachedMediaUrl,
+  rememberCachedMediaUrl,
+  type HelmMediaDragPayload,
+} from "../lib/media";
 import { formatChatDividerTime, formatFileBytes, shouldShowChatTimeDivider } from "../lib/format";
 import { resolveCueAgentAvatar } from "../lib/cue";
 import { renderMarkdown, stripInternalWidgetTags } from "../lib/markdown";
@@ -16,6 +22,33 @@ import { Spinner } from "./common";
 import { t, tBackend } from "../i18n";
 
 const CHAT_PAGE_SIZE = 100;
+
+// v33.2：拖出 Helm 窗口到 Windows 外部（桌面 / 资源管理器 / 微信 / 钉钉 / 网页上传框）——原生 OLE CF_HDROP 拖放。
+// 纯远程外链（localPath 为空）不死等下载：先轻量提示「正在准备本地文件…」，后台拉进缓存，下好后即可秒拖。
+async function startNativeDragOut(payload: HelmMediaDragPayload, name: string): Promise<void> {
+  const cacheFile = (payload.localPath ?? "").trim() || lookupCachedMediaUrl(payload.url ?? "");
+  if (!cacheFile) {
+    notifyInlineError(t("正在准备本地文件…"));
+    try {
+      const res = await api.cacheMediaUrlToCache({
+        url: payload.url,
+        suggestedName: name || "附件",
+        providerId: payload.providerId || null,
+        accountUuid: payload.accountUuid || null,
+      });
+      rememberCachedMediaUrl(payload.url, res.filename);
+      notifyInlineError(t("本地文件已准备好，现在可以直接拖到桌面 / 资源管理器 / 微信等"));
+    } catch (err) {
+      notifyInlineError(err);
+    }
+    return;
+  }
+  try {
+    await api.startNativeFileDrag(cacheFile, name || null);
+  } catch (err) {
+    notifyInlineError(err);
+  }
+}
 
 // ---------- media ----------
 function fileExtBadge(m: GroupMediaAttachment): string {
@@ -30,10 +63,14 @@ function fileExtBadge(m: GroupMediaAttachment): string {
 }
 
 function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachment; providerId: string; accountUuid: string }) {
-  const localPath = item.localPath?.trim() || "";
+  const isWindows = useStore((s) => s.snapshot?.platform === "windows");
+  // v33.2：纯远程外链拉进本地缓存后记住映射，下一次直接命中本地缓存（秒拖 / 秒挂附件）。
+  const localPath = item.localPath?.trim() || lookupCachedMediaUrl(item.url);
   const [src, setSrc] = useState<string>(() => (localPath ? peekCachedMediaUrl(localPath) ?? "" : item.url));
   const [lightbox, setLightbox] = useState(false);
   const broken = item.url.includes("/device-attachments/attachment:") || item.url.startsWith("attachment:");
+  const suppressClickRef = useRef(false);
+  const dragStateRef = useRef<{ startX: number; startY: number; active: boolean; pointerId: number } | null>(null);
 
   useEffect(() => {
     if (!localPath) return;
@@ -70,9 +107,102 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
     }
   };
 
+  // v33.2：指针式拖拽——软件内拖到任意协议聊天 / 群聊输入框松手挂为待发送附件；
+  // 拖出 Helm 窗口外（Windows）则交接给原生 OLE DoDragDrop 文件拖放。
+  const buildDragPayload = (): HelmMediaDragPayload => ({
+    localPath,
+    url: item.url,
+    name,
+    mimeType: item.mimeType ?? "",
+    kind: item.kind,
+    providerId,
+    accountUuid,
+  });
+  const handlePointerDown = (ev: React.PointerEvent<HTMLElement>) => {
+    if (ev.button !== 0) return;
+    const tgt = ev.target as HTMLElement;
+    if (tgt.closest("button, a, input, textarea, video, audio")) return;
+    suppressClickRef.current = false;
+    const el = ev.currentTarget;
+    const st = { startX: ev.clientX, startY: ev.clientY, active: false, pointerId: ev.pointerId };
+    dragStateRef.current = st;
+    const clearHighlight = () => {
+      document.querySelectorAll<HTMLElement>(".composer.drag-over").forEach((x) => x.classList.remove("drag-over"));
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      clearHighlight();
+      document.body.classList.remove("helm-media-dragging");
+      try {
+        el.releasePointerCapture(st.pointerId);
+      } catch {
+        // ignore
+      }
+      dragStateRef.current = null;
+    };
+    const onMove = (e: PointerEvent) => {
+      const cur = dragStateRef.current;
+      if (!cur || e.pointerId !== cur.pointerId) return;
+      if (!cur.active) {
+        if (Math.hypot(e.clientX - cur.startX, e.clientY - cur.startY) < 6) return;
+        cur.active = true;
+        suppressClickRef.current = true;
+        try {
+          el.setPointerCapture(cur.pointerId);
+        } catch {
+          // ignore
+        }
+        document.body.classList.add("helm-media-dragging");
+      }
+      const outside =
+        e.clientX < 0 || e.clientY < 0 || e.clientX > window.innerWidth || e.clientY > window.innerHeight;
+      if (outside) {
+        const payload = buildDragPayload();
+        finish();
+        suppressClickRef.current = true;
+        if (isWindows) void startNativeDragOut(payload, name);
+        return;
+      }
+      const under = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>("[data-helm-composer]");
+      document.querySelectorAll<HTMLElement>(".composer.drag-over").forEach((x) => {
+        if (x !== under) x.classList.remove("drag-over");
+      });
+      if (under) under.classList.add("drag-over");
+    };
+    const onUp = (e: PointerEvent) => {
+      const cur = dragStateRef.current;
+      if (!cur || e.pointerId !== cur.pointerId) return;
+      const wasActive = cur.active;
+      const under = wasActive
+        ? document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>("[data-helm-composer]")
+        : null;
+      finish();
+      if (under) {
+        under.dispatchEvent(new CustomEvent("helm-attach-media", { detail: buildDragPayload() }));
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+  const suppressImgClick = () => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return true;
+    }
+    return false;
+  };
+
   if (item.kind === "image") {
     return (
-      <div className="media-thumb-wrap">
+      <div
+        className="media-thumb-wrap media-drag-source"
+        onPointerDown={handlePointerDown}
+        onDragStart={(ev) => ev.preventDefault()}
+        title={t("拖到输入框可作附件；Windows 下拖出窗口可拖到桌面 / 聊天软件")}
+      >
         {src ? (
           <img
             className="media-img"
@@ -80,7 +210,11 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
             loading="lazy"
             decoding="async"
             alt={name}
-            onClick={() => setLightbox(true)}
+            draggable={false}
+            onClick={() => {
+              if (suppressImgClick()) return;
+              setLightbox(true);
+            }}
           />
         ) : (
           <div className="media-img-placeholder">
@@ -92,7 +226,7 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
         </button>
         {lightbox && src ? (
           <div className="media-lightbox" onClick={() => setLightbox(false)}>
-            <img src={src} alt={name} />
+            <img src={src} alt={name} draggable={false} />
             <div className="media-lightbox-bar" onClick={(ev) => ev.stopPropagation()}>
               <span>{name}</span>
               <button type="button" className="btn sm" onClick={() => void download()}>
@@ -109,7 +243,7 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
   }
   if (item.kind === "video") {
     return (
-      <div className="media-video-wrap">
+      <div className="media-video-wrap media-drag-source" onPointerDown={handlePointerDown} onDragStart={(ev) => ev.preventDefault()}>
         {src ? <video className="media-video" src={src} controls preload="metadata" /> : <Spinner size={12} />}
         <button type="button" className="mini-btn" onClick={() => void download()}>
           {t("下载")}
@@ -119,7 +253,7 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
   }
   if (item.kind === "audio") {
     return (
-      <div className="media-audio-wrap">
+      <div className="media-audio-wrap media-drag-source" onPointerDown={handlePointerDown} onDragStart={(ev) => ev.preventDefault()}>
         {src ? <audio className="media-audio" src={src} controls preload="metadata" /> : <Spinner size={12} />}
         <button type="button" className="mini-btn" onClick={() => void download()}>
           {t("下载")}
@@ -130,7 +264,12 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
   const sizeStr = formatFileBytes(item.sizeBytes);
   const snippet = item.textPreview?.trim().slice(0, 140) ?? "";
   return (
-    <div className="media-doc-card">
+    <div
+      className="media-doc-card media-drag-source"
+      onPointerDown={handlePointerDown}
+      onDragStart={(ev) => ev.preventDefault()}
+      title={t("拖到输入框可作附件；Windows 下拖出窗口可拖到桌面 / 聊天软件")}
+    >
       <div className="media-doc-head">
         <span className="media-ext-badge">{fileExtBadge(item)}</span>
         <div className="media-doc-meta">
