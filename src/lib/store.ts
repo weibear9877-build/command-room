@@ -699,9 +699,13 @@ export async function switchToAccount(providerId: string, uuid: string): Promise
     const snap = await api.switchAccount(providerId, uuid);
     acceptSnapshot(snap);
   } catch (err) {
+    // v35.4（M1）：切换失败 / 被拒时清理 stageFocus，避免舞台停在新号而侧栏仍高亮旧号。
+    const f = state.stageFocus;
+    if (f && f.providerId === providerId && f.uuid === uuid) setState({ stageFocus: null });
     notifyInlineError(err);
   } finally {
-    setState({ switchingKey: null });
+    const sk = state.switchingKey;
+    if (sk && sk.providerId === providerId && sk.uuid === uuid) setState({ switchingKey: null });
   }
   // v33.0 路线B：切换到网页账号只显示右侧状态卡，绝不自动拉起独立浏览器窗口 ——
   // 只有显式点「打开 / 置顶浏览器窗口」、侧栏网页图标、右键菜单或「协议 → 网页」切换才拉起。
