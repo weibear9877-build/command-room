@@ -36,7 +36,7 @@ export function localizeAccountAlias(alias: string | null | undefined): string {
 
 export function isCustomProviderId(providerId: string, state?: ManagerSnapshot | null): boolean {
   if (state?.providers.find((p) => p.id === providerId)?.isCustom) return true;
-  return !["muse", "hark", "cue", "xiaodou", "dot", "gemini", "grok", "instinct", "api", "cli"].includes(
+  return !["muse", "hark", "cue", "xiaodou", "dot", "gemini", "pickle", "grok", "instinct", "api", "cli"].includes(
     providerId
   );
 }
@@ -61,6 +61,8 @@ export function isProtocolOnlyPlatform(platform?: string): boolean {
 
 export function usesNativeDirectStage(acc: AccountRecord | undefined, platform?: string): boolean {
   if (!acc) return false;
+  // v36：Pickle 纯协议、无网页聊天（已登录自动进 DirectChatPane；iOS 未登录另见 Stage 的提示卡）。
+  if (acc.providerId === "pickle") return true;
   if (acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini") return true;
   if (acc.providerId === "xiaodou") {
     return Boolean(acc.lightweightChat) || platform === "android" || platform === "ios";
@@ -75,6 +77,8 @@ export function usesNativeDirectStage(acc: AccountRecord | undefined, platform?:
 
 export function supportsLightweightMode(acc: AccountRecord | undefined, platform?: string): boolean {
   if (!acc) return false;
+  // v36：Pickle 仅协议模式，不显示「协议|网页」切换。
+  if (acc.providerId === "pickle") return false;
   // v35：iOS 端纯协议锁定——不显示任何「协议 / 网页」模式切换入口。
   if (isProtocolOnlyPlatform(platform)) return false;
   const mobile = platform === "android" || platform === "ios";
@@ -549,7 +553,7 @@ export function findBestAvailableAccount(state: ManagerSnapshot, providerId: str
 }
 
 export function formatCookieExpiry(acc: AccountRecord, state?: ManagerSnapshot | null): { tone: string; shortText: string; detailText: string; tooltip: string } | null {
-  if (isCustomProviderId(acc.providerId, state) || acc.authState === "logged_out") return null;
+  if (isCustomProviderId(acc.providerId, state) || acc.authState === "logged_out" || acc.providerId === "pickle") return null;
   if (typeof acc.cookieExpiresAtMs === "number") {
     const diffMs = acc.cookieExpiresAtMs - Date.now();
     const absStr = formatLocalDateTime(acc.cookieExpiresAtMs);

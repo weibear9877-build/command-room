@@ -42,6 +42,7 @@ function fpWaitingKindOf(snap: ManagerSnapshot, acc: AccountRecord): string | nu
   if (acc.providerId === "hark" && snap.harkBrowserWaitingUuid === acc.uuid) return "hark";
   if (acc.providerId === "dot" && snap.dotBrowserWaitingUuid === acc.uuid) return "dot";
   if (acc.providerId === "gemini" && snap.geminiBrowserWaitingUuid === acc.uuid) return "gemini";
+  if (acc.providerId === "pickle" && snap.pickleBrowserWaitingUuid === acc.uuid) return "pickle";
   return null;
 }
 

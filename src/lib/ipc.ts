@@ -53,6 +53,10 @@ import type {
   LanSyncShareInfo,
   ScanQrResult,
   LoginCookieSyncResult,
+  BrowserEnvConfig,
+  PickleSmsSendResult,
+  PickleEffectiveHeadersResp,
+  PickleInviteCheck,
 } from "../types";
 
 const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
@@ -137,6 +141,43 @@ export const updateCustomProvider = (args: {
 /** v35.5：逐平台设置「语言」五档（system 跟随系统 / proxy 跟随代理 / en-US / ja-JP / 手填 BCP-47），重启永久保留。 */
 export const setProviderLaunchLang = (providerId: string, lang: string) =>
   call<ManagerSnapshot>("set_provider_launch_lang", { providerId, lang });
+
+// ---------- v36：Pickle 协议平台（双登录 + 邀请联动 + 请求头高级设置 + 浏览器环境） ----------
+export const sendPickleSmsCode = (uuid: string, phone: string, region?: string) =>
+  call<PickleSmsSendResult>("send_pickle_sms_code", { uuid, phone, region: region ?? null });
+export const loginPickleSmsCode = (uuid: string, phone: string, code: string) =>
+  call<ManagerSnapshot>("login_pickle_sms_code", { uuid, phone, code });
+export const startPickleBrowserLogin = (uuid: string) =>
+  call<ManagerSnapshot>("start_pickle_browser_login", { uuid });
+export const cancelPickleBrowserWaiting = (uuid: string) =>
+  call<ManagerSnapshot>("cancel_pickle_browser_waiting", { uuid });
+export const importPickleCallbackOrToken = (uuid: string, rawInput: string) =>
+  call<ManagerSnapshot>("import_pickle_callback_or_token", { uuid, rawInput });
+export const logoutPickleAccount = (uuid: string) =>
+  call<ManagerSnapshot>("logout_pickle_account", { uuid });
+export const refreshPickleAccountStatus = (uuid: string) =>
+  call<ManagerSnapshot>("refresh_pickle_account_status", { uuid });
+export const setPickleAccountSettings = (args: {
+  uuid: string;
+  profile?: string | null;
+  headersJson?: string | null;
+  invite?: string | null;
+  inviteClear?: boolean | null;
+  browserEnv?: string | null;
+  browserEnvClear?: boolean | null;
+}) => call<ManagerSnapshot>("set_pickle_account_settings", args);
+export const getPickleEffectiveHeaders = (uuid: string) =>
+  call<PickleEffectiveHeadersResp>("get_pickle_effective_headers", { uuid });
+export const syncPickleLatestBuild = (uuid: string) =>
+  call<ManagerSnapshot>("sync_pickle_latest_build", { uuid });
+export const verifyPickleInvite = (uuid: string, input: string) =>
+  call<PickleInviteCheck>("verify_pickle_invite", { uuid, input });
+export const openPickleInviteWindow = (uuid: string, url?: string | null, mobile?: boolean) =>
+  call<ManagerSnapshot>("open_pickle_invite_window", { uuid, url: url ?? null, mobile: mobile ?? false });
+export const setProviderBrowserEnv = (providerId: string, config: BrowserEnvConfig) =>
+  call<ManagerSnapshot>("set_provider_browser_env", { providerId, configJson: JSON.stringify(config) });
+export const setAccountBrowserEnv = (providerId: string, uuid: string, env: string) =>
+  call<ManagerSnapshot>("set_account_browser_env", { providerId, uuid, env });
 /** v35.2：新增自定义平台（站点名称 / 短名 / HTTPS 入口 / 可选允许域名）→ 立即刷新平台列表。 */
 export const addCustomProvider = (args: {
   name: string;

@@ -22,7 +22,7 @@ export const LAUNCH_LANG_QUICK_OPTIONS: ReadonlyArray<{ code: string; label: str
   { code: "id-ID", label: "印尼文" },
 ];
 
-const AI_DEFAULT_EN_PROVIDERS = new Set(["cue", "hark", "muse", "dot", "gemini"]);
+const AI_DEFAULT_EN_PROVIDERS = new Set(["cue", "hark", "muse", "dot", "gemini", "pickle"]);
 
 /** 平台默认语言：cue / hark / muse / dot / gemini 默认英文 en-US；outlook / 小豆 / 自定义平台默认跟随系统。 */
 export function defaultLaunchLang(providerId: string, isCustom: boolean): string {
