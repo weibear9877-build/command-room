@@ -1117,6 +1117,12 @@ mod stub {
   pub fn running_native_window_keys() -> Vec<String> {
     Vec::new()
   }
+  /// v33.2：非 Windows 无独立原生浏览器窗口实例。
+  pub fn running_web_uuids() -> Vec<String> {
+    Vec::new()
+  }
+  /// v33.2：非 Windows 无运行窗口事件。
+  pub fn notify_running_web_changed() {}
   /// v29（问题 #7）：非 Windows 无贴靠轮询线程，空实现。
   pub fn wake_poller() {}
   /// v29（问题 #1）：非 Windows 无指纹内核待注入 Cookie 队列，空实现。
@@ -7336,6 +7342,37 @@ mod imp {
       .collect()
   }
 
+  /// v33.2：侧栏左侧竖条 —— 当前正在运行的独立 Moltskin 浏览器窗口的账号 uuid 列表（按账号去重、排序）。
+  /// 只统计可见的独立网页窗口（native_window && !hidden_rescue，排除 auth:<uuid> 授权窗口与隐藏协议兜底内核）。
+  /// 仅读内存运行表，不做任何进程探测 / CDP，开销极小、绝不阻塞。
+  pub fn running_web_uuids() -> Vec<String> {
+    let mut out: Vec<String> = lock_state()
+      .accounts
+      .iter()
+      .filter(|(k, i)| !i.hidden_rescue && (i.native_window || i.detached) && !k.starts_with("auth:"))
+      .map(|(k, _)| k.clone())
+      .collect();
+    out.sort();
+    out
+  }
+
+  /// v33.2：运行中网页窗口集合变化时 emit `fp-running-changed` 事件（由轮询线程每帧调用，集合未变时零开销）。
+  pub fn notify_running_web_changed() {
+    let cur = running_web_uuids();
+    static LAST: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    let mut last = LAST
+      .get_or_init(|| Mutex::new(Vec::new()))
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    if *last == cur {
+      return;
+    }
+    *last = cur.clone();
+    if let Some(app) = APP_HANDLE.get() {
+      let _ = app.emit("fp-running-changed", serde_json::json!({ "uuids": cur }));
+    }
+  }
+
   /// v31.2：读取 Chrome 顶层窗口标题（纯 Win32 GetWindowTextW，零 CDP、零侵入）。
   fn chrome_window_title(hwnd: Hwnd) -> String {
     if hwnd.is_null() {
@@ -9295,6 +9332,8 @@ mod imp {
             });
           }
         }
+        // v33.2：运行中网页窗口集合变化时通知前端（侧栏蓝条 / 折叠态等即时刷新，集合未变时零开销）。
+        notify_running_web_changed();
         wait_ms = if fast_next { 8 } else { FP_POLL_INTERVAL_MS };
         }
       });

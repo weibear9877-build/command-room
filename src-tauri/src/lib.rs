@@ -10,6 +10,7 @@ mod group_transport;
 mod im_channel;
 #[cfg(desktop)]
 mod mcp_bridge;
+mod native_drag;
 mod note_agent;
 mod observability;
 mod platform;
@@ -4175,17 +4176,197 @@ async fn apply_fp_browser_ui_prefs_to_all(
 }
 
 /// v33.1：侧栏账号行代理延迟徽标 —— 只读缓存并后台去重低频探测，立即返回（绝不阻塞 UI）。
+/// v33.2：`force = Some(true)`（侧栏「立即测速」按钮）跳过 5 分钟缓存，立即对全部账号代理重测一遍。
 #[tauri::command]
 async fn get_account_proxy_latencies(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
+  force: Option<bool>,
 ) -> Result<Vec<session_manager::AccountProxyLatency>, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以读取代理延迟".to_string());
   }
   let mgr_arc = mgr.inner().clone();
-  Ok(mgr_arc.get_account_proxy_latencies(&app).await)
+  Ok(
+    mgr_arc
+      .get_account_proxy_latencies(&app, force.unwrap_or(false))
+      .await,
+  )
+}
+
+/// v33.2：侧栏左侧竖条 —— 当前正在运行的独立 Moltskin 浏览器窗口的账号 UUID 列表（只读内存运行表，绝不阻塞）。
+#[tauri::command]
+async fn list_fp_running_uuids(webview: tauri::Webview) -> Result<Vec<String>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取运行中的浏览器窗口".to_string());
+  }
+  Ok(fp_browser::running_web_uuids())
+}
+
+/// v33.2：把协议聊天的媒体缓存文件拖到 Windows 其他软件（桌面 / 资源管理器 / 微信 / 钉钉 / 网页上传框）。
+/// 按原本文件名在 `%TEMP%\\helm-drag\\<随机短目录>\\` 建硬链接（失败则复制），再启动原生 OLE `DoDragDrop`。
+#[tauri::command]
+async fn start_native_file_drag(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  cache_file: String,
+  display_name: Option<String>,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以拖拽文件".to_string());
+  }
+  let safe = session_manager::safe_media_cache_filename(&cache_file)?;
+  let app_data_dir = mgr.app_data_dir().await;
+  let src = session_manager::resolve_media_cache_dir_for(&app_data_dir).join(&safe);
+  let temp = native_drag::prepare_drag_temp_file(&src, display_name.as_deref())?;
+  let temp_str = temp.to_string_lossy().into_owned();
+  native_drag::start_ole_file_drag(temp)?;
+  // 每次拖出顺手清理过期临时目录（保留最近 10 分钟，防目标程序异步读取中断）。
+  native_drag::cleanup_stale_drag_dirs(600);
+  Ok(temp_str)
+}
+
+/// v33.2：拖拽消息里的纯远程外链文件时，由后端带账号 Cookie / 代理拉进媒体缓存（不阻塞主线程；下好后可秒拖）。
+#[tauri::command]
+async fn cache_media_url_to_cache(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  url: String,
+  suggested_name: Option<String>,
+  provider_id: Option<String>,
+  account_uuid: Option<String>,
+) -> Result<CachedMediaPayload, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以缓存消息文件".to_string());
+  }
+  let mgr_arc = mgr.inner().clone();
+  mgr_arc
+    .cache_media_url_for_attach(&app, url, suggested_name, provider_id, account_uuid)
+    .await
+}
+
+/// v33.2：「协议缓存」面板总览（当前目录、上限、总数量/体积与分类统计）。
+#[tauri::command]
+async fn get_media_cache_overview(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<session_manager::MediaCacheOverview, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取协议缓存".to_string());
+  }
+  Ok(mgr.media_cache_overview().await)
+}
+
+/// v33.2：「协议缓存」文件明细（filter: all / image / document / other）。
+#[tauri::command]
+async fn list_media_cache_files(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  filter: Option<String>,
+) -> Result<Vec<session_manager::MediaCacheFileItem>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取协议缓存".to_string());
+  }
+  mgr.list_media_cache_files(filter).await
+}
+
+/// v33.2：选择协议缓存文件夹（tauri-plugin-dialog 选目录）。
+#[tauri::command]
+async fn pick_media_cache_directory(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Option<String>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以选择协议缓存目录".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    use tauri_plugin_dialog::DialogExt;
+    let app_data_dir = mgr.app_data_dir().await;
+    let current = session_manager::resolve_media_cache_dir_for(&app_data_dir);
+    let mut dialog = app.dialog().file().set_parent(&webview.window());
+    if current.is_dir() {
+      dialog = dialog.set_directory(current);
+    } else if let Ok(home) = app.path().home_dir() {
+      dialog = dialog.set_directory(home);
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    dialog.pick_folder(move |path| {
+      let _ = sender.send(path);
+    });
+    receiver
+      .await
+      .map_err(|_| "无法打开目录选择器".to_string())?
+      .map(|path| {
+        path.into_path()
+          .map_err(|err| err.to_string())?
+          .into_os_string()
+          .into_string()
+          .map_err(|_| "目录路径包含不支持的字符".to_string())
+      })
+      .transpose()
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr);
+    Err("当前平台不支持选择文件夹".to_string())
+  }
+}
+
+/// v33.2：切换协议缓存目录（None = 恢复默认）——自动迁移原目录已有缓存文件并持久化。
+#[tauri::command]
+async fn set_media_cache_directory(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  new_dir: Option<String>,
+) -> Result<session_manager::MediaCacheOverview, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换协议缓存目录".to_string());
+  }
+  mgr.set_media_cache_directory(new_dir).await
+}
+
+/// v33.2：保存协议缓存容量上限（最大文件数 / 最大总容量 MB），持久化并立即按新上限清理。
+#[tauri::command]
+async fn update_media_cache_limits(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  max_files: u32,
+  max_size_mb: u32,
+) -> Result<session_manager::MediaCacheOverview, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改协议缓存上限".to_string());
+  }
+  mgr.update_media_cache_limits(max_files, max_size_mb).await
+}
+
+/// v33.2：删除协议缓存中勾选的部分文件。
+#[tauri::command]
+async fn delete_media_cache_files(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  filenames: Vec<String>,
+) -> Result<session_manager::MediaCacheOverview, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以清理协议缓存".to_string());
+  }
+  mgr.delete_media_cache_files(filenames).await
+}
+
+/// v33.2：按分类一键清理协议缓存（image / document / other / all）。
+#[tauri::command]
+async fn clear_media_cache_category(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  category: String,
+) -> Result<session_manager::MediaCacheOverview, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以清理协议缓存".to_string());
+  }
+  mgr.clear_media_cache_category(category).await
 }
 
 #[tauri::command]
@@ -4424,6 +4605,8 @@ pub fn run() {
   builder
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
+      // v33.2：启动时清理过期的 `%TEMP%\\helm-drag\\` 拖出临时目录（保留最近 10 分钟，防异步读取中断）。
+      native_drag::cleanup_stale_drag_dirs(600);
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
 
@@ -5005,6 +5188,16 @@ pub fn run() {
       extract_fp_browser_ui_template,
       apply_fp_browser_ui_prefs_to_all,
       get_account_proxy_latencies,
+      list_fp_running_uuids,
+      start_native_file_drag,
+      cache_media_url_to_cache,
+      get_media_cache_overview,
+      list_media_cache_files,
+      pick_media_cache_directory,
+      set_media_cache_directory,
+      update_media_cache_limits,
+      delete_media_cache_files,
+      clear_media_cache_category,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
