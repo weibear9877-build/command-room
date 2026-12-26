@@ -10,6 +10,11 @@ use tauri::{
 #[cfg(target_os = "ios")]
 tauri::ios_plugin_binding!(init_plugin_account_session);
 
+/// v35：iOS 端纯协议单锁——任何要拉起 WKWebView 网页会话 / 外部浏览器授权页的调用一律拦截。
+#[cfg(target_os = "ios")]
+const IOS_PROTOCOL_ONLY_MESSAGE: &str =
+  "iOS 版仅支持纯协议模式，请在电脑端指纹浏览器登录后同步";
+
 #[cfg(mobile)]
 pub struct MobileSessionBridge<R: Runtime>(pub PluginHandle<R>);
 
@@ -203,13 +208,21 @@ pub async fn open_account_session(
   app: &AppHandle,
   payload: OpenMobileAccountPayload,
 ) -> Result<(), String> {
-  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
-  bridge
-    .0
-    .run_mobile_plugin_async::<serde_json::Value>("openAccountSession", payload)
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (app, payload);
+    return Err(IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+  }
+  #[cfg(not(target_os = "ios"))]
+  {
+    let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+    bridge
+      .0
+      .run_mobile_plugin_async::<serde_json::Value>("openAccountSession", payload)
+      .await
+      .map(|_| ())
+      .map_err(|e| e.to_string())
+  }
 }
 
 #[cfg(mobile)]
@@ -378,16 +391,24 @@ pub async fn export_profile_cookies(
 
 #[cfg(mobile)]
 pub async fn open_external_url(app: &AppHandle, url: &str) -> Result<(), String> {
-  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
-  bridge
-    .0
-    .run_mobile_plugin_async::<serde_json::Value>(
-      "openExternalUrl",
-      serde_json::json!({ "url": url }),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (app, url);
+    return Err(IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+  }
+  #[cfg(not(target_os = "ios"))]
+  {
+    let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+    bridge
+      .0
+      .run_mobile_plugin_async::<serde_json::Value>(
+        "openExternalUrl",
+        serde_json::json!({ "url": url }),
+      )
+      .await
+      .map(|_| ())
+      .map_err(|e| e.to_string())
+  }
 }
 
 #[cfg(target_os = "android")]
@@ -418,20 +439,8 @@ pub async fn authenticate_web_session(
   callback_scheme: &str,
   ephemeral: bool,
 ) -> Result<String, String> {
-  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
-  let resp: MobileWebAuthResponse = bridge
-    .0
-    .run_mobile_plugin_async(
-      "authenticateWebSession",
-      serde_json::json!({
-        "url": url,
-        "callbackScheme": callback_scheme,
-        "ephemeral": ephemeral,
-      }),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-  Ok(resp.callback_url)
+  let _ = (app, url, callback_scheme, ephemeral);
+  Err(IOS_PROTOCOL_ONLY_MESSAGE.to_string())
 }
 
 #[cfg(mobile)]
