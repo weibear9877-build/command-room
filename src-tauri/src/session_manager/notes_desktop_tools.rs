@@ -2539,6 +2539,75 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// v35.1：「管理账号与平台」——编辑自定义站点（名称 / 短名 / 入口地址 / 允许域名）。
+  /// 只更新站点定义并刷新 provider 注册表，绝不删除或改动该平台下已有账号、资料目录、Cookie 与指纹。
+  pub async fn update_custom_provider(
+    &self,
+    app: &AppHandle,
+    raw_provider_id: &str,
+    raw_name: &str,
+    raw_short_name: Option<&str>,
+    raw_entry_url: &str,
+    raw_allowed_hosts: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider_id)
+      .filter(|p| p.is_custom())
+      .ok_or_else(|| "无效的自定义站点标识".to_string())?;
+    let name = raw_name.trim().chars().take(40).collect::<String>();
+    if name.is_empty() {
+      return Err("站点名称不能为空".to_string());
+    }
+    let parsed_url = Url::parse(raw_entry_url.trim())
+      .map_err(|_| "请输入合法的 HTTPS 站点地址（例如 https://chatgpt.com/）".to_string())?;
+    if parsed_url.scheme() != "https"
+      || parsed_url.host_str().is_none_or(|h| h.trim().is_empty())
+    {
+      return Err("自定义站点仅支持 HTTPS 协议与有效域名".to_string());
+    }
+    let short_name = raw_short_name
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(|s| s.chars().take(16).collect::<String>())
+      .unwrap_or_else(|| name.chars().take(12).collect());
+    let mut allowed_hosts = Vec::new();
+    for raw in raw_allowed_hosts {
+      let clean = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches('.')
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+      if !clean.is_empty() && !allowed_hosts.contains(&clean) {
+        allowed_hosts.push(clean);
+      }
+    }
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(rec) = locked
+        .store
+        .custom_providers
+        .iter_mut()
+        .find(|p| p.id == provider_id.as_str())
+      else {
+        return Err("未找到目标自定义站点".to_string());
+      };
+      rec.name = name.clone();
+      rec.short_name = short_name;
+      rec.entry_url = parsed_url.to_string();
+      rec.allowed_hosts = allowed_hosts;
+      crate::providers::sync_custom_providers(&locked.store.custom_providers);
+      locked.persist_metadata()?;
+      self.mark_store_dirty();
+      locked.notice = Some(format!("已更新自定义站点「{name}」"));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
   pub async fn export_chat_markdown(
     &self,
     app: &AppHandle,

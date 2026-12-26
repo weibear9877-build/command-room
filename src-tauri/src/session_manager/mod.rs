@@ -2947,7 +2947,6 @@ impl SessionManager {
     }
     #[cfg(mobile)]
     {
-      let _ = app;
       static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
       let _sync_guard = SYNC_LOCK.lock().await;
       let (pools, relay_proxy, accounts) = {
@@ -2973,6 +2972,15 @@ impl SessionManager {
             &account.uuid, "", Vec::new(), None, false,
           );
         }
+      }
+      // v35.1：移动端 sing-box 启动/端口监听就绪后 emit `fp-proxy-latency` 并带 force: true，
+      // 让侧栏对已配置代理的账号自动补测并刷新成真实毫秒数（就绪前先显示 `--`）。
+      if result.is_ok() {
+        let ts = crate::storage::now_ms();
+        let _ = app.emit(
+          "fp-proxy-latency",
+          serde_json::json!({ "ts": ts, "force": true, "source": "singbox-mobile-ready" }),
+        );
       }
       result?;
     }

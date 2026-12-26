@@ -3755,10 +3755,13 @@ impl SessionManager {
         continue;
       }
       if plan.keys.is_empty() {
+        // v35.1：账号已配置代理（订阅池 / 链式代理）但本地 sing-box 端口尚未就绪（get_pool_local_nodes 为空）
+        // 时先返回 "pending"（前端显示 `--`），不标红「超时」；等 sing-box 就绪后 backend 会 emit
+        // fp-proxy-latency(force) 自动补测刷新成真实毫秒数。
         out.push(AccountProxyLatency {
           provider_id: plan.provider_id.clone(),
           uuid: plan.uuid.clone(),
-          status: "fail".to_string(),
+          status: "pending".to_string(),
           latency_ms: None,
         });
         continue;

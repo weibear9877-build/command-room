@@ -938,18 +938,16 @@ impl SessionManager {
   ) -> Result<(), String> {
     #[cfg(windows)]
     {
-      let (profile_dir, proxy_url) = {
+      let (profile_dir, proxy_url, provider_id) = {
         let locked = self.inner.lock().await;
-        let proxy = locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.uuid == uuid)
+        let account = locked.store.accounts.iter().find(|a| a.uuid == uuid);
+        let proxy = account
           .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten());
         let dir = profile_dir_override
           .map(|p| p.to_path_buf())
           .unwrap_or_else(|| locked.app_data_dir.join("profiles").join(uuid));
-        (dir, proxy)
+        let provider_id = account.map(|a| a.provider_id.as_str().to_string());
+        (dir, proxy, provider_id)
       };
       let app_owned = app.clone();
       let uuid_owned = uuid.to_string();
@@ -961,6 +959,7 @@ impl SessionManager {
           &url_owned,
           Some(profile_dir.as_path()),
           proxy_url.as_ref(),
+          provider_id.as_deref(),
         )
       })
       .await
