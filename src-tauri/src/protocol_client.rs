@@ -5,7 +5,73 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-pub const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+// v34（修改协议聊天机器人特征）：原硬编码的 `CHROME_UA`（Mac Chrome 136）已删除。
+// 各协议端改用 `crate::fp_browser::protocol_chrome_ua()` —— 它只读探测本机指纹内核的真实 Chromium
+// 主版本（如 159）并生成一致的 Windows Chrome UA；配套的 `sec-ch-ua*` 头用
+// `crate::fp_browser::insert_protocol_chrome_headers(&mut headers)` 写入。
+
+// ---------- v34：请求节奏随机化（轻量抖动；供各协议模块与轮询/重试循环共用） ----------
+
+/// v34：在 `[min_ms, max_ms]` 之间均匀随机取一个毫秒数（`max_ms < min_ms` 时自动交换）。
+pub fn jitter_ms(min_ms: u64, max_ms: u64) -> u64 {
+  use rand::Rng as _;
+  let (a, b) = if max_ms >= min_ms {
+    (min_ms, max_ms)
+  } else {
+    (max_ms, min_ms)
+  };
+  if a == b {
+    return a;
+  }
+  rand::thread_rng().gen_range(a..=b)
+}
+
+/// v34：围绕基准值 `base_ms` 做 ±`spread_ms` 的随机浮动（下限夹到 0）。
+pub fn jitter_around_ms(base_ms: u64, spread_ms: u64) -> u64 {
+  let lo = base_ms.saturating_sub(spread_ms);
+  let hi = base_ms.saturating_add(spread_ms);
+  jitter_ms(lo, hi)
+}
+
+/// v34：把固定间隔换成带随机浮动的 Duration（±`spread_ms`）。
+pub fn jittered_duration(base_ms: u64, spread_ms: u64) -> Duration {
+  Duration::from_millis(jitter_around_ms(base_ms, spread_ms))
+}
+
+/// v34：把固定毫秒数换成带随机浮动的毫秒数（±`spread_ms`）。
+pub fn jittered_ms(base_ms: u64, spread_ms: u64) -> u64 {
+  jitter_around_ms(base_ms, spread_ms)
+}
+
+/// v34：随机 sleep `[min_ms, max_ms]`（多步请求之间的随机微停顿）。
+pub async fn jitter_sleep(min_ms: u64, max_ms: u64) {
+  tokio::time::sleep(Duration::from_millis(jitter_ms(min_ms, max_ms))).await;
+}
+
+/// v34：多步刷新/聊天步骤之间的轻量停顿（默认 100–400ms，不拖慢正常聊天首字响应）。
+pub async fn step_jitter() {
+  jitter_sleep(100, 400).await;
+}
+
+/// v34：Cue 刷新接口之间的随机抖动（150–550ms）。
+pub async fn cue_step_jitter() {
+  jitter_sleep(150, 550).await;
+}
+
+/// v34：多账号批量初始化/刷新时按序号错峰（第 0 个不等；之后每个再叠加 60–220ms 随机微延迟），
+/// 避免同一毫秒并发打到同一平台。
+pub async fn stagger_account_delay(index: usize) {
+  if index == 0 {
+    return;
+  }
+  jitter_sleep(60, 220).await;
+}
+
+/// v34：抖动后的重试/轮询间隔（带 ±20% 浮动，最小 50ms 保持可用性）。
+pub fn poll_interval_jittered(base_ms: u64) -> Duration {
+  let spread = (base_ms / 5).max(25);
+  Duration::from_millis(jitter_around_ms(base_ms, spread).max(50))
+}
 
 static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> = OnceLock::new();
 
@@ -55,7 +121,7 @@ pub fn build_fresh_protocol_http_client(
   let mut builder = crate::platform::new_reqwest_client_builder_with_alpn(true)
     .http1_only()
     .tcp_nodelay(true)
-    .user_agent(CHROME_UA)
+    .user_agent(crate::fp_browser::protocol_chrome_ua())
     .connect_timeout(Duration::from_secs(connect_timeout_secs))
     .timeout(Duration::from_secs(timeout_secs));
   if is_dynamic {
@@ -85,7 +151,7 @@ pub fn build_fresh_http1_protocol_client(
 ) -> Result<reqwest::Client, String> {
   let connect_timeout_secs = timeout_secs.clamp(8, 18);
   let mut builder = crate::platform::new_reqwest_client_builder_with_alpn(true)
-    .user_agent(CHROME_UA)
+    .user_agent(crate::fp_browser::protocol_chrome_ua())
     .http1_only()
     .tcp_nodelay(true)
     .pool_max_idle_per_host(0)
@@ -865,7 +931,7 @@ pub async fn fetch_media_response_with_timeout(
     let mut builder = crate::platform::new_reqwest_client_builder()
       .no_proxy()
       .redirect(reqwest::redirect::Policy::none())
-      .user_agent(CHROME_UA)
+      .user_agent(crate::fp_browser::protocol_chrome_ua())
       .connect_timeout(Duration::from_secs(10))
       .timeout(deadline.checked_duration_since(tokio::time::Instant::now())?);
     let matched = system_proxy.as_ref().and_then(|matcher| {

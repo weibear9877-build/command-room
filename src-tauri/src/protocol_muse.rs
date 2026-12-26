@@ -275,23 +275,8 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
     reqwest::header::ACCEPT,
     reqwest::header::HeaderValue::from_static("application/json"),
   );
-  // v23：与 148 内核（Windows Chromium 148）保持一致，避免 UA / 平台与真实浏览器矛盾触发风控。
-  h.insert(
-    reqwest::header::USER_AGENT,
-    reqwest::header::HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"),
-  );
-  h.insert(
-    reqwest::header::HeaderName::from_static("sec-ch-ua"),
-    reqwest::header::HeaderValue::from_static("\"Chromium\";v=\"148\", \"Not_A Brand\";v=\"24\""),
-  );
-  h.insert(
-    reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
-    reqwest::header::HeaderValue::from_static("?0"),
-  );
-  h.insert(
-    reqwest::header::HeaderName::from_static("sec-ch-ua-platform"),
-    reqwest::header::HeaderValue::from_static("\"Windows\""),
-  );
+  // v34（修改协议聊天机器人特征）：UA 与 sec-ch-ua* 动态对齐本机指纹内核真实版本（原写死 Chrome/148 已删除）
+  crate::fp_browser::insert_protocol_chrome_headers(&mut h);
   h.insert(
     reqwest::header::HeaderName::from_static("sec-fetch-site"),
     reqwest::header::HeaderValue::from_static("same-origin"),
@@ -1156,6 +1141,8 @@ pub async fn fetch_account_status(
     .and_then(|g| g.clone())
     .unwrap_or_else(|| DEFAULT_MUSE_SUB_ACTION_ID.to_string());
 
+  // v34：会话校验 → 额度查询 之间插 100–400ms 随机抖动
+  crate::protocol_client::step_jitter().await;
   let mut parsed = post_muse_sub_action(&client, cookie_header, &action_id).await;
   if parsed.is_none() {
     // v31.16：旧 ID 失效时全量扫描首页 / settings 的脚本块，逐个验证候选 ID。
@@ -1165,6 +1152,7 @@ pub async fn fetch_account_status(
         continue;
       }
       tried.push(fresh_id.clone());
+      crate::protocol_client::jitter_sleep(100, 400).await;
       if let Some(res) = post_muse_sub_action(&client, cookie_header, &fresh_id).await {
         if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
           *g = Some(fresh_id);
@@ -1201,7 +1189,10 @@ async fn post_muse_json_with_retry(
       client.clone()
     } else {
       evict_protocol_http_client(proxy_url);
-      tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt - 1])).await;
+      // v34：重试退避由固定 [350, 950]ms 改为带 ±30% 随机浮动
+      let base = BACKOFF_MS[attempt - 1];
+      let wait = crate::protocol_client::jitter_around_ms(base, base * 3 / 10);
+      tokio::time::sleep(Duration::from_millis(wait)).await;
       match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, timeout_secs) {
         Ok(c) => c,
         Err(_) => return Err(last_err.unwrap_or_else(|| "初始化重试 HTTP 客户端失败".to_string())),
@@ -1341,7 +1332,9 @@ pub async fn fetch_gateway_creds(
       if rem <= Duration::from_millis(200) {
         break 'wake_loop;
       }
-      tokio::time::sleep(rem.min(Duration::from_millis(1800))).await;
+      // v34：VM 租约轮询间隔由固定 1800ms 改为带随机浮动的 1300–2100ms
+      let wait_ms = crate::protocol_client::jitter_ms(1300, 2100);
+      tokio::time::sleep(rem.min(Duration::from_millis(wait_ms))).await;
     }
   }
 
@@ -3185,7 +3178,9 @@ async fn connect_muse_noise_with_refresh(
   let mut last_ws_err = None;
   for attempt in 0..3 {
     if attempt > 0 {
-      tokio::time::sleep(Duration::from_millis(800)).await;
+      // v34：重连间隔由固定 800ms 改为带随机浮动的 520–1080ms
+      let wait_ms = crate::protocol_client::jitter_around_ms(800, 280);
+      tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
     let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, force_refresh_first || attempt > 0).await {
       ProtocolOutcome::Ok(c) => c,
@@ -6714,7 +6709,7 @@ async fn stream_muse_reply_core_ext(
     }
 
     if state.last_text_at.elapsed() >= Duration::from_secs(1)
-      && last_probe_at.elapsed() >= Duration::from_millis(2000)
+      && last_probe_at.elapsed() >= Duration::from_millis(crate::protocol_client::jitter_around_ms(2000, 600))
     {
       last_probe_at = Instant::now();
       if let Some(approval) = fetch_matching_pending_approval(
@@ -6961,7 +6956,7 @@ async fn stream_muse_reply_core_ext(
           }
         }
         if state.last_text_at.elapsed() >= Duration::from_secs(1)
-          && last_probe_at.elapsed() >= Duration::from_millis(2000)
+          && last_probe_at.elapsed() >= Duration::from_millis(crate::protocol_client::jitter_around_ms(2000, 600))
         {
           last_probe_at = Instant::now();
           if let Some(approval) = fetch_matching_pending_approval(
@@ -7478,7 +7473,9 @@ async fn fetch_matching_pending_approval_with_retry(
     return Some(ap);
   }
   for delay_ms in [350u64, 650u64] {
-    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    // v34：重试间隔带 ±30% 随机浮动
+    let wait_ms = crate::protocol_client::jitter_around_ms(delay_ms, delay_ms * 3 / 10);
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     if let Some(ap) =
       fetch_matching_pending_approval(conn, ignored_ids, baseline_other_ids, session_id).await
     {
@@ -7659,7 +7656,9 @@ pub async fn send_side_chat_prompt_with_title(
       if let Some(stream_err) = conn.stream_errors.remove(&stream_sid) {
         return ProtocolOutcome::FallbackWebView(format!("Muse 旁聊请求失败: {stream_err}"));
       }
-      tokio::time::sleep(Duration::from_millis(700)).await;
+      // v34：旁聊轮询间隔由固定 700ms 改为带随机浮动的 500–900ms
+      let wait_ms = crate::protocol_client::jitter_around_ms(700, 200);
+      tokio::time::sleep(Duration::from_millis(wait_ms)).await;
       let Ok((st, hist_val)) = conn
         .unary_json(SERVICE_DAEMON, "GET", &poll_path, &[], Duration::from_secs(10))
         .await
@@ -8085,7 +8084,8 @@ async fn send_on_connected_muse(
   for send_attempt in 0..2 {
     if send_attempt > 0 {
       evict_muse_creds_cache(cookie_header, proxy_url);
-      tokio::time::sleep(Duration::from_millis(300)).await;
+      let wait_ms = crate::protocol_client::jitter_around_ms(300, 100);
+      tokio::time::sleep(Duration::from_millis(wait_ms)).await;
       let client = match build_protocol_http_client(proxy_url, 30) {
         Ok(c) => c,
         Err(e) => return ProtocolOutcome::FallbackWebView(e),
@@ -8881,14 +8881,16 @@ async fn fetch_muse_http_bytes(
     if cookie_header.trim().is_empty()
       || !crate::protocol_client::is_provider_first_party_media_url(&provider_id, url)
     {
-      tokio::time::sleep(Duration::from_millis(600)).await;
+      let wait_ms = crate::protocol_client::jitter_around_ms(600, 200);
+      tokio::time::sleep(Duration::from_millis(wait_ms)).await;
       return try_once(false).await;
     }
   }
   if let Some(res) = try_once(true).await {
     return Some(res);
   }
-  tokio::time::sleep(Duration::from_millis(600)).await;
+  let wait_ms = crate::protocol_client::jitter_around_ms(600, 200);
+  tokio::time::sleep(Duration::from_millis(wait_ms)).await;
   try_once(true).await
 }
 
@@ -9432,7 +9434,8 @@ pub(crate) async fn download_studio_muse_media(
   if let Some(rp) = remote_path.map(str::trim).filter(|s| !s.is_empty()) {
     for attempt in 0..2 {
       if attempt > 0 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let wait_ms = crate::protocol_client::jitter_around_ms(500, 170);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
       }
       if let Ok(client) = build_protocol_http_client(proxy_url, 30) {
         if let ProtocolOutcome::Ok(mut conn) =

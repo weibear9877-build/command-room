@@ -1026,6 +1026,348 @@ pub struct CdpFetchResponse {
   pub body: Vec<u8>,
 }
 
+// =====================================================================================
+// v34（修改协议聊天机器人特征）：指纹内核真实版本只读探测 + 动态 Windows Chrome 请求头
+//
+// 目标：协议端（Cue / Dot / Gemini / 小豆 / Hark / Muse）发出的 User-Agent 与 `sec-ch-ua*`
+// 不再写死 148 / 131 / 136 / Mac，而是对齐「本机当前正在使用的指纹内核」的真实 Chromium 版本。
+//
+// 铁律：这里是**只读**探测——不安装、不启动、不改写任何内核文件，不改 `chrome.exe` 的清单/
+// 版本资源，也不碰 `--moltskin-*` 参数与账号资料。读不到时兜底为当前固定 Moltskin 内核版本。
+// =====================================================================================
+
+/// v34：读不到本机内核版本时的兜底（当前固定 Moltskin 内核 159.0.8154.59）。
+pub const FP_KERNEL_FALLBACK_VERSION: &str = FP_KERNEL_PINNED_TAG;
+
+static PROTOCOL_KERNEL_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static PROTOCOL_CHROME_UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static PROTOCOL_SEC_CH_UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 从一段文本里提取第一个「数字.数字[.数字[.数字]]」形态的版本号（最多 4 段数字）。
+/// 例如 `159.0.8154.59.manifest` → `159.0.8154.59`；`Chrome/148.0.0.0` → `148.0.0.0`。
+pub fn extract_version_like(raw: &str) -> Option<String> {
+  let bytes = raw.as_bytes();
+  let mut i = 0usize;
+  while i < bytes.len() {
+    if !bytes[i].is_ascii_digit() {
+      i += 1;
+      continue;
+    }
+    let start = i;
+    let mut dots = 0usize;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+      if bytes[i] == b'.' {
+        dots += 1;
+      }
+      i += 1;
+    }
+    let cand = raw[start..i].trim_matches('.');
+    if dots >= 1 {
+      let segs: Vec<&str> = cand.split('.').filter(|s| !s.is_empty()).collect();
+      if segs.len() >= 2
+        && segs.len() <= 4
+        && segs.iter().all(|s| !s.is_empty() && s.parse::<u32>().is_ok())
+      {
+        return Some(segs.join("."));
+      }
+    }
+  }
+  None
+}
+
+/// v34：当前生效的内核可执行文件候选（只读查找，与 `resolve_chrome` 的查找顺序一致：
+/// 环境变量覆盖 → 「切换 / 替换内核」保存的选择 → 程序目录 / `%LOCALAPPDATA%` / `Program Files` 下的 `moltskin-159`）。
+fn fp_kernel_version_probe_candidates() -> Vec<std::path::PathBuf> {
+  let mut out: Vec<std::path::PathBuf> = Vec::new();
+  if let Ok(raw) = std::env::var("COMMAND_ROOM_FP_CHROMIUM") {
+    let p = std::path::PathBuf::from(raw.trim().trim_matches('"'));
+    if p.is_file() {
+      out.push(p);
+    }
+  }
+  if let Some(cfg) = fp_app_config_dir() {
+    if let Ok(raw) = std::fs::read_to_string(cfg.join(".fp_active_kernel")) {
+      let p = std::path::PathBuf::from(raw.trim().trim_matches('"'));
+      if p.is_file() {
+        out.push(p);
+      }
+    }
+  }
+  if let Ok(exe) = std::env::current_exe() {
+    if let Some(dir) = exe.parent() {
+      out.push(dir.join(FP_KERNEL_INSTALL_DIR_NAME).join("chrome.exe"));
+    }
+  }
+  if let Ok(local) = std::env::var("LOCALAPPDATA") {
+    out.push(
+      std::path::PathBuf::from(local)
+        .join(FP_KERNEL_INSTALL_DIR_NAME)
+        .join("chrome.exe"),
+    );
+  }
+  out.push(std::path::PathBuf::from(format!(
+    r"C:\Program Files\{}\chrome.exe",
+    FP_KERNEL_INSTALL_DIR_NAME
+  )));
+  out
+}
+
+/// v34：读内核目录里的 `<version>.manifest` 文件名拿版本号（Moltskin 官方 SxS 清单，如 `159.0.8154.59.manifest`）。
+fn fp_kernel_manifest_version_in_dir(dir: &std::path::Path) -> Option<String> {
+  let entries = std::fs::read_dir(dir).ok()?;
+  for entry in entries.flatten() {
+    let name = entry.file_name().to_string_lossy().to_string();
+    if let Some(stem) = name.strip_suffix(".manifest") {
+      if let Some(v) = extract_version_like(stem) {
+        return Some(v);
+      }
+    }
+  }
+  None
+}
+
+#[cfg(windows)]
+mod pe_file_version {
+  //! 只读查询 Windows PE 的 VS_FIXEDFILEINFO 版本资源（version.dll），绝不改写文件。
+  use std::ffi::c_void;
+
+  #[repr(C)]
+  struct VsFixedFileInfo {
+    dw_signature: u32,
+    dw_struc_version: u32,
+    dw_file_version_ms: u32,
+    dw_file_version_ls: u32,
+    dw_product_version_ms: u32,
+    dw_product_version_ls: u32,
+    dw_file_flags_mask: u32,
+    dw_file_flags: u32,
+    dw_file_os: u32,
+    dw_file_type: u32,
+    dw_file_subtype: u32,
+    dw_file_date_ms: u32,
+    dw_file_date_ls: u32,
+  }
+
+  #[link(name = "version")]
+  extern "system" {
+    fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
+    fn GetFileVersionInfoW(
+      lptstr_filename: *const u16,
+      dw_handle: u32,
+      dw_len: u32,
+      lp_data: *mut c_void,
+    ) -> i32;
+    fn VerQueryValueW(
+      p_block: *const c_void,
+      lp_sub_block: *const u16,
+      lplp_buffer: *mut *mut c_void,
+      pu_len: *mut u32,
+    ) -> i32;
+  }
+
+  pub fn read_file_version(path: &std::path::Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path
+      .as_os_str()
+      .encode_wide()
+      .chain(std::iter::once(0))
+      .collect();
+    unsafe {
+      let mut handle: u32 = 0;
+      let size = GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle);
+      if size == 0 {
+        return None;
+      }
+      let mut buf = vec![0u8; size as usize];
+      if GetFileVersionInfoW(wide.as_ptr(), 0, size, buf.as_mut_ptr() as *mut c_void) == 0 {
+        return None;
+      }
+      let root: Vec<u16> = "\\".encode_utf16().chain(std::iter::once(0)).collect();
+      let mut ptr: *mut c_void = std::ptr::null_mut();
+      let mut len: u32 = 0;
+      if VerQueryValueW(
+        buf.as_ptr() as *const c_void,
+        root.as_ptr(),
+        &mut ptr,
+        &mut len,
+      ) == 0
+        || ptr.is_null()
+        || (len as usize) < std::mem::size_of::<VsFixedFileInfo>()
+      {
+        return None;
+      }
+      let info = &*(ptr as *const VsFixedFileInfo);
+      if info.dw_signature != 0xFEEF_04BD {
+        return None;
+      }
+      let hi = |x: u32| x >> 16;
+      let lo = |x: u32| x & 0xFFFF;
+      let product = format!(
+        "{}.{}.{}.{}",
+        hi(info.dw_product_version_ms),
+        lo(info.dw_product_version_ms),
+        hi(info.dw_product_version_ls),
+        lo(info.dw_product_version_ls)
+      );
+      let file = format!(
+        "{}.{}.{}.{}",
+        hi(info.dw_file_version_ms),
+        lo(info.dw_file_version_ms),
+        hi(info.dw_file_version_ls),
+        lo(info.dw_file_version_ls)
+      );
+      super::extract_version_like(&product).or_else(|| super::extract_version_like(&file))
+    }
+  }
+}
+
+/// v34：只读探测本机当前生效指纹内核的版本串（如 `159.0.8154.59`）：
+/// 1. Windows 下先读 `chrome.exe` 的 PE 版本资源（VS_FIXEDFILEINFO，只读）；
+/// 2. 其次读内核目录里的 `.fp_kernel_tag`（升级/切换内核时写入的版本标记）；
+/// 3. 再次看同目录的 `<version>.manifest` 文件名（Moltskin 官方 SxS 清单）；
+/// 4. 都读不到返回 None（调用方兜底固定版本 `159.0.8154.59`）。
+fn detect_fp_kernel_version() -> Option<String> {
+  for exe in fp_kernel_version_probe_candidates() {
+    if !exe.is_file() {
+      continue;
+    }
+    let Some(dir) = exe.parent() else {
+      continue;
+    };
+    #[cfg(windows)]
+    if let Some(v) = pe_file_version::read_file_version(&exe) {
+      return Some(v);
+    }
+    if let Some(v) = std::fs::read_to_string(dir.join(".fp_kernel_tag"))
+      .ok()
+      .and_then(|s| extract_version_like(&s))
+    {
+      return Some(v);
+    }
+    if let Some(v) = fp_kernel_manifest_version_in_dir(dir) {
+      return Some(v);
+    }
+  }
+  None
+}
+
+/// v34：当前指纹内核真实版本串（只读探测一次并缓存；读不到时兜底 `159.0.8154.59`）。
+pub fn current_fp_kernel_version() -> &'static str {
+  PROTOCOL_KERNEL_VERSION.get_or_init(|| {
+    detect_fp_kernel_version().unwrap_or_else(|| FP_KERNEL_FALLBACK_VERSION.to_string())
+  })
+}
+
+/// v34：当前指纹内核的 Chromium 主版本号（如 `159`）。
+pub fn current_fp_kernel_major() -> u32 {
+  current_fp_kernel_version()
+    .split('.')
+    .next()
+    .and_then(|s| s.parse::<u32>().ok())
+    .filter(|n| *n >= 60)
+    .unwrap_or_else(|| {
+      FP_KERNEL_FALLBACK_VERSION
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(159)
+    })
+}
+
+/// v34：与当前指纹内核版本一致的 Windows Chrome User-Agent（`Chrome/<major>.0.0.0`）。
+pub fn protocol_chrome_ua() -> &'static str {
+  PROTOCOL_CHROME_UA.get_or_init(|| {
+    format!(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36",
+      current_fp_kernel_major()
+    )
+  })
+}
+
+/// v34：与 `protocol_chrome_ua()` 主版本一致的 `sec-ch-ua` 请求头值。
+pub fn protocol_sec_ch_ua() -> &'static str {
+  PROTOCOL_SEC_CH_UA.get_or_init(|| {
+    format!("\"Chromium\";v=\"{}\", \"Not_A Brand\";v=\"24\"", current_fp_kernel_major())
+  })
+}
+
+/// v34：把动态 Windows Chrome 的 4 个头（User-Agent / sec-ch-ua / sec-ch-ua-mobile / sec-ch-ua-platform）
+/// 写入给定 HeaderMap（已存在的同名头会被覆盖）。
+pub fn insert_protocol_chrome_headers(headers: &mut reqwest::header::HeaderMap) {
+  headers.insert(
+    reqwest::header::USER_AGENT,
+    reqwest::header::HeaderValue::from_static(protocol_chrome_ua()),
+  );
+  headers.insert(
+    reqwest::header::HeaderName::from_static("sec-ch-ua"),
+    reqwest::header::HeaderValue::from_static(protocol_sec_ch_ua()),
+  );
+  headers.insert(
+    reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
+    reqwest::header::HeaderValue::from_static("?0"),
+  );
+  headers.insert(
+    reqwest::header::HeaderName::from_static("sec-ch-ua-platform"),
+    reqwest::header::HeaderValue::from_static("\"Windows\""),
+  );
+}
+
+/// v34：返回只含上述 4 个动态 Windows Chrome 头的 HeaderMap。
+pub fn protocol_chrome_headers() -> reqwest::header::HeaderMap {
+  let mut h = reqwest::header::HeaderMap::new();
+  insert_protocol_chrome_headers(&mut h);
+  h
+}
+
+#[cfg(test)]
+mod protocol_version_tests {
+  use super::*;
+
+  #[test]
+  fn extracts_version_from_tag_manifest_and_ua() {
+    assert_eq!(extract_version_like("159.0.8154.59"), Some("159.0.8154.59".to_string()));
+    assert_eq!(
+      extract_version_like("159.0.8154.113.manifest"),
+      Some("159.0.8154.113".to_string())
+    );
+    assert_eq!(
+      extract_version_like("Chrome/148.0.0.0 Safari"),
+      Some("148.0.0.0".to_string())
+    );
+    assert_eq!(extract_version_like("no version here"), None);
+  }
+
+  #[test]
+  fn dynamic_ua_matches_kernel_major() {
+    let major = current_fp_kernel_major();
+    assert!(major >= 60, "major={major}");
+    let ua = protocol_chrome_ua();
+    assert!(
+      ua.contains(&format!("Chrome/{major}.0.0.0")),
+      "UA 必须与内核主版本一致: {ua}"
+    );
+    assert!(ua.contains("Windows NT 10.0; Win64; x64"), "UA 必须是 Windows: {ua}");
+    assert!(
+      protocol_sec_ch_ua().contains(&format!("v=\"{major}\"")),
+      "sec-ch-ua 必须与内核主版本一致: {}",
+      protocol_sec_ch_ua()
+    );
+    let h = protocol_chrome_headers();
+    assert_eq!(
+      h.get(reqwest::header::USER_AGENT).and_then(|v| v.to_str().ok()),
+      Some(ua)
+    );
+    assert_eq!(
+      h.get("sec-ch-ua-mobile").and_then(|v| v.to_str().ok()),
+      Some("?0")
+    );
+    assert_eq!(
+      h.get("sec-ch-ua-platform").and_then(|v| v.to_str().ok()),
+      Some("\"Windows\"")
+    );
+  }
+}
+
 #[cfg(not(windows))]
 mod stub {
   use std::path::{Path, PathBuf};

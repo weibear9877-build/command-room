@@ -48,7 +48,8 @@ fn allocate_hark_seen_order(messages: &HashMap<String, HarkMsgState>, id: &str) 
     .saturating_add(1)
 }
 
-const HARK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
+// v34（修改协议聊天机器人特征）：原硬编码 `Chrome/148.0.0.0` 的 `HARK_BROWSER_UA` 已删除，
+// User-Agent 与 `sec-ch-ua*` 改为动态取本机指纹内核真实版本的 Windows Chrome 头。
 
 fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   let mut h = reqwest::header::HeaderMap::new();
@@ -67,26 +68,12 @@ fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
     reqwest::header::ACCEPT,
     reqwest::header::HeaderValue::from_static("application/json"),
   );
-  // v23：请求头与 148 内核（Windows Chromium 148）保持一致，降低 Cloudflare 风控概率。
-  h.insert(
-    reqwest::header::USER_AGENT,
-    reqwest::header::HeaderValue::from_static(HARK_BROWSER_UA),
-  );
+  // v34：请求头与「本机正在使用的指纹内核」真实版本保持一致（动态 Windows Chrome UA + sec-ch-ua*），
+  // 不再写死 148；保留原有 Origin/Referer/Accept/sec-fetch-* 与单条消息防重 ID 安全边界。
+  crate::fp_browser::insert_protocol_chrome_headers(&mut h);
   h.insert(
     reqwest::header::ACCEPT_LANGUAGE,
     reqwest::header::HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
-  );
-  h.insert(
-    reqwest::header::HeaderName::from_static("sec-ch-ua"),
-    reqwest::header::HeaderValue::from_static("\"Chromium\";v=\"148\", \"Not_A Brand\";v=\"24\""),
-  );
-  h.insert(
-    reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
-    reqwest::header::HeaderValue::from_static("?0"),
-  );
-  h.insert(
-    reqwest::header::HeaderName::from_static("sec-ch-ua-platform"),
-    reqwest::header::HeaderValue::from_static("\"Windows\""),
   );
   h.insert(
     reqwest::header::HeaderName::from_static("sec-fetch-site"),
@@ -488,6 +475,8 @@ pub async fn fetch_account_status(
     .filter(|s| !s.is_empty())
     .map(ToString::to_string);
 
+  // v34：会话校验 → 额度 → 资料 各步之间插 100–400ms 随机抖动
+  crate::protocol_client::step_jitter().await;
   let (mut quota_text, mut quota_percent, mut quota_detail) = (None, None, None);
   if let Ok((code, _b_headers, b_text)) = hark_get_text(
     &client,
@@ -517,6 +506,7 @@ pub async fn fetch_account_status(
   }
 
   if email.is_none() {
+    crate::protocol_client::step_jitter().await;
     if let Ok((code, _p_headers, p_text)) = hark_get_text(
       &client,
       cookie_header,
@@ -1264,6 +1254,8 @@ async fn send_hark_get_with_retry(
     Ok(r) => Ok(r),
     Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
       crate::protocol_client::evict_protocol_http_client(proxy_url);
+      // v34：重试前插 120–360ms 随机抖动
+      crate::protocol_client::jitter_sleep(120, 360).await;
       let fresh = crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, timeout_secs)?;
       *client = fresh.clone();
       fresh
@@ -1401,6 +1393,10 @@ async fn upload_hark_attachments(
     let raw_bytes = base64::engine::general_purpose::STANDARD
       .decode(att.data_base64.trim())
       .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?;
+    if !out.is_empty() {
+      // v34：多个附件逐个上传时，两个之间插 100–400ms 随机微停顿
+      crate::protocol_client::jitter_sleep(100, 400).await;
+    }
     let byte_len = raw_bytes.len() as u64;
     let mime = if att.mime_type.trim().is_empty() {
       "application/octet-stream"
@@ -1596,7 +1592,12 @@ async fn poll_hark_reply(
       prev_media_len = 0;
     }
 
-    let sleep_ms = if !last_emitted.is_empty() { 300 } else { 450 };
+    // v34：回复轮询间隔带随机浮动（原固定 300/450ms → 约 ±35%）
+    let sleep_ms = if !last_emitted.is_empty() {
+      crate::protocol_client::jitter_around_ms(300, 110)
+    } else {
+      crate::protocol_client::jitter_around_ms(450, 160)
+    };
     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
   }
 
@@ -1634,6 +1635,8 @@ pub async fn send_and_poll_reply(
     }
   };
 
+  // v34：取主会话 → 预拉取 → 上传附件 → 发送 各步之间插 100–400ms 随机微停顿
+  crate::protocol_client::step_jitter().await;
   let mut messages: HashMap<String, HarkMsgState> = HashMap::new();
   let mut before_ids: HashSet<String> = HashSet::new();
   let ignored_ids = HashSet::new();
@@ -1710,6 +1713,7 @@ pub async fn send_and_poll_reply(
       }
     }
 
+    crate::protocol_client::step_jitter().await;
     let uploaded_atts = if attachments.is_empty() {
       Vec::new()
     } else {
@@ -1724,6 +1728,7 @@ pub async fn send_and_poll_reply(
       }
     };
 
+    crate::protocol_client::step_jitter().await;
     let idempotency_key = Uuid::new_v4().hyphenated().to_string();
     let mut send_body = serde_json::json!({
       "timezone": tz,
@@ -1753,6 +1758,7 @@ pub async fn send_and_poll_reply(
       Ok(r) => r,
       Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
         crate::protocol_client::evict_protocol_http_client(proxy_url);
+        crate::protocol_client::jitter_sleep(120, 360).await;
         match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 60) {
           Ok(fresh) => {
             client = fresh.clone();

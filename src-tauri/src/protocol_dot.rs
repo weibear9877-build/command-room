@@ -20,13 +20,52 @@ const DOT_WHAM_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const DOT_ASB_GRPC_URL: &str = "https://codex-cloud-backend.chatgpt.com/grpc";
 const DOT_THREAD_SERVICE: &str = "/oaiproto.codex_app_server_backend.ThreadService";
 const DOT_PRODUCT_SKU: &str = "aeon";
-const DOT_DESKTOP_USER_AGENT: &str = "Codex Desktop/26.1123.101703 (Mac OS; arm64)";
+// v34（修改协议聊天机器人特征）：原 `Codex Desktop/26.1123.101703 (Mac OS; arm64)` 的 Mac UA 已删除，
+// 桌面端统一为 Windows 平台；网页端改用 `crate::fp_browser::protocol_chrome_ua()`（对齐本机指纹内核
+// 真实版本的 Windows Chrome UA）；两类请求都补 `sec-ch-ua*` 头。
+const DOT_DESKTOP_APP_VERSION: &str = "26.1123.101703";
 const DOT_DESKTOP_ORIGINATOR: &str = "Codex Desktop";
 
-static DOT_DEVICE_ID: OnceLock<String> = OnceLock::new();
+/// v34：Codex Desktop 的 Windows 平台 UA（与网页端同处 Windows 环境）。
+fn dot_desktop_user_agent() -> String {
+  format!("Codex Desktop/{DOT_DESKTOP_APP_VERSION} (Windows NT 10.0; Win64; x64)")
+}
 
-fn dot_device_id() -> &'static str {
-  DOT_DEVICE_ID.get_or_init(|| Uuid::new_v4().to_string())
+/// v34：给 Dot 的请求头补上与 `protocol_chrome_ua()` 主版本一致的 `sec-ch-ua*` 三个客户端提示头。
+fn insert_dot_client_hints(h: &mut reqwest::header::HeaderMap) {
+  h.insert(
+    reqwest::header::HeaderName::from_static("sec-ch-ua"),
+    reqwest::header::HeaderValue::from_static(crate::fp_browser::protocol_sec_ch_ua()),
+  );
+  h.insert(
+    reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
+    reqwest::header::HeaderValue::from_static("?0"),
+  );
+  h.insert(
+    reqwest::header::HeaderName::from_static("sec-ch-ua-platform"),
+    reqwest::header::HeaderValue::from_static("\"Windows\""),
+  );
+}
+
+/// v34：该 Dot 账号固定的设备 ID（`oai-did`）。
+/// 由 `DotSessionInfo.device_id` 携带（来自 `profile_dir` 对应账号的 `uuid + FP #` 确定性派生并持久化）；
+/// 极少数拿不到账号资料目录的场景，按账号标识（ChatGPT account_id / token）做确定性派生，绝不每次随机。
+fn dot_device_id_for_session(session: &DotSessionInfo) -> String {
+  let id = session.device_id.trim();
+  if !id.is_empty() {
+    return id.to_string();
+  }
+  let fallback_seed = session
+    .account_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .or_else(|| {
+      let t = session.access_token.trim();
+      if t.is_empty() { None } else { Some(t) }
+    })
+    .unwrap_or("anonymous");
+  crate::protocol_identity::dot_device_id_from_seed(fallback_seed)
 }
 
 pub const DOT_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -74,6 +113,17 @@ pub struct DotSessionInfo {
   pub display_name: Option<String>,
   pub email: Option<String>,
   pub avatar_url: Option<String>,
+  /// v34：该账号固定的设备 ID（`oai-did`，按账号 uuid + FP # 确定性派生并持久化）。
+  /// 仅在能定位到账号资料目录时填充；为空时由 `dot_device_id_for_session` 做确定性兜底。
+  pub device_id: String,
+}
+
+impl DotSessionInfo {
+  /// v34：用账号资料目录（`<app_data>/profiles/<uuid>`）补上该账号固定的设备 ID。
+  pub fn with_profile_dir(mut self, profile_dir: &Path) -> Self {
+    self.device_id = crate::protocol_identity::dot_device_id_for_profile_dir(profile_dir);
+    self
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,10 +248,11 @@ pub fn select_dot_profile(
 
 fn build_backend_api_headers(session: &DotSessionInfo) -> reqwest::header::HeaderMap {
   let mut h = reqwest::header::HeaderMap::new();
-  h.insert(
-    reqwest::header::USER_AGENT,
-    reqwest::header::HeaderValue::from_static(DOT_DESKTOP_USER_AGENT),
-  );
+  // v34：Windows 平台桌面 UA + 与指纹内核主版本一致的 sec-ch-ua*
+  if let Ok(ua) = reqwest::header::HeaderValue::from_str(&dot_desktop_user_agent()) {
+    h.insert(reqwest::header::USER_AGENT, ua);
+  }
+  insert_dot_client_hints(&mut h);
   h.insert(
     reqwest::header::HeaderName::from_static("originator"),
     reqwest::header::HeaderValue::from_static(DOT_DESKTOP_ORIGINATOR),
@@ -218,7 +269,7 @@ fn build_backend_api_headers(session: &DotSessionInfo) -> reqwest::header::Heade
     reqwest::header::HeaderName::from_static("oai-language"),
     reqwest::header::HeaderValue::from_static("en"),
   );
-  if let Ok(did) = reqwest::header::HeaderValue::from_str(dot_device_id()) {
+  if let Ok(did) = reqwest::header::HeaderValue::from_str(&dot_device_id_for_session(session)) {
     h.insert(reqwest::header::HeaderName::from_static("oai-did"), did);
   }
   h.insert(
@@ -984,10 +1035,8 @@ fn build_binary_backend_headers(
 ) -> reqwest::header::HeaderMap {
   if use_cookie_only {
     let mut h = reqwest::header::HeaderMap::new();
-    h.insert(
-      reqwest::header::USER_AGENT,
-      reqwest::header::HeaderValue::from_static(crate::protocol_client::CHROME_UA),
-    );
+    // v34：网页端 UA 用动态指纹内核 Windows Chrome UA + sec-ch-ua*
+    crate::fp_browser::insert_protocol_chrome_headers(&mut h);
     h.insert(
       reqwest::header::ACCEPT,
       reqwest::header::HeaderValue::from_static("*/*"),
@@ -1045,7 +1094,10 @@ async fn fetch_dot_binary_url(
       req = req.headers(build_binary_backend_headers(session, cookie_header, use_cookie_only));
     } else {
       req = req
-        .header(reqwest::header::USER_AGENT, crate::protocol_client::CHROME_UA)
+        .header(reqwest::header::USER_AGENT, crate::fp_browser::protocol_chrome_ua())
+        .header("sec-ch-ua", crate::fp_browser::protocol_sec_ch_ua())
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", "\"Windows\"")
         .header(reqwest::header::ACCEPT, "*/*");
     }
     let mut resp = req
@@ -1251,7 +1303,7 @@ pub async fn download_dot_media_bytes_result(
             let _ = save_oauth_credentials(profile_dir, &refreshed);
             return download_dot_bytes_with_session(
               &client,
-              &refreshed.to_session_info(),
+              &refreshed.to_session_info().with_profile_dir(profile_dir),
               ck_opt,
               media_ref,
               thread_url,
@@ -1832,6 +1884,8 @@ async fn send_and_receive_via_messaging_room(
   let mut sent_msg_id: Option<String> = None;
   let mut total_limit = Duration::from_secs(if await_media { 420 } else { 180 });
   let mut send_fallback_err: Option<String> = None;
+  // v34：取房间信息与发出消息之间插 100–400ms 随机微停顿
+  crate::protocol_client::step_jitter().await;
   match backend_api_json(
     client,
     proxy_url,
@@ -1911,10 +1965,11 @@ async fn send_and_receive_via_messaging_room(
     if Instant::now() >= deadline {
       break;
     }
+    // v34：回复兜底轮询间隔带随机浮动（原固定 1500/900ms → ±约 25%）
     let sleep_ms = if await_media && !last_pushed.is_empty() && last_media.is_empty() {
-      1500
+      crate::protocol_client::jitter_around_ms(1500, 350)
     } else {
-      900
+      crate::protocol_client::jitter_around_ms(900, 220)
     };
     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
 
@@ -2180,6 +2235,8 @@ pub async fn poll_room_dot_messages(
 
   let mut after_query = meta.sent_msg_id.is_some();
   if items.is_empty() && after_query {
+    // v34：兜底再拉一次全量前插 120–320ms 随机抖动
+    crate::protocol_client::jitter_sleep(120, 320).await;
     if let ProtocolOutcome::Ok(v) = backend_api_json(
       &client,
       proxy_url,
@@ -2317,6 +2374,7 @@ impl DotOAuthCredentials {
       display_name: self.display_name.clone(),
       email: self.email.clone(),
       avatar_url: self.avatar_url.clone(),
+      device_id: String::new(),
     }
   }
 }
@@ -2625,7 +2683,7 @@ pub async fn resolve_session_info(
         match refresh_oauth_token(proxy_url, rt, Some(&creds)).await {
           Ok(refreshed) => {
             let _ = save_oauth_credentials(profile_dir, &refreshed);
-            return ProtocolOutcome::Ok(refreshed.to_session_info());
+            return ProtocolOutcome::Ok(refreshed.to_session_info().with_profile_dir(profile_dir));
           }
           Err(err) => {
             if creds.expires_at_ms.map(|exp| exp <= now_ms()).unwrap_or(true) {
@@ -2635,10 +2693,13 @@ pub async fn resolve_session_info(
         }
       }
     }
-    return ProtocolOutcome::Ok(creds.to_session_info());
+    return ProtocolOutcome::Ok(creds.to_session_info().with_profile_dir(profile_dir));
   }
   if has_dot_auth_cookie(cookie_header) {
-    return fetch_session_info(proxy_url, cookie_header).await;
+    return match fetch_session_info(proxy_url, cookie_header).await {
+      ProtocolOutcome::Ok(s) => ProtocolOutcome::Ok(s.with_profile_dir(profile_dir)),
+      other => other,
+    };
   }
   ProtocolOutcome::NeedsAuth("请点击「打开系统浏览器登录」完成 OpenAI 授权".to_string())
 }
@@ -3068,6 +3129,8 @@ pub async fn fetch_dot_quota(proxy_url: Option<&Url>, session: &DotSessionInfo) 
     Ok(r) => r,
     Err(err) if crate::protocol_client::is_retryable_transport_or_tls_error(&err) => {
       crate::protocol_client::evict_protocol_http_client(proxy_url);
+      // v34：重试前加 150–400ms 随机抖动
+      crate::protocol_client::jitter_sleep(150, 400).await;
       let Ok(fresh_cli) = crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 20)
       else {
         return fallback();
@@ -3128,6 +3191,8 @@ pub async fn fetch_session_info(
     Ok(r) => r,
     Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
       crate::protocol_client::evict_protocol_http_client(proxy_url);
+      // v34：重试前加 150–400ms 随机抖动
+      crate::protocol_client::jitter_sleep(150, 400).await;
       match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 20) {
         Ok(fresh) => match send_session(&fresh).await {
           Ok(r) => r,
@@ -3240,15 +3305,17 @@ pub async fn fetch_session_info(
     display_name,
     email,
     avatar_url,
+    device_id: String::new(),
   })
 }
 
 fn build_asb_headers(session: &DotSessionInfo, accept: &str) -> reqwest::header::HeaderMap {
   let mut h = reqwest::header::HeaderMap::new();
-  h.insert(
-    reqwest::header::USER_AGENT,
-    reqwest::header::HeaderValue::from_static(DOT_DESKTOP_USER_AGENT),
-  );
+  // v34：Windows 平台桌面 UA + 与指纹内核主版本一致的 sec-ch-ua*
+  if let Ok(ua) = reqwest::header::HeaderValue::from_str(&dot_desktop_user_agent()) {
+    h.insert(reqwest::header::USER_AGENT, ua);
+  }
+  insert_dot_client_hints(&mut h);
   h.insert(
     reqwest::header::HeaderName::from_static("originator"),
     reqwest::header::HeaderValue::from_static(DOT_DESKTOP_ORIGINATOR),
@@ -3954,9 +4021,12 @@ async fn send_and_stream_with_session(
         },
       };
 
+      // v34：多步刷新之间插 100–400ms 随机微停顿（取助手列表 → 恢复 → 取房间 → 发送）
+      crate::protocol_client::step_jitter().await;
       ensure_dot_resumed(&client, proxy_url, session, &mut selected).await;
       let canonical_url = format!("https://chatgpt.com/dots/{}", selected.id);
 
+      crate::protocol_client::step_jitter().await;
       let room_outcome = ensure_dot_messaging_room(&client, proxy_url, session, &mut selected).await;
       if let ProtocolOutcome::NeedsAuth(m) = room_outcome {
         return ProtocolOutcome::NeedsAuth(m);
@@ -4073,7 +4143,7 @@ pub async fn send_and_stream_reply_with_meta(
           let _ = save_oauth_credentials(profile_dir, &refreshed);
           return send_and_stream_with_session(
             proxy_url,
-            &refreshed.to_session_info(),
+            &refreshed.to_session_info().with_profile_dir(profile_dir),
             prompt,
             bound_thread_url,
             progress_tx,
@@ -4124,7 +4194,7 @@ pub async fn send_and_stream_reply_for_studio(
           let _ = save_oauth_credentials(profile_dir, &refreshed);
           outcome = send_and_stream_with_session(
             proxy_url,
-            &refreshed.to_session_info(),
+            &refreshed.to_session_info().with_profile_dir(profile_dir),
             prompt,
             None,
             progress_tx,
@@ -4631,15 +4701,27 @@ mod tests {
       display_name: None,
       email: None,
       avatar_url: None,
+      device_id: String::new(),
     };
 
+    let expected_ua = dot_desktop_user_agent();
     let backend_headers = build_backend_api_headers(&sess);
     assert_eq!(
       backend_headers
         .get(reqwest::header::USER_AGENT)
         .and_then(|v| v.to_str().ok()),
-      Some(DOT_DESKTOP_USER_AGENT)
+      Some(expected_ua.as_str())
     );
+    // v34：桌面端 UA 必须是 Windows 平台（不再有 Mac OS / arm64），且带 sec-ch-ua* 头
+    assert!(expected_ua.contains("Windows"));
+    assert!(!expected_ua.contains("Mac OS"));
+    assert_eq!(
+      backend_headers
+        .get("sec-ch-ua-platform")
+        .and_then(|v| v.to_str().ok()),
+      Some("\"Windows\"")
+    );
+    assert!(backend_headers.get("sec-ch-ua").is_some());
     assert_eq!(
       backend_headers
         .get("originator")
@@ -4666,7 +4748,7 @@ mod tests {
       asb_headers
         .get(reqwest::header::USER_AGENT)
         .and_then(|v| v.to_str().ok()),
-      Some(DOT_DESKTOP_USER_AGENT)
+      Some(expected_ua.as_str())
     );
     assert_eq!(
       asb_headers

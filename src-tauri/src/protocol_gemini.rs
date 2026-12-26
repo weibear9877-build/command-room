@@ -1,12 +1,12 @@
 use crate::protocol_client::{
   build_protocol_http_client, extract_markdown_media, format_reqwest_error, ProtocolOutcome,
-  ProtocolReply, CHROME_UA, DirectUploadAttachment,
+  ProtocolReply, DirectUploadAttachment,
 };
 use crate::storage::GroupMediaAttachment;
 use base64::Engine as _;
 use reqwest::header::{
   HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, ORIGIN,
-  REFERER, SET_COOKIE, USER_AGENT,
+  REFERER, SET_COOKIE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -354,7 +354,8 @@ fn cookie_fingerprint(cookie_header: &str) -> String {
 
 fn base_headers(cookie_header: &str, referer: &str) -> HeaderMap {
   let mut h = HeaderMap::new();
-  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  // v34：动态指纹内核 Windows Chrome UA + sec-ch-ua* 头（原 Mac Chrome 136 已删除）
+  crate::fp_browser::insert_protocol_chrome_headers(&mut h);
   h.insert(
     ACCEPT,
     HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
@@ -418,7 +419,8 @@ pub async fn rotate_cookies_detailed(
     Err(e) => return GeminiRotateOutcome::TransientError(e),
   };
   let mut h = HeaderMap::new();
-  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  // v34：动态指纹内核 Windows Chrome UA + sec-ch-ua* 头（原 Mac Chrome 136 已删除）
+  crate::fp_browser::insert_protocol_chrome_headers(&mut h);
   h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
   h.insert(
     ORIGIN,
@@ -619,6 +621,8 @@ pub async fn resolve_session_info(
     GeminiRotateOutcome::Unchanged | GeminiRotateOutcome::TransientError(_) => {}
   }
 
+  // v34：cookie 轮转 → 拉取 Gemini 页面 之间插 100–400ms 随机抖动
+  crate::protocol_client::step_jitter().await;
   let client = match build_protocol_http_client(proxy_url, 25) {
     Ok(c) => c,
     Err(err) => return ProtocolOutcome::FallbackWebView(err),
@@ -796,7 +800,8 @@ async fn upload_attachment(
   body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
   let mut h = HeaderMap::new();
-  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  // v34：动态指纹内核 Windows Chrome UA + sec-ch-ua* 头（原 Mac Chrome 136 已删除）
+  crate::fp_browser::insert_protocol_chrome_headers(&mut h);
   h.insert(
     HeaderName::from_static("push-id"),
     HeaderValue::from_static("feeds/mcudyrk2a4khkz"),
@@ -1031,6 +1036,8 @@ pub async fn send_and_stream_reply(
     }
   };
 
+  // v34：会话解析 → 上传附件 → 发送生成请求 各步之间插 100–400ms 随机抖动
+  crate::protocol_client::step_jitter().await;
   let client = match build_protocol_http_client(proxy_url, 150) {
     Ok(c) => c,
     Err(err) => return ProtocolOutcome::FallbackWebView(err),
@@ -1045,6 +1052,10 @@ pub async fn send_and_stream_reply(
         text_blocks.push(format!("[附件 {} 内容]\n{}", att.name, clean));
         continue;
       }
+    }
+    if !uploaded_files.is_empty() {
+      // 多个附件逐个上传时，两个之间插随机微停顿
+      crate::protocol_client::jitter_sleep(100, 400).await;
     }
     match upload_attachment(&client, &session.cookie_header, att).await {
       Ok(pair) => uploaded_files.push(pair),
@@ -1074,6 +1085,10 @@ pub async fn send_and_stream_reply(
   let f_req = json!([null, inner_payload]).to_string();
 
   let req_id = GEMINI_REQ_COUNTER.fetch_add(100_000, Ordering::Relaxed) % 9_000_000 + 100_000;
+  if !attachments.is_empty() {
+    // 附件上传完成 → 发 generate 之间再插 100–400ms 随机抖动
+    crate::protocol_client::step_jitter().await;
+  }
   let generate_url = gemini_generate_url(session.auth_user);
   let mut url = match url::Url::parse(&generate_url) {
     Ok(u) => u,
@@ -1095,7 +1110,8 @@ pub async fn send_and_stream_reply(
     .finish();
 
   let mut h = HeaderMap::new();
-  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  // v34：动态指纹内核 Windows Chrome UA + sec-ch-ua* 头（原 Mac Chrome 136 已删除）
+  crate::fp_browser::insert_protocol_chrome_headers(&mut h);
   h.insert(
     CONTENT_TYPE,
     HeaderValue::from_static("application/x-www-form-urlencoded;charset=UTF-8"),

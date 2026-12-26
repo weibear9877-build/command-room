@@ -13,12 +13,54 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::tungstenite::{
   client::IntoClientRequest, http::HeaderValue, Message,
 };
-use uuid::Uuid;
 
 const CUE_WEB_ORIGIN: &str = "https://cue.im";
 const CUE_API_ORIGIN: &str = "https://api.manus.im";
 const CUE_WS_URL: &str = "wss://api.manus.im/socket.io/";
-const CUE_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+// v34（修改协议聊天机器人特征）：原硬编码的 Mac Chrome 131 `CUE_UA` 已删除，Cue 的 User-Agent 与
+// `sec-ch-ua*` 请求头改为取本机指纹内核真实版本的 Windows Chrome 头（fp_browser::protocol_chrome_*）。
+
+// ---------- v34：Cue 账号 ↔ 会话 token 映射（x-client-id 按账号 uuid + FP # 确定性派生） ----------
+
+static CUE_COOKIE_ACCOUNTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+/// v34：登记「Cue 会话 token → 账号 uuid」只读映射（每次读取该账号的 Cue Cookie 时调用）。
+/// `cue_rpc_headers` 与 WebSocket 握手都经由 `cue_client_id_for` 取同一个 x-client-id：
+/// 按账号 `uuid` + 当前 `FP #` 确定性派生并持久化，重启/升级/导出配置不变、账号间互不相同。
+pub fn register_cue_cookie_account(cookie_header: &str, account_uuid: &str) {
+  let uuid = account_uuid.trim();
+  let Some(tok) = extract_cue_token(cookie_header) else {
+    return;
+  };
+  let tok = tok.trim().to_string();
+  if tok.is_empty() || uuid.is_empty() {
+    return;
+  }
+  let map = CUE_COOKIE_ACCOUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(mut guard) = map.lock() {
+    if guard.len() > 512 {
+      guard.clear();
+    }
+    guard.insert(tok, uuid.to_string());
+  }
+}
+
+fn lookup_cue_account_uuid(cookie_header: &str) -> Option<String> {
+  let tok = extract_cue_token(cookie_header)?;
+  let map = CUE_COOKIE_ACCOUNTS.get()?;
+  let guard = map.lock().ok()?;
+  guard.get(tok.trim()).cloned()
+}
+
+/// v34：该 Cue 账号固定的 `x-client-id`（RPC 与 WebSocket 共用同一个值）。
+/// 找到账号 uuid 时按 `uuid + FP #` 确定性派生并持久化；极早的匿名调用（如登录换 token）按 token 做确定性派生。
+fn cue_client_id_for(cookie_header: &str) -> String {
+  if let Some(uuid) = lookup_cue_account_uuid(cookie_header) {
+    return crate::protocol_identity::cue_client_id(&uuid);
+  }
+  let tok = extract_cue_token(cookie_header).unwrap_or_default();
+  crate::protocol_identity::cue_client_id_from_token(&tok)
+}
 
 // ---------- v31.6：Cue 协议层协议抓包缓冲（供「协议接口抓包诊断 → 导出抓包」使用） ----------
 // 协议直连（UserInfo / GetAvailableCredits / GetFreeQuota / ListAgentsV2 / getSessionView / Socket.IO）
@@ -681,10 +723,8 @@ fn cue_rpc_headers(cookie_header: &str, token: Option<&str>) -> reqwest::header:
     reqwest::header::ACCEPT,
     reqwest::header::HeaderValue::from_static("application/json"),
   );
-  h.insert(
-    reqwest::header::USER_AGENT,
-    reqwest::header::HeaderValue::from_static(CUE_UA),
-  );
+  // v34：动态对齐指纹内核真实版本的 Windows Chrome UA + sec-ch-ua* 头
+  crate::fp_browser::insert_protocol_chrome_headers(&mut h);
   h.insert(
     reqwest::header::HeaderName::from_static("connect-protocol-version"),
     reqwest::header::HeaderValue::from_static("1"),
@@ -701,7 +741,8 @@ fn cue_rpc_headers(cookie_header: &str, token: Option<&str>) -> reqwest::header:
     reqwest::header::HeaderName::from_static("x-client-locale"),
     reqwest::header::HeaderValue::from_static("zh-CN"),
   );
-  if let Ok(cid) = reqwest::header::HeaderValue::from_str(&Uuid::new_v4().to_string()) {
+  // v34：x-client-id 固定 = 该账号按 uuid + FP # 确定性派生并持久化的 UUID（绝不再每次 Uuid::new_v4()）
+  if let Ok(cid) = reqwest::header::HeaderValue::from_str(&cue_client_id_for(cookie_header)) {
     h.insert(reqwest::header::HeaderName::from_static("x-client-id"), cid);
   }
   h
@@ -859,83 +900,68 @@ pub async fn check_session(
     .filter(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("data:"));
 
   let trace = std::env::var("MAAM_CUE_TRACE").as_deref() == Ok("1");
-  // v31.7：Cue 每周额度实时百分比——改调 `user.v1.SubscriptionService/GetAgentsAvailableCredits`
-  // （Cue / Manus Agents 自己的每周额度接口；旧的 UserService/GetAvailableCredits 只是主站 300 每日积分）。
-  // 每次 RPC 都会被 cue_rpc_post 自动记进抓包缓冲（脱敏）。
-  let agents_credits_val = match cue_rpc_post(
-    &client,
-    proxy_url,
-    cookie_header,
-    token.as_deref(),
-    "user.v1.SubscriptionService/GetAgentsAvailableCredits",
-    serde_json::json!({}),
-    true,
-  )
-  .await
-  {
-    ProtocolOutcome::Ok(v) => Some(v),
-    _ => None,
-  };
-  let mut weekly_quota = agents_credits_val.as_ref().and_then(parse_cue_weekly_quota);
-  // 字段名还没命中时，再试一次订阅会员信息（同样自动记入抓包），仍不做任何估算。
-  let agents_membership_val = if weekly_quota.is_none() {
-    match cue_rpc_post(
-      &client,
-      proxy_url,
-      cookie_header,
-      token.as_deref(),
-      "user.v1.SubscriptionService/GetAgentsMembership",
-      serde_json::json!({}),
-      true,
-    )
-    .await
-    {
-      ProtocolOutcome::Ok(v) => {
-        weekly_quota = parse_cue_weekly_quota(&v);
-        Some(v)
+  // v34（修改协议聊天机器人特征）：
+  //  - 精简冗余旧额度探测：删掉第三层旧的 GetFreeQuota，只保留 ① 每周额度 GetAgentsAvailableCredits（主）
+  //    → ② 字段没命中时才回退：GetAgentsMembership 与旧每日积分 GetAvailableCredits（两者互不依赖，
+  //    随机决定先后顺序）；
+  //  - 必要接口之间插入 150–550ms 随机抖动（cue_step_jitter），不再固定节拍连发。
+  let probe = |method: &'static str| {
+    let client = &client;
+    let cookie_header = cookie_header;
+    let token = token.clone();
+    async move {
+      match cue_rpc_post(
+        client,
+        proxy_url,
+        cookie_header,
+        token.as_deref(),
+        method,
+        serde_json::json!({}),
+        true,
+      )
+      .await
+      {
+        ProtocolOutcome::Ok(v) => Some(v),
+        _ => None,
       }
-      _ => None,
     }
-  } else {
-    None
   };
-  // 只有新接口没拿到可识别的每周百分比字段时才回退旧接口（全部都会进抓包，便于对字段）。
-  let credits_val = if weekly_quota.is_none() {
-    match cue_rpc_post(
-      &client,
-      proxy_url,
-      cookie_header,
-      token.as_deref(),
-      "user.v1.UserService/GetAvailableCredits",
-      serde_json::json!({}),
-      true,
-    )
-    .await
-    {
-      ProtocolOutcome::Ok(v) => Some(v),
-      _ => None,
+  crate::protocol_client::cue_step_jitter().await;
+  let agents_credits_val = probe("user.v1.SubscriptionService/GetAgentsAvailableCredits").await;
+  let mut weekly_quota = agents_credits_val.as_ref().and_then(parse_cue_weekly_quota);
+  let mut agents_membership_val: Option<Value> = None;
+  let mut credits_val: Option<Value> = None;
+  if weekly_quota.is_none() {
+    // 两个互不依赖的回退探测，随机顺序（各步之间 150–550ms 抖动）；一旦识别出每周额度即停止。
+    let membership_first = crate::protocol_client::jitter_ms(0, 1) == 0;
+    let order: [&'static str; 2] = if membership_first {
+      [
+        "user.v1.SubscriptionService/GetAgentsMembership",
+        "user.v1.UserService/GetAvailableCredits",
+      ]
+    } else {
+      [
+        "user.v1.UserService/GetAvailableCredits",
+        "user.v1.SubscriptionService/GetAgentsMembership",
+      ]
+    };
+    for method in order {
+      crate::protocol_client::cue_step_jitter().await;
+      match probe(method).await {
+        Some(v) if method.contains("GetAgentsMembership") => {
+          weekly_quota = parse_cue_weekly_quota(&v);
+          agents_membership_val = Some(v);
+        }
+        Some(v) => {
+          credits_val = Some(v);
+        }
+        None => {}
+      }
+      if weekly_quota.is_some() {
+        break;
+      }
     }
-  } else {
-    None
-  };
-  let free_quota_val = if credits_val.is_none() && weekly_quota.is_none() {
-    match cue_rpc_post(
-      &client,
-      proxy_url,
-      cookie_header,
-      token.as_deref(),
-      "user.v1.UserService/GetFreeQuota",
-      serde_json::json!({}),
-      true,
-    )
-    .await
-    {
-      ProtocolOutcome::Ok(v) => Some(v),
-      _ => None,
-    }
-  } else {
-    None
-  };
+  }
   if trace {
     eprintln!("[cue-trace] UserInfo={data}");
     if let Some(ref av) = agents_credits_val {
@@ -947,15 +973,12 @@ pub async fn check_session(
     if let Some(ref cv) = credits_val {
       eprintln!("[cue-trace] GetAvailableCredits={cv}");
     }
-    if let Some(ref fq) = free_quota_val {
-      eprintln!("[cue-trace] GetFreeQuota={fq}");
-    }
   }
 
   let (quota_text, quota_percent, quota_detail) = if let Some(q) = weekly_quota {
     build_cue_weekly_quota(q)
   } else {
-    build_cue_quota(&data, credits_val.as_ref(), free_quota_val.as_ref())
+    build_cue_quota(&data, credits_val.as_ref(), None)
   };
 
   ProtocolOutcome::Ok(CueIdentity {
@@ -1681,48 +1704,59 @@ pub async fn list_cue_agents(
   let mut agents = parse_cue_agents_list(&list_val);
   // v31.8：ListAgentsV2 的 id -> name 写入动态 Agent 名字缓存（绝不硬编码 agent 名）。
   cache_cue_agent_names(&agents);
-  if !agents.iter().any(|p| !p.is_channel) {
-    if let ProtocolOutcome::Ok(init_val) = cue_rpc_post(
-      &client,
-      proxy_url,
-      cookie_header,
-      token.as_deref(),
-      "agents.v1.AgentsService/InitManusAgent",
-      serde_json::json!({}),
-      false,
-    )
-    .await
-    {
-      if let Some(prof) = init_val.get("agent").and_then(parse_cue_agent_object) {
-        agents.push(prof);
-      }
-    }
-  }
-  // v31.7：Cue 群聊（如「销售员协作群」）不在 ListAgentsV2 响应里，单独调
-  // `agents.v1.AgentGroupsService/ListAgentGroups`（先试空对象，失败再用 offset/limit 重试一次）；
-  // 每次 RPC 由 cue_rpc_post 自动记录脱敏后的完整 JSON 到抓包缓冲，便于一次对清字段。
-  // v31.8：首次就用 {"offset":0,"limit":100}，避免先打一次空对象触发 HTTP 400 校验错误。
+  // v34（修改协议聊天机器人特征）：ListAgentsV2 之后的两步探测互不依赖——
+  //   A) InitManusAgent（仅当列表里没有非频道 Agent 时才需要）；
+  //   B) ListAgentGroups（Cue 群聊不在 ListAgentsV2 响应里，单独调）；
+  // 随机决定先后顺序，且每步前插入 150–550ms 随机抖动，避免固定脚本节拍。
+  let need_init_agent = !agents.iter().any(|p| !p.is_channel);
   let mut group_vals: Vec<Value> = Vec::new();
-  for body in [serde_json::json!({ "offset": 0, "limit": 100 })] {
-    match cue_rpc_post(
-      &client,
-      proxy_url,
-      cookie_header,
-      token.as_deref(),
-      "agents.v1.AgentGroupsService/ListAgentGroups",
-      body,
-      true,
-    )
-    .await
-    {
-      ProtocolOutcome::Ok(v) => {
-        group_vals.push(v);
-        break;
+  let groups_first = crate::protocol_client::jitter_ms(0, 1) == 0;
+  for step in 0..2 {
+    let do_groups = (step == 0) == groups_first;
+    if do_groups {
+      if group_vals.is_empty() {
+        crate::protocol_client::cue_step_jitter().await;
+        for body in [serde_json::json!({ "offset": 0, "limit": 100 })] {
+          match cue_rpc_post(
+            &client,
+            proxy_url,
+            cookie_header,
+            token.as_deref(),
+            "agents.v1.AgentGroupsService/ListAgentGroups",
+            body,
+            true,
+          )
+          .await
+          {
+            ProtocolOutcome::Ok(v) => {
+              group_vals.push(v);
+              break;
+            }
+            ProtocolOutcome::NeedsAuth(_) => break,
+            _ => {}
+          }
+        }
       }
-      ProtocolOutcome::NeedsAuth(_) => break,
-      _ => {}
+    } else if need_init_agent {
+      crate::protocol_client::cue_step_jitter().await;
+      if let ProtocolOutcome::Ok(init_val) = cue_rpc_post(
+        &client,
+        proxy_url,
+        cookie_header,
+        token.as_deref(),
+        "agents.v1.AgentsService/InitManusAgent",
+        serde_json::json!({}),
+        false,
+      )
+      .await
+      {
+        if let Some(prof) = init_val.get("agent").and_then(parse_cue_agent_object) {
+          agents.push(prof);
+        }
+      }
     }
   }
+
   let mut added_group = false;
   for gv in &group_vals {
     for prof in parse_cue_agent_groups_list(gv) {
@@ -2224,6 +2258,8 @@ async fn resolve_session_uid(
     return ProtocolOutcome::Ok((uid, url));
   }
 
+  // v34：没有现成 Agent 会话要新建时，先插 150–550ms 随机抖动再打 InitManusAgent。
+  crate::protocol_client::cue_step_jitter().await;
   let init_val = match cue_rpc_post(
     client,
     proxy_url,
@@ -3646,8 +3682,17 @@ async fn open_cue_socketio_ws(
         headers.insert("Cookie", v);
       }
       headers.insert("Origin", HeaderValue::from_static(CUE_WEB_ORIGIN));
-      headers.insert("User-Agent", HeaderValue::from_static(CUE_UA));
-      if let Ok(cid) = HeaderValue::from_str(&Uuid::new_v4().to_string()) {
+      // v34：与 RPC 一致 —— 动态指纹内核 Windows Chrome UA + sec-ch-ua* 头
+      if let Ok(v) = HeaderValue::from_str(crate::fp_browser::protocol_chrome_ua()) {
+        headers.insert("User-Agent", v);
+      }
+      if let Ok(v) = HeaderValue::from_str(crate::fp_browser::protocol_sec_ch_ua()) {
+        headers.insert("sec-ch-ua", v);
+      }
+      headers.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
+      headers.insert("sec-ch-ua-platform", HeaderValue::from_static("\"Windows\""));
+      // v34：与 RPC 共用同一个固定 x-client-id（该账号 uuid + FP # 派生，绝不再随机）
+      if let Ok(cid) = HeaderValue::from_str(&cue_client_id_for(cookie_header)) {
         headers.insert("x-client-id", cid);
       }
     }
@@ -3657,7 +3702,8 @@ async fn open_cue_socketio_ws(
       Ok(s) => s,
       Err(e) => {
         if attempt < retry_delays_ms.len() {
-          tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+          let delay = crate::protocol_client::jitter_around_ms(retry_delays_ms[attempt], 300);
+          tokio::time::sleep(Duration::from_millis(delay)).await;
           continue;
         }
         return ProtocolOutcome::FallbackWebView(format!("Cue WS 代理连接失败: {e}"));
@@ -3687,14 +3733,16 @@ async fn open_cue_socketio_ws(
             || low_err.contains("io"));
         let retryable = matches!(status_opt, Some(409 | 429 | 502 | 503)) || tls_or_io_retryable;
         if retryable && attempt < retry_delays_ms.len() {
-          tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+          let delay = crate::protocol_client::jitter_around_ms(retry_delays_ms[attempt], 300);
+          tokio::time::sleep(Duration::from_millis(delay)).await;
           continue;
         }
         return ProtocolOutcome::FallbackWebView(err_msg);
       }
       Err(_) => {
         if attempt < retry_delays_ms.len() {
-          tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+          let delay = crate::protocol_client::jitter_around_ms(retry_delays_ms[attempt], 300);
+          tokio::time::sleep(Duration::from_millis(delay)).await;
           continue;
         }
         return ProtocolOutcome::FallbackWebView("Cue WS 握手超时".to_string());
@@ -3867,6 +3915,10 @@ pub async fn upload_cue_attachments(
     let name = att.name.trim().to_string();
     if name.is_empty() {
       continue;
+    }
+    if !out.is_empty() {
+      // v34：多个附件逐个上传时，两个之间插 150–550ms 随机抖动
+      crate::protocol_client::cue_step_jitter().await;
     }
     let mime = if att.mime_type.trim().is_empty() {
       "application/octet-stream".to_string()
@@ -4048,6 +4100,8 @@ pub async fn send_and_stream_reply_with_meta_attachments(
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
+  // v34：多步发送流程之间加入 150–550ms 随机抖动（解析会话 → 上传附件 → 建 WebSocket）。
+  crate::protocol_client::cue_step_jitter().await;
   // v31.12：先真实上传附件（SignUrl -> PUT），失败直接回真实错误。
   let uploaded_atts: Vec<(String, Option<String>, Option<String>)> = if attachments.is_empty() {
     Vec::new()
@@ -4067,6 +4121,7 @@ pub async fn send_and_stream_reply_with_meta_attachments(
     );
   }
 
+  crate::protocol_client::cue_step_jitter().await;
   let mut ws = match open_cue_socketio_ws(
     proxy_url,
     cookie_header,
@@ -4312,7 +4367,8 @@ pub async fn send_and_stream_reply_with_meta_attachments(
         break;
       }
       if attempt < 2 {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // v34：兜底轮询间隔由固定 1.5s 改为带抖动的 1.1–1.9s
+        crate::protocol_client::jitter_sleep(1100, 1900).await;
       }
     }
     if !fb_msgs.is_empty() {
@@ -4574,8 +4630,14 @@ pub async fn fetch_session_messages(
   // v31.5（需求 10）：Cue 群聊（channel）会话的历史视图 type 未公开文档化：
   // 依次容错尝试 type=private → type=channel → 不带 type（每种再试 layout=events / 默认），
   // 任一返回消息即采用；全部为空时返回首次成功解析的空结果，全部失败才报最后错误。
+  let mut session_view_attempts: usize = 0;
   for type_suffix in ["&type=private", "&type=channel", ""] {
     for layout_suffix in ["&layout=events", ""] {
+      // v34：getSessionView 多次容错尝试之间插 120–320ms 随机抖动，避免固定节拍连打
+      if session_view_attempts > 0 {
+        crate::protocol_client::jitter_sleep(120, 320).await;
+      }
+      session_view_attempts += 1;
       let url = format!(
         "{CUE_API_ORIGIN}/api/chat/getSessionView?sessionId={session_uid}{type_suffix}{layout_suffix}"
       );
@@ -4687,12 +4749,18 @@ async fn fetch_cue_recent_assistant_replies(
   session_uid: &str,
   since_ms: u64,
 ) -> Vec<CueRemoteMessage> {
+  let mut recent_attempts: usize = 0;
   for (type_suffix, layout_suffix) in [
     ("&type=private", "&layout=events"),
     ("&type=private", ""),
     ("&type=channel", "&layout=events"),
     ("", ""),
   ] {
+    if recent_attempts > 0 {
+      // v34：兜底回看 getSessionView 的多次尝试之间插 80–220ms 随机抖动
+      crate::protocol_client::jitter_sleep(80, 220).await;
+    }
+    recent_attempts += 1;
     let url = format!(
       "{CUE_API_ORIGIN}/api/chat/getSessionView?sessionId={session_uid}{type_suffix}{layout_suffix}"
     );

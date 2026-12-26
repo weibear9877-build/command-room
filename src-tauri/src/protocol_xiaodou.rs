@@ -1,7 +1,7 @@
 use crate::platform::{new_reqwest_client_builder, ImportedCookieSpec};
 use crate::protocol_client::{
   build_protocol_http_client, classify_media_kind, extract_markdown_media, ProtocolOutcome,
-  ProtocolReply, CHROME_UA,
+  ProtocolReply,
 };
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT};
@@ -87,7 +87,26 @@ fn json_headers(cookie_header: &str, accept: &str) -> HeaderMap {
 }
 
 fn web_headers(cookie_header: &str) -> HeaderMap {
-  common_headers(cookie_header, "application/json", "application/json", CHROME_UA)
+  // v34：网页端 UA 改为动态指纹内核 Windows Chrome UA + sec-ch-ua* 头（原 Mac Chrome 136 已删除）
+  let mut h = common_headers(
+    cookie_header,
+    "application/json",
+    "application/json",
+    crate::fp_browser::protocol_chrome_ua(),
+  );
+  h.insert(
+    HeaderName::from_static("sec-ch-ua"),
+    HeaderValue::from_static(crate::fp_browser::protocol_sec_ch_ua()),
+  );
+  h.insert(
+    HeaderName::from_static("sec-ch-ua-mobile"),
+    HeaderValue::from_static("?0"),
+  );
+  h.insert(
+    HeaderName::from_static("sec-ch-ua-platform"),
+    HeaderValue::from_static("\"Windows\""),
+  );
+  h
 }
 
 fn parse_comma_int(raw: Option<&Value>) -> Option<u64> {
@@ -392,6 +411,8 @@ pub async fn fetch_account_status(
     .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
     .map(ToString::to_string);
 
+  // v34：账号信息校验 → 额度/机器人初始化 之间插 100–400ms 随机抖动
+  crate::protocol_client::step_jitter().await;
   let quota_url =
     format!("{XIAODOU_API_ORIGIN}/alice/commerce/sale/subscription/quota/summary/?aid={XIAODOU_AID}");
   let (bot_res, quota_res) = tokio::join!(
@@ -1561,7 +1582,9 @@ pub async fn send_and_stream_reply_in_channel(
       }
     }
     for _ in 0..6 {
-      tokio::time::sleep(Duration::from_millis(1500)).await;
+      // v34：回复兜底拉取间隔由固定 1.5s 改为带随机浮动的 1.15–1.85s
+      let wait_ms = crate::protocol_client::jitter_around_ms(1500, 350);
+      tokio::time::sleep(Duration::from_millis(wait_ms)).await;
       if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, proxy_url, cookie_header, 10).await {
         if let Some((found_txt, found_media)) = find_assistant_reply_in_recent(
           &snap.messages,
@@ -1850,20 +1873,25 @@ pub async fn create_qr_login(proxy_url: Option<&url::Url>) -> Result<XiaodouQrSe
     ),
     (
       format!("{XIAODOU_WEB_ORIGIN}/passport/web/get_qrcode/?aid=497858&service=https%3A%2F%2Fwww.doubao.com&next=https%3A%2F%2Fwww.doubao.com&account_sdk_source=web"),
-      CHROME_UA,
+      crate::fp_browser::protocol_chrome_ua(),
     ),
   ];
 
   let mut last_err = String::new();
   for (url, ua) in endpoints {
-    let resp = match client
+    let mut req = client
       .get(&url)
       .header(USER_AGENT, ua)
       .header(ACCEPT, "application/json")
-      .header("Referer", "https://www.doubao.com/")
-      .send()
-      .await
-    {
+      .header("Referer", "https://www.doubao.com/");
+    if ua == crate::fp_browser::protocol_chrome_ua() {
+      // v34：网页端请求附带与 UA 主版本一致的 sec-ch-ua* 头
+      req = req
+        .header("sec-ch-ua", crate::fp_browser::protocol_sec_ch_ua())
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", "\"Windows\"");
+    }
+    let resp = match req.send().await {
       Ok(r) => r,
       Err(e) => {
         last_err = format!("请求小豆二维码失败: {e}");
@@ -1934,7 +1962,10 @@ async fn follow_passport_redirects(
     let cookie_hdr = cookie_map_to_header(cookie_map);
     let mut req = client
       .get(parsed_next.clone())
-      .header(USER_AGENT, CHROME_UA)
+      .header(USER_AGENT, crate::fp_browser::protocol_chrome_ua())
+      .header("sec-ch-ua", crate::fp_browser::protocol_sec_ch_ua())
+      .header("sec-ch-ua-mobile", "?0")
+      .header("sec-ch-ua-platform", "\"Windows\"")
       .header("Referer", "https://www.doubao.com/");
     if !cookie_hdr.is_empty() {
       req = req.header(COOKIE, cookie_hdr);
@@ -1972,7 +2003,10 @@ pub async fn poll_qr_login(proxy_url: Option<&url::Url>, token: &str) -> Xiaodou
   );
   let resp = match client
     .get(&check_url)
-    .header(USER_AGENT, CHROME_UA)
+    .header(USER_AGENT, crate::fp_browser::protocol_chrome_ua())
+      .header("sec-ch-ua", crate::fp_browser::protocol_sec_ch_ua())
+      .header("sec-ch-ua-mobile", "?0")
+      .header("sec-ch-ua-platform", "\"Windows\"")
     .header(ACCEPT, "application/json")
     .header("Referer", "https://www.doubao.com/")
     .send()
@@ -2105,7 +2139,10 @@ async fn bootstrap_passport_csrf(
     format!("{XIAODOU_ACCOUNTS_ORIGIN}/passport/safe/csrf_token/?aid=497858&account_sdk_source=web");
   if let Ok(resp) = client
     .get(&csrf_url)
-    .header(USER_AGENT, CHROME_UA)
+    .header(USER_AGENT, crate::fp_browser::protocol_chrome_ua())
+      .header("sec-ch-ua", crate::fp_browser::protocol_sec_ch_ua())
+      .header("sec-ch-ua-mobile", "?0")
+      .header("sec-ch-ua-platform", "\"Windows\"")
     .header(ACCEPT, "application/json, text/javascript")
     .header("Referer", format!("{XIAODOU_ACCOUNTS_ORIGIN}/"))
     .send()
@@ -2131,7 +2168,10 @@ async fn bootstrap_passport_csrf(
     format!("{XIAODOU_ACCOUNTS_ORIGIN}/passport/web/get_qrcode/?aid=497858&account_sdk_source=web");
   if let Ok(resp) = client
     .get(&bootstrap_url)
-    .header(USER_AGENT, CHROME_UA)
+    .header(USER_AGENT, crate::fp_browser::protocol_chrome_ua())
+      .header("sec-ch-ua", crate::fp_browser::protocol_sec_ch_ua())
+      .header("sec-ch-ua-mobile", "?0")
+      .header("sec-ch-ua-platform", "\"Windows\"")
     .header(ACCEPT, "application/json, text/javascript")
     .header("Referer", format!("{XIAODOU_ACCOUNTS_ORIGIN}/"))
     .send()
@@ -2232,7 +2272,10 @@ pub async fn send_sms_code(
 
   let mut req = client
     .post(&url)
-    .header(USER_AGENT, CHROME_UA)
+    .header(USER_AGENT, crate::fp_browser::protocol_chrome_ua())
+      .header("sec-ch-ua", crate::fp_browser::protocol_sec_ch_ua())
+      .header("sec-ch-ua-mobile", "?0")
+      .header("sec-ch-ua-platform", "\"Windows\"")
     .header(ACCEPT, "application/json, text/javascript")
     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
     .header("Origin", XIAODOU_ACCOUNTS_ORIGIN)
@@ -2315,7 +2358,10 @@ pub async fn verify_sms_login(
 
   let mut req = client
     .post(&url)
-    .header(USER_AGENT, CHROME_UA)
+    .header(USER_AGENT, crate::fp_browser::protocol_chrome_ua())
+      .header("sec-ch-ua", crate::fp_browser::protocol_sec_ch_ua())
+      .header("sec-ch-ua-mobile", "?0")
+      .header("sec-ch-ua-platform", "\"Windows\"")
     .header(ACCEPT, "application/json, text/javascript")
     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
     .header("Origin", XIAODOU_ACCOUNTS_ORIGIN)
