@@ -2549,6 +2549,7 @@ impl SessionManager {
     raw_short_name: Option<&str>,
     raw_entry_url: &str,
     raw_allowed_hosts: Vec<String>,
+    raw_launch_lang: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider_id)
       .filter(|p| p.is_custom())
@@ -2598,10 +2599,65 @@ impl SessionManager {
       rec.short_name = short_name;
       rec.entry_url = parsed_url.to_string();
       rec.allowed_hosts = allowed_hosts;
+      // v35.3：自定义平台「编辑」表单里的「浏览器启动语言」随站点名称一起保存。
+      if let Some(raw_lang) = raw_launch_lang.filter(|s| !s.trim().is_empty()) {
+        locked.store.settings.provider_launch_lang.insert(
+          provider_id.as_str().to_string(),
+          crate::fp_browser::normalize_provider_launch_lang(raw_lang).to_string(),
+        );
+        crate::fp_browser::set_provider_launch_lang_overrides(
+          locked.store.settings.provider_launch_lang.clone(),
+        );
+      }
       crate::providers::sync_custom_providers(&locked.store.custom_providers);
       locked.persist_metadata()?;
       self.mark_store_dirty();
       locked.notice = Some(format!("已更新自定义站点「{name}」"));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// v35.3：设置某个平台（内置或自定义）的「浏览器启动语言」：`en` = 追加 `--lang=en-US`，
+  /// `system` = 跟随系统语言。持久化到 accounts.json → settings.providerLaunchLang（重启永久保留），
+  /// 并立即同步 fp_browser 内存表，下一次拉起 / 重启 / 授权窗口即按新语言生效。
+  pub async fn set_provider_launch_lang(
+    &self,
+    app: &AppHandle,
+    raw_provider_id: &str,
+    raw_lang: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider_id)
+      .ok_or_else(|| "无效的平台标识".to_string())?;
+    let lang = crate::fp_browser::normalize_provider_launch_lang(raw_lang).to_string();
+    let label = resolve_provider(&provider_id)
+      .map(|s| s.info.short_name)
+      .unwrap_or_else(|| provider_id.as_str().to_string());
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let prev = locked.store.settings.provider_launch_lang.clone();
+      locked
+        .store
+        .settings
+        .provider_launch_lang
+        .insert(provider_id.as_str().to_string(), lang.clone());
+      if let Err(err) = locked.persist_metadata() {
+        locked.store.settings.provider_launch_lang = prev;
+        return Err(err);
+      }
+      self.mark_store_dirty();
+      crate::fp_browser::set_provider_launch_lang_overrides(
+        locked.store.settings.provider_launch_lang.clone(),
+      );
+      locked.notice = Some(format!(
+        "已将「{label}」的浏览器启动语言设为{}（下次打开或重启该平台的浏览器窗口生效）",
+        if lang == "en" {
+          "英文 en-US"
+        } else {
+          "跟随系统"
+        }
+      ));
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);

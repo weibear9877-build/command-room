@@ -1674,6 +1674,10 @@ impl SessionManager {
         self.ui_zoom_percent.store(locked.store.settings.ui_zoom_percent, Ordering::SeqCst);
         #[cfg(desktop)]
         crate::platform::set_prevent_sleep(locked.store.settings.prevent_sleep);
+        // v35.3：全量配置恢复后同步每平台「浏览器启动语言」内存表。
+        crate::fp_browser::set_provider_launch_lang_overrides(
+          locked.store.settings.provider_launch_lang.clone(),
+        );
       }
       locked.persist_metadata()?;
       let mut notice = format!(

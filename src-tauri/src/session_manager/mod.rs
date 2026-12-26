@@ -119,6 +119,15 @@ pub struct OptimizeBackgroundResult {
   pub snapshot: ManagerSnapshot,
 }
 
+/// v35.3：「我已登录，同步 Cookie / 切协议」返回值（最新快照 + 是否已登录成功 + 内联提示）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginCookieSyncResult {
+  pub snapshot: ManagerSnapshot,
+  pub logged_in: bool,
+  pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
@@ -1245,6 +1254,10 @@ impl SessionManager {
     crate::proxy_bridge::set_domestic_direct_config(
       loaded.store.settings.domestic_direct_enabled,
       &loaded.store.settings.domestic_direct_rules,
+    );
+    // v35.3：把每个平台的「浏览器启动语言」配置同步到 fp_browser 内存表（同步函数 launch_account_page / open_auth_window 直接读）。
+    crate::fp_browser::set_provider_launch_lang_overrides(
+      loaded.store.settings.provider_launch_lang.clone(),
     );
     crate::observability::log_event(
       "INFO",

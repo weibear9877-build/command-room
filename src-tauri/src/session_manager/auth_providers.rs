@@ -1,5 +1,14 @@
 use super::*;
 
+/// v35.3：「我已登录，同步 Cookie / 切协议」探测到的账号元数据（用于 apply_detected_metadata）。
+struct LoginProbeMeta {
+  identity: Option<String>,
+  avatar: Option<String>,
+  quota_text: Option<String>,
+  quota_percent: Option<u8>,
+  quota_detail: Option<QuotaDetail>,
+}
+
 impl SessionManager {
   pub(super) async fn read_multi_host_cookie_header(
     &self,
@@ -4267,5 +4276,360 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  /// v35.3：「我已登录，同步 Cookie / 切协议」——不重开 / 不重启 / 不关闭任何独立浏览器窗口，
+  /// 直接在后台只读读取该账号 Moltskin 浏览器资料目录（协议授权窗口 account-<uuid> 与账号独立窗口 profiles/<uuid>/fp-chromium）
+  /// 里的最新 Cookie，立即用平台接口做登录态探测：
+  /// - 已登录成功：把 Cookie 合并回写账号存储 + 协议 Cookie 缓存，标记为已登录，并自动切入协议界面
+  ///   （Cue 走 apply_cue_token_and_verify；Hark / Muse 自动切到协议模式；Dot / Gemini / 小豆 直接亮登录态）；
+  /// - 未登录：不改账号状态，返回清晰的内联提示。
+  pub async fn sync_login_cookies_and_probe(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<LoginCookieSyncResult, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: uuid.clone(),
+    };
+    let protocol_capable = provider_id.is_cue()
+      || provider_id.is_hark()
+      || provider_id.is_muse()
+      || provider_id.is_dot()
+      || provider_id.is_gemini()
+      || provider_id.is_xiaodou();
+    if !protocol_capable {
+      return Err("该账号不支持协议登录态探测".to_string());
+    }
+    let (proxy_url, profile_dir, entry_url, bound_thread_url) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+      let spec = resolve_provider(&provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
+      let bound_thread_url = locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+            && c.account_uuid == key.uuid
+        })
+        .and_then(|c| c.thread_url.clone());
+      (
+        proxy_url,
+        locked.app_data_dir.join("profiles").join(&uuid),
+        spec.info.entry_url.clone(),
+        bound_thread_url,
+      )
+    };
+
+    let dot_oauth_ready =
+      provider_id.is_dot() && crate::protocol_dot::has_oauth_credentials(&profile_dir);
+    let mut cookie_header = String::new();
+    let mut cookie_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
+    if !dot_oauth_ready {
+      // 1) 后台只读读取 Moltskin 资料目录里的 Cookie；Chromium 的 Cookies SQLite 是批量刷盘的，
+      // 登录刚完成时可能还没写盘，所以短暂重试几次（绝不接触/重开/关闭浏览器窗口）。
+      let mut read_err = String::new();
+      for attempt in 0..7u32 {
+        match crate::fp_browser::read_login_cookies_from_disk(
+          &profile_dir,
+          &uuid,
+          provider_id.as_str(),
+          &entry_url,
+        ) {
+          Ok((hdr, specs, _source)) => {
+            cookie_header = hdr;
+            cookie_specs = specs;
+            break;
+          }
+          Err(err) => {
+            read_err = err;
+            if attempt < 6 {
+              tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            }
+          }
+        }
+      }
+      if cookie_header.trim().is_empty() {
+        return Ok(LoginCookieSyncResult {
+          snapshot: self.get_snapshot().await,
+          logged_in: false,
+          message: format!(
+            "尚未读取到登录 Cookie：{read_err}。请确认已在浏览器窗口完成登录，等几秒后再点一次。"
+          ),
+        });
+      }
+    }
+
+    // 2) 立刻用最新 Cookie 做登录态探测（探测失败不改账号状态）。
+    let cue_token = if provider_id.is_cue() {
+      crate::protocol_cue::extract_cue_token(&cookie_header)
+    } else {
+      None
+    };
+    let probe: Result<LoginProbeMeta, String> = if provider_id.is_cue() {
+      match cue_token.as_deref() {
+        Some(token) => {
+          crate::protocol_cue::register_cue_cookie_account(
+            &format!("cue_session_id={token}; session_id={token}"),
+            &uuid,
+          );
+          let header = format!("cue_session_id={token}; session_id={token}");
+          match crate::protocol_cue::check_session(proxy_url.as_ref(), &header).await {
+            crate::protocol_client::ProtocolOutcome::Ok(identity) => Ok(LoginProbeMeta {
+              identity: identity.email.or(identity.name),
+              avatar: identity.avatar,
+              quota_text: identity.quota_text,
+              quota_percent: identity.quota_percent,
+              quota_detail: identity.quota_detail,
+            }),
+            crate::protocol_client::ProtocolOutcome::NeedsAuth(msg)
+            | crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
+            crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+              Err(approval.summary)
+            }
+          }
+        }
+        None => Err("未在浏览器 Cookie 中找到 Cue 登录凭据（cue_session_id），请确认已在授权窗口完成登录".to_string()),
+      }
+    } else if provider_id.is_hark() {
+      match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => Ok(LoginProbeMeta {
+          identity: st.email.or(st.name),
+          avatar: None,
+          quota_text: st.quota_text,
+          quota_percent: st.quota_percent,
+          quota_detail: st.quota_detail,
+        }),
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg)
+        | crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          Err(approval.summary)
+        }
+      }
+    } else if provider_id.is_muse() {
+      match crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => Ok(LoginProbeMeta {
+          identity: None,
+          avatar: None,
+          quota_text: st.quota_text,
+          quota_percent: st.quota_percent,
+          quota_detail: st.quota_detail,
+        }),
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg)
+        | crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          Err(approval.summary)
+        }
+      }
+    } else if provider_id.is_xiaodou() {
+      match crate::protocol_xiaodou::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => Ok(LoginProbeMeta {
+          identity: st.name.or(st.mobile),
+          avatar: st.avatar_url,
+          quota_text: st.quota_text,
+          quota_percent: st.quota_percent,
+          quota_detail: st.quota_detail,
+        }),
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg)
+        | crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          Err(approval.summary)
+        }
+      }
+    } else if provider_id.is_gemini() {
+      match crate::protocol_gemini::resolve_session_info(
+        &profile_dir,
+        &uuid,
+        proxy_url.as_ref(),
+        &cookie_header,
+        true,
+      )
+      .await
+      {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => Ok(LoginProbeMeta {
+          identity: st.email.or(st.display_name),
+          avatar: st.avatar_url,
+          quota_text: None,
+          quota_percent: None,
+          quota_detail: None,
+        }),
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg)
+        | crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          Err(approval.summary)
+        }
+      }
+    } else {
+      match crate::protocol_dot::resolve_session_info(
+        &profile_dir,
+        proxy_url.as_ref(),
+        &cookie_header,
+      )
+      .await
+      {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          let (dot_avatar, dot_quota) = tokio::join!(
+            crate::protocol_dot::fetch_dot_avatar_data_url(
+              proxy_url.as_ref(),
+              &st,
+              bound_thread_url.as_deref(),
+            ),
+            crate::protocol_dot::fetch_dot_quota(proxy_url.as_ref(), &st),
+          );
+          Ok(LoginProbeMeta {
+            identity: st.email.or(st.display_name),
+            avatar: dot_avatar.or(st.avatar_url),
+            quota_text: dot_quota.summary,
+            quota_percent: dot_quota.remaining_percent,
+            quota_detail: dot_quota.detail,
+          })
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg)
+        | crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => Err(msg),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+          Err(approval.summary)
+        }
+      }
+    };
+    let meta = match probe {
+      Ok(meta) => meta,
+      Err(msg) => {
+        return Ok(LoginCookieSyncResult {
+          snapshot: self.get_snapshot().await,
+          logged_in: false,
+          message: format!("尚未检测到登录成功：{msg}。请确认已在浏览器窗口完成登录后再点一次。"),
+        });
+      }
+    };
+
+    // 3) 已登录成功：Cue 走完整的 token 校验 + 回写（同时清理等待态、关闭授权窗、设置提示）。
+    if provider_id.is_cue() {
+      let token = cue_token.unwrap_or_default();
+      match self.apply_cue_token_and_verify(app, &uuid, &token).await {
+        Ok(snap) => {
+          let logged_in = snap
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            .is_some_and(|a| a.auth_state == AuthState::Authenticated);
+          return Ok(LoginCookieSyncResult {
+            snapshot: snap,
+            logged_in,
+            message: if logged_in {
+              "已同步登录 Cookie，并切换到协议界面".to_string()
+            } else {
+              "Cookie 已同步，但 Cue 登录态校验未通过，请重试".to_string()
+            },
+          });
+        }
+        Err(err) => {
+          return Ok(LoginCookieSyncResult {
+            snapshot: self.get_snapshot().await,
+            logged_in: false,
+            message: format!("Cue 登录态校验未通过：{err}"),
+          });
+        }
+      }
+    }
+
+    // 4) 其余平台：合并回写 Cookie（只合并绝不清空）→ 标记已登录 → 写入协议请求头缓存 → 清理等待态并关闭授权窗。
+    #[cfg(windows)]
+    {
+      let _ = self
+        .sync_cookies_to_account(
+          app,
+          provider_id.as_str(),
+          &uuid,
+          cookie_specs.clone(),
+          false,
+        )
+        .await;
+    }
+    #[cfg(not(windows))]
+    let _ = &cookie_specs;
+    if !cookie_header.trim().is_empty() {
+      crate::protocol_client::register_protocol_cookie_owner(&cookie_header, &uuid);
+      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+        cache.insert(key.clone(), (cookie_header.clone(), now_ms()));
+      }
+    }
+    let _ = self
+      .apply_detected_metadata(
+        app,
+        key.clone(),
+        0,
+        meta.identity,
+        None,
+        meta.avatar,
+        meta.quota_text,
+        meta.quota_percent,
+        meta.quota_detail,
+      )
+      .await;
+    // 清理该账号的「等待授权登录」状态（Cue/Hark/Dot/Gemini）。
+    {
+      let mut locked = self.inner.lock().await;
+      if locked.cue_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.cue_browser_waiting_uuid = None;
+      }
+      if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.hark_browser_waiting_uuid = None;
+      }
+      if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.dot_browser_waiting_uuid = None;
+        locked.dot_oauth_authorize_url = None;
+      }
+      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        locked.gemini_browser_waiting_uuid = None;
+      }
+      locked.persist_or_notify(MessageWrites::Unchanged);
+      self.mark_store_dirty();
+    }
+    match provider_id.as_str() {
+      "hark" => self.clear_pending_hark_login(&uuid),
+      "cue" => self.clear_pending_cue_login(&uuid),
+      "dot" => self.cancel_pending_dot_oauth_for_uuid(&uuid),
+      "gemini" => self.cancel_pending_gemini_browser_login_for_uuid(&uuid),
+      _ => crate::fp_browser::close_auth_window(&uuid),
+    }
+
+    // Hark / Muse：已登录成功后自动切到协议模式（「切协议」）。
+    if provider_id.is_hark() || provider_id.is_muse() {
+      let _ = self
+        .set_account_lightweight_chat(app, provider_id.as_str(), &uuid, true)
+        .await;
+    }
+
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some("已同步登录 Cookie，并切换到协议界面".to_string());
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    let logged_in = snap
+      .accounts
+      .iter()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      .is_some_and(|a| a.auth_state == AuthState::Authenticated);
+    Ok(LoginCookieSyncResult {
+      snapshot: snap,
+      logged_in,
+      message: if logged_in {
+        "已同步登录 Cookie，并切换到协议界面".to_string()
+      } else {
+        "Cookie 已同步，但登录态校验未通过，请重试".to_string()
+      },
+    })
   }
 }
