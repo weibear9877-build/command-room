@@ -766,11 +766,13 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 if (!parsed.protocol.equals("https", ignoreCase = true) && !allowLocalHttp) {
                     throw IllegalArgumentException(AccountSessionLanguage.text("仅允许 HTTPS 或局域网内网 WebDAV 地址", "Only HTTPS or private LAN HTTP URLs are allowed"))
                 }
+                // v35.4（M5）：读超时按请求体大小动态延长，与桌面端一致：120s + 每 16KB 1s，上限 900s。
+                val bodyBytes = args.body?.toByteArray(Charsets.UTF_8)?.size ?: 0
+                val dynamicTimeoutSecs = minOf(900, 120 + bodyBytes / 16_384)
                 conn = (parsed.openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
-                    // v35.2（Y5）：读超时 60s → 180s，避免大同步包在手机网络被截断。
-                    readTimeout = 180_000
+                    readTimeout = dynamicTimeoutSecs * 1000
                     requestMethod = method
                     useCaches = false
                     args.headers?.forEach { (k, v) ->
