@@ -31,6 +31,9 @@ export interface FpSyncContext {
   showDock: boolean;
   /** v33.0：单屏顶栏 × 已把右侧舞台清空（空白画布）——不再把当前账号当作在屏活跃。 */
   stageCleared: boolean;
+  /** v33.2：左侧账号栏宽度（px，折叠时为 0）——宽度/折叠变化要重推左侧原生窗几何与分屏。 */
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
 }
 
 function fpWaitingKindOf(snap: ManagerSnapshot, acc: AccountRecord): string | null {
@@ -74,6 +77,8 @@ export function buildFpSyncContext(s: AppState): FpSyncContext {
     pickerSlot: s.splitPickerSlot,
     showDock: s.showDock,
     stageCleared: s.stageCleared,
+    sidebarWidth: s.sidebarCollapsed ? 0 : s.sidebarWidth,
+    sidebarCollapsed: s.sidebarCollapsed,
   };
 }
 
@@ -91,6 +96,8 @@ export function fpCtxEqual(a: FpSyncContext, b: FpSyncContext): boolean {
     a.detailDrawerOpen === b.detailDrawerOpen &&
     a.activeGroupId === b.activeGroupId &&
     a.stageCleared === b.stageCleared &&
+    a.sidebarWidth === b.sidebarWidth &&
+    a.sidebarCollapsed === b.sidebarCollapsed &&
     a.splitSlots.join("|") === b.splitSlots.join("|") &&
     a.activeAccount?.providerId === b.activeAccount?.providerId &&
     a.activeAccount?.uuid === b.activeAccount?.uuid

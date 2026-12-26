@@ -1,4 +1,96 @@
-import { loadCachedMedia } from "./ipc";
+import { cacheMediaUrlToCache, loadCachedMedia } from "./ipc";
+
+// ================= v33.2：协议聊天媒体卡片拖拽（软件内附件 / Windows 原生拖出） =================
+
+/** v33.2：媒体卡片拖拽载荷（软件内拖到输入框附件 / 拖到 Windows 外部转 OLE 文件拖放）。 */
+export interface HelmMediaDragPayload {
+  localPath: string;
+  url: string;
+  name: string;
+  mimeType: string;
+  kind: string;
+  providerId: string;
+  accountUuid: string;
+}
+
+/** v33.2：远程外链 → 已拉进本地缓存的文件名（下好后即可秒拖 / 秒挂附件）。 */
+const cachedByUrl = new Map<string, string>();
+
+export function rememberCachedMediaUrl(url: string, cacheFile: string): void {
+  const key = url.trim();
+  if (key && cacheFile.trim()) cachedByUrl.set(key, cacheFile.trim());
+}
+
+export function lookupCachedMediaUrl(url: string): string {
+  return cachedByUrl.get(url.trim()) ?? "";
+}
+
+const TEXT_EXT_RE = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|xml|yaml|yml|js|jsx|ts|tsx|css|html|htm|py|sh|ini|conf|toml)$/i;
+
+/** v33.2：判断附件是否应按「文本文件」内联发送（与 Composer 选文件时的规则一致）。 */
+export function isTextLikeAttachment(name: string, mimeType: string, providerId: string): boolean {
+  if (providerId === "muse") return false;
+  const m = (mimeType || "").toLowerCase();
+  if (m.startsWith("text/")) return true;
+  if (/json|xml|javascript|typescript|x-yaml|yml/.test(m)) return true;
+  return TEXT_EXT_RE.test(name || "");
+}
+
+export interface ResolvedDragAttachment {
+  name: string;
+  mimeType: string;
+  size: number;
+  isBinary: boolean;
+  textContent?: string;
+  dataBase64?: string;
+  localPath: string;
+}
+
+/** v33.2：把媒体卡片拖拽载荷解析成可挂入输入框的附件数据。
+ *  - 已有本地缓存（localPath）：直接 load_cached_media 读内容；
+ *  - 纯远程外链：带所属账号 Cookie / 代理由后端拉进媒体缓存（cache_media_url_to_cache）并记住映射，之后可秒拖。 */
+export async function resolveDragAttachment(
+  payload: HelmMediaDragPayload,
+  targetProviderId: string
+): Promise<ResolvedDragAttachment | null> {
+  let cacheFile = (payload.localPath ?? "").trim() || lookupCachedMediaUrl(payload.url ?? "");
+  let res;
+  if (cacheFile) {
+    res = await loadCachedMedia(cacheFile);
+  } else {
+    const url = (payload.url ?? "").trim();
+    if (!url || !(/^https?:\/\//i.test(url) || url.startsWith("data:"))) return null;
+    res = await cacheMediaUrlToCache({
+      url,
+      suggestedName: payload.name || "附件",
+      providerId: payload.providerId || null,
+      accountUuid: payload.accountUuid || null,
+    });
+    cacheFile = res.filename;
+    rememberCachedMediaUrl(url, cacheFile);
+  }
+  const name = (payload.name ?? "").trim() || res.filename || "附件";
+  const mimeType = res.mimeType || payload.mimeType || "application/octet-stream";
+  const textLike = isTextLikeAttachment(name, mimeType, targetProviderId);
+  if (textLike && res.textContent != null) {
+    return {
+      name,
+      mimeType: mimeType || "text/plain",
+      size: res.sizeBytes || 0,
+      isBinary: false,
+      textContent: res.textContent,
+      localPath: cacheFile,
+    };
+  }
+  return {
+    name,
+    mimeType,
+    size: res.sizeBytes || 0,
+    isBinary: true,
+    dataBase64: res.dataBase64,
+    localPath: cacheFile,
+  };
+}
 
 /**
  * v32.2 memory: every cached media file used to stay in these two maps (and its blob: URL / text

@@ -40,6 +40,9 @@ import type {
   FpBrowserUiSaveResult,
   FpUiTemplateResult,
   FpWindowLayoutPref,
+  FpRunningUuidsEvent,
+  MediaCacheFileItem,
+  MediaCacheOverview,
 } from "../types";
 
 const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
@@ -326,7 +329,37 @@ export const saveFpBrowserUiPrefs = (overrides: Record<string, unknown>) =>
 export const extractFpBrowserUiTemplate = (uuid: string) =>
   call<FpUiTemplateResult>("extract_fp_browser_ui_template", { uuid });
 export const applyFpBrowserUiPrefsToAll = () => call<FpBrowserUiApplyResult>("apply_fp_browser_ui_prefs_to_all");
-export const getAccountProxyLatencies = () => call<AccountProxyLatency[]>("get_account_proxy_latencies");
+export const getAccountProxyLatencies = (force = false) =>
+  call<AccountProxyLatency[]>("get_account_proxy_latencies", force ? { force: true } : undefined);
+
+// ---------- v33.2: running web windows / native drag / protocol media cache management ----------
+export const listFpRunningUuids = () => call<string[]>("list_fp_running_uuids");
+export const startNativeFileDrag = (cacheFile: string, displayName: string | null) =>
+  call<string>("start_native_file_drag", { cacheFile, displayName });
+export const cacheMediaUrlToCache = (args: {
+  url: string;
+  suggestedName: string;
+  providerId: string | null;
+  accountUuid: string | null;
+}) =>
+  call<CachedMediaPayload>("cache_media_url_to_cache", {
+    url: args.url,
+    suggestedName: args.suggestedName,
+    providerId: args.providerId,
+    accountUuid: args.accountUuid,
+  });
+export const getMediaCacheOverview = () => call<MediaCacheOverview>("get_media_cache_overview");
+export const listMediaCacheFiles = (filter = "all") =>
+  call<MediaCacheFileItem[]>("list_media_cache_files", { filter });
+export const pickMediaCacheDirectory = () => call<string | null>("pick_media_cache_directory");
+export const setMediaCacheDirectory = (newDir: string | null) =>
+  call<MediaCacheOverview>("set_media_cache_directory", { newDir });
+export const updateMediaCacheLimits = (maxFiles: number, maxSizeMb: number) =>
+  call<MediaCacheOverview>("update_media_cache_limits", { maxFiles, maxSizeMb });
+export const deleteMediaCacheFiles = (filenames: string[]) =>
+  call<MediaCacheOverview>("delete_media_cache_files", { filenames });
+export const clearMediaCacheCategory = (category: "image" | "document" | "other" | "all") =>
+  call<MediaCacheOverview>("clear_media_cache_category", { category });
 
 // ---------- fingerprint browser windows ----------
 export const getFpAccountState = (uuid: string, auth = false) =>
@@ -401,6 +434,7 @@ type EventMap = {
   "fp-auth-redocked": { uuid: string };
   "fp-kernel-progress": FpKernelProgressPayload;
   "fp-proxy-latency": { ts: number };
+  "fp-running-changed": FpRunningUuidsEvent;
   "proxy-pool-node-test": ProxyPoolNodeTestProgressPayload;
   "update-progress": UpdateProgressEvent;
   "ai-reply-notify": AiReplyNotificationPayload;

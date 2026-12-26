@@ -19,7 +19,7 @@ import { tBackend } from "../i18n";
 
 export type PlatformFilter = string;
 
-export type SettingsSection = "general" | "appearance" | "kernel" | "proxy" | "optimize";
+export type SettingsSection = "general" | "appearance" | "kernel" | "proxy" | "optimize" | "mediaCache";
 
 export type ModalState =
   | { kind: "none" }
@@ -58,6 +58,15 @@ export interface AppState {
   proxyHealth: Record<string, AccountProxyHealthResult>;
   /** v33.1: 侧栏账号行代理延迟徒章（key = `${providerId}:${uuid}`，后端按唯一节点去重低频探测）。 */
   proxyLatency: Record<string, AccountProxyLatency>;
+  /** v33.2: 侧栏「立即测速」进行中（仍有节点处于 pending 探测）。 */
+  proxyLatencyTesting: boolean;
+  /** v33.2: 当前正在运行的独立 Moltskin 浏览器窗口账号 UUID 集合（侧栏左侧蓝条 / 网页窗口运行态）。 */
+  fpRunningUuids: Record<string, true>;
+  /** v33.2: 左侧账号栏宽度（px，120–420，持久化到 localStorage）与一键折叠状态。 */
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  /** v33.2: 用户是否手动拖过宽度（true 时不再用窄窗口默认宽度覆盖）。 */
+  sidebarWidthCustom: boolean;
   unread: Record<string, number>;
   authNotice: string | null;
   switchingKey: AccountKey | null;
@@ -112,6 +121,7 @@ function saveUnread(unread: Record<string, number>): void {
 }
 
 const initialSplit = loadSplitLayout();
+const initialSidebar = loadSidebarWidth();
 
 function loadShowDock(): boolean {
   try {
@@ -119,6 +129,68 @@ function loadShowDock(): boolean {
   } catch {
     return true;
   }
+}
+
+// ---------- v33.2: sidebar width / collapse persistence ----------
+export const SIDEBAR_MIN_WIDTH = 120;
+export const SIDEBAR_MAX_WIDTH = 420;
+export const SIDEBAR_DEFAULT_WIDTH = 278;
+const SIDEBAR_WIDTH_KEY = "commandroom.sidebarWidth.v1";
+const SIDEBAR_COLLAPSED_KEY = "commandroom.sidebarCollapsed.v1";
+
+export function clampSidebarWidth(width: number): number {
+  const n = Number.isFinite(width) ? Math.round(width) : SIDEBAR_DEFAULT_WIDTH;
+  return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, n));
+}
+
+function loadSidebarWidth(): { width: number; custom: boolean } {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY);
+    if (raw) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= SIDEBAR_MIN_WIDTH && n <= SIDEBAR_MAX_WIDTH) {
+        return { width: Math.round(n), custom: true };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { width: SIDEBAR_DEFAULT_WIDTH, custom: false };
+}
+
+function loadSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** v33.2：设置左侧账号栏宽度（拖拽分割条时高频调用；持久化到 localStorage）。 */
+export function setSidebarWidth(width: number, custom = true): void {
+  const next = clampSidebarWidth(width);
+  if (state.sidebarWidth === next && state.sidebarWidthCustom === custom) return;
+  if (custom) {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(next));
+    } catch {
+      // ignore
+    }
+  }
+  setState({ sidebarWidth: next, sidebarWidthCustom: custom });
+}
+
+export function setSidebarCollapsed(collapsed: boolean): void {
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? "1" : "0");
+  } catch {
+    // ignore
+  }
+  setState({ sidebarCollapsed: collapsed });
+}
+
+export function toggleSidebarCollapsed(): void {
+  setSidebarCollapsed(!state.sidebarCollapsed);
 }
 
 export function setShowDock(show: boolean): void {
@@ -149,6 +221,11 @@ let state: AppState = {
   cueAvatarPrefs: loadCueAgentAvatarPrefs(),
   proxyHealth: {},
   proxyLatency: {},
+  proxyLatencyTesting: false,
+  fpRunningUuids: {},
+  sidebarWidth: initialSidebar.width,
+  sidebarCollapsed: loadSidebarCollapsed(),
+  sidebarWidthCustom: initialSidebar.custom,
   unread: loadUnread(),
   authNotice: null,
   switchingKey: null,
@@ -161,12 +238,15 @@ const listeners = new Set<() => void>();
 let latencyRefreshInflight = false;
 
 /** v33.1：拉取一次账号代理延迟快照（只读后端缓存；未测过的节点由后端后台异步去重探测，不阻塞）。
- *  只有内容真的变了才 setState，避免无意义的侧栏重绘。 */
-export async function refreshProxyLatencies(): Promise<void> {
-  if (latencyRefreshInflight) return;
+ *  v33.2：force=true（「立即测速」）跳过 5 分钟缓存重测；只有内容真的变了才 setState，避免无意义的侧栏重绘。 */
+export async function refreshProxyLatencies(force = false): Promise<void> {
+  if (latencyRefreshInflight) {
+    if (force) pendingForceLatency = true;
+    return;
+  }
   latencyRefreshInflight = true;
   try {
-    const list = await api.getAccountProxyLatencies();
+    const list = await api.getAccountProxyLatencies(force);
     const prev = state.proxyLatency;
     const next: Record<string, AccountProxyLatency> = {};
     let changed = false;
@@ -181,17 +261,34 @@ export async function refreshProxyLatencies(): Promise<void> {
       }
     }
     if (!changed && Object.keys(prev).length !== Object.keys(next).length) changed = true;
-    if (changed) setState({ proxyLatency: next });
+    const anyPending = list.some((i) => i.status === "pending");
+    if (changed || state.proxyLatencyTesting !== anyPending) {
+      setState({ proxyLatency: next, proxyLatencyTesting: anyPending });
+    }
   } catch {
     // 非致命：徒章保持上一次状态
   } finally {
     latencyRefreshInflight = false;
+    if (pendingForceLatency) {
+      pendingForceLatency = false;
+      void refreshProxyLatencies(true);
+    }
   }
 }
 
-const PROXY_LATENCY_REFRESH_MS = 90_000;
+let pendingForceLatency = false;
 
-/** v33.1：订阅后端探测完成事件 `fp-proxy-latency` + 低频 90 秒刷新；账号/代理配置变动时立即刷一次。 */
+/** v33.2：侧栏「立即测速」——跳过 5 分钟缓存，立即对列表所有账号的代理重测一遍。 */
+export async function retestProxyLatencies(): Promise<void> {
+  if (state.proxyLatencyTesting) return;
+  setState({ proxyLatencyTesting: true });
+  await refreshProxyLatencies(true);
+}
+
+// v33.2：自动测速缓存与定时兜底刷新间隔统一改为 5 分钟。
+const PROXY_LATENCY_REFRESH_MS = 300_000;
+
+/** v33.1：订阅后端探测完成事件 `fp-proxy-latency` + 低频 5 分钟刷新；账号/代理配置变动时立即刷一次。 */
 export function useProxyLatencyWatcher(): void {
   const sig = useStore((s) => {
     const accs = s.snapshot?.accounts ?? [];
@@ -220,6 +317,49 @@ export function useProxyLatencyWatcher(): void {
       void unlistenPromise.then((fn) => fn()).catch(() => {});
     };
   }, [sig]);
+}
+
+// ---------- v33.2: running web windows (sidebar blue bar) ----------
+let fpRunningRefreshInflight = false;
+
+/** v33.2：拉取一次运行中的独立网页窗口 UUID 列表（只读后端内存运行表，未变时不触发重绘）。 */
+export async function refreshFpRunningUuids(): Promise<void> {
+  if (fpRunningRefreshInflight) return;
+  fpRunningRefreshInflight = true;
+  try {
+    const list = await api.listFpRunningUuids();
+    const prev = state.fpRunningUuids;
+    const prevKeys = Object.keys(prev);
+    const same = prevKeys.length === list.length && list.every((u) => prev[u] === true);
+    if (!same) {
+      const next: Record<string, true> = {};
+      for (const u of list) next[u] = true;
+      setState({ fpRunningUuids: next });
+    }
+  } catch {
+    // 非致命：保持上一次状态
+  } finally {
+    fpRunningRefreshInflight = false;
+  }
+}
+
+/** v33.2：订阅后端运行窗口变化事件 `fp-running-changed` + 3 秒低频兜底同步。 */
+export function useFpRunningWatcher(): void {
+  useEffect(() => {
+    let disposed = false;
+    void refreshFpRunningUuids();
+    const unlistenPromise = onEvent("fp-running-changed", () => {
+      if (!disposed) void refreshFpRunningUuids();
+    });
+    const timer = window.setInterval(() => {
+      if (!disposed) void refreshFpRunningUuids();
+    }, 3000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      void unlistenPromise.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
 }
 
 export function getState(): AppState {
