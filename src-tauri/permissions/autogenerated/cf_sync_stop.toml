@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cf-sync-stop"
+description = "Enables the cf_sync_stop command without any pre-configured scope."
+commands.allow = ["cf_sync_stop"]
+
+[[permission]]
+identifier = "deny-cf-sync-stop"
+description = "Denies the cf_sync_stop command without any pre-configured scope."
+commands.deny = ["cf_sync_stop"]

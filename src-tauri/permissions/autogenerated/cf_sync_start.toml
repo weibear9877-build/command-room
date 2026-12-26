@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cf-sync-start"
+description = "Enables the cf_sync_start command without any pre-configured scope."
+commands.allow = ["cf_sync_start"]
+
+[[permission]]
+identifier = "deny-cf-sync-start"
+description = "Denies the cf_sync_start command without any pre-configured scope."
+commands.deny = ["cf_sync_start"]

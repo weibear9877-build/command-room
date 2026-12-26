@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cf-sync-sync-now"
+description = "Enables the cf_sync_sync_now command without any pre-configured scope."
+commands.allow = ["cf_sync_sync_now"]
+
+[[permission]]
+identifier = "deny-cf-sync-sync-now"
+description = "Denies the cf_sync_sync_now command without any pre-configured scope."
+commands.deny = ["cf_sync_sync_now"]
