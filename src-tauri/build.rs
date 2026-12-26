@@ -86,6 +86,7 @@ const APP_COMMANDS: &[&str] = &[
   "undo_ai_note_action",
   "add_custom_provider",
   "delete_custom_provider",
+  "update_custom_provider",
   "update_webdav_auto_sync",
   "update_cloud_sync_config",
   "export_cloud_sync_config_qr",
