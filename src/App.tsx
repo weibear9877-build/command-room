@@ -194,6 +194,7 @@ export function App() {
 
   const platform = snapshot?.platform ?? "";
   const modal = useStore((s) => s.modal);
+  const confirm = useStore((s) => s.confirm);
   const clearNotice = () => setState({ authNotice: null });
 
   return (
@@ -215,7 +216,7 @@ export function App() {
       {modal.kind === "auth" ? <AuthModal /> : null}
       {modal.kind === "manage" ? <ManageModal /> : null}
       {modal.kind === "customProvider" ? <CustomProviderModal /> : null}
-      {modal.kind === "confirm" ? <ConfirmModal /> : null}
+      {confirm ? <ConfirmModal /> : null}
 
       {!snapshot && !bootError ? (
         <div className="boot-screen">

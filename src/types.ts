@@ -529,6 +529,8 @@ export interface AccountRecord {
   lightweightChat?: boolean;
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
+  /** v35.5：账号级「语言」五档设置（None/空 = 跟随平台设置）。 */
+  launchLang?: string | null;
 }
 
 export interface ConflictItem {

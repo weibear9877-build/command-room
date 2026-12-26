@@ -1,5 +1,5 @@
 /* ==========================================================================
-   指挥室 v32.0 — macOS-inspired light shell (solid opaque surfaces, ZERO blur)
+   Helm v32.0 — macOS-inspired light shell (solid opaque surfaces, ZERO blur)
    ========================================================================== */
 
 :root {
@@ -6847,3 +6847,180 @@ body.helm-media-dragging * {
   border-color: rgba(0, 122, 255, 0.35);
 }
 
+
+/* ===== v35.5：正面居中确认框 / 结果弹窗（设置页 · 指纹内核 · 协议缓存 · 后台优化 通用） ===== */
+.helm-front-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.36);
+}
+.helm-front-dialog {
+  width: min(440px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  border: 1px solid var(--divider);
+  background: var(--bg-canvas);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+  border-radius: 12px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.helm-front-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.helm-front-title.is-error {
+  color: var(--red);
+}
+.helm-front-title.is-ok {
+  color: var(--text);
+}
+.helm-front-msg {
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+  white-space: pre-line;
+  word-break: break-word;
+}
+.helm-front-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* ===== v35.5：设置页右侧操作按钮 / 下拉菜单统一等宽对齐（苹果极简风） ===== */
+.settings-pane .kernel-action > .btn {
+  flex: 0 0 176px;
+  width: 176px;
+  min-width: 176px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+.settings-pane .pane-top-row > .btn {
+  flex: 0 0 auto;
+  min-width: 176px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+.settings-pane .kernel-update-actions > .btn {
+  flex: 0 0 auto;
+  min-width: 176px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+.settings-pane .kernel-list .kernel-item > .btn {
+  flex: 0 0 124px;
+  width: 124px;
+  min-width: 124px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+.settings-pane .kv-row > select.input.select {
+  flex: 0 0 220px;
+  width: 220px;
+  max-width: 220px;
+  text-align: center;
+  text-align-last: center;
+}
+.settings-pane .kv-row > .btn {
+  flex: 0 0 176px;
+  width: 176px;
+  min-width: 176px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* ===== v35.5：协议缓存上限数字输入框与单位后缀统一等宽对齐 ===== */
+.mc-limit-row {
+  flex: 0 0 auto;
+  width: 214px;
+  justify-content: flex-start;
+}
+.mc-limit-num {
+  flex: 0 0 96px;
+  width: 96px;
+}
+.mc-limit-unit {
+  flex: 0 0 112px;
+  width: 112px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+/* ===== v35.5：全部设置页与弹窗同类右侧控件统一等宽对齐 ===== */
+.settings-pane .kv-row > .row-input {
+  flex: 0 0 420px;
+  width: 420px;
+  max-width: 420px;
+  justify-content: flex-end;
+}
+.settings-pane .kv-row > .input:not(.grow),
+.settings-pane .kv-row > select.input {
+  flex: 0 0 220px;
+  width: 220px;
+  max-width: 220px;
+}
+.settings-pane .kv-row > .mac-seg {
+  flex: 0 0 220px;
+  width: 220px;
+  max-width: 220px;
+}
+.settings-pane .sync-actions > .btn {
+  flex: 0 0 auto;
+  min-width: 132px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+.settings-pane .row-actions > .btn {
+  flex: 0 0 auto;
+  min-width: 112px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+.manage-platform-ops > .btn {
+  flex: 0 0 auto;
+  min-width: 84px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+.pool-card-actions > .btn {
+  flex: 0 0 auto;
+  min-width: 78px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+.auth-actions > .btn,
+.auth-row > .btn {
+  flex: 0 0 auto;
+  min-width: 128px;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* v35.5：全局确认框（独立叠加槽位，叠在设置/管理弹窗之上） */
+.helm-confirm-scrim {
+  z-index: 130;
+}
+.helm-confirm-card {
+  width: 400px;
+  max-width: calc(100vw - 48px);
+}
