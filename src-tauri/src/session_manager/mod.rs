@@ -65,6 +65,8 @@ use webview_scripts::*;
 pub(crate) use webview_scripts::build_fp_auto_approve_init_script;
 
 mod accounts_proxy;
+/// v33.1：侧栏账号行代理延迟徽标结果。
+pub use accounts_proxy::AccountProxyLatency;
 mod auth_providers;
 mod bridges_im;
 mod cloud_sync;

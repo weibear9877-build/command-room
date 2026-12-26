@@ -3153,3 +3153,312 @@ impl SessionManager {
   }
 
 }
+
+// ================= v33.1：侧栏账号行代理延迟徽标（按唯一代理节点去重、低频后台探测） =================
+
+/// 单节点延迟探测缓存项。
+#[derive(Clone, Debug)]
+struct NodeLatencyProbe {
+  ok: bool,
+  latency_ms: Option<u64>,
+  checked_at_ms: u64,
+}
+
+/// 延迟缓存最大新鲜期（毫秒）：超过则下次查询时在后台重新探测（低频，不阻塞 UI）。
+const NODE_LATENCY_FRESH_MS: u64 = 90_000;
+/// 单次查询最多新排队的唯一节点探测数（防止订阅池上百节点瞬间大量请求）。
+const NODE_LATENCY_MAX_PROBE_PER_PASS: usize = 24;
+/// 全局最多 4 个节点同时在测（绝不按账号数量并发 N 次）。
+const NODE_LATENCY_MAX_CONCURRENCY: usize = 4;
+
+fn node_latency_cache() -> &'static std::sync::Mutex<HashMap<String, NodeLatencyProbe>> {
+  static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, NodeLatencyProbe>>> =
+    std::sync::OnceLock::new();
+  CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn node_latency_inflight() -> &'static std::sync::Mutex<HashSet<String>> {
+  static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+  INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn node_latency_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+  static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+  SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(NODE_LATENCY_MAX_CONCURRENCY)))
+}
+
+fn node_latency_inflight_count() -> &'static std::sync::atomic::AtomicUsize {
+  static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+  &COUNT
+}
+
+/// 延迟缓存键：普通节点按解析后的代理 URL 全局去重；带 `{rand}` 随机模板的代理每次解析都不同，
+/// 用「账号 + 原始模板」做稳定键，避免缓存键每次调用都漂移导致反复探测。
+fn latency_cache_key(acc_uuid: &str, raw_template: &str, resolved: &str) -> String {
+  if raw_template.contains("{rand}") || raw_template.contains("{RAND}") {
+    format!("tmpl:{acc_uuid}:{raw_template}")
+  } else {
+    format!("url:{resolved}")
+  }
+}
+
+/// 每个账号当前生效代理延迟的轻量结果（供侧栏「协议 / 网页」右侧小徽标）。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProxyLatency {
+  pub provider_id: String,
+  pub uuid: String,
+  /// "ok"（测得延迟，latency_ms 有值）| "fail"（超时/失败）| "pending"（首次探测中）| "direct"（无代理/直连）
+  pub status: String,
+  pub latency_ms: Option<u64>,
+}
+
+struct AccountLatencyPlan {
+  provider_id: String,
+  uuid: String,
+  direct: bool,
+  keys: Vec<String>,
+}
+
+impl SessionManager {
+  /// v33.1：侧栏账号行代理延迟 —— 读取缓存并只在后台异步补齐过期/缺失的唯一节点探测，立即返回当前快照（绝不阻塞）。
+  /// 按「唯一代理节点」去重（同一节点被多个账号共用只测一次）；轮换代理池账号取池内节点最优延迟（与代理池测速口径一致）。
+  /// 探测完成后 emit `fp-proxy-latency` 事件通知前端轻量刷新一次。
+  pub async fn get_account_proxy_latencies(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Vec<AccountProxyLatency> {
+    let (accounts, pools, relay_enabled) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.accounts.clone(),
+        locked.store.proxy_pools.clone(),
+        locked.store.settings.relay_proxy.enabled,
+      )
+    };
+
+    let mut plans: Vec<AccountLatencyPlan> = Vec::with_capacity(accounts.len());
+    let mut target_urls: HashMap<String, String> = HashMap::new();
+    for acc in &accounts {
+      let prov = acc.provider_id.as_str();
+      let mut keys: Vec<String> = Vec::new();
+      let mut has_proxy_config = false;
+      if let Some(pool_id) = acc.proxy_pool_id.as_deref() {
+        has_proxy_config = true;
+        if let Some(pool) = pools.iter().find(|p| p.id == pool_id) {
+          let pinned = acc
+            .proxy_pool_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+          if let Some(node_id) = pinned {
+            if let Some(manual_raw) = node_id.strip_prefix("manual:") {
+              if pool.proxies.iter().any(|p| p == manual_raw) {
+                let resolved = platform::resolve_proxy_url_template_with_session(
+                  manual_raw,
+                  prov,
+                  &acc.uuid,
+                  Some(&acc.alias),
+                  acc.proxy_session_nonce.as_deref(),
+                  true,
+                );
+                let key = latency_cache_key(&acc.uuid, manual_raw, &resolved);
+                target_urls.entry(key.clone()).or_insert(resolved);
+                keys.push(key);
+              }
+            } else if let Some(node) = crate::singbox_sidecar::get_pool_local_nodes(&pool.id)
+              .iter()
+              .find(|n| n.node_id == node_id)
+            {
+              let url = node.url.to_string();
+              let key = format!("node:{}:{}", pool.id, node_id);
+              target_urls.entry(key.clone()).or_insert(url);
+              keys.push(key);
+            }
+          } else {
+            // 轮换代理池：池内全部节点（手动节点 + 订阅本地节点）各测一次（全局去重缓存）。
+            for p in &pool.proxies {
+              let resolved = platform::resolve_proxy_url_template_with_session(
+                p,
+                prov,
+                &acc.uuid,
+                Some(&acc.alias),
+                acc.proxy_session_nonce.as_deref(),
+                true,
+              );
+              let key = latency_cache_key(&acc.uuid, p, &resolved);
+              target_urls.entry(key.clone()).or_insert(resolved);
+              keys.push(key);
+            }
+            for n in crate::singbox_sidecar::get_pool_local_nodes(&pool.id) {
+              let key = format!("node:{}:{}", pool.id, n.node_id);
+              target_urls.entry(key.clone()).or_insert(n.url.to_string());
+              keys.push(key);
+            }
+          }
+        }
+      } else if acc.proxy_via_relay && relay_enabled {
+        has_proxy_config = true;
+        if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid) {
+          let url = chained.to_string();
+          let key = format!("url:{url}");
+          target_urls.entry(key.clone()).or_insert(url);
+          keys.push(key);
+        } else if let Some(p) = acc
+          .proxy_url
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          let resolved = platform::resolve_proxy_url_template_with_session(
+            p,
+            prov,
+            &acc.uuid,
+            Some(&acc.alias),
+            acc.proxy_session_nonce.as_deref(),
+            true,
+          );
+          let key = latency_cache_key(&acc.uuid, p, &resolved);
+          target_urls.entry(key.clone()).or_insert(resolved);
+          keys.push(key);
+        }
+      } else if let Some(p) = acc
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        has_proxy_config = true;
+        let resolved = platform::resolve_proxy_url_template_with_session(
+          p,
+          prov,
+          &acc.uuid,
+          Some(&acc.alias),
+          acc.proxy_session_nonce.as_deref(),
+          true,
+        );
+        let key = latency_cache_key(&acc.uuid, p, &resolved);
+        target_urls.entry(key.clone()).or_insert(resolved);
+        keys.push(key);
+      }
+      keys.sort();
+      keys.dedup();
+      plans.push(AccountLatencyPlan {
+        provider_id: prov.to_string(),
+        uuid: acc.uuid.clone(),
+        direct: !has_proxy_config,
+        keys,
+      });
+    }
+
+    // 触发过期/缺失的节点探测（后台异步，最多 NODE_LATENCY_MAX_PROBE_PER_PASS 个新排队）。
+    let now = now_ms();
+    let mut to_probe: Vec<(String, String)> = Vec::new();
+    {
+      let cache = node_latency_cache().lock().unwrap_or_else(|e| e.into_inner());
+      let mut inflight = node_latency_inflight().lock().unwrap_or_else(|e| e.into_inner());
+      for (key, url) in &target_urls {
+        let fresh = cache
+          .get(key)
+          .map(|e| now.saturating_sub(e.checked_at_ms) < NODE_LATENCY_FRESH_MS)
+          .unwrap_or(false);
+        if fresh || inflight.contains(key) {
+          continue;
+        }
+        if to_probe.len() >= NODE_LATENCY_MAX_PROBE_PER_PASS {
+          break;
+        }
+        inflight.insert(key.clone());
+        to_probe.push((key.clone(), url.clone()));
+      }
+    }
+    if !to_probe.is_empty() {
+      let count = to_probe.len();
+      node_latency_inflight_count().fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+      for (key, url) in to_probe {
+        let app_c = app.clone();
+        tokio::spawn(async move {
+          let permit = node_latency_semaphore().acquire().await.ok();
+          let probe_res = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            platform::test_proxy_node_latency(&url),
+          )
+          .await;
+          let probe = match probe_res {
+            Ok(Ok(r)) if r.ok => NodeLatencyProbe {
+              ok: true,
+              latency_ms: Some(r.latency_ms.max(1)),
+              checked_at_ms: now_ms(),
+            },
+            _ => NodeLatencyProbe {
+              ok: false,
+              latency_ms: None,
+              checked_at_ms: now_ms(),
+            },
+          };
+          {
+            let mut cache = node_latency_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key.clone(), probe);
+          }
+          {
+            let mut inflight = node_latency_inflight().lock().unwrap_or_else(|e| e.into_inner());
+            inflight.remove(&key);
+          }
+          drop(permit);
+          if node_latency_inflight_count().fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            let _ = app_c.emit("fp-proxy-latency", serde_json::json!({ "ts": now_ms() }));
+          }
+        });
+      }
+    }
+
+    // 用当前缓存拼出每个账号的轻量结果。
+    let cache = node_latency_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(plans.len());
+    for plan in &plans {
+      if plan.direct {
+        out.push(AccountProxyLatency {
+          provider_id: plan.provider_id.clone(),
+          uuid: plan.uuid.clone(),
+          status: "direct".to_string(),
+          latency_ms: None,
+        });
+        continue;
+      }
+      if plan.keys.is_empty() {
+        out.push(AccountProxyLatency {
+          provider_id: plan.provider_id.clone(),
+          uuid: plan.uuid.clone(),
+          status: "fail".to_string(),
+          latency_ms: None,
+        });
+        continue;
+      }
+      let mut best: Option<u64> = None;
+      let mut any_missing = false;
+      for key in &plan.keys {
+        match cache.get(key) {
+          Some(e) if e.ok => {
+            let ms = e.latency_ms.unwrap_or(0);
+            best = Some(best.map_or(ms, |b| b.min(ms)));
+          }
+          Some(_) => {}
+          None => any_missing = true,
+        }
+      }
+      let (status, latency_ms) = match best {
+        Some(ms) => ("ok".to_string(), Some(ms)),
+        None if any_missing => ("pending".to_string(), None),
+        None => ("fail".to_string(), None),
+      };
+      out.push(AccountProxyLatency {
+        provider_id: plan.provider_id.clone(),
+        uuid: plan.uuid.clone(),
+        status,
+        latency_ms,
+      });
+    }
+    out
+  }
+}
