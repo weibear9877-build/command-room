@@ -1639,6 +1639,19 @@ mod stub {
     Ok(false)
   }
   pub fn close_auth_window(_uuid: &str) {}
+  /// v35.3：非 Windows 暂无 Moltskin 授权窗口资料目录（保留同名接口供条件编译）。
+  pub fn auth_window_profile_dir(uuid: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("account-{}", uuid.trim()))
+  }
+  /// v35.3：非 Windows 不支持从 Moltskin 资料目录只读同步登录 Cookie。
+  pub fn read_login_cookies_from_disk(
+    _profile_dir: &std::path::Path,
+    _uuid: &str,
+    _provider_id: &str,
+    _entry_url: &str,
+  ) -> Result<(String, Vec<crate::platform::ImportedCookieSpec>, String), String> {
+    Err("仅 Windows 支持从 Moltskin 指纹浏览器资料目录同步登录 Cookie".to_string())
+  }
   pub fn open_url_with_kernel(
     _url: &str,
     _account_uuid: Option<&str>,
@@ -1686,6 +1699,67 @@ pub use stub::*;
 /// 与账号网页主窗口（键为 `<uuid>`）互不干扰，并由前端 `set_fp_auth_view` 提供的矩形内嵌贴靠。
 pub fn auth_instance_key(uuid: &str) -> String {
   format!("auth:{}", uuid.trim())
+}
+
+// ---------- v35.3：按平台「浏览器启动语言」配置（管理账号与平台 → 每个平台右侧切换 跟随系统 / 英文 en-US） ----------
+/// 未手动设置时的默认启动语言：内置 AI 平台（cue / hark / muse / dot / gemini）默认英文 `--lang=en-US`；
+/// 其他平台（outlook / grok / instinct / 小豆 / 所有自定义平台）默认跟随系统语言（中文 Win11 即中文启动）。
+pub fn default_provider_launch_lang(provider_id: &str) -> &'static str {
+  match provider_id.trim().to_ascii_lowercase().as_str() {
+    "cue" | "hark" | "muse" | "dot" | "gemini" => "en",
+    _ => "system",
+  }
+}
+
+/// 规范化用户选择的启动语言：仅接受 `en` / `system`，非法值回退 `system`。
+pub fn normalize_provider_launch_lang(raw: &str) -> &'static str {
+  let v = raw.trim();
+  if v.eq_ignore_ascii_case("en") || v.eq_ignore_ascii_case("en-US") {
+    "en"
+  } else {
+    "system"
+  }
+}
+
+static PROVIDER_LAUNCH_LANG_OVERRIDES: std::sync::OnceLock<
+  std::sync::RwLock<std::collections::BTreeMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+fn provider_launch_lang_store() -> &'static std::sync::RwLock<std::collections::BTreeMap<String, String>> {
+  PROVIDER_LAUNCH_LANG_OVERRIDES.get_or_init(|| {
+    std::sync::RwLock::new(std::collections::BTreeMap::new())
+  })
+}
+
+/// 启动 / 修改 / 云端恢复设置时同步这份内存表，供同步函数 launch_account_page / open_auth_window 直接读取。
+pub fn set_provider_launch_lang_overrides(map: std::collections::BTreeMap<String, String>) {
+  if let Ok(mut w) = provider_launch_lang_store().write() {
+    *w = map;
+  }
+}
+
+/// 该平台当前生效的启动语言（`en` = 追加 `--lang=en-US`；`system` = 跟随系统语言）。
+pub fn effective_provider_launch_lang(provider_id: &str) -> &'static str {
+  let trimmed = provider_id.trim();
+  if trimmed.is_empty() {
+    return "system";
+  }
+  if let Ok(g) = provider_launch_lang_store().read() {
+    if let Some(v) = g.get(trimmed) {
+      if !v.trim().is_empty() {
+        return normalize_provider_launch_lang(v);
+      }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower != trimmed {
+      if let Some(v) = g.get(&lower) {
+        if !v.trim().is_empty() {
+          return normalize_provider_launch_lang(v);
+        }
+      }
+    }
+  }
+  default_provider_launch_lang(trimmed)
 }
 
 #[cfg(not(windows))]
@@ -2718,15 +2792,14 @@ mod imp {
     cmd.arg("--disable-component-update");
   }
 
-  /// v35.1：海外平台（cue / hark / muse / dot / gemini）拉起 Moltskin 指纹浏览器时统一追加 `--lang=en-US`，
-  /// 让网页端 `Accept-Language` / `navigator.language` 与协议端 en-US 请求头 100% 对齐；
-  /// 小豆（xiaodou）是国内平台，保持中文（不追加该参数）。绝不改动任何 `--moltskin-*` 指纹参数。
+  /// v35.1 / v35.3：按「管理账号与平台」里该平台当前的「启动语言」设置决定是否追加 `--lang=en-US`：
+  /// - 默认：cue / hark / muse / dot / gemini 英文（与协议端 en-US 请求头对齐）；
+  ///   outlook / 自定义平台 / 小豆 默认跟随系统语言；
+  /// - 用户可在「管理账号与平台」每个平台右侧手动切换 跟随系统 / 英文，重启永久保留；
+  /// - 普通打开、重启窗口与授权窗口（open_auth_window）全部走同一份判定。
+  /// 绝不改动任何 `--moltskin-*` 指纹参数。
   fn provider_uses_overseas_lang(provider_id: &str) -> bool {
-    // v35.2：由白名单改为「黑名单除外」——除国内平台 xiaodou（保持中文 zh-CN）之外，
-    // 所有平台（含 cue / hark / muse / dot / gemini / outlook / grok / instinct 以及
-    // momo、Pickle 等全部自定义平台）都统一追加 --lang=en-US，使网页端语言/请求头与协议端一致。
-    let trimmed = provider_id.trim();
-    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("xiaodou")
+    crate::fp_browser::effective_provider_launch_lang(provider_id) == "en"
   }
 
   fn append_overseas_lang_arg(cmd: &mut Command, provider_id: Option<&str>) {
@@ -11288,12 +11361,21 @@ mod imp {
     profile_dir: &Path,
     provider_id: &str,
   ) -> Result<DiskCookieRead, String> {
-    let fp_profile = profile_dir.join("fp-chromium");
-    let db_path = cookie_db_candidates(&fp_profile)
+    read_user_data_dir_cookies_from_disk(&profile_dir.join("fp-chromium"), provider_id)
+  }
+
+  /// v35.3：直接读取指定 Chromium（Moltskin）用户数据目录（`--user-data-dir`）里的 Cookies：
+  /// 稳定拷贝主库 + -wal → 临时副本 SQLite 回放 → DPAPI 主密钥解密。
+  /// 供账号独立窗口（`profiles/<uuid>/fp-chromium`）与协议授权窗口（`fingerprint-chromium-external/account-<uuid>`）共用。
+  fn read_user_data_dir_cookies_from_disk(
+    fp_profile: &Path,
+    provider_id: &str,
+  ) -> Result<DiskCookieRead, String> {
+    let db_path = cookie_db_candidates(fp_profile)
       .into_iter()
       .find(|p| p.is_file())
       .ok_or_else(|| "fp-chromium Cookies 数据库尚未生成".to_string())?;
-    let key = load_fp_chromium_master_key(&fp_profile)?;
+    let key = load_fp_chromium_master_key(fp_profile)?;
     let scoped_hosts = provider_cookie_hosts(provider_id);
     let tmp_dir = std::env::temp_dir().join(format!(
       "command_room_fp_cookie_db_{}",
@@ -11434,6 +11516,110 @@ mod imp {
     })();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     read_res
+  }
+
+  /// v35.3：协议授权窗口（Cue/Hark/Dot/Gemini 等）专用的 Moltskin 用户数据目录。
+  pub fn auth_window_profile_dir(uuid: &str) -> PathBuf {
+    external_kernel_profile_root().join(format!("account-{}", uuid.trim()))
+  }
+
+  /// v35.3：「我已登录，同步 Cookie / 切协议」——后台只读地从该账号 Moltskin 浏览器资料目录读取最新 Cookie。
+  /// 覆盖两处真实落盘目录：协议授权窗口（`fingerprint-chromium-external/account-<uuid>`）与
+  /// 账号独立原生窗口（`profiles/<uuid>/fp-chromium`）；零 CDP、不重开 / 不重启 / 不关闭任何浏览器窗口。
+  /// 返回（按入口 URL 过滤的 Cookie 请求头，按平台域名过滤后的 Cookie 列表，来源目录说明）。
+  pub fn read_login_cookies_from_disk(
+    profile_dir: &Path,
+    uuid: &str,
+    provider_id: &str,
+    entry_url: &str,
+  ) -> Result<(String, Vec<ImportedCookieSpec>, String), String> {
+    let candidates: Vec<(PathBuf, &str)> = vec![
+      (auth_window_profile_dir(uuid), "协议授权窗口"),
+      (profile_dir.join("fp-chromium"), "独立浏览器窗口"),
+    ];
+    let mut best: Option<(bool, u128, String, Vec<ImportedCookieSpec>, String)> = None;
+    let mut last_err = String::new();
+    for (dir, label) in candidates {
+      if !dir.is_dir() {
+        continue;
+      }
+      let mtime = cookie_db_candidates(&dir)
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|db| {
+          let meta = std::fs::metadata(&db).ok()?;
+          let wal_meta = std::fs::metadata(sidecar_path(&db, "-wal")).ok();
+          let mt = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+          let wm = wal_meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+          Some(mt.max(wm))
+        })
+        .unwrap_or(0);
+      match read_user_data_dir_cookies_from_disk(&dir, provider_id) {
+        Ok(read) => {
+          let filtered = filter_cookies_for_provider(&read.specs, provider_id);
+          if filtered.is_empty() {
+            continue;
+          }
+          let has_auth = filtered
+            .iter()
+            .any(|c| crate::platform::is_auth_cookie_name(&c.name));
+          let better = match &best {
+            None => true,
+            Some((best_auth, best_mtime, _, _, _)) => {
+              (has_auth && !*best_auth) || (has_auth == *best_auth && mtime > *best_mtime)
+            }
+          };
+          if better {
+            best = Some((
+              has_auth,
+              mtime,
+              entry_url.to_string(),
+              filtered,
+              dir.display().to_string(),
+            ));
+          }
+        }
+        Err(err) => {
+          last_err = format!("{label}读取失败：{err}");
+        }
+      }
+    }
+    let Some((has_auth, _mtime, _url, filtered, source)) = best else {
+      return Err(if last_err.is_empty() {
+        "尚未找到该账号的 Moltskin 浏览器资料目录（请先在授权窗口或独立浏览器窗口完成登录）".to_string()
+      } else {
+        last_err
+      });
+    };
+    if !has_auth {
+      // 该平台域名下只读到无效/访客 Cookie，尚未解出任何登录态 Cookie。
+      return Err(format!(
+        "已在 {source} 读取到 Cookie，但还没有该平台的登录态 Cookie（请确认登录已完成）"
+      ));
+    }
+    let mut header = cookie_header_from_specs(&filtered, entry_url);
+    if header.trim().is_empty() {
+      // 极端情况下入口 URL 域名与 Cookie 域名不完全一致时，退回把所有过滤后的 Cookie 拼成请求头。
+      header = filtered
+        .iter()
+        .filter(|c| !c.name.trim().is_empty() && !c.value.trim().is_empty())
+        .map(|c| format!("{}={}", c.name.trim(), c.value.trim()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    }
+    if header.trim().is_empty() {
+      return Err(format!("已在 {source} 读取到 Cookie，但未能构造请求头"));
+    }
+    Ok((header, filtered, source))
   }
 
   /// v22：通过已有 CDP 实例发送 Page.reload（不调用 Page.enable / Runtime.enable，短连接即关）。

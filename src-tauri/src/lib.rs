@@ -599,6 +599,23 @@ async fn cancel_gemini_browser_login(
   mgr.cancel_gemini_browser_login(&app, &uuid).await
 }
 
+/// v35.3：「我已登录，同步 Cookie / 切协议」——不重开 / 不重启独立浏览器窗口，
+/// 后台只读读取该账号 Moltskin 资料目录里的最新 Cookie 并立即做登录态探测；
+/// 已登录成功则自动切入协议界面，未登录则返回清晰内联提示。
+#[tauri::command]
+async fn sync_login_cookies_and_probe(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<session_manager::LoginCookieSyncResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以同步登录 Cookie".to_string());
+  }
+  mgr.sync_login_cookies_and_probe(&app, &provider_id, &uuid).await
+}
+
 #[tauri::command]
 async fn send_xiaodou_sms_code(
   mgr: State<'_, Arc<SessionManager>>,
@@ -2225,6 +2242,7 @@ async fn update_custom_provider(
   short_name: Option<String>,
   entry_url: String,
   allowed_hosts: Option<Vec<String>>,
+  launch_lang: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改自定义站点".to_string());
@@ -2237,7 +2255,26 @@ async fn update_custom_provider(
       short_name.as_deref(),
       &entry_url,
       allowed_hosts.unwrap_or_default(),
+      launch_lang.as_deref(),
     )
+    .await
+}
+
+/// v35.3：逐平台设置「浏览器启动语言」（`en` = 追加 `--lang=en-US`；`system` = 跟随系统语言），
+/// 持久化到设置并同步 fp_browser 内存表，重启永久保留。
+#[tauri::command]
+async fn set_provider_launch_lang(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  lang: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改浏览器启动语言".to_string());
+  }
+  mgr
+    .set_provider_launch_lang(&app, &provider_id, &lang)
     .await
 }
 
@@ -5152,6 +5189,7 @@ pub fn run() {
       logout_dot_account,
       start_gemini_browser_login,
       cancel_gemini_browser_login,
+      sync_login_cookies_and_probe,
       send_xiaodou_sms_code,
       login_xiaodou_sms_code,
       open_xiaodou_sso_login,
@@ -5208,6 +5246,7 @@ pub fn run() {
       add_custom_provider,
       delete_custom_provider,
       update_custom_provider,
+      set_provider_launch_lang,
       update_webdav_auto_sync,
       update_cloud_sync_config,
       export_cloud_sync_config_qr,

@@ -824,6 +824,10 @@ pub struct AppSettings {
   /// v35：Cloudflare Worker 实时同步配置（Worker 地址 + 房间加密口令；所有内容经本机 AES-256-GCM 加密后由 Worker 仅转发密文）。
   #[serde(default)]
   pub cf_sync: CfSyncConfig,
+  /// v35.3：每个平台的「浏览器启动语言」（`providerId → "en" | "system"`），在「管理账号与平台」里逐平台切换。
+  /// 未存值的平台走默认规则：cue / hark / muse / dot / gemini 默认英文 `--lang=en-US`，其他平台（outlook / 自定义 / 小豆 等）默认跟随系统。
+  #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+  pub provider_launch_lang: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -865,6 +869,7 @@ impl Default for AppSettings {
       domestic_direct_enabled: false,
       domestic_direct_rules: default_domestic_direct_rules(),
       cf_sync: CfSyncConfig::default(),
+      provider_launch_lang: std::collections::BTreeMap::new(),
     }
   }
 }
