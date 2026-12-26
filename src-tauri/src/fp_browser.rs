@@ -10543,14 +10543,17 @@ mod imp {
     let same_instance = {
       let st = lock_state();
       match st.accounts.get(uuid) {
-        Some(inst) if inst.pid == expected_pid => (true, inst.timezone.clone()),
-        _ => (false, None),
+        Some(inst) if inst.pid == expected_pid => {
+          (true, inst.timezone.clone(), inst.launch_lang.clone())
+        }
+        _ => (false, None, None),
       }
     };
     if !same_instance.0 {
       return;
     }
     let relaunch_timezone = same_instance.1;
+    let relaunch_launch_lang = same_instance.2;
     let _ = sleep_account_sync(uuid);
     std::thread::sleep(Duration::from_millis(120));
     // v27：直接调用同步内核启动函数（不 await 自身异步包装），避开异步 future 递归导致的 !Send。
@@ -10567,6 +10570,7 @@ mod imp {
       false,
       false,
       relaunch_timezone.as_deref(),
+      relaunch_launch_lang.as_deref(),
     ) {
       Ok(()) => {
         crate::observability::log_event(
