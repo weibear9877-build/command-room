@@ -125,8 +125,10 @@ pub struct SyncBundlePayload {
   pub group_chats: Vec<GroupChatRecord>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
-  #[serde(default)]
-  pub cue_direct_chats: Vec<CueDirectChatRecord>,
+  /// v35：本地协议单聊记录（原 `cueDirectChats` 字段改名为 `directChats` 并兼容旧包；
+  /// 只包含协议聊天库，绝不涉及任何网页聊天）。
+  #[serde(default, rename = "directChats", alias = "cueDirectChats")]
+  pub direct_chats: Vec<CueDirectChatRecord>,
   #[serde(default)]
   pub custom_providers: Vec<CustomProviderRecord>,
   #[serde(default)]
@@ -139,6 +141,33 @@ pub struct SyncBundlePayload {
   pub provider_order: Vec<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub app_config: Option<SyncAppConfigBundle>,
+  /// v35：电脑端当前指纹内核真实版本（如 `159.0.8154.59`）。iOS 导入后持久化到本地，
+  /// 并由 `protocol_identity` / `fp_browser` 优先用于协议请求头（User-Agent / sec-ch-ua*），
+  /// 保证手机端与电脑端发往各协议平台的请求头一字不差。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub synced_chrome_version: Option<String>,
+  /// v35：电脑端已授权的 Google Drive 同步配置（仅在电脑端配置过 Google Drive 同步时出现），
+  /// 方便 iOS 无需打开网页授权就能直接拉取/上传谷歌云盘同步包。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub synced_google_drive: Option<SyncedGoogleDriveConfig>,
+}
+
+/// v35：随同步包携带的电脑端 Google Drive 同步配置（整体仍由同步口令 AES-256-GCM 加密）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedGoogleDriveConfig {
+  #[serde(default)]
+  pub client_id: String,
+  #[serde(default)]
+  pub client_secret: String,
+  #[serde(default)]
+  pub refresh_token: String,
+  #[serde(default)]
+  pub filename: String,
+  #[serde(default)]
+  pub slot_id: String,
+  #[serde(default)]
+  pub sync_passphrase: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +212,12 @@ pub struct SyncImportSummary {
   pub merged_mcp_servers: usize,
   #[serde(default)]
   pub restored_app_config: bool,
+  /// v35：本次导入后生效的电脑端指纹内核版本（iOS 沿用为协议请求头版本）。
+  #[serde(default)]
+  pub synced_chrome_version: Option<String>,
+  /// v35：是否从同步包中采纳了电脑端的 Google Drive 授权配置。
+  #[serde(default)]
+  pub adopted_google_drive: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3120,7 +3155,7 @@ mod tests {
       fp_seeds: BTreeMap::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      direct_chats: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
@@ -3168,6 +3203,15 @@ mod tests {
         }),
         ..SyncAppConfigBundle::default()
       }),
+      synced_chrome_version: Some("159.0.8154.59".to_string()),
+      synced_google_drive: Some(SyncedGoogleDriveConfig {
+        client_id: "cid".to_string(),
+        client_secret: "csec".to_string(),
+        refresh_token: "rtoken".to_string(),
+        filename: "command-room-sync.maam".to_string(),
+        slot_id: "default".to_string(),
+        sync_passphrase: "pass1234".to_string(),
+      }),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
@@ -3195,6 +3239,37 @@ mod tests {
     let legacy_enc = encrypt_sync_bundle(&legacy_payload, "pass1234").expect("legacy encrypt");
     let legacy_dec = decrypt_sync_bundle(&legacy_enc, "pass1234").expect("legacy decrypt");
     assert!(legacy_dec.app_config.is_none());
+    // v35：电脑端内核版本 / Google Drive 同步配置随包往返。
+    assert_eq!(dec.synced_chrome_version.as_deref(), Some("159.0.8154.59"));
+    let gd = dec.synced_google_drive.as_ref().expect("synced_google_drive present");
+    assert_eq!(gd.client_id, "cid");
+    assert_eq!(gd.refresh_token, "rtoken");
+  }
+
+  /// v35：旧包（`cueDirectChats` 字段名）仍可正常解析为 `direct_chats`；新包写出 `directChats`。
+  #[test]
+  fn legacy_cue_direct_chats_alias_and_v35_fields() {
+    let raw = r#"{"schemaVersion":1,"exportedAtMs":1,"sourcePlatform":"windows","accounts":[],"cueDirectChats":[{"accountUuid":"11111111-1111-4111-8111-111111111111","messages":[]}]}"#;
+    let mut payload: SyncBundlePayload = serde_json::from_str(raw).expect("legacy parse");
+    assert_eq!(payload.direct_chats.len(), 1);
+    assert!(payload.synced_chrome_version.is_none());
+    assert!(payload.synced_google_drive.is_none());
+
+    payload.synced_chrome_version = Some("159.0.8154.59".to_string());
+    payload.synced_google_drive = Some(SyncedGoogleDriveConfig {
+      client_id: "cid".to_string(),
+      refresh_token: "rt".to_string(),
+      ..SyncedGoogleDriveConfig::default()
+    });
+    let json = serde_json::to_string(&payload).expect("serialize");
+    assert!(json.contains("\"directChats\""));
+    let back: SyncBundlePayload = serde_json::from_str(&json).expect("v35 parse");
+    assert_eq!(back.direct_chats.len(), 1);
+    assert_eq!(back.synced_chrome_version.as_deref(), Some("159.0.8154.59"));
+    assert_eq!(
+      back.synced_google_drive.as_ref().map(|g| g.refresh_token.as_str()),
+      Some("rt")
+    );
   }
 
   #[test]

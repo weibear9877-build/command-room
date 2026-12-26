@@ -322,6 +322,11 @@ async fn start_cue_browser_login(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发起 Cue 登录".to_string());
   }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &uuid);
+    return Err(platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+  }
   mgr.start_cue_browser_login(&app, &uuid).await
 }
 
@@ -515,6 +520,11 @@ async fn start_dot_browser_login(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发起 ChatGPT Dot 授权登录".to_string());
   }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &uuid);
+    return Err(platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+  }
   mgr.start_dot_browser_login(&app, &uuid).await
 }
 
@@ -567,6 +577,11 @@ async fn start_gemini_browser_login(
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发起 Gemini 外部浏览器登录".to_string());
+  }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &uuid);
+    return Err(platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
   }
   mgr.start_gemini_browser_login(&app, &uuid).await
 }
@@ -622,6 +637,11 @@ async fn open_xiaodou_sso_login(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以打开小豆认证窗口".to_string());
   }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &uuid);
+    return Err(platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+  }
   mgr.open_xiaodou_sso_login(&app, &uuid).await
 }
 
@@ -660,6 +680,11 @@ async fn reopen_hark_browser_login(
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以拉起 Hark 登录".to_string());
+  }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &uuid);
+    return Err(platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
   }
   mgr.reopen_hark_browser_login(&app, &uuid).await
 }
@@ -1595,6 +1620,11 @@ async fn open_official_site(
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
 ) -> Result<ManagerSnapshot, String> {
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &provider_id);
+    return Err(platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+  }
   mgr.open_official_site(&app, &provider_id).await
 }
 
@@ -2805,6 +2835,11 @@ async fn google_drive_oauth_authorize(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以授权登录 Google Drive".to_string());
   }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &client_id, &client_secret);
+    return Err(platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+  }
   mgr
     .google_drive_oauth_authorize(&app, client_id, client_secret)
     .await
@@ -2858,6 +2893,44 @@ async fn pull_cloud_sync(
       include_full_config.unwrap_or(false),
     )
     .await
+}
+
+#[tauri::command]
+async fn cf_sync_start(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  url: String,
+  passphrase: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以开启 Cloudflare 实时同步".to_string());
+  }
+  mgr.cf_sync_start(&app, url, passphrase).await
+}
+
+#[tauri::command]
+async fn cf_sync_stop(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止 Cloudflare 实时同步".to_string());
+  }
+  mgr.cf_sync_stop(&app).await
+}
+
+#[tauri::command]
+async fn cf_sync_sync_now(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以手动同步 Cloudflare 实时同步".to_string());
+  }
+  mgr.cf_sync_sync_now(&app).await
 }
 
 #[tauri::command]
@@ -3226,11 +3299,13 @@ async fn load_cached_media(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   cache_file: String,
+  max_bytes: Option<u64>,
 ) -> Result<CachedMediaPayload, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以读取媒体缓存".to_string());
   }
-  mgr.load_cached_media(&app, cache_file).await
+  // v35：协议缓存面板「直接预览」可传更大的上限（视频 / 音频等）；不传保持 26MB 原行为。
+  mgr.load_cached_media_with_limit(&app, cache_file, max_bytes).await
 }
 
 #[tauri::command]
@@ -3601,6 +3676,11 @@ async fn download_and_install_update(
 
 #[tauri::command]
 async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &url);
+    return Err(platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
+  }
   updater::open_external_url(&app, &url).await
 }
 
@@ -3931,6 +4011,11 @@ async fn ensure_fp_account_running(
 ) -> Result<bool, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以拉起分屏指纹浏览器".to_string());
+  }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (&app, &provider_id, &uuid, &single_screen);
+    return Err(platform::IOS_PROTOCOL_ONLY_MESSAGE.to_string());
   }
   let clean = uuid.trim().to_string();
   if clean.is_empty() {
@@ -5147,6 +5232,9 @@ pub fn run() {
       push_cloud_sync,
       pull_cloud_sync,
       google_drive_oauth_authorize,
+      cf_sync_start,
+      cf_sync_stop,
+      cf_sync_sync_now,
       self_hosted_sync_auth,
       self_hosted_sync_list_devices,
       self_hosted_sync_revoke_device,

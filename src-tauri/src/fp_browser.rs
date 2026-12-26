@@ -1039,9 +1039,88 @@ pub struct CdpFetchResponse {
 /// v34：读不到本机内核版本时的兜底（当前固定 Moltskin 内核 159.0.8154.59）。
 pub const FP_KERNEL_FALLBACK_VERSION: &str = FP_KERNEL_PINNED_TAG;
 
-static PROTOCOL_KERNEL_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static PROTOCOL_CHROME_UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static PROTOCOL_SEC_CH_UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// v35：同步包带来的「电脑端内核版本」发生变化时递增，用于让 UA / sec-ch-ua 缓存重新计算。
+static PROTOCOL_KERNEL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct ProtocolKernelSnapshot {
+  epoch: u64,
+  version: &'static str,
+  major: u32,
+  ua: &'static str,
+  sec_ch_ua: &'static str,
+}
+
+static PROTOCOL_KERNEL_SNAPSHOT: std::sync::OnceLock<
+  std::sync::Mutex<Option<ProtocolKernelSnapshot>>,
+> = std::sync::OnceLock::new();
+
+/// v35：通知「电脑端同步来的内核版本已改变」——下次取 UA / sec-ch-ua 时重新计算（由 `protocol_identity` 调用）。
+pub fn notify_protocol_kernel_version_changed() {
+  PROTOCOL_KERNEL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn protocol_kernel_version_major(version: &str) -> u32 {
+  version
+    .split('.')
+    .next()
+    .and_then(|s| s.parse::<u32>().ok())
+    .filter(|n| *n >= 60)
+    .unwrap_or_else(|| {
+      FP_KERNEL_FALLBACK_VERSION
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(159)
+    })
+}
+
+/// v35：当前应当用于协议请求头的指纹内核版本串：
+/// - 非 Windows 端（iOS / macOS 等）优先使用同步包带来的「电脑端内核版本」（由 `protocol_identity` 持久化）；
+/// - Windows 端始终以本机真实探测为准（探测不到才兜底固定版本）。
+fn compute_protocol_kernel_version() -> String {
+  #[cfg(not(windows))]
+  if let Some(v) = crate::protocol_identity::synced_chrome_version() {
+    return v;
+  }
+  detect_fp_kernel_version().unwrap_or_else(|| FP_KERNEL_FALLBACK_VERSION.to_string())
+}
+
+fn protocol_kernel_snapshot() -> ProtocolKernelSnapshot {
+  let want_epoch = PROTOCOL_KERNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+  let cell = PROTOCOL_KERNEL_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(None));
+  {
+    let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(snap) = *guard {
+      if snap.epoch == want_epoch {
+        return snap;
+      }
+    }
+  }
+  let version_text = compute_protocol_kernel_version();
+  let major = protocol_kernel_version_major(&version_text);
+  let ua: &'static str = Box::leak(
+    format!(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
+    .into_boxed_str(),
+  );
+  let sec_ch_ua: &'static str = Box::leak(
+    format!("\"Chromium\";v=\"{major}\", \"Not_A Brand\";v=\"24\"").into_boxed_str(),
+  );
+  let version: &'static str = Box::leak(version_text.into_boxed_str());
+  let snap = ProtocolKernelSnapshot {
+    epoch: want_epoch,
+    version,
+    major,
+    ua,
+    sec_ch_ua,
+  };
+  if let Ok(mut guard) = cell.lock() {
+    *guard = Some(snap);
+  }
+  snap
+}
 
 /// 从一段文本里提取第一个「数字.数字[.数字[.数字]]」形态的版本号（最多 4 段数字）。
 /// 例如 `159.0.8154.59.manifest` → `159.0.8154.59`；`Chrome/148.0.0.0` → `148.0.0.0`。
@@ -1251,44 +1330,24 @@ fn detect_fp_kernel_version() -> Option<String> {
   None
 }
 
-/// v34：当前指纹内核真实版本串（只读探测一次并缓存；读不到时兜底 `159.0.8154.59`）。
+/// v34/v35：当前指纹内核真实版本串（只读探测；非 Windows 端优先用同步来的电脑端版本；读不到兜底 `159.0.8154.59`）。
 pub fn current_fp_kernel_version() -> &'static str {
-  PROTOCOL_KERNEL_VERSION.get_or_init(|| {
-    detect_fp_kernel_version().unwrap_or_else(|| FP_KERNEL_FALLBACK_VERSION.to_string())
-  })
+  protocol_kernel_snapshot().version
 }
 
 /// v34：当前指纹内核的 Chromium 主版本号（如 `159`）。
 pub fn current_fp_kernel_major() -> u32 {
-  current_fp_kernel_version()
-    .split('.')
-    .next()
-    .and_then(|s| s.parse::<u32>().ok())
-    .filter(|n| *n >= 60)
-    .unwrap_or_else(|| {
-      FP_KERNEL_FALLBACK_VERSION
-        .split('.')
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(159)
-    })
+  protocol_kernel_snapshot().major
 }
 
 /// v34：与当前指纹内核版本一致的 Windows Chrome User-Agent（`Chrome/<major>.0.0.0`）。
 pub fn protocol_chrome_ua() -> &'static str {
-  PROTOCOL_CHROME_UA.get_or_init(|| {
-    format!(
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36",
-      current_fp_kernel_major()
-    )
-  })
+  protocol_kernel_snapshot().ua
 }
 
 /// v34：与 `protocol_chrome_ua()` 主版本一致的 `sec-ch-ua` 请求头值。
 pub fn protocol_sec_ch_ua() -> &'static str {
-  PROTOCOL_SEC_CH_UA.get_or_init(|| {
-    format!("\"Chromium\";v=\"{}\", \"Not_A Brand\";v=\"24\"", current_fp_kernel_major())
-  })
+  protocol_kernel_snapshot().sec_ch_ua
 }
 
 /// v34：把动态 Windows Chrome 的 4 个头（User-Agent / sec-ch-ua / sec-ch-ua-mobile / sec-ch-ua-platform）

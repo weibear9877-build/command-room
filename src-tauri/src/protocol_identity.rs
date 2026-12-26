@@ -24,14 +24,87 @@ pub const OVERSEAS_LOCALE: &str = "en-US";
 pub const OVERSEAS_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
 const IDS_FILE_NAME: &str = "protocol_device_ids.json";
+const SYNCED_VERSION_FILE: &str = "synced_chrome_version.json";
 const DERIVE_DOMAIN: &str = "helm-protocol-device-v34";
 
 static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static MEMORY_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
+/// v35：电脑端同步包带过来的指纹内核版本（如 `159.0.8154.59`）。
+/// 非 Windows 端（iOS / macOS）导入同步包后持久化到本地，并优先用于协议请求头（UA / sec-ch-ua），
+/// 保证手机端与电脑端发往 Cue / Hark / Muse / Dot / Gemini / 小豆 的请求头一字不差。
+static SYNCED_CHROME_VERSION: OnceLock<std::sync::RwLock<Option<String>>> = OnceLock::new();
+
+fn synced_version_cell() -> &'static std::sync::RwLock<Option<String>> {
+  SYNCED_CHROME_VERSION.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// v35：当前生效的「电脑端指纹内核版本」覆盖（无覆盖时为 None）。
+pub fn synced_chrome_version() -> Option<String> {
+  synced_version_cell().read().ok().and_then(|g| g.clone())
+}
+
+fn synced_version_path() -> Option<PathBuf> {
+  app_data_dir().map(|d| d.join(SYNCED_VERSION_FILE))
+}
+
+/// v35：从磁盘加载持久化的电脑端内核版本（`set_app_data_dir` 时自动调用一次）。
+pub fn load_synced_chrome_version_from_disk() -> Option<String> {
+  let path = synced_version_path()?;
+  let raw = std::fs::read_to_string(&path).ok()?;
+  let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+  let ver = parsed
+    .get("syncedChromeVersion")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)?;
+  let clean = crate::fp_browser::extract_version_like(&ver)?;
+  if let Ok(mut g) = synced_version_cell().write() {
+    *g = Some(clean.clone());
+  }
+  Some(clean)
+}
+
+/// v35：写入（或清除）电脑端指纹内核版本覆盖并持久化到本地；返回生效后的版本串。
+/// 仅非 Windows 端（iOS / macOS）在导入同步包时调用；Windows 始终以本机真实探测为准。
+pub fn set_synced_chrome_version(raw: Option<&str>) -> Option<String> {
+  let next = raw
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .and_then(crate::fp_browser::extract_version_like);
+  if let Ok(mut g) = synced_version_cell().write() {
+    *g = next.clone();
+  }
+  if let Some(path) = synced_version_path() {
+    if let Some(parent) = path.parent() {
+      let _ = std::fs::create_dir_all(parent);
+    }
+    match next.as_deref() {
+      Some(v) => {
+        let body = serde_json::json!({
+          "syncedChromeVersion": v,
+          "updatedAtMs": crate::storage::now_ms(),
+        });
+        let _ = std::fs::write(
+          &path,
+          serde_json::to_string_pretty(&body).unwrap_or_default(),
+        );
+      }
+      None => {
+        let _ = std::fs::remove_file(&path);
+      }
+    }
+  }
+  crate::fp_browser::notify_protocol_kernel_version_changed();
+  next
+}
+
 /// 记录宿主数据目录（`AccountManager::new` 时调用一次），供无 `profile_dir` 的调用点定位 EACH 账号的 `.fp_seed_override`。
 pub fn set_app_data_dir(dir: &Path) {
-  let _ = APP_DATA_DIR.set(dir.to_path_buf());
+  if APP_DATA_DIR.set(dir.to_path_buf()).is_ok() {
+    let _ = load_synced_chrome_version_from_disk();
+  }
 }
 
 pub fn app_data_dir() -> Option<&'static Path> {

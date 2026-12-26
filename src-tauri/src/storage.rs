@@ -821,6 +821,9 @@ pub struct AppSettings {
   /// v24：国内直连域名规则（分号/逗号/换行分隔；支持 `*.example.com`、`.cn`、`<local>`、IP 等）。
   #[serde(default = "default_domestic_direct_rules")]
   pub domestic_direct_rules: String,
+  /// v35：Cloudflare Worker 实时同步配置（Worker 地址 + 房间加密口令；所有内容经本机 AES-256-GCM 加密后由 Worker 仅转发密文）。
+  #[serde(default)]
+  pub cf_sync: CfSyncConfig,
 }
 
 impl Default for AppSettings {
@@ -861,8 +864,24 @@ impl Default for AppSettings {
       translation_muse_uuids: Vec::new(),
       domestic_direct_enabled: false,
       domestic_direct_rules: default_domestic_direct_rules(),
+      cf_sync: CfSyncConfig::default(),
     }
   }
+}
+
+/// v35：Cloudflare Worker 实时同步（Windows / iOS 通用）持久化配置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfSyncConfig {
+  /// 是否启用实时同步（启用后在后台维持 WebSocket 长连接并自动推送/合并）。
+  #[serde(default)]
+  pub enabled: bool,
+  /// Worker 地址（如 https://helm-sync.你的子域.workers.dev）。
+  #[serde(default)]
+  pub url: String,
+  /// 房间加密口令（两端填同一个；房间 ID / 校验令牌 / 同步包加密密钥都由它在本机派生，绝不原样上传）。
+  #[serde(default)]
+  pub passphrase: String,
 }
 
 /// v24：内置常用国内/局域网直连域名规则（仅在「国内网站直连」开关开启时生效）。

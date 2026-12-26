@@ -238,6 +238,10 @@ pub fn open_external_browser_for_account(
 
 pub const SUPPORTS_ACCOUNT_PROXY: bool = true;
 
+/// v35：iOS 端纯协议模式的统一提示（拦截任何网页聊天 / 网页弹窗 / 外部浏览器登录）。
+pub const IOS_PROTOCOL_ONLY_MESSAGE: &str =
+  "iOS 版仅支持纯协议模式，请在电脑端指纹浏览器登录后同步";
+
 pub fn parse_account_timezone(raw: &str) -> Result<Option<String>, String> {
   let trimmed = raw.trim();
   if trimmed.is_empty() {
