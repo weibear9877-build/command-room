@@ -1231,8 +1231,14 @@ public class AccountSessionPlugin: Plugin {
         invoke.reject(AccountSessionLanguage.text("仅允许 HTTPS 或局域网内网 WebDAV 地址", "Only HTTPS or private LAN HTTP URLs are allowed"))
         return
       }
-      // v35.2（Y5）：httpRequest 总超时 30s → 180s，避免大同步包（CF / 云盘，几十 MB）在手机网络上被截断。
-      var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
+      // v35.4（M5）：httpRequest 超时按请求体大小动态延长，与桌面端一致：120s + 每 16KB 1s，上限 900s。
+      let bodyBytes = (args.body ?? "").utf8.count
+      let dynamicTimeoutSecs = min(900, 120 + bodyBytes / 16_384)
+      var req = URLRequest(
+        url: url,
+        cachePolicy: .reloadIgnoringLocalCacheData,
+        timeoutInterval: TimeInterval(dynamicTimeoutSecs)
+      )
       req.httpMethod = method
       if let headers = args.headers {
         for (k, v) in headers {
