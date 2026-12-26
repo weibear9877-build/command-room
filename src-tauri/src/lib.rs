@@ -4021,6 +4021,173 @@ async fn switch_fp_kernel(
   fp_browser::switch_fp_kernel(&path)
 }
 
+/// v33.1：读取「默认窗口位置与大小」全局配置（`%APPDATA%\com.commandroom.app\fp_window_layout.json`）。
+#[tauri::command]
+async fn get_fp_window_layout_pref() -> Result<fp_browser::FpWindowLayoutPref, String> {
+  Ok(fp_browser::read_fp_window_layout_pref())
+}
+
+/// v33.1：保存「默认窗口位置与大小」全局配置（只写 fp_window_layout.json，绝不动账号资料）。
+#[tauri::command]
+async fn set_fp_window_layout_pref(
+  webview: tauri::Webview,
+  pref: fp_browser::FpWindowLayoutPref,
+) -> Result<fp_browser::FpWindowLayoutPref, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改窗口位置与大小设置".to_string());
+  }
+  fp_browser::write_fp_window_layout_pref(pref)
+}
+
+/// v33.1：读取「统一浏览器界面样式」（已保存的点路径配置 + 可读取模板的账号列表）。
+#[tauri::command]
+async fn get_fp_browser_ui_prefs(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<fp_browser::FpBrowserUiPrefsState, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取浏览器界面样式".to_string());
+  }
+  let app_data_dir = mgr.app_data_dir().await;
+  let prefs = fp_browser::read_fp_browser_ui_prefs();
+  let accounts = {
+    let locked = mgr.inner.lock().await;
+    locked
+      .store
+      .accounts
+      .iter()
+      .map(|a| {
+        let fp_profile = app_data_dir
+          .join("profiles")
+          .join(&a.uuid)
+          .join("fp-chromium");
+        let configured = fp_profile.join("Default").join("Preferences").is_file();
+        fp_browser::FpUiStyleAccount {
+          uuid: a.uuid.clone(),
+          name: if a.alias.trim().is_empty() {
+            a.provider_id.as_str().to_string()
+          } else {
+            a.alias.clone()
+          },
+          configured,
+        }
+      })
+      .collect::<Vec<_>>()
+  };
+  Ok(fp_browser::FpBrowserUiPrefsState {
+    overrides: prefs.overrides,
+    accounts,
+  })
+}
+
+/// v33.1：保存「统一浏览器界面样式」（净化 + 受保护键护栏；被拒键回传前端提示）。
+#[tauri::command]
+async fn save_fp_browser_ui_prefs(
+  webview: tauri::Webview,
+  overrides: std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<fp_browser::FpBrowserUiSaveResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存浏览器界面样式".to_string());
+  }
+  fp_browser::write_fp_browser_ui_prefs(overrides)
+}
+
+/// v33.1：「从任意账号复制样式」——从该账号 `Default/Preferences` 只提取安全的外壳/界面键（点路径）。
+#[tauri::command]
+async fn extract_fp_browser_ui_template(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<fp_browser::FpUiTemplateResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取账号浏览器样式".to_string());
+  }
+  let clean_uuid = uuid.trim();
+  if clean_uuid.is_empty()
+    || !clean_uuid
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+  {
+    return Err("无效的账号标识".to_string());
+  }
+  let app_data_dir = mgr.app_data_dir().await;
+  let fp_profile = app_data_dir
+    .join("profiles")
+    .join(clean_uuid)
+    .join("fp-chromium");
+  if !fp_profile.join("Default").join("Preferences").is_file() {
+    return Err("该账号还没有打开过浏览器窗口，没有可读取的样式配置".to_string());
+  }
+  Ok(fp_browser::extract_fp_browser_ui_template_from_profile(
+    &fp_profile,
+  ))
+}
+
+/// v33.1：「保存并应用到全部账号」——把已保存的界面样式深合并写入所有现有账号的 `Default/Preferences`，
+/// 并回报哪些账号当前正在运行（窗口关闭/重开后才生效，避免被运行中的 Chrome 覆写回来）。
+#[tauri::command]
+async fn apply_fp_browser_ui_prefs_to_all(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<fp_browser::FpBrowserUiApplyResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以同步浏览器界面样式".to_string());
+  }
+  let app_data_dir = mgr.app_data_dir().await;
+  let prefs = fp_browser::read_fp_browser_ui_prefs();
+  let mut res = fp_browser::apply_fp_browser_ui_prefs_to_all(&app_data_dir, &prefs.overrides);
+  let running_keys = fp_browser::running_native_window_keys();
+  if !running_keys.is_empty() {
+    let name_map: std::collections::HashMap<String, String> = {
+      let locked = mgr.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .map(|a| {
+          (
+            a.uuid.clone(),
+            if a.alias.trim().is_empty() {
+              a.provider_id.as_str().to_string()
+            } else {
+              a.alias.clone()
+            },
+          )
+        })
+        .collect()
+    };
+    res.running = running_keys
+      .into_iter()
+      .filter_map(|k| {
+        if let Some(u) = k.strip_prefix("auth:") {
+          let name = name_map
+            .get(u)
+            .cloned()
+            .unwrap_or_else(|| u.to_string());
+          Some(format!("{name}（授权登录窗口）"))
+        } else {
+          name_map.get(&k).cloned()
+        }
+      })
+      .collect();
+  }
+  Ok(res)
+}
+
+/// v33.1：侧栏账号行代理延迟徽标 —— 只读缓存并后台去重低频探测，立即返回（绝不阻塞 UI）。
+#[tauri::command]
+async fn get_account_proxy_latencies(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<session_manager::AccountProxyLatency>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取代理延迟".to_string());
+  }
+  let mgr_arc = mgr.inner().clone();
+  Ok(mgr_arc.get_account_proxy_latencies(&app).await)
+}
+
 #[tauri::command]
 async fn window_control(
   app: AppHandle,
@@ -4831,6 +4998,13 @@ pub fn run() {
       remove_old_fp_kernels,
       list_fp_kernels,
       switch_fp_kernel,
+      get_fp_window_layout_pref,
+      set_fp_window_layout_pref,
+      get_fp_browser_ui_prefs,
+      save_fp_browser_ui_prefs,
+      extract_fp_browser_ui_template,
+      apply_fp_browser_ui_prefs_to_all,
+      get_account_proxy_latencies,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

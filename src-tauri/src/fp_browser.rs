@@ -342,6 +342,646 @@ pub fn prepare_moltskin_profile_guard(profile_dir: &std::path::Path) {
   write_json_object_atomic(&prefs_path, &prefs);
 }
 
+// ================= v33.1：独立原生窗口「默认窗口位置与大小」与「统一浏览器界面样式」 =================
+
+/// v33.1：全局「默认窗口位置与大小」（`%APPDATA%\com.commandroom.app\fp_window_layout.json`）。
+/// 只控制独立原生浏览器窗口打开时的位置/大小/阶梯，绝不碰账号资料、Cookie、代理、时区与 FP # 种子。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FpWindowLayoutPref {
+  /// 每次打开强制按此样式排布：开启 = 所有账号（含老账号）忽略 Chrome 记住的旧位置，按下面参数打开；
+  /// 关闭 = 保留 v33.0 逻辑（仅从未保存过位置的新号用默认 1280×820 + 阶梯，老号沿用 Chrome 记忆）。
+  pub force_layout: bool,
+  /// 默认宽度（DIP）。
+  pub width: i32,
+  /// 默认高度（DIP）。
+  pub height: i32,
+  /// 起始位置模式："center"（自动居中）| "manual"（手动 X/Y）。
+  pub position_mode: String,
+  /// 手动起始 X（屏幕坐标，DIP）。
+  pub x: i32,
+  /// 手动起始 Y（屏幕坐标，DIP）。
+  pub y: i32,
+  /// 多窗自动阶梯错开。
+  pub stagger: bool,
+  /// 阶梯步长（DIP）。
+  pub step: i32,
+}
+
+impl Default for FpWindowLayoutPref {
+  fn default() -> Self {
+    Self {
+      force_layout: true,
+      width: 1280,
+      height: 820,
+      position_mode: "center".to_string(),
+      x: 80,
+      y: 60,
+      stagger: true,
+      step: 36,
+    }
+  }
+}
+
+impl FpWindowLayoutPref {
+  /// 夹到合理范围：宽 640~2560、高 480~1600、步长 0~120；位置模式非法时回退自动居中。
+  pub fn normalized(mut self) -> Self {
+    self.width = self.width.clamp(640, 2560);
+    self.height = self.height.clamp(480, 1600);
+    self.step = self.step.clamp(0, 120);
+    self.x = self.x.clamp(0, 10000);
+    self.y = self.y.clamp(0, 10000);
+    if self.position_mode != "manual" {
+      self.position_mode = "center".to_string();
+    }
+    self
+  }
+}
+
+/// v33.1：全局「统一浏览器界面样式」——`%APPDATA%\com.commandroom.app\fp_browser_ui_prefs.json`。
+/// 唯一真相来源是 `overrides`（点路径键 → JSON 值，如 `bookmark_bar.show_on_all_tabs: true`），
+/// 常用快捷开关也直接读写这里的点路径键；只映射到 Chromium 原生 `Default/Preferences`，
+/// 不传命令行参数（零黄色警告条），绝不碰 Cookie/登录态/代理/时区/FP # 种子/指纹参数。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FpBrowserUiPrefs {
+  pub overrides: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// 首次使用（尚无 fp_browser_ui_prefs.json）时的默认样式：隐藏左上角「标签页搜索」按钮。
+pub fn default_fp_browser_ui_overrides() -> std::collections::BTreeMap<String, serde_json::Value> {
+  let mut m = std::collections::BTreeMap::new();
+  m.insert(
+    "tab_search.pinned_to_tabstrip".to_string(),
+    serde_json::Value::Bool(false),
+  );
+  m
+}
+
+impl Default for FpBrowserUiPrefs {
+  fn default() -> Self {
+    Self {
+      overrides: default_fp_browser_ui_overrides(),
+    }
+  }
+}
+
+/// 被受保护键护栏拒绝的自定义配置项。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpRejectedUiKey {
+  pub key: String,
+  pub reason: String,
+}
+
+/// 「统一浏览器界面样式」保存结果（回传净化后的配置 + 被护栏拒绝的键）。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpBrowserUiSaveResult {
+  pub overrides: std::collections::BTreeMap<String, serde_json::Value>,
+  pub rejected: Vec<FpRejectedUiKey>,
+}
+
+/// 界面样式面板里「读取为模板」的可选账号。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpUiStyleAccount {
+  pub uuid: String,
+  pub name: String,
+  /// 该账号是否已有 `Default/Preferences`（打开过浏览器窗口）可供读取。
+  pub configured: bool,
+}
+
+/// 界面样式面板初始状态（已保存的点路径配置 + 可选账号列表）。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpBrowserUiPrefsState {
+  pub overrides: std::collections::BTreeMap<String, serde_json::Value>,
+  pub accounts: Vec<FpUiStyleAccount>,
+}
+
+/// 「读取为模板」结果：从某账号 Preferences 提取到的安全界面键（点路径 → 值）。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpUiTemplateResult {
+  pub overrides: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// 「保存并应用到全部账号」结果。
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FpBrowserUiApplyResult {
+  pub updated: u32,
+  pub skipped: u32,
+  pub total: u32,
+  /// 当前正在运行（窗口已开）的账号名——它们要关闭/重开后才会生效（避免被运行中的 Chrome 覆写回去）。
+  pub running: Vec<String>,
+  /// 被护栏拒绝并跳过的键（只可能在手改配置文件时出现）。
+  pub rejected: Vec<FpRejectedUiKey>,
+}
+
+fn fp_app_config_dir() -> Option<std::path::PathBuf> {
+  let roaming = std::env::var("APPDATA").ok()?;
+  let t = roaming.trim();
+  if t.is_empty() {
+    return None;
+  }
+  Some(std::path::PathBuf::from(t).join("com.commandroom.app"))
+}
+
+fn read_fp_json_pref<T: serde::de::DeserializeOwned + Default>(file_name: &str) -> T {
+  let Some(path) = fp_app_config_dir().map(|d| d.join(file_name)) else {
+    return T::default();
+  };
+  let Ok(raw) = std::fs::read_to_string(path) else {
+    return T::default();
+  };
+  serde_json::from_str::<T>(&raw).unwrap_or_default()
+}
+
+fn write_fp_json_pref<T: serde::Serialize>(file_name: &str, value: &T) -> Result<(), String> {
+  let Some(dir) = fp_app_config_dir() else {
+    return Err("无法定位配置目录（APPDATA 未设置）".to_string());
+  };
+  let path = dir.join(file_name);
+  let text = serde_json::to_string_pretty(value).map_err(|e| format!("序列化配置失败: {e}"))?;
+  write_text_atomic(&path, &format!("{text}\n"))
+}
+
+fn write_text_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
+  let Some(parent) = path.parent() else {
+    return Err("无效的文件路径".to_string());
+  };
+  std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+  let name = path
+    .file_name()
+    .map(|n| n.to_string_lossy().to_string())
+    .unwrap_or_else(|| "config".to_string());
+  let tmp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+  std::fs::write(&tmp, text).map_err(|e| format!("写入配置失败: {e}"))?;
+  if std::fs::rename(&tmp, path).is_err() {
+    let _ = std::fs::remove_file(&tmp);
+    return Err("保存配置失败（无法替换旧文件）".to_string());
+  }
+  Ok(())
+}
+
+fn read_prefs_json_map(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+  std::fs::read_to_string(path)
+    .ok()
+    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .and_then(|v| v.as_object().cloned())
+    .unwrap_or_default()
+}
+
+fn merge_prefs_json(target: &mut serde_json::Map<String, serde_json::Value>, patch: serde_json::Value) {
+  let serde_json::Value::Object(patch_map) = patch else {
+    return;
+  };
+  for (key, value) in patch_map {
+    if let (Some(serde_json::Value::Object(existing)), serde_json::Value::Object(_)) =
+      (target.get_mut(&key), &value)
+    {
+      merge_prefs_json(existing, value);
+    } else {
+      target.insert(key, value);
+    }
+  }
+}
+
+fn write_prefs_json_map_atomic(
+  path: &std::path::Path,
+  map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+  let text = serde_json::to_string(map).map_err(|e| format!("序列化 Preferences 失败: {e}"))?;
+  write_text_atomic(path, &text)
+}
+
+/// v33.1：读取全局「默认窗口位置与大小」（已夹到合理范围）。
+pub fn read_fp_window_layout_pref() -> FpWindowLayoutPref {
+  read_fp_json_pref::<FpWindowLayoutPref>("fp_window_layout.json").normalized()
+}
+
+/// v33.1：保存全局「默认窗口位置与大小」（只写 fp_window_layout.json，绝不动账号资料）。
+pub fn write_fp_window_layout_pref(pref: FpWindowLayoutPref) -> Result<FpWindowLayoutPref, String> {
+  let pref = pref.normalized();
+  write_fp_json_pref("fp_window_layout.json", &pref)?;
+  Ok(pref)
+}
+
+/// v33.1：读取全局「统一浏览器界面样式」（文件不存在时返回默认：隐藏「标签页搜索」）。
+pub fn read_fp_browser_ui_prefs() -> FpBrowserUiPrefs {
+  let Some(path) = fp_app_config_dir().map(|d| d.join("fp_browser_ui_prefs.json")) else {
+    return FpBrowserUiPrefs::default();
+  };
+  let Ok(raw) = std::fs::read_to_string(&path) else {
+    return FpBrowserUiPrefs::default();
+  };
+  serde_json::from_str::<FpBrowserUiPrefs>(&raw).unwrap_or_default()
+}
+
+/// 受保护键（根键整棵子树禁止覆盖）：涉及登录态 / 账号资料 / 密码 / 支付 / 代理 / 语言时区 / 扩展设置 / 安全 / 指纹。
+const PROTECTED_UI_ROOTS: &[&str] = &[
+  "account_info",
+  "account_tracker_service_last_update",
+  "signin",
+  "gaia_cookie",
+  "gaia",
+  "google",
+  "oauth",
+  "sync",
+  "browser_signin",
+  "credentials_enable_service",
+  "credentials",
+  "credentials_allowlist",
+  "autofill",
+  "payments",
+  "permissions",
+  "content_settings",
+  "proxy",
+  "intl",
+  "translate",
+  "safebrowsing",
+  "safe_browsing",
+  "privacy_sandbox",
+  "profile",
+  "services",
+  "variations",
+  "variations_country",
+  "variations_regular",
+  "net",
+  "dns_over_https",
+  "media",
+  "webrtc",
+  "webkit",
+  "fingerprint",
+  "fingerprinting",
+  "device",
+  "hardware",
+  "supervised_user_settings",
+  "parental_controls",
+  "local_discovery",
+  "cert",
+  "certificate",
+  "ssl",
+  "ssl_error_assistant",
+  "session_tokens",
+  "token_service",
+];
+
+/// 根在白名单里、但子路径仍敏感的键（完整点路径前缀）。
+const PROTECTED_UI_PREFIXES: &[&str] = &[
+  // 窗口位置与大小由「默认窗口位置与大小」单独管理，不允许界面样式覆盖。
+  "browser.window_placement",
+  "browser.last_clear_browsing_data_time",
+];
+
+/// 校验单个自定义原生配置项的键名（点路径）：
+/// 只允许字母/数字/下划线/短横线分段、最多 10 层；命中受保护根键或敏感子路径时给出清晰中文原因。
+fn validate_ui_override_key(key: &str) -> Result<(), String> {
+  let k = key.trim();
+  if k.is_empty() {
+    return Err("键名不能为空".to_string());
+  }
+  if k.len() > 200 {
+    return Err("键名过长（最多 200 字符）".to_string());
+  }
+  let segs: Vec<&str> = k.split('.').collect();
+  if segs.len() > 10 {
+    return Err("层级过深（最多 10 层）".to_string());
+  }
+  for seg in &segs {
+    if seg.is_empty() {
+      return Err("键名不能有空段（例如连续两个点或以点开头/结尾）".to_string());
+    }
+    if !seg
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+      return Err("键名每段只能包含字母、数字、下划线和短横线，用 . 分段".to_string());
+    }
+  }
+  let lower: Vec<String> = segs.iter().map(|s| s.to_ascii_lowercase()).collect();
+  let root = lower[0].as_str();
+  if root == "extensions" {
+    // 只允许 extensions.ui.*（扩展界面外观）；extensions.settings 等其他扩展/安全数据全部受保护。
+    if lower.len() < 3 || lower[1] != "ui" {
+      return Err(
+        "受保护的键：仅允许 extensions.ui.*（扩展界面设置），extensions.settings 等扩展/安全数据不允许覆盖"
+          .to_string(),
+      );
+    }
+  } else if PROTECTED_UI_ROOTS.contains(&root) {
+    return Err(
+      "受保护的键（涉及登录态、账号资料、密码/支付、代理、语言时区、安全或指纹），不允许通过界面样式覆盖"
+        .to_string(),
+    );
+  }
+  let full = lower.join(".");
+  for prefix in PROTECTED_UI_PREFIXES {
+    if full == *prefix || full.starts_with(&format!("{prefix}.")) {
+      return Err(if *prefix == "browser.window_placement" {
+        "窗口位置与大小请用上方「默认窗口位置与大小」设置，不允许在这里覆盖".to_string()
+      } else {
+        "该子键受保护，不允许通过界面样式覆盖".to_string()
+      });
+    }
+  }
+  Ok(())
+}
+
+fn validate_ui_override_value(value: &serde_json::Value) -> Result<(), String> {
+  if value.is_null() {
+    return Err("值不能为 null；要取消这项请直接删除该键".to_string());
+  }
+  let size = serde_json::to_string(value).map(|s| s.len()).unwrap_or(usize::MAX);
+  if size > 16 * 1024 {
+    return Err("值过大（单项最多 16 KB）".to_string());
+  }
+  Ok(())
+}
+
+/// 接受前端 / 自定义 JSON 里的点路径键值对：统一净化（键名校验 + 受保护键护栏 + 冲突检测）。
+pub fn sanitize_fp_browser_ui_overrides(
+  raw: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> (std::collections::BTreeMap<String, serde_json::Value>, Vec<FpRejectedUiKey>) {
+  let mut clean = std::collections::BTreeMap::new();
+  let mut rejected: Vec<FpRejectedUiKey> = Vec::new();
+  for (raw_key, value) in raw {
+    let key = raw_key.trim().to_string();
+    if let Err(reason) = validate_ui_override_key(&key) {
+      rejected.push(FpRejectedUiKey { key: raw_key.clone(), reason });
+      continue;
+    }
+    if let Err(reason) = validate_ui_override_value(value) {
+      rejected.push(FpRejectedUiKey { key: key.clone(), reason });
+      continue;
+    }
+    clean.insert(key, value.clone());
+  }
+  // 冲突检测：同一键既被当值又被当对象（如 browser 与 browser.show_home_button 同时存在）。
+  let keys: Vec<String> = clean.keys().cloned().collect();
+  let mut conflicted: Vec<String> = Vec::new();
+  for a in &keys {
+    let a_prefix = format!("{a}.");
+    for b in &keys {
+      if a != b && b.starts_with(&a_prefix) {
+        conflicted.push(a.clone());
+        break;
+      }
+    }
+  }
+  for c in conflicted {
+    if let Some(v) = clean.remove(&c) {
+      rejected.push(FpRejectedUiKey {
+        key: c.clone(),
+        reason: format!("与更下层的同名配置冲突（已有 {c}.*），请删除这一条或用对象写法"),
+      });
+      let _ = v;
+    }
+  }
+  (clean, rejected)
+}
+
+/// 把点路径键值表拼成嵌套 JSON；若含 `tab_search.pinned_to_tabstrip`，自动附带 Chromium 迁移标记，
+/// 避免 Chromium 的 TabSearch 迁移逻辑把它重置回 true。
+fn build_fp_browser_ui_patch(
+  overrides: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> serde_json::Value {
+  let mut root = serde_json::Map::new();
+  for (key, value) in overrides {
+    let segs: Vec<&str> = key.split('.').collect();
+    if segs.is_empty() {
+      continue;
+    }
+    let mut cur = &mut root;
+    for seg in &segs[..segs.len() - 1] {
+      let entry = cur
+        .entry((*seg).to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+      if !entry.is_object() {
+        *entry = serde_json::Value::Object(serde_json::Map::new());
+      }
+      cur = entry.as_object_mut().unwrap();
+    }
+    cur.insert(
+      segs[segs.len() - 1].to_string(),
+      value.clone(),
+    );
+  }
+  if let Some(ts) = root.get_mut("tab_search").and_then(|v| v.as_object_mut()) {
+    if ts.contains_key("pinned_to_tabstrip") {
+      ts.insert(
+        "pinned_to_tabstrip_migration_complete".to_string(),
+        serde_json::Value::Bool(true),
+      );
+      ts.insert(
+        "pinned_to_tabstrip_migration_complete_2".to_string(),
+        serde_json::Value::Bool(true),
+      );
+    }
+  }
+  serde_json::Value::Object(root)
+}
+
+/// v33.1：把「统一浏览器界面样式」深合并写入某个 Moltskin 资料目录的 `Default/Preferences`。
+/// 先过受保护键护栏；空配置不写。只改用户配置的 Chromium 原生 UI 键，其余原样保留，
+/// 绝不触碰 Cookie/登录态/代理/时区/FP # 种子/指纹参数。返回 (是否写入, 被拒键)。
+pub fn apply_fp_browser_ui_prefs_to_profile(
+  fp_profile: &std::path::Path,
+  overrides: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> (bool, Vec<FpRejectedUiKey>) {
+  if fp_profile.as_os_str().is_empty() {
+    return (false, Vec::new());
+  }
+  let (clean, rejected) = sanitize_fp_browser_ui_overrides(overrides);
+  if clean.is_empty() {
+    return (false, rejected);
+  }
+  let patch = build_fp_browser_ui_patch(&clean);
+  let prefs_path = fp_profile.join("Default").join("Preferences");
+  let mut prefs = read_prefs_json_map(&prefs_path);
+  merge_prefs_json(&mut prefs, patch);
+  match write_prefs_json_map_atomic(&prefs_path, &prefs) {
+    Ok(()) => (true, rejected),
+    Err(_) => (false, rejected),
+  }
+}
+
+/// v33.1：「从已配置账号提取样式模板」——从该账号 `Default/Preferences` 只提取安全的「浏览器外壳/界面」相关键
+/// （browser.*、bookmark_bar.*、tab_search.*、toolbar.*、side_panel.*、extensions.ui.*、ntp.*、download.* 等），
+/// 递归展开成点路径 → 值；逐一过受保护键护栏（Cookie/账号/代理/密码/站点权限/指纹等绝不提取），
+/// 并跳过计数/时间戳/窗口位置等非样式键。
+pub fn extract_fp_browser_ui_template_from_profile(
+  fp_profile: &std::path::Path,
+) -> FpUiTemplateResult {
+  const EXTRACT_ROOTS: &[&str] = &[
+    "browser",
+    "bookmark_bar",
+    "tab_search",
+    "toolbar",
+    "side_panel",
+    "ntp",
+    "download",
+    "download_bubble",
+    "homepage",
+    "homepage_is_newtabpage",
+    "omnibox",
+    "devtools",
+    "find_bar",
+    "custom_links",
+    "accessibility",
+    "session",
+    "startup_urls",
+    "incognito",
+  ];
+  const SKIP_KEYS: &[&str] = &[
+    "tab_search.pinned_to_tabstrip_migration_complete",
+    "tab_search.pinned_to_tabstrip_migration_complete_2",
+    "bookmark_bar.hover_count",
+    "bookmark_bar.navigation_count",
+    "bookmark_bar.previous_render_on_ntp_time",
+    "bookmark_bar.rendered_on_ntp_count",
+    "browser.window_placement",
+    "browser.last_clear_browsing_data_time",
+    "browser.show_apps_shortcut_setting",
+  ];
+  const MAX_KEYS: usize = 300;
+  let mut out = std::collections::BTreeMap::new();
+  let prefs_path = fp_profile.join("Default").join("Preferences");
+  let root = serde_json::Value::Object(read_prefs_json_map(&prefs_path));
+
+  fn walk(
+    node: &serde_json::Value,
+    path: &mut Vec<String>,
+    out: &mut std::collections::BTreeMap<String, serde_json::Value>,
+  ) {
+    if out.len() >= MAX_KEYS {
+      return;
+    }
+    let Some(obj) = node.as_object() else {
+      return;
+    };
+    for (k, v) in obj {
+      path.push(k.clone());
+      let joined = path.join(".");
+      if v.is_object() {
+        // 只进入白名单根/子树（extensions 只进 extensions.ui）。
+        let root_ok = {
+          let r = path[0].as_str();
+          if r == "extensions" {
+            path.len() >= 2 && path[1] == "ui"
+          } else {
+            EXTRACT_ROOTS.contains(&r)
+          }
+        };
+        if root_ok {
+          walk(v, path, out);
+        }
+      } else {
+        let root_ok = {
+          let r = path[0].as_str();
+          EXTRACT_ROOTS.contains(&r) && !SKIP_KEYS.contains(&joined.as_str())
+        };
+        if root_ok
+          && validate_ui_override_key(&joined).is_ok()
+          && validate_ui_override_value(v).is_ok()
+        {
+          out.insert(joined, v.clone());
+        }
+      }
+      path.pop();
+      if out.len() >= MAX_KEYS {
+        return;
+      }
+    }
+  }
+
+  let mut path: Vec<String> = Vec::new();
+  walk(&root, &mut path, &mut out);
+  FpUiTemplateResult { overrides: out }
+}
+
+/// v33.1：读取并保存「统一浏览器界面样式」（保存前净化；被护栏拒绝的键回传前端提示）。
+pub fn write_fp_browser_ui_prefs(
+  raw: std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<FpBrowserUiSaveResult, String> {
+  let (clean, rejected) = sanitize_fp_browser_ui_overrides(&raw);
+  write_fp_json_pref("fp_browser_ui_prefs.json", &FpBrowserUiPrefs { overrides: clean.clone() })?;
+  Ok(FpBrowserUiSaveResult {
+    overrides: clean,
+    rejected,
+  })
+}
+
+/// v33.1：把已保存的界面样式写入全部现有账号（`<app_data>/profiles/*/fp-chromium`）。
+pub fn apply_fp_browser_ui_prefs_to_all(
+  app_data_dir: &std::path::Path,
+  overrides: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> FpBrowserUiApplyResult {
+  let mut res = FpBrowserUiApplyResult::default();
+  let (clean, rejected) = sanitize_fp_browser_ui_overrides(overrides);
+  res.rejected = rejected;
+  let profiles_root = app_data_dir.join("profiles");
+  let Ok(entries) = std::fs::read_dir(&profiles_root) else {
+    return res;
+  };
+  for entry in entries.flatten() {
+    let fp_profile = entry.path().join("fp-chromium");
+    if !fp_profile.is_dir() {
+      continue;
+    }
+    res.total += 1;
+    let (written, _) = apply_fp_browser_ui_prefs_to_profile(&fp_profile, &clean);
+    if written || clean.is_empty() {
+      res.updated += 1;
+    } else {
+      res.skipped += 1;
+    }
+  }
+  res
+}
+
+/// v33.1：把「默认窗口位置与大小」写入该账号 `Default/Preferences` 的 `browser.window_placement`（Chromium 原生窗口位置记忆键，DIP）。
+/// 这样即使老账号资料里本来就有旧的 `window_placement`（Chromium 可能优先按它恢复窗口），也会按本次设定的位置与大小打开。
+pub fn apply_window_placement_to_profile(
+  fp_profile: &std::path::Path,
+  x: i32,
+  y: i32,
+  w: i32,
+  h: i32,
+  work_left: i32,
+  work_top: i32,
+  work_width: i32,
+  work_height: i32,
+) -> Result<(), String> {
+  if fp_profile.as_os_str().is_empty() {
+    return Ok(());
+  }
+  let prefs_path = fp_profile.join("Default").join("Preferences");
+  let mut prefs = read_prefs_json_map(&prefs_path);
+  merge_prefs_json(
+    &mut prefs,
+    serde_json::json!({
+      "browser": {
+        "window_placement": {
+          "left": x,
+          "top": y,
+          "right": x.saturating_add(w),
+          "bottom": y.saturating_add(h),
+          "maximized": false,
+          "work_area_left": work_left,
+          "work_area_top": work_top,
+          "work_area_right": work_left.saturating_add(work_width),
+          "work_area_bottom": work_top.saturating_add(work_height),
+          "always_on_top": false
+        }
+      }
+    }),
+  );
+  write_prefs_json_map_atomic(&prefs_path, &prefs)
+}
+
 /// v27（问题 #6/#8）：启动时对存量 Moltskin profile 做一次批量预处理：
 /// `<app_data>/profiles/*/fp-chromium` 与 `%LOCALAPPDATA%\fingerprint-chromium-external\account-*`（以及 default）。
 /// 不触碰运行中的窗口；正在运行的资料在下次重开后生效，新拉起前也会单独调用预处理。
@@ -472,6 +1112,10 @@ mod stub {
   /// v31.17：非 Windows 不支持切换内核。
   pub fn switch_fp_kernel(_path: &str) -> Result<crate::fp_browser::InstalledKernelList, String> {
     Err("仅 Windows 支持切换指纹内核".to_string())
+  }
+  /// v33.1：非 Windows 无独立原生浏览器窗口实例。
+  pub fn running_native_window_keys() -> Vec<String> {
+    Vec::new()
   }
   /// v29（问题 #7）：非 Windows 无贴靠轮询线程，空实现。
   pub fn wake_poller() {}
@@ -3164,6 +3808,9 @@ mod imp {
     std::fs::create_dir_all(&external_dir)
       .map_err(|e| format!("创建外部指纹浏览器资料目录失败: {e}"))?;
     crate::fp_browser::prepare_moltskin_profile_guard(&external_dir);
+    // v33.1：授权登录窗口同样应用统一浏览器界面样式。
+    let ui_prefs = crate::fp_browser::read_fp_browser_ui_prefs();
+    let _ = crate::fp_browser::apply_fp_browser_ui_prefs_to_profile(&external_dir, &ui_prefs.overrides);
     let key = crate::fp_browser::auth_instance_key(clean_uuid);
     // v31.5（需求 9）：记录本次授权页启动参数（URL / 资料目录 / 代理），
     // 供「弹出大窗 / 收回贴靠」优雅关闭旧窗口后以同一授权 URL 重新拉起。
@@ -3216,8 +3863,15 @@ mod imp {
       // v31.5（需求 9）：与普通账号「弹出大窗」（v31.2 纯原生大窗）完全一致：
       // 普通浏览器窗口（不传 --app=），只传 --window-size（不传 --window-position），
       // 由 Chromium 以原生方式居中显示；尺寸约 72% 宽 / 82% 高、夹在 760~1100 × 520~720 逻辑 px。
-      let (nw, nh) = native_detached_window_size(app);
-      cmd.arg(format!("--window-size={nw},{nh}"));
+      // v33.1：「每次打开强制按此样式排布」开启时，授权登录窗口也按全局默认窗口位置与大小打开；
+      // 关闭时保留 v31.5 原生大窗尺寸（72% × 82%）。
+      if let Some((px, py, nw, nh)) = native_forced_window_placement(app, &external_dir) {
+        cmd.arg(format!("--window-position={px},{py}"));
+        cmd.arg(format!("--window-size={nw},{nh}"));
+      } else {
+        let (nw, nh) = native_detached_window_size(app);
+        cmd.arg(format!("--window-size={nw},{nh}"));
+      }
       append_moltskin_proxy_args(&mut cmd, proxy_url);
       // v31.6：与普通账号启动一致，拉起前轻量探测本地代理端口是否已监听就绪（最多 2.5 秒，超时照常拉起）。
       wait_local_proxy_port_ready(&cmd, Duration::from_millis(2500));
@@ -6564,6 +7218,122 @@ mod imp {
     let x = (bx + off).round() as i32;
     let y = (by + off).round() as i32;
     Some((x, y, w as i32, h as i32))
+  }
+
+  /// v33.1：读取全局「默认窗口位置与大小」（`fp_window_layout.json`）并算出一个独立原生窗口的 (x, y, w, h)（DIP）。
+  /// 只在「每次打开强制按此样式排布」开启时返回 Some：
+  /// - 宽高取用户设定（自动夹到当前工作区，绝不超出屏幕/任务栏）；
+  /// - 起始位置：自动居中（工作区居中）或手动 X/Y（屏幕坐标 DIP，超出时夹回工作区内）；
+  /// - 阶梯错开：按当前已开原生窗口数向后错开步长（列满自动换下一行、到底自动回绕），绝不出界；
+  /// - 同时把该矩形写入该账号 `Default/Preferences` 的 `browser.window_placement`（Chromium 原生位置记忆键），
+  ///   这样老账号资料里原有的旧 position 也不会把本次设定的位置/大小抢回去。
+  /// 关闭时返回 None，调用方回退到 v33.0 的首启逻辑。
+  fn native_forced_window_placement(app: &AppHandle, fp_profile: &Path) -> Option<(i32, i32, i32, i32)> {
+    let pref = super::read_fp_window_layout_pref().normalized();
+    if !pref.force_layout {
+      return None;
+    }
+    let main = app
+      .get_window("main")
+      .and_then(|w| w.hwnd().ok())
+      .map(|h| h.0 as isize)
+      .unwrap_or(0);
+    let scale = if main != 0 {
+      unsafe {
+        let dpi = GetDpiForWindow(main as Hwnd);
+        if dpi == 0 {
+          1.0
+        } else {
+          dpi as f64 / 96.0
+        }
+      }
+    } else {
+      1.0
+    };
+    let (wl_px, wt_px, ww_px, wh_px) = if main != 0 {
+      monitor_work_area_for_window(main as Hwnd)
+    } else {
+      unsafe {
+        (
+          0,
+          0,
+          GetSystemMetrics(0).max(640),
+          (GetSystemMetrics(1) - 48).max(400),
+        )
+      }
+    };
+    let wl = wl_px as f64 / scale;
+    let wt = wt_px as f64 / scale;
+    let ww = ww_px as f64 / scale;
+    let wh = wh_px as f64 / scale;
+    // 用户设定宽高；工作区更小时夹到工作区，保证不越过任务栏/屏幕边界。
+    let w = (pref.width as f64)
+      .min(ww)
+      .max(360.0_f64.min(ww))
+      .round();
+    let h = (pref.height as f64)
+      .min(wh)
+      .max(260.0_f64.min(wh))
+      .round();
+    let max_x = (wl + ww - w).max(wl);
+    let max_y = (wt + wh - h).max(wt);
+    let (base_x, base_y) = if pref.position_mode == "manual" {
+      (
+        (pref.x as f64).clamp(wl, max_x),
+        (pref.y as f64).clamp(wt, max_y),
+      )
+    } else {
+      (
+        wl + ((ww - w) / 2.0).max(0.0),
+        wt + ((wh - h) / 2.0).max(0.0),
+      )
+    };
+    let (mut x, mut y) = (base_x, base_y);
+    if pref.stagger && pref.step > 0 {
+      let step = pref.step as f64;
+      let cols = ((((max_x - base_x) / step).floor() as i64).max(0) + 1) as usize;
+      let rows = ((((max_y - base_y) / step).floor() as i64).max(0) + 1) as usize;
+      let active_native = lock_state()
+        .accounts
+        .values()
+        .filter(|i| i.native_window && !i.hidden_rescue)
+        .count();
+      let k = active_native % (cols * rows).max(1);
+      x = base_x + (k % cols) as f64 * step;
+      y = base_y + ((k / cols) % rows) as f64 * step;
+    }
+    let (x, y, w, h) = (x.round() as i32, y.round() as i32, w as i32, h as i32);
+    let _ = super::apply_window_placement_to_profile(
+      fp_profile,
+      x,
+      y,
+      w,
+      h,
+      wl.round() as i32,
+      wt.round() as i32,
+      ww.round() as i32,
+      wh.round() as i32,
+    );
+    Some((x, y, w, h))
+  }
+
+  /// v33.1：独立原生窗口统一排布入口 —「每次打开强制按此样式排布」开启时用全局配置；
+  /// 关闭时保留 v33.0 首启逻辑（新号默认 1280×820 + 阶梯，老号沿用 Chrome 记忆）。
+  fn native_window_placement(app: &AppHandle, fp_profile: &Path) -> Option<(i32, i32, i32, i32)> {
+    if let Some(rect) = native_forced_window_placement(app, fp_profile) {
+      return Some(rect);
+    }
+    native_first_launch_placement(app, fp_profile)
+  }
+
+  /// v33.1：当前正在运行的原生窗口实例键（账号 uuid 或 `auth:<uuid>`），供「应用到全部账号」提示。
+  pub fn running_native_window_keys() -> Vec<String> {
+    lock_state()
+      .accounts
+      .iter()
+      .filter(|(_, i)| i.native_window && !i.hidden_rescue)
+      .map(|(k, _)| k.clone())
+      .collect()
   }
 
   /// v31.2：读取 Chrome 顶层窗口标题（纯 Win32 GetWindowTextW，零 CDP、零侵入）。
@@ -10309,6 +11079,9 @@ mod imp {
     let _ = std::fs::remove_file(fp_profile.join("DevToolsActivePort"));
     // v27（问题 #6/#8）：启动前预处理 profile（阻止外部扩展弹窗 + 关闭 OmniboxEverywhere 从桌面搜索）。
     crate::fp_browser::prepare_moltskin_profile_guard(&fp_profile);
+    // v33.1：统一浏览器界面样式（快捷开关 + 自定义原生配置项）在每次拉起前深合并写入该账号 Preferences。
+    let ui_prefs = crate::fp_browser::read_fp_browser_ui_prefs();
+    let _ = crate::fp_browser::apply_fp_browser_ui_prefs_to_profile(&fp_profile, &ui_prefs.overrides);
     // v31.1：规范化入口 URL（去空白/BOM/零宽/引号，缺协议头补 https://，非法直接报错）。
     let clean_entry_url = sanitize_launch_entry_url(entry_url)?;
     if clean_entry_url.trim() != entry_url.trim() {
@@ -10418,9 +11191,10 @@ mod imp {
     // 屏外坐标会被 Turnstile 读到 window.screenX=-30000，也会造成首次拉起时那一帧「跳窗」。
     // v31.2：纯原生大窗只用普通 --window-size（不传 --window-position），由 Chromium 以默认方式居中显示。
     if want_native {
-      // v33.0：首次全新打开 —— 统一 1280×820（按工作区收紧）+ 阶梯错开位置；
-      // 已有 Chrome 自带窗口位置记忆的账号不再传参，完全沿用用户拖动/关闭后的位置与大小。
-      if let Some((px, py, nw, nh)) = native_first_launch_placement(app, &fp_profile) {
+      // v33.1：全局「默认窗口位置与大小」——「每次打开强制按此样式排布」开启时按设定宽高/起始位置/阶梯
+      // 打开（并同步写入该账号 Preferences 的 browser.window_placement）；关闭时保留 v33.0 首启逻辑
+      // （仅从未保存过位置的新号用默认 1280×820 + 阶梯，老号沿用 Chrome 记忆）。
+      if let Some((px, py, nw, nh)) = native_window_placement(app, &fp_profile) {
         cmd.arg(format!("--window-position={px},{py}"));
         cmd.arg(format!("--window-size={nw},{nh}"));
       }
