@@ -493,10 +493,18 @@ impl SessionManager {
         // 不再等下次重启才被 enforce_ios_protocol_only 修正（避免新建后短暂出现网页态/模式不一致）。
         lightweight_chat: provider_id.is_xiaodou()
           || provider_id.is_dot()
+          || provider_id.is_pickle()
           || (cfg!(target_os = "ios") && (provider_id.is_hark() || provider_id.is_muse())),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
         launch_lang: launch_lang.clone(),
+        browser_env: None,
+        pickle_profile: None,
+        pickle_headers: None,
+        pickle_invite: None,
+        pickle_wait_state: None,
+        pickle_build_lock: None,
+        pickle_phone: None,
       };
       // v34：「选代理即自动设为代理的时区，不允许留空」——未手填时区而配了代理时，立即按代理/代理池自动推导时区，
       // 并在随后后台立即探测该代理的真实出口 IP 时区来精准覆盖。
@@ -2577,6 +2585,12 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    if provider_id.is_pickle() {
+      return Err(
+        "Pickle 使用独立协议会话，请用登录弹窗的短信验证码或谷歌授权登录（不支持 Cookie 导入）"
+          .to_string(),
+      );
+    }
     let key = AccountKey {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),

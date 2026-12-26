@@ -400,6 +400,7 @@ impl SessionManager {
           ProviderId::xiaodou(),
           ProviderId::dot(),
           ProviderId::gemini(),
+          ProviderId::pickle(),
         ] {
           if crate::protocol_client::is_provider_first_party_media_url(&pid, &raw_url) {
             fetch_pid = Some(pid.clone());
@@ -438,14 +439,18 @@ impl SessionManager {
         return Err("不支持的文件地址".to_string());
       }
       let media_pid = fetch_pid.unwrap_or_else(ProviderId::cue);
-      let Some(mut response) = crate::protocol_client::fetch_media_response(
-        proxy_url.as_ref(),
-        &media_pid,
-        &cookie_header,
-        &raw_url,
-      )
-      .await
-      else {
+      let fetched_response = if media_pid.is_pickle() {
+        crate::protocol_pickle::fetch_pickle_media_any(proxy_url.as_ref(), &raw_url, 30).await
+      } else {
+        crate::protocol_client::fetch_media_response(
+          proxy_url.as_ref(),
+          &media_pid,
+          &cookie_header,
+          &raw_url,
+        )
+        .await
+      };
+      let Some(mut response) = fetched_response else {
         return Err("拉取失败：无法访问该文件地址（链接可能已过期或需要重新登录）".to_string());
       };
       if let Some(ct) = response
@@ -1047,11 +1052,17 @@ impl SessionManager {
         if bytes.len() <= 15 * 1024 * 1024 {
           bytes_opt = Some(bytes);
         }
-      } else if let Some(mut response) = crate::protocol_client::fetch_media_response(
-        proxy_url, provider_id, cookie_header, &trimmed_url,
-      )
-      .await
-      {
+      } else if let Some(mut response) = if provider_id.is_pickle() {
+        crate::protocol_pickle::fetch_pickle_media_any(proxy_url, &trimmed_url, 30).await
+      } else {
+        crate::protocol_client::fetch_media_response(
+          proxy_url,
+          provider_id,
+          cookie_header,
+          &trimmed_url,
+        )
+        .await
+      } {
         if let Some(content_type) = response
           .headers()
           .get(reqwest::header::CONTENT_TYPE)
@@ -1626,6 +1637,7 @@ impl SessionManager {
           ProviderId::xiaodou(),
           ProviderId::dot(),
           ProviderId::gemini(),
+          ProviderId::pickle(),
         ] {
           if crate::protocol_client::is_provider_first_party_media_url(&pid, &raw_url) {
             fetch_pid = Some(pid.clone());

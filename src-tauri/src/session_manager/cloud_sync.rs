@@ -212,6 +212,7 @@ impl SessionManager {
             translation_secondary_lang: Some(s.translation_secondary_lang.clone()),
             translation_muse_uuids: s.translation_muse_uuids.clone(),
             provider_launch_lang: Some(s.provider_launch_lang.clone()),
+            provider_browser_env: Some(s.provider_browser_env.clone()),
           }),
         })
       } else {
@@ -368,6 +369,15 @@ impl SessionManager {
         gd,
       )
     };
+    // v36：Pickle 「电脑端唯一主人 + 同步短票」——导出前先取当前有效短票（绝不包含 ls_ 刷新链）。
+    let pickle_short_tickets = {
+      let uuids: Vec<String> = accounts
+        .iter()
+        .filter(|a| a.provider_id.is_pickle())
+        .map(|a| a.uuid.clone())
+        .collect();
+      crate::protocol_pickle::export_short_tickets_for(&uuids)
+    };
     let payload = crate::sync_bundle::SyncBundlePayload {
       schema_version: 1,
       exported_at_ms: now_ms(),
@@ -388,6 +398,7 @@ impl SessionManager {
       synced_chrome_version,
       synced_google_drive,
       sync_media_blobs: std::collections::BTreeMap::new(),
+      pickle_short_tickets,
     };
     Ok((payload, cookie_account_count))
   }
@@ -517,6 +528,8 @@ impl SessionManager {
     let mut accepted_cookie_ts: HashMap<(ProviderId, String), u64> = HashMap::new();
     // v35.2：随同步包内嵌的小体积本地附件（正文见 sync_media_blobs），导入后写入本机媒体缓存目录。
     let embedded_media_blobs = payload.sync_media_blobs.clone();
+    // v36：Pickle 「电脑端唯一主人 + 同步短票」—— 移动端接收电脑端下发的 5 分钟 access_jwt（不含 ls_ 刷新链）。
+    let pickup_pickle_tickets = payload.pickle_short_tickets.clone();
 
     {
       let mut locked = self.inner.lock().await;
@@ -756,7 +769,11 @@ impl SessionManager {
         }) {
           let incoming_authenticated =
             incoming.auth_state == AuthState::Authenticated || incoming.provider_id.is_custom();
-          let accept_cookie = if existing.auth_state == AuthState::Authenticated {
+          // v36：Pickle 的登录链只存设备本地（pickle_sessions.json），auth_state 只由本设备会话决定；
+          // 同步包里的 pickle auth_state 绝不覆盖本机（否则未登录的一端会把已登录端洗成登出）。
+          let accept_cookie = if existing.provider_id.is_pickle() {
+            false
+          } else if existing.auth_state == AuthState::Authenticated {
             incoming_authenticated
               && (incoming.auth_updated_at_ms > existing.auth_updated_at_ms
                 || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0))
@@ -826,7 +843,46 @@ impl SessionManager {
               Some(crate::fp_browser::normalize_provider_launch_lang(raw_lang));
           }
           if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
-            existing.avatar_url = incoming.avatar_url;
+            existing.avatar_url = incoming.avatar_url.clone();
+          }
+          if existing.provider_id.is_pickle() {
+            if let Some(p) = incoming
+              .pickle_profile
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+            {
+              existing.pickle_profile = Some(crate::protocol_pickle::normalize_pickle_profile(p));
+            }
+            if incoming.pickle_headers.is_some() {
+              existing.pickle_headers = incoming.pickle_headers.clone();
+            }
+            if let Some(inv) = incoming
+              .pickle_invite
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+            {
+              existing.pickle_invite = Some(inv.to_string());
+            }
+            if existing.pickle_build_lock.is_none() {
+              if let Some(lock) = incoming.pickle_build_lock.as_ref() {
+                existing.pickle_build_lock = Some(lock.clone());
+              }
+            }
+            if existing.pickle_phone.is_none() {
+              if let Some(phone) = incoming
+                .pickle_phone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+              {
+                existing.pickle_phone = Some(phone.to_string());
+              }
+            }
+            if existing.browser_env.is_none() {
+              existing.browser_env = incoming.browser_env.clone();
+            }
           }
           if incoming.lightweight_chat
             && !existing.provider_id.is_dot()
@@ -887,6 +943,11 @@ impl SessionManager {
           } else {
             AuthState::Unknown
           };
+          // v36：Pickle 登录链只在设备本地；新设备导入后保持等待本机独立登录（绝不抄同步包里的 auth_state）。
+          if rec.provider_id.is_pickle() {
+            rec.auth_state = AuthState::Unknown;
+            rec.pickle_wait_state = None;
+          }
           rec.cookie_expires_at_ms = None;
           rec.cookie_session_only = false;
           if rec.alias.trim().is_empty() {
@@ -1421,6 +1482,21 @@ impl SessionManager {
                 })
                 .collect();
             }
+            if let Some(map) = prefs.provider_browser_env {
+              let mut next: std::collections::BTreeMap<String, crate::storage::BrowserEnvConfig> =
+                std::collections::BTreeMap::new();
+              for (k, mut cfg) in map {
+                let key = k.trim().to_ascii_lowercase();
+                if key.is_empty() {
+                  continue;
+                }
+                cfg.mode = crate::fp_browser::normalize_browser_env_mode(&cfg.mode);
+                if cfg.mode == crate::fp_browser::BROWSER_ENV_MOBILE {
+                  next.insert(key, cfg);
+                }
+              }
+              s.provider_browser_env = next;
+            }
             restored_app_config = true;
           }
         }
@@ -1709,6 +1785,26 @@ impl SessionManager {
           locked.store.settings.provider_launch_lang.clone(),
         );
       }
+      // v36：Pickle 账号选项 / 浏览器环境覆盖在导入后同步进内存表。
+      crate::fp_browser::set_provider_browser_env_overrides(
+        locked.store.settings.provider_browser_env.clone(),
+      );
+      crate::fp_browser::set_account_browser_env_overrides(
+        locked
+          .store
+          .accounts
+          .iter()
+          .filter_map(|a| a.browser_env.clone().map(|env| (a.uuid.clone(), env)))
+          .collect(),
+      );
+      for acc in locked.store.accounts.iter().filter(|a| a.provider_id.is_pickle()) {
+        crate::protocol_pickle::set_account_options(
+          &acc.uuid,
+          Self::pickle_options_from_account(acc),
+        );
+      }
+      // v36：移动端（iOS / Android）接收电脑端同步短票（auth_state 仍不随同步包覆盖）。
+      crate::protocol_pickle::adopt_passive_short_tickets(&pickup_pickle_tickets);
       locked.persist_metadata()?;
       let mut notice = format!(
         "同步完成：新增 {} 个账号，更新 {} 个账号，写入 {} 个账号登录态",

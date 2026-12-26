@@ -81,6 +81,8 @@ mod media_cache;
 pub use media_cache::{MediaCacheCategoryStats, MediaCacheFileItem, MediaCacheOverview};
 pub(crate) use media_cache::{resolve_media_cache_dir_for, safe_media_cache_filename};
 mod notes_desktop_tools;
+mod pickle;
+pub use pickle::{PickleSmsSendResponse, PICKLE_IOS_NO_LOGIN_MESSAGE};
 mod webview_lifecycle;
 
 #[cfg(test)]
@@ -163,6 +165,9 @@ pub struct ManagerSnapshot {
   pub dot_oauth_authorize_url: Option<String>,
   #[serde(default)]
   pub gemini_browser_waiting_uuid: Option<String>,
+  /// v36：Pickle 谷歌授权（Stytch PKCE）等待中的账号。
+  #[serde(default)]
+  pub pickle_browser_waiting_uuid: Option<String>,
   pub official_relay_url: Option<String>,
   pub official_server_url: Option<String>,
   #[serde(default)]
@@ -538,6 +543,8 @@ pub(crate) struct InnerState {
   dot_browser_waiting_uuid: Option<String>,
   dot_oauth_authorize_url: Option<String>,
   gemini_browser_waiting_uuid: Option<String>,
+  /// v36：Pickle 谷歌授权等待中的账号（waiting 期间取消 / 超时清理用）。
+  pickle_browser_waiting_uuid: Option<String>,
   xiaodou_pending_clear: HashSet<AccountKey>,
   xiaodou_sms_pre_cookies: HashMap<String, Vec<platform::ImportedCookieSpec>>,
   pub(crate) notice: Option<String>,
@@ -1259,6 +1266,23 @@ impl SessionManager {
     crate::fp_browser::set_provider_launch_lang_overrides(
       loaded.store.settings.provider_launch_lang.clone(),
     );
+    // v36：登记 Pickle 设备本地会话目录（pickle_sessions.json）并把「浏览器环境」/账号级覆盖同步进 fp_browser 内存表。
+    crate::protocol_pickle::set_pickle_data_dir(&app_data_dir);
+    crate::fp_browser::set_provider_browser_env_overrides(loaded.store.settings.provider_browser_env.clone());
+    crate::fp_browser::set_account_browser_env_overrides(
+      loaded
+        .store
+        .accounts
+        .iter()
+        .filter_map(|a| a.browser_env.clone().map(|env| (a.uuid.clone(), env)))
+        .collect(),
+    );
+    for acc in loaded.store.accounts.iter().filter(|a| a.provider_id.is_pickle()) {
+      crate::protocol_pickle::set_account_options(
+        &acc.uuid,
+        Self::pickle_options_from_account(acc),
+      );
+    }
     crate::observability::log_event(
       "INFO",
       "app",
@@ -1483,6 +1507,7 @@ impl SessionManager {
         dot_browser_waiting_uuid: None,
         dot_oauth_authorize_url: None,
         gemini_browser_waiting_uuid: None,
+        pickle_browser_waiting_uuid: None,
         xiaodou_pending_clear: HashSet::new(),
         xiaodou_sms_pre_cookies: HashMap::new(),
         notice: loaded.startup_notice,
@@ -2590,6 +2615,7 @@ impl SessionManager {
       dot_browser_waiting_uuid: locked.dot_browser_waiting_uuid.clone(),
       dot_oauth_authorize_url: locked.dot_oauth_authorize_url.clone(),
       gemini_browser_waiting_uuid: locked.gemini_browser_waiting_uuid.clone(),
+      pickle_browser_waiting_uuid: locked.pickle_browser_waiting_uuid.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
       official_server_url: crate::self_hosted_sync::official_server_url(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
@@ -3154,6 +3180,8 @@ impl SessionManager {
     }
 
     self.start_webview_auto_approve_watcher(app.clone());
+    // v36：Pickle 会话保活（启动即检查 + 每 12 小时巡检；到期不足 4 天静默续 7 天）。
+    self.start_pickle_session_keepalive(app.clone());
     crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;
     // v34：「选代理即自动设为代理的时区，不允许留空」——启动时自愈：配了代理/代理池但时区为空的账号

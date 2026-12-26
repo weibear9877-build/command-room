@@ -2780,7 +2780,11 @@ impl SessionManager {
       }
       // v32.3 路线B：Cue / Dot / Gemini 只有协议登录、没有可打开的网页窗口；
       // Hark / Muse / 小豆 即使当前在协议模式，也允许一键打开（或置顶）它的独立网页窗口。
-      if acc.provider_id.is_cue() || acc.provider_id.is_dot() || acc.provider_id.is_gemini() {
+      if acc.provider_id.is_cue()
+        || acc.provider_id.is_dot()
+        || acc.provider_id.is_gemini()
+        || acc.provider_id.is_pickle()
+      {
         return Err("该账号只有协议模式，没有可打开的网页窗口".to_string());
       }
       let proxy = Self::resolve_account_effective_proxy(&locked.store, acc)
@@ -3572,7 +3576,13 @@ impl SessionManager {
       let Some(uuid) = normalize_uuid(raw_uuid) else {
         return Ok(());
       };
-      if provider_id.is_external() || provider_id.is_cue() || provider_id.is_xiaodou() || provider_id.is_dot() || provider_id.is_gemini() {
+      if provider_id.is_external()
+        || provider_id.is_cue()
+        || provider_id.is_xiaodou()
+        || provider_id.is_dot()
+        || provider_id.is_gemini()
+        || provider_id.is_pickle()
+      {
         return Ok(());
       }
       if !resolve_provider(&provider_id).is_some_and(|s| s.info.enabled) {
@@ -3664,7 +3674,13 @@ impl SessionManager {
             HashSet::new()
           };
           let is_eligible_cold = |a: &&AccountRecord| {
-            if a.provider_id.is_cue() || a.provider_id.is_xiaodou() || a.provider_id.is_dot() || a.provider_id.is_gemini() || a.lightweight_chat {
+            if a.provider_id.is_cue()
+              || a.provider_id.is_xiaodou()
+              || a.provider_id.is_dot()
+              || a.provider_id.is_gemini()
+              || a.provider_id.is_pickle()
+              || a.lightweight_chat
+            {
               return false;
             }
             if !resolve_provider(&a.provider_id).is_some_and(|s| s.info.enabled) {
@@ -5249,7 +5265,8 @@ impl SessionManager {
         || key.provider_id.is_muse()
         || key.provider_id.is_xiaodou()
         || key.provider_id.is_dot()
-        || key.provider_id.is_gemini())
+        || key.provider_id.is_gemini()
+        || key.provider_id.is_pickle())
     {
       return true;
     }
@@ -5405,6 +5422,9 @@ impl SessionManager {
     }
     if key.provider_id.is_dot() {
       self.cancel_dot_watchers_for_account(&key.uuid);
+    }
+    if key.provider_id.is_pickle() {
+      crate::protocol_pickle::stop_pickle_hub(&key.uuid);
     }
     let snap_opt = {
       let mut locked = self.inner.lock().await;

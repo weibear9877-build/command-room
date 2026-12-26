@@ -169,6 +169,32 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    if target_key.provider_id.is_pickle() {
+      let (options, tz) = {
+        let locked = self.inner.lock().await;
+        let options = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id.is_pickle() && a.uuid == target_key.uuid)
+          .map(Self::pickle_options_from_account)
+          .unwrap_or_default();
+        (options, timezone.clone())
+      };
+      crate::protocol_pickle::set_account_options(&target_key.uuid, options.clone());
+      let _channel_guard = self.acquire_account_protocol_channel(target_key).await;
+      return crate::protocol_pickle::send_and_stream_reply(
+        proxy_url.as_ref(),
+        &target_key.uuid,
+        tz.as_deref(),
+        &options,
+        prompt,
+        attachments,
+        None,
+        progress_tx,
+      )
+      .await;
+    }
     let dot_profile_dir = {
       let locked = self.inner.lock().await;
       locked.app_data_dir.join("profiles").join(&target_key.uuid)
@@ -310,7 +336,8 @@ impl SessionManager {
     outcome
   }
   pub(super) fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
-    acc.provider_id.is_cue()
+    acc.provider_id.is_pickle()
+      || acc.provider_id.is_cue()
       || acc.provider_id.is_dot()
       || acc.provider_id.is_gemini()
       || (acc.provider_id.is_xiaodou() && (!cfg!(desktop) || acc.lightweight_chat))
@@ -324,6 +351,12 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
   ) -> Result<String, String> {
+    if key.provider_id.is_pickle() {
+      return Err(
+        "Pickle 使用独立协议会话（Bearer 登录链），无需 Cookie；请在登录弹窗用短信或谷歌授权登录"
+          .to_string(),
+      );
+    }
     if key.provider_id.is_cue() {
       return self.read_cue_cookie_header_for_key(app, key).await;
     }
@@ -560,6 +593,9 @@ impl SessionManager {
   }
 
   pub(super) fn is_direct_thread_url(provider_id: &ProviderId, raw_url: &str) -> bool {
+    if provider_id.is_pickle() {
+      return false;
+    }
     let Ok(u) = Url::parse(raw_url.trim()) else {
       return false;
     };
@@ -708,6 +744,11 @@ impl SessionManager {
         acc.auth_updated_at_ms,
       )
     };
+    if key.provider_id.is_pickle() {
+      return self
+        .refresh_pickle_lightweight_status(app, key, emit_notice)
+        .await;
+    }
     let mut cookie_header = match self.read_protocol_cookie_header_for_key(app, &key).await {
       Ok(hdr) => hdr,
       Err(err) => {
@@ -1084,6 +1125,12 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    if provider_id.is_pickle() {
+      if !enabled {
+        return Err("Pickle 仅支持原生协议模式，不支持切换到网页模式".to_string());
+      }
+      return Ok(self.get_snapshot().await);
+    }
     if !provider_id.is_hark()
       && !provider_id.is_muse()
       && !provider_id.is_xiaodou()
@@ -1870,6 +1917,7 @@ impl SessionManager {
       && !provider_id.is_muse()
       && !provider_id.is_xiaodou()
       && !provider_id.is_dot()
+      && !provider_id.is_pickle()
       && !provider_id.is_external()
     {
       return Err("该服务暂不支持原生协议单聊".to_string());
@@ -2428,6 +2476,39 @@ impl SessionManager {
     use_muse_side_chat: bool,
     prog_tx: tokio::sync::mpsc::UnboundedSender<String>,
   ) -> DirectOutcomeData {
+    if target_key.provider_id.is_pickle() {
+      let options = {
+        let locked = mgr.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id.is_pickle() && a.uuid == target_key.uuid)
+          .map(Self::pickle_options_from_account)
+          .unwrap_or_default()
+      };
+      crate::protocol_pickle::set_account_options(&target_key.uuid, options.clone());
+      let tz = timezone.clone();
+      let _channel_guard = mgr.acquire_account_protocol_channel(target_key).await;
+      let outcome = crate::protocol_pickle::send_and_stream_reply(
+        proxy_url.as_ref(),
+        &target_key.uuid,
+        tz.as_deref(),
+        &options,
+        prompt_to_send,
+        attachments,
+        bound_thread_url,
+        Some(prog_tx.clone()),
+      )
+      .await;
+      return DirectOutcomeData::Protocol {
+        target_key: target_key.clone(),
+        proxy_url,
+        timezone: tz,
+        cookie_header: String::new(),
+        outcome,
+      };
+    }
     let dot_profile_dir = {
       let locked = mgr.inner.lock().await;
       locked.app_data_dir.join("profiles").join(&target_key.uuid)
@@ -2788,6 +2869,7 @@ impl SessionManager {
                   let use_bound = if t_key.provider_id.is_hark()
                     || t_key.provider_id.is_cue()
                     || t_key.provider_id.is_dot()
+                    || t_key.provider_id.is_pickle()
                   {
                     bound_thread_url.as_deref()
                   } else {
@@ -3166,7 +3248,9 @@ impl SessionManager {
       let has_dot_auth = key.provider_id.is_dot()
         && (crate::protocol_dot::has_oauth_credentials(&dot_profile_dir)
           || crate::protocol_dot::has_dot_auth_cookie(&cookie_header));
-      let missing_auth = if key.provider_id.is_dot() {
+      let missing_auth = if key.provider_id.is_pickle() {
+        false
+      } else if key.provider_id.is_dot() {
         !has_dot_auth
       } else {
         cookie_header.trim().is_empty()
@@ -3454,6 +3538,30 @@ impl SessionManager {
                 approval,
               },
             }
+          } else if key.provider_id.is_pickle() {
+            let pick_prompt = context_prompt.as_deref().unwrap_or(&content);
+            let pick_opts = {
+              let locked = mgr.inner.lock().await;
+              locked
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.provider_id.is_pickle() && a.uuid == key.uuid)
+                .map(Self::pickle_options_from_account)
+                .unwrap_or_default()
+            };
+            crate::protocol_pickle::set_account_options(&key.uuid, pick_opts.clone());
+            crate::protocol_pickle::send_and_stream_reply(
+              proxy_url.as_ref(),
+              &key.uuid,
+              timezone.as_deref(),
+              &pick_opts,
+              pick_prompt,
+              &attachments,
+              bound_thread_url.as_deref(),
+              Some(prog_tx.clone()),
+            )
+            .await
           } else {
             let _cue_guard = mgr.acquire_cue_ws_turn(&key.uuid).await;
             let cue_prompt = context_prompt.as_deref().unwrap_or(&content);
@@ -4683,11 +4791,15 @@ impl SessionManager {
     let mid = msg_id.to_string();
     tauri::async_runtime::spawn(async move {
       let cancel_key = (key.provider_id.clone(), key.uuid.clone(), mid.clone());
-      let cookie_header = mgr
-        .read_protocol_cookie_header_for_key(&app_handle, &key)
-        .await
-        .unwrap_or_default();
-      if cookie_header.trim().is_empty() {
+      let is_pickle_approval = key.provider_id.is_pickle();
+      let cookie_header = if is_pickle_approval {
+        String::new()
+      } else {
+        mgr.read_protocol_cookie_header_for_key(&app_handle, &key)
+          .await
+          .unwrap_or_default()
+      };
+      if !is_pickle_approval && cookie_header.trim().is_empty() {
         if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
           map.remove(&cancel_key);
         }
@@ -4768,7 +4880,40 @@ impl SessionManager {
         _ = &mut cancel_rx => None,
         res = async {
           let _channel_guard = mgr.acquire_account_protocol_channel(&key).await;
-          let initial_outcome = if key.provider_id.is_hark() {
+          let initial_outcome = if key.provider_id.is_pickle() {
+            let options = {
+              let locked = mgr.inner.lock().await;
+              locked
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.provider_id.is_pickle() && a.uuid == key.uuid)
+                .map(Self::pickle_options_from_account)
+                .unwrap_or_default()
+            };
+            crate::protocol_pickle::set_account_options(&key.uuid, options.clone());
+            let room = approval
+              .conversation_id
+              .clone()
+              .filter(|s| !s.trim().is_empty())
+              .or_else(|| {
+                bound_thread_url
+                  .as_deref()
+                  .and_then(crate::protocol_pickle::parse_room_from_thread_url)
+              })
+              .unwrap_or_default();
+            crate::protocol_pickle::resolve_approval_and_wait(
+              proxy_url.as_ref(),
+              &key.uuid,
+              timezone.as_deref(),
+              &options,
+              &room,
+              &approval.approval_id,
+              &clean_decision,
+              Some(prog_tx.clone()),
+            )
+            .await
+          } else if key.provider_id.is_hark() {
             let cid = approval
               .conversation_id
               .as_deref()

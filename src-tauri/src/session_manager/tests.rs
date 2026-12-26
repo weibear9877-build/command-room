@@ -26,6 +26,13 @@
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
       launch_lang: None,
+      browser_env: None,
+      pickle_profile: None,
+      pickle_headers: None,
+      pickle_invite: None,
+      pickle_wait_state: None,
+      pickle_build_lock: None,
+      pickle_phone: None,
     }
   }
 
