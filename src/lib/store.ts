@@ -28,21 +28,28 @@ export type ModalState =
   | { kind: "settings"; section: SettingsSection }
   | { kind: "auth"; providerId: string; uuid: string }
   | { kind: "manage" }
-  | { kind: "customProvider" }
-  | {
-      kind: "confirm";
-      title: string;
-      message: string;
-      confirmLabel: string;
-      danger?: boolean;
-      onConfirm: () => void;
-    };
+  | { kind: "customProvider" };
+
+/**
+ * v35.5：全局确认框状态——独立于 state.modal 的高层级叠加槽位。
+ * 以前 confirmAction 直接覆盖 state.modal（kind:"confirm"），在「设置」「管理账号与平台」等弹窗里
+ * 触发确认会把底下的弹窗顶掉销毁；现在确认框 / 结果提示只叠加在最上层，绝不覆盖或关闭当前弹窗。
+ */
+export interface ConfirmState {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => void;
+}
 
 export interface AppState {
   snapshot: ManagerSnapshot | null;
   bootError: string | null;
   platformFilter: PlatformFilter;
   modal: ModalState;
+  /** v35.5：独立于 modal 的全局确认框（叠加在设置/管理弹窗之上，不破坏底下的 modal）。 */
+  confirm: ConfirmState | null;
   splitMode: 1 | 2 | 4;
   splitSlots: string[];
   splitActiveSlot: number;
@@ -259,6 +266,7 @@ let state: AppState = {
   bootError: null,
   platformFilter: "all",
   modal: { kind: "none" },
+  confirm: null,
   splitMode: initialSplit.mode,
   splitSlots: initialSplit.slots,
   splitActiveSlot: initialSplit.active,
@@ -626,14 +634,13 @@ export function acceptSnapshot(next: ManagerSnapshot | null | undefined, force =
 // ---------- modal ----------
 let modalActiveSynced = false;
 
-export async function setModal(next: ModalState): Promise<void> {
-  const wasActive = state.modal.kind !== "none";
-  const isActive = next.kind !== "none";
-  // Hide docked native fingerprint panes BEFORE the modal paints so they never flash over the overlay.
-  if (isActive && !wasActive) {
-    void import("./fp").then((m) => m.hideFpForOverlayNow());
-  }
-  setState({ modal: next });
+function modalLayerActive(): boolean {
+  return state.modal.kind !== "none" || state.confirm !== null;
+}
+
+/** 在 modal / confirm 任一层变化后，同步原生窗口是否因遮罩层而隐藏（保持原有行为）。 */
+async function syncModalLayerActive(wasActive: boolean): Promise<void> {
+  const isActive = modalLayerActive();
   if (wasActive !== isActive || modalActiveSynced !== isActive) {
     modalActiveSynced = isActive;
     try {
@@ -647,6 +654,17 @@ export async function setModal(next: ModalState): Promise<void> {
       window.dispatchEvent(new CustomEvent("commandroom:fp-force-resync"));
     }
   }
+}
+
+export async function setModal(next: ModalState): Promise<void> {
+  const wasActive = modalLayerActive();
+  const willBeActive = next.kind !== "none" || state.confirm !== null;
+  // Hide docked native fingerprint panes BEFORE the modal paints so they never flash over the overlay.
+  if (willBeActive && !wasActive) {
+    void import("./fp").then((m) => m.hideFpForOverlayNow());
+  }
+  setState({ modal: next });
+  await syncModalLayerActive(wasActive);
 }
 
 export function closeModal(): void {
@@ -663,7 +681,17 @@ export function openAuthModal(providerId: string, uuid: string): void {
 }
 
 export function confirmAction(title: string, message: string, confirmLabel: string, danger: boolean, onConfirm: () => void): void {
-  void setModal({ kind: "confirm", title, message, confirmLabel, danger, onConfirm });
+  // v35.5：确认框使用独立叠加槽位 state.confirm，绝不覆盖 / 关闭底下正在打开的设置或管理弹窗。
+  const wasActive = modalLayerActive();
+  setState({ confirm: { title, message, confirmLabel, danger, onConfirm } });
+  void syncModalLayerActive(wasActive);
+}
+
+export function closeConfirm(): void {
+  if (state.confirm === null) return;
+  const wasActive = modalLayerActive();
+  setState({ confirm: null });
+  void syncModalLayerActive(wasActive);
 }
 
 // ---------- navigation ----------

@@ -91,6 +91,8 @@ export const addAccount = (args: {
   proxyPoolId?: string;
   proxyPoolNodeId?: string;
   proxyViaRelay?: boolean;
+  /** v35.5：账号级「语言」五档设置（system / proxy / en-US / ja-JP / BCP-47 语言码）。 */
+  launchLang?: string;
 }) => call<ManagerSnapshot>("add_account", args);
 export const renameAccount = (args: {
   providerId: string;
@@ -101,6 +103,8 @@ export const renameAccount = (args: {
   proxyPoolId?: string;
   proxyPoolNodeId?: string;
   proxyViaRelay?: boolean;
+  /** v35.5：账号级「语言」五档设置（优先于平台级设置）。 */
+  launchLang?: string;
 }) => call<ManagerSnapshot>("rename_account", args);
 export const removeAccount = (providerId: string, uuid: string) =>
   call<ManagerSnapshot>("remove_account", { providerId, uuid });
@@ -127,10 +131,10 @@ export const updateCustomProvider = (args: {
   shortName?: string | null;
   entryUrl: string;
   allowedHosts?: string[];
-  /** v35.3：编辑表单里的「浏览器启动语言」（en / system，随站点名称一起保存）。 */
+  /** v35.5：编辑表单里的「语言」五档设置（system / proxy / en-US / ja-JP / BCP-47 语言码，随站点名称一起保存）。 */
   launchLang?: string | null;
 }) => call<ManagerSnapshot>("update_custom_provider", args);
-/** v35.3：逐平台设置「浏览器启动语言」（en = --lang=en-US；system = 跟随系统），重启永久保留。 */
+/** v35.5：逐平台设置「语言」五档（system 跟随系统 / proxy 跟随代理 / en-US / ja-JP / 手填 BCP-47），重启永久保留。 */
 export const setProviderLaunchLang = (providerId: string, lang: string) =>
   call<ManagerSnapshot>("set_provider_launch_lang", { providerId, lang });
 /** v35.2：新增自定义平台（站点名称 / 短名 / HTTPS 入口 / 可选允许域名）→ 立即刷新平台列表。 */
@@ -139,6 +143,8 @@ export const addCustomProvider = (args: {
   shortName?: string | null;
   entryUrl: string;
   allowedHosts?: string[];
+  /** v35.5：新增自定义平台时的「语言」五档设置。 */
+  launchLang?: string;
 }) => call<ManagerSnapshot>("add_custom_provider", args);
 /** v35.1：管理账号与平台 —— 删除自定义站点（同时移除该站点下的账号条目）。 */
 export const deleteCustomProvider = (providerId: string) =>
