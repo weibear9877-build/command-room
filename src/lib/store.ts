@@ -27,6 +27,7 @@ export type ModalState =
   | { kind: "group"; group?: GroupChatRecord }
   | { kind: "settings"; section: SettingsSection }
   | { kind: "auth"; providerId: string; uuid: string }
+  | { kind: "manage" }
   | {
       kind: "confirm";
       title: string;
@@ -71,6 +72,8 @@ export interface AppState {
   authNotice: string | null;
   switchingKey: AccountKey | null;
   showDock: boolean;
+  /** v35.1：「管理账号与平台」里被隐藏的内置平台（持久化到 localStorage；只影响左栏列表与 + 号新增菜单，账号数据不动）。 */
+  hiddenProviders: Record<string, true>;
 }
 
 const FP_SPLIT_LAYOUT_KEY = "maam_fp_split_layout_v1";
@@ -136,6 +139,52 @@ function loadShowDock(): boolean {
   } catch {
     return true;
   }
+}
+
+// ---------- v35.1: hidden providers (管理账号与平台 → 隐藏/恢复内置平台) ----------
+const HIDDEN_PROVIDERS_KEY = "commandroom.hiddenProviders.v1";
+
+function loadHiddenProviders(): Record<string, true> {
+  try {
+    const raw = localStorage.getItem(HIDDEN_PROVIDERS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    const out: Record<string, true> = {};
+    if (Array.isArray(parsed)) {
+      for (const v of parsed) if (typeof v === "string" && v.trim()) out[v.trim()] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveHiddenProviders(next: Record<string, true>): void {
+  try {
+    localStorage.setItem(HIDDEN_PROVIDERS_KEY, JSON.stringify(Object.keys(next)));
+  } catch {
+    // ignore
+  }
+}
+
+/** v35.1：隐藏 / 恢复某个平台（内置或自定义）。隐藏只影响左栏列表与「+」新增菜单，不删除任何账号。 */
+export function setProviderHidden(providerId: string, hidden: boolean): void {
+  const id = providerId.trim();
+  if (!id) return;
+  const next: Record<string, true> = { ...state.hiddenProviders };
+  if (hidden) next[id] = true;
+  else delete next[id];
+  saveHiddenProviders(next);
+  const patch: Partial<AppState> = { hiddenProviders: next };
+  if (hidden && state.platformFilter === id) patch.platformFilter = "all";
+  setState(patch);
+}
+
+/** v35.1：一键恢复显示全部被隐藏的平台。 */
+export function restoreAllHiddenProviders(): void {
+  if (Object.keys(state.hiddenProviders).length === 0) return;
+  saveHiddenProviders({});
+  setState({ hiddenProviders: {} });
 }
 
 export function clampSidebarWidth(width: number): number {
@@ -230,6 +279,7 @@ let state: AppState = {
   authNotice: null,
   switchingKey: null,
   showDock: loadShowDock(),
+  hiddenProviders: loadHiddenProviders(),
 };
 
 const listeners = new Set<() => void>();
@@ -305,8 +355,9 @@ export function useProxyLatencyWatcher(): void {
     if (!sig || sig === "#") return;
     let disposed = false;
     void refreshProxyLatencies();
-    const unlistenPromise = onEvent("fp-proxy-latency", () => {
-      if (!disposed) void refreshProxyLatencies();
+    const unlistenPromise = onEvent("fp-proxy-latency", (ev) => {
+      // v35.1：sing-box 启动/就绪后后端 emit 的 force 事件 —— 跳过 5 分钟缓存补测，让 `--` 自动刷新为真实毫秒数。
+      if (!disposed) void refreshProxyLatencies(Boolean(ev?.force));
     });
     const timer = window.setInterval(() => {
       if (!disposed) void refreshProxyLatencies();

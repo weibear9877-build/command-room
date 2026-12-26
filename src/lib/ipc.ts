@@ -119,6 +119,17 @@ export const setAccountLightweightChat = (providerId: string, uuid: string, enab
   call<ManagerSnapshot>("set_account_lightweight_chat", { providerId, uuid, enabled });
 export const prewarmAccount = (providerId: string, uuid: string) =>
   call<void>("prewarm_account", { providerId, uuid }).catch(() => {});
+/** v35.1：管理账号与平台 —— 编辑自定义站点（名称 / 短名 / 入口地址 / 允许域名）。 */
+export const updateCustomProvider = (args: {
+  providerId: string;
+  name: string;
+  shortName?: string | null;
+  entryUrl: string;
+  allowedHosts?: string[];
+}) => call<ManagerSnapshot>("update_custom_provider", args);
+/** v35.1：管理账号与平台 —— 删除自定义站点（同时移除该站点下的账号条目）。 */
+export const deleteCustomProvider = (providerId: string) =>
+  call<ManagerSnapshot>("delete_custom_provider", { providerId });
 export const triggerQuotaSync = () => call<void>("trigger_quota_sync");
 export const resolveUuidConflict = (keepProviderId: string, uuid: string) =>
   call<ManagerSnapshot>("resolve_uuid_conflict", { keepProviderId, uuid });
@@ -518,7 +529,7 @@ type EventMap = {
   "fp-layout-resync": { uuid: string };
   "fp-auth-redocked": { uuid: string };
   "fp-kernel-progress": FpKernelProgressPayload;
-  "fp-proxy-latency": { ts: number };
+  "fp-proxy-latency": { ts: number; force?: boolean; source?: string };
   "fp-running-changed": FpRunningUuidsEvent;
   "proxy-pool-node-test": ProxyPoolNodeTestProgressPayload;
   "update-progress": UpdateProgressEvent;
