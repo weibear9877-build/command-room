@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-login-cookies-and-probe"
+description = "Enables the sync_login_cookies_and_probe command without any pre-configured scope."
+commands.allow = ["sync_login_cookies_and_probe"]
+
+[[permission]]
+identifier = "deny-sync-login-cookies-and-probe"
+description = "Denies the sync_login_cookies_and_probe command without any pre-configured scope."
+commands.deny = ["sync_login_cookies_and_probe"]
