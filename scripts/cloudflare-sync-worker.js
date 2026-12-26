@@ -14,6 +14,11 @@
  *        GET  /v1/health                     健康检查
  *        GET  /v1/room/<roomId>              HTTP 拉取最新密文（无快照时 ciphertext = null）
  *        POST /v1/room/<roomId>              HTTP 推送最新密文（body: { ciphertext, updatedAt, deviceId, deviceName, platform }）
+ *        DELETE /v1/room/<roomId>            v35.2 清空房间数据（需房间 token 校验；保留 proof 防止他人抢占房间）
+ *
+ *   v35.2 分块存储：Durable Object SQLite 存储单值上限约 8MB，超过 CHUNK_CHARS（2MB 字符）的密文
+ *   拆成 chunk:0..chunk:N 多块逐块写入，另存 manifest（块数 / 总长度 / 元数据）；GET 时按 manifest
+ *   拼接还原。仍兼容读取旧版单值 ciphertext。另对 403 口令校验失败做滑动窗口限流（60 秒内 8 次）。
  *        GET  /v1/ws?room=<roomId>&token=... WebSocket 长连接：欢迎/有新快照时推送 { type: "updated", updatedAt, deviceId }，
  *                                            客户端收到后再走 HTTP 拉取密文（避免 WebSocket 单帧 1MiB 限制）
  *        WebSocket 客户端→服务端：{ type: "hello", deviceId }、{ type: "ping" }
@@ -28,6 +33,13 @@ const ROOM_ID_RE = /^[a-f0-9]{24}$/;
 const ROOM_TOKEN_RE = /^[a-f0-9]{64}$/;
 const MAX_BODY_BYTES = 66 * 1024 * 1024;
 const MAX_CIPHERTEXT_CHARS = 64 * 1024 * 1024;
+// v35.2：单块 2MB 字符（UTF-8 约 2MB），远低于 Durable Object SQLite 约 8MB 的 key+value 上限。
+const CHUNK_CHARS = 2 * 1024 * 1024;
+const MAX_CHUNKS = Math.ceil(MAX_CIPHERTEXT_CHARS / CHUNK_CHARS);
+const MANIFEST_KEY = "manifest";
+// v35.2：口令校验失败限流（每个房间 60 秒内最多 8 次失败，超过返回 429）。
+const FAIL_LIMIT = 8;
+const FAIL_WINDOW_MS = 60 * 1000;
 
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -37,7 +49,7 @@ const JSON_HEADERS = {
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, X-Helm-Room-Token",
 };
 
@@ -74,7 +86,8 @@ export default {
       return json(200, {
         ok: true,
         service: "helm-cf-sync",
-        version: 1,
+        version: 2,
+        chunkChars: CHUNK_CHARS,
         hint: "Helm Cloudflare 实时同步 Worker 运行中；请在 Helm 同步设置里填写本 Worker 地址与房间加密口令。",
         time: Date.now(),
       });
@@ -90,7 +103,7 @@ export default {
     if (!env || !env.HELM_SYNC_ROOM || typeof env.HELM_SYNC_ROOM.idFromName !== "function") {
       return json(500, { ok: false, error: "durable_object_binding_missing" });
     }
-    if (!isWs && request.method !== "GET" && request.method !== "POST") {
+    if (!isWs && request.method !== "GET" && request.method !== "POST" && request.method !== "DELETE") {
       return json(405, { ok: false, error: "method_not_allowed" });
     }
     const id = env.HELM_SYNC_ROOM.idFromName(room);
@@ -106,6 +119,39 @@ export class HelmSyncRoom {
   }
 
   async loadState() {
+    const manifest = await this.ctx.storage.get(MANIFEST_KEY);
+    if (manifest && typeof manifest === "object") {
+      const updatedAt = Number.isFinite(manifest.updatedAt) ? Math.floor(manifest.updatedAt) : 0;
+      const meta = {
+        updatedAt,
+        deviceId: typeof manifest.deviceId === "string" ? manifest.deviceId : "",
+        deviceName: typeof manifest.deviceName === "string" ? manifest.deviceName : "",
+        platform: typeof manifest.platform === "string" ? manifest.platform : "",
+      };
+      const chunkCount = Math.max(0, Math.min(MAX_CHUNKS + 4, Math.floor(Number(manifest.chunkCount) || 0)));
+      const totalChars = Math.max(0, Math.floor(Number(manifest.totalChars) || 0));
+      if (chunkCount === 0) {
+        return { ciphertext: "", ...meta, broken: totalChars > 0 };
+      }
+      const keys = [];
+      for (let i = 0; i < chunkCount; i++) keys.push(`chunk:${i}`);
+      const stored = await this.ctx.storage.get(keys);
+      const get = (k) => (stored && stored.get ? stored.get(k) : undefined);
+      const parts = [];
+      let total = 0;
+      for (let i = 0; i < chunkCount; i++) {
+        const part = get(`chunk:${i}`);
+        if (typeof part !== "string") {
+          // 分块不完整（写入中断等）：按“无快照”返回，避免把半份密文交给客户端解密。
+          return { ciphertext: "", ...meta, broken: true };
+        }
+        total += part.length;
+        if (total > MAX_CIPHERTEXT_CHARS) return { ciphertext: "", ...meta, broken: true };
+        parts.push(part);
+      }
+      return { ciphertext: parts.join(""), ...meta };
+    }
+    // 兼容旧版单值存储（升级前写入的快照仍可读取）。
     const stored = await this.ctx.storage.get([
       "ciphertext",
       "updatedAt",
@@ -121,6 +167,38 @@ export class HelmSyncRoom {
       deviceName: get("deviceName") || "",
       platform: get("platform") || "",
     };
+  }
+
+  /** v35.2：口令校验失败限流（滑动窗口）。 */
+  async readFailureWindow() {
+    const stored = await this.ctx.storage.get(["failCount", "failWindowStart"]);
+    const count = Number((stored && stored.get ? stored.get("failCount") : 0) || 0);
+    const start = Number((stored && stored.get ? stored.get("failWindowStart") : 0) || 0);
+    const now = Date.now();
+    if (!start || now - start > FAIL_WINDOW_MS) {
+      return { count: 0, start: now, blocked: false, retryAfterMs: 0 };
+    }
+    return {
+      count,
+      start,
+      blocked: count >= FAIL_LIMIT,
+      retryAfterMs: Math.max(0, start + FAIL_WINDOW_MS - now),
+    };
+  }
+
+  async recordFailure(window) {
+    await this.ctx.storage.put({
+      failCount: (Number(window.count) || 0) + 1,
+      failWindowStart: Number(window.start) || Date.now(),
+    });
+  }
+
+  async clearFailures() {
+    try {
+      await this.ctx.storage.delete(["failCount", "failWindowStart"]);
+    } catch {
+      // 忽略
+    }
   }
 
   /** 房间口令校验：首次使用登记 proof = SHA-256(roomToken)；之后必须一致。 */
@@ -162,9 +240,45 @@ export class HelmSyncRoom {
     if (!ROOM_ID_RE.test(room) || !ROOM_TOKEN_RE.test(token)) {
       return json(400, { ok: false, error: "invalid_room_or_token" });
     }
+    // v35.2：只读探测房间是否已存在且口令匹配（?check=1）——绝不占用/登记新房间，
+    // 供客户端在设置旧短口令时确认“连的是已有旧房间”从而兼容旧口令不断连。
+    if (!isWs && request.method === "GET" && url.searchParams.get("check") === "1") {
+      const checkWindow = await this.readFailureWindow();
+      if (checkWindow.blocked) {
+        return json(429, {
+          ok: false,
+          error: "too_many_failed_attempts",
+          retryAfterMs: checkWindow.retryAfterMs,
+        });
+      }
+      const proof = await this.ctx.storage.get("proof");
+      if (!proof) {
+        return json(404, { ok: false, error: "room_not_found" });
+      }
+      const tokenHash = await sha256Hex(token);
+      if (proof !== tokenHash) {
+        await this.recordFailure(checkWindow);
+        return json(403, { ok: false, error: "room_token_mismatch" });
+      }
+      if (checkWindow.count > 0) await this.clearFailures();
+      return json(200, { ok: true, room, exists: true });
+    }
+
+    const failWindow = await this.readFailureWindow();
+    if (failWindow.blocked) {
+      return json(429, {
+        ok: false,
+        error: "too_many_failed_attempts",
+        retryAfterMs: failWindow.retryAfterMs,
+      });
+    }
     const allowed = await this.verifyOrClaimToken(token);
     if (!allowed) {
+      await this.recordFailure(failWindow);
       return json(403, { ok: false, error: "room_token_mismatch" });
+    }
+    if (failWindow.count > 0) {
+      await this.clearFailures();
     }
 
     if (isWs) {
@@ -225,18 +339,64 @@ export class HelmSyncRoom {
       const deviceId = typeof body.deviceId === "string" ? body.deviceId.slice(0, 80) : "";
       const deviceName = typeof body.deviceName === "string" ? body.deviceName.slice(0, 120) : "";
       const platform = typeof body.platform === "string" ? body.platform.slice(0, 32) : "";
-      await this.ctx.storage.put({
-        ciphertext,
+      const prevManifest = await this.ctx.storage.get(MANIFEST_KEY);
+      const prevChunks =
+        prevManifest && typeof prevManifest === "object"
+          ? Math.max(0, Math.floor(Number(prevManifest.chunkCount) || 0))
+          : 0;
+      const chunkCount = Math.max(1, Math.ceil(ciphertext.length / CHUNK_CHARS));
+      if (chunkCount > MAX_CHUNKS) {
+        return json(413, { ok: false, error: "ciphertext_too_large" });
+      }
+      // 逐块写入（每块 ≤ CHUNK_CHARS 字符，远低于 SQLite 8MB 单值上限）。
+      for (let i = 0; i < chunkCount; i++) {
+        const part = ciphertext.slice(i * CHUNK_CHARS, (i + 1) * CHUNK_CHARS);
+        await this.ctx.storage.put(`chunk:${i}`, part);
+      }
+      await this.ctx.storage.put(MANIFEST_KEY, {
+        version: 2,
+        chunkCount,
+        totalChars: ciphertext.length,
         updatedAt,
         deviceId,
         deviceName,
         platform,
       });
+      // 清理比本次多余的旧块与旧版单值快照，释放 Durable Object 存储。
+      const staleKeys = [];
+      for (let i = chunkCount; i < prevChunks; i++) staleKeys.push(`chunk:${i}`);
+      staleKeys.push("ciphertext");
+      try {
+        await this.ctx.storage.delete(staleKeys);
+      } catch {
+        // 清理失败不影响本次写入结果
+      }
       this.broadcast(
-        { type: "updated", updatedAt, deviceId, deviceName, platform },
+        { type: "updated", updatedAt, deviceId, deviceName, platform, size: ciphertext.length },
         deviceId
       );
-      return json(200, { ok: true, updatedAt, size: ciphertext.length });
+      return json(200, { ok: true, updatedAt, size: ciphertext.length, chunks: chunkCount });
+    }
+
+    if (request.method === "DELETE") {
+      // v35.2：清空房间数据（保留 proof，房间仍绑定原口令，防他人抢占）。
+      const manifest = await this.ctx.storage.get(MANIFEST_KEY);
+      const prevChunks =
+        manifest && typeof manifest === "object"
+          ? Math.max(0, Math.min(MAX_CHUNKS + 4, Math.floor(Number(manifest.chunkCount) || 0)))
+          : 0;
+      const keys = [
+        MANIFEST_KEY,
+        "ciphertext",
+        "updatedAt",
+        "deviceId",
+        "deviceName",
+        "platform",
+      ];
+      for (let i = 0; i < prevChunks; i++) keys.push(`chunk:${i}`);
+      await this.ctx.storage.delete(keys);
+      this.broadcast({ type: "cleared", by: (url.searchParams.get("deviceId") || "").trim().slice(0, 80) });
+      return json(200, { ok: true, cleared: true });
     }
 
     return json(405, { ok: false, error: "method_not_allowed" });
