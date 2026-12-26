@@ -2258,10 +2258,23 @@ mod desktop_runtime {
     bin_path: PathBuf,
     ports: Vec<u16>,
     child: Child,
+    /// v35.2（S3）：单调递增的进程序号——看门狗替换 child 前核对 seq/PID，防同 hash 并发泄漏双进程。
+    seq: u64,
+    /// v35.2（S3）：child 的 PID（与 seq 一起作为归属核对）。
+    pid: u32,
   }
 
   static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
   static CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
+  /// v35.2（S3）：ManagedChild 进程序号发生器。
+  static CHILD_SEQ: AtomicU64 = AtomicU64::new(1);
+  /// v35.2（S2）：看门狗连续失败计数（共享状态，sync_runtime 成功启动新子进程时清零）。
+  static WATCHDOG_CONSECUTIVE_FAILURES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+  /// v35.2（S2）：看门狗当前退避秒数（成功拉起 / 手动同步成功后回到 15 秒；失败倍增；达上限后长退避但不永久停检）。
+  static WATCHDOG_BACKOFF_SECS: AtomicU64 = AtomicU64::new(15);
+  /// v35.2（S2）：看门狗最近一次观察到“子进程健康存活”的时间戳（now_ms 风格不受时钟影响：用进程内毫秒计时）。
+  static WATCHDOG_LAST_HEALTHY_MS: AtomicU64 = AtomicU64::new(0);
   static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
   static WATCHDOG_STARTED: OnceLock<()> = OnceLock::new();
@@ -2387,13 +2400,12 @@ mod desktop_runtime {
   }
 
   async fn wait_ports_ready(ports: &[u16], child: &mut Child) -> Result<(), String> {
-    let mut check_ports: Vec<u16> = Vec::new();
-    if let Some(&first) = ports.first() {
-      check_ports.push(first);
-    }
-    if let Some(&last) = ports.last() {
-      if !check_ports.contains(&last) {
-        check_ports.push(last);
+    // v35.2（S1）：检查本次分配的全部端口（池节点端口 / 中转端口 / 链式端口，去重保序），
+    // 不再只看首尾两个——避免中间端口尚未 bind 就被判定启动成功。
+    let mut check_ports: Vec<u16> = Vec::with_capacity(ports.len());
+    for port in ports {
+      if *port != 0 && !check_ports.contains(port) {
+        check_ports.push(*port);
       }
     }
     if check_ports.is_empty() {
@@ -2429,20 +2441,33 @@ mod desktop_runtime {
     Err("等待 sing-box 本地端口就绪超时".to_string())
   }
 
+  /// v35.2（S2）：看门狗内部使用的进程内毫秒计时（用于判断子进程已健康存活 60 秒）。
+  fn watchdog_now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+  }
+
   fn ensure_watchdog_started() {
     WATCHDOG_STARTED.get_or_init(|| {
       tokio::spawn(async {
-        let mut backoff_secs: u64 = 15;
-        let mut consecutive_failures: u8 = 0;
-        let mut last_healthy = std::time::Instant::now();
         loop {
+          let backoff_secs = WATCHDOG_BACKOFF_SECS.load(Ordering::Relaxed).clamp(5, 600);
           tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
           if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-            backoff_secs = 15;
-            consecutive_failures = 0;
+            WATCHDOG_BACKOFF_SECS.store(15, Ordering::Relaxed);
+            WATCHDOG_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
             continue;
           }
+          let consecutive_failures = WATCHDOG_CONSECUTIVE_FAILURES.load(Ordering::Relaxed);
           if consecutive_failures >= 5 {
+            // v35.2（S2）：连续失败达上限不再“永久停检”，改为长退避（最长 10 分钟）后继续探测；
+            // 手动 sync_runtime 成功启动新子进程时会把计数清零并立即重新武装。
+            let next = WATCHDOG_BACKOFF_SECS
+              .load(Ordering::Relaxed)
+              .max(300)
+              .saturating_mul(2)
+              .min(600);
+            WATCHDOG_BACKOFF_SECS.store(next, Ordering::Relaxed);
             continue;
           }
           let exited_info = CHILD_STATE.get().and_then(|lock| {
@@ -2450,21 +2475,31 @@ mod desktop_runtime {
               let managed = guard.as_mut()?;
               if matches!(managed.child.try_wait(), Ok(Some(_))) && managed.config_path.is_file() {
                 Some((
+                  managed.seq,
+                  managed.pid,
                   managed.config_hash.clone(),
                   managed.bin_path.clone(),
                   managed.config_path.clone(),
                   managed.ports.clone(),
                 ))
               } else {
-                if last_healthy.elapsed() >= Duration::from_secs(60) {
-                  backoff_secs = 15;
-                  consecutive_failures = 0;
+                let now = watchdog_now_ms();
+                let last = WATCHDOG_LAST_HEALTHY_MS.load(Ordering::Relaxed);
+                if last == 0 {
+                  WATCHDOG_LAST_HEALTHY_MS.store(now, Ordering::Relaxed);
+                } else if now.saturating_sub(last) >= 60_000 {
+                  // 子进程已健康存活 ≥60 秒：清零失败计数与退避。
+                  if consecutive_failures > 0 {
+                    WATCHDOG_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
+                    WATCHDOG_BACKOFF_SECS.store(15, Ordering::Relaxed);
+                  }
+                  WATCHDOG_LAST_HEALTHY_MS.store(now, Ordering::Relaxed);
                 }
                 None
               }
             })
           });
-          let Some((expected_hash, bin_path, config_path, ports)) = exited_info else {
+          let Some((observed_seq, observed_pid, expected_hash, bin_path, config_path, ports)) = exited_info else {
             continue;
           };
           match spawn_singbox_process(&bin_path, &config_path) {
@@ -2474,7 +2509,18 @@ mod desktop_runtime {
                 if let Some(lock) = CHILD_STATE.get() {
                   if let Ok(mut guard) = lock.lock() {
                     if let Some(ref mut managed) = *guard {
-                      if managed.config_hash == expected_hash {
+                      // v35.2（S3）：替换前同时核对 config_hash + 进程 seq/PID——期间若手动 sync_runtime
+                      // 已用同 hash 换上新的健康进程，则丢弃本次拉起的 new_child，绝不覆盖泄漏双进程。
+                      if managed.config_hash == expected_hash
+                        && managed.seq == observed_seq
+                        && managed.pid == observed_pid
+                      {
+                        // 旧 child 若还在运行（极端竞态）先显式收尸，再替换。
+                        let _ = managed.child.kill();
+                        let _ = managed.child.wait();
+                        let new_seq = CHILD_SEQ.fetch_add(1, Ordering::Relaxed);
+                        managed.pid = new_child.id();
+                        managed.seq = new_seq;
                         managed.child = new_child;
                         swapped = true;
                       } else {
@@ -2493,9 +2539,9 @@ mod desktop_runtime {
                   if let Some(app) = LATENCY_REFRESH_APP.get() {
                     emit_proxy_latency_force(app, "singbox-watchdog");
                   }
-                  backoff_secs = 15;
-                  consecutive_failures = 0;
-                  last_healthy = std::time::Instant::now();
+                  WATCHDOG_BACKOFF_SECS.store(15, Ordering::Relaxed);
+                  WATCHDOG_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
+                  WATCHDOG_LAST_HEALTHY_MS.store(watchdog_now_ms(), Ordering::Relaxed);
                   continue;
                 }
               } else {
@@ -2505,8 +2551,15 @@ mod desktop_runtime {
             }
             Err(_) => {}
           }
-          consecutive_failures = consecutive_failures.saturating_add(1);
-          backoff_secs = (backoff_secs.saturating_mul(2)).min(300);
+          let next_failures = WATCHDOG_CONSECUTIVE_FAILURES
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
+          WATCHDOG_CONSECUTIVE_FAILURES.store(next_failures, Ordering::Relaxed);
+          let cur_backoff = WATCHDOG_BACKOFF_SECS.load(Ordering::Relaxed);
+          WATCHDOG_BACKOFF_SECS.store(
+            cur_backoff.saturating_mul(2).clamp(15, 300),
+            Ordering::Relaxed,
+          );
         }
       });
     });
@@ -3053,6 +3106,8 @@ mod desktop_runtime {
     }
     all_ports.extend_from_slice(&chain_ports);
 
+    let child_seq = CHILD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let child_pid = child.id();
     let prev_child = {
       let child_lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
       child_lock.lock().ok().and_then(|mut guard| {
@@ -3062,6 +3117,8 @@ mod desktop_runtime {
           bin_path: bin,
           ports: all_ports,
           child,
+          seq: child_seq,
+          pid: child_pid,
         })
       })
     };
@@ -3070,6 +3127,10 @@ mod desktop_runtime {
       let _ = old.child.wait();
       let _ = std::fs::remove_file(&old.config_path);
     }
+    // v35.2（S2）：手动 / 正常同步成功启动了新的健康子进程 → 清零看门狗失败计数与退避并重新武装。
+    WATCHDOG_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
+    WATCHDOG_BACKOFF_SECS.store(15, Ordering::Relaxed);
+    WATCHDOG_LAST_HEALTHY_MS.store(watchdog_now_ms(), Ordering::Relaxed);
     ensure_watchdog_started();
     // v35.1：sing-box 端口监听已就绪 → 通知前端强制补测一次代理延迟（侧栏 `--` 自动刷新为真实毫秒数）。
     emit_proxy_latency_force(app, "singbox-ready");

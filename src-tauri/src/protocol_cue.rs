@@ -3658,16 +3658,17 @@ async fn open_cue_socketio_ws(
 ) -> ProtocolOutcome<CueWsStream> {
   let mut ws_url = url::Url::parse(CUE_WS_URL).unwrap();
   {
-    let tz = timezone
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .unwrap_or("Asia/Shanghai");
+    // v35.2（P1）：去掉 "Asia/Shanghai" 硬编码兜底——账号没有时区时不发送 tz 参数，
+    // 绝不向平台伪造中国时区。
+    let tz_opt = timezone.map(str::trim).filter(|s| !s.is_empty());
     let mut q = ws_url.query_pairs_mut();
     q.append_pair("EIO", "4");
     q.append_pair("transport", "websocket");
     // v34：海外英语版 —— WebSocket 握手 locale 改为 en-US
     q.append_pair("locale", crate::protocol_identity::OVERSEAS_LOCALE);
-    q.append_pair("tz", tz);
+    if let Some(tz) = tz_opt {
+      q.append_pair("tz", tz);
+    }
     q.append_pair("clientType", "web");
     q.append_pair("x-product-name", "manus-agents");
     q.append_pair("branch", "");
@@ -4953,6 +4954,9 @@ pub async fn run_cue_session_listener(
                 acc.active_order.clear();
                 acc.settled = false;
               }
+              // v35.2（P2）：同一帧里可能有多条助手回复（群聊多个 agent 同帧返回）。BTreeMap 迭代按
+              // 消息 ID 字典序，会打乱真实回复顺序——统一下发前按 created_at_ms 稳定排序（同时间保留扫描顺序）。
+              out_batch.sort_by_key(|m| m.created_at_ms);
               if !out_batch.is_empty() {
                 let names: Vec<String> = out_batch
                   .iter()

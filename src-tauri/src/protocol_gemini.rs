@@ -34,6 +34,12 @@ const GEMINI_429_BACKOFF_MS: u64 = 3_600_000;
 static GEMINI_REQ_COUNTER: AtomicU64 = AtomicU64::new(100_000);
 static GEMINI_SESSIONS: OnceLock<Mutex<HashMap<String, CachedGeminiSession>>> = OnceLock::new();
 static GEMINI_KEEPALIVE_BACKOFF: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// v35.2（P3）：连续 AuthFailed 计数（配合递增退避，成功轮转 / 重新导入后清零）。
+static GEMINI_AUTH_FAIL_COUNTS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+
+fn auth_fail_counts_map() -> &'static Mutex<HashMap<String, u32>> {
+  GEMINI_AUTH_FAIL_COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeminiRotateOutcome {
@@ -146,6 +152,7 @@ pub fn reset_keepalive_backoff(account_uuid: &str) {
   if let Ok(mut g) = keepalive_backoff_map().lock() {
     g.remove(clean);
   }
+  clear_auth_failures(account_uuid);
 }
 
 fn set_keepalive_pause(account_uuid: &str, until_ms: u64) {
@@ -156,6 +163,73 @@ fn set_keepalive_pause(account_uuid: &str, until_ms: u64) {
   if let Ok(mut g) = keepalive_backoff_map().lock() {
     g.insert(clean.to_string(), until_ms);
   }
+}
+
+/// v35.2（P3）：每账号异步互斥锁——串行化 `__Secure-1PSIDTS` 轮转（后台保活与发消息 / 同账号并发请求
+/// 不再同时用同一枚旧轮转 Cookie 去 RotateCookies，避免后到 401/403 把成功结果覆盖成登录失效）。
+static GEMINI_ACCOUNT_ROTATE_LOCKS: OnceLock<
+  Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = OnceLock::new();
+
+fn account_rotation_lock(account_uuid: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+  let clean = account_uuid.trim().to_string();
+  let map = GEMINI_ACCOUNT_ROTATE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+  let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+  if guard.len() > 512 {
+    guard.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+  }
+  std::sync::Arc::clone(
+    guard
+      .entry(clean)
+      .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+  )
+}
+
+/// v35.2（P3）：连续 AuthFailed 的递增退避（10 分钟 → 20 → 40 … 上限 6 小时），
+/// 不再一次失败就 `u64::MAX` 永久暂停保活；重新导入 Cookie / force_refresh 会清零。
+fn bump_auth_failure_pause(account_uuid: &str) -> u64 {
+  const BASE_MS: u64 = 10 * 60 * 1000;
+  const MAX_MS: u64 = 6 * 60 * 60 * 1000;
+  let clean = account_uuid.trim();
+  if clean.is_empty() {
+    return 0;
+  }
+  let count = {
+    let mut g = auth_fail_counts_map().lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.entry(clean.to_string()).or_insert(0);
+    *c = c.saturating_add(1);
+    *c
+  };
+  let exp = count.saturating_sub(1).min(6);
+  let backoff = BASE_MS.saturating_mul(1u64 << exp).min(MAX_MS);
+  let until = now_ms_u64().saturating_add(backoff);
+  set_keepalive_pause(account_uuid, until);
+  until
+}
+
+fn clear_auth_failures(account_uuid: &str) {
+  let clean = account_uuid.trim();
+  if clean.is_empty() {
+    return;
+  }
+  if let Ok(mut g) = auth_fail_counts_map().lock() {
+    g.remove(clean);
+  }
+}
+
+/// v35.2（P3）：读取该账号最新已轮转的 `__Secure-1PSIDTS`（内存缓存优先，其次磁盘持久化）。
+fn latest_rotated_1psidts(
+  profile_dir: &Path,
+  account_uuid: &str,
+  cookie_header: &str,
+) -> Option<String> {
+  let fp = cookie_fingerprint(cookie_header);
+  let mem = sessions_map().lock().ok().and_then(|g| {
+    g.get(account_uuid)
+      .filter(|entry| entry.cookie_fingerprint == fp)
+      .and_then(|entry| entry.rotated_1psidts.clone())
+  });
+  mem.or_else(|| load_persisted_rotated_1psidts(profile_dir, cookie_header))
 }
 
 fn psid_hash(cookie_header: &str) -> Option<String> {
@@ -480,27 +554,24 @@ pub async fn keepalive_rotate_once(
 ) -> GeminiRotateOutcome {
   if !has_gemini_auth_cookie(raw_cookie_header) {
     invalidate_account_caches(account_uuid);
-    set_keepalive_pause(account_uuid, u64::MAX);
+    // v35.2（P3）：缺少 PSID 也按递增退避暂停（不再 u64::MAX 永久停保活），重新导入 Cookie 即恢复。
+    bump_auth_failure_pause(account_uuid);
     return GeminiRotateOutcome::AuthFailed(
       "缺少 __Secure-1PSID，停止自动保活".to_string(),
     );
   }
-  let fp = cookie_fingerprint(raw_cookie_header);
-  let mem_rotated = sessions_map().lock().ok().and_then(|g| {
-    g.get(account_uuid)
-      .filter(|entry| entry.cookie_fingerprint == fp)
-      .and_then(|entry| entry.rotated_1psidts.clone())
-  });
-  let effective_cookie = if let Some(ref mem_ts) = mem_rotated {
-    merge_rotated_cookie_header(raw_cookie_header, mem_ts)
-  } else {
-    effective_cookie_header(profile_dir, raw_cookie_header)
-  };
+  // v35.2（P3）：每账号串行化轮转——拿到锁之后再读最新 rotated 1PSIDTS，避免并发用同一个旧值去轮转。
+  let rotate_lock = account_rotation_lock(account_uuid);
+  let _rotate_guard = rotate_lock.lock().await;
+  let effective_cookie = latest_rotated_1psidts(profile_dir, account_uuid, raw_cookie_header)
+    .map(|mem_ts| merge_rotated_cookie_header(raw_cookie_header, &mem_ts))
+    .unwrap_or_else(|| effective_cookie_header(profile_dir, raw_cookie_header));
   let now_ms = now_ms_u64();
   let outcome = rotate_cookies_detailed(proxy_url, &effective_cookie).await;
   match &outcome {
     GeminiRotateOutcome::Rotated(new_ts) => {
       save_persisted_rotated_1psidts(profile_dir, raw_cookie_header, new_ts);
+      clear_auth_failures(account_uuid);
       let next_cookie = merge_rotated_cookie_header(raw_cookie_header, new_ts);
       if let Ok(mut guard) = sessions_map().lock() {
         if let Some(cur) = guard.get_mut(account_uuid) {
@@ -511,6 +582,7 @@ pub async fn keepalive_rotate_once(
       }
     }
     GeminiRotateOutcome::Unchanged => {
+      clear_auth_failures(account_uuid);
       if let Ok(mut guard) = sessions_map().lock() {
         if let Some(cur) = guard.get_mut(account_uuid) {
           cur.last_rotate_ms = now_ms;
@@ -518,8 +590,23 @@ pub async fn keepalive_rotate_once(
       }
     }
     GeminiRotateOutcome::AuthFailed(_) => {
-      invalidate_account_caches(account_uuid);
-      set_keepalive_pause(account_uuid, u64::MAX);
+      // v35.2（P3）：先读最新缓存确认没有别的请求已成功轮转出新的 1PSIDTS；确实失效才按递增退避暂停。
+      let used_ts = extract_cookie_value(&effective_cookie, "__Secure-1PSIDTS");
+      let latest = latest_rotated_1psidts(profile_dir, account_uuid, raw_cookie_header);
+      if latest.is_some() && latest != used_ts {
+        if let Some(ts) = latest {
+          if let Ok(mut guard) = sessions_map().lock() {
+            if let Some(cur) = guard.get_mut(account_uuid) {
+              cur.rotated_1psidts = Some(ts.clone());
+              cur.last_rotate_ms = now_ms;
+              cur.info.cookie_header = merge_rotated_cookie_header(raw_cookie_header, &ts);
+            }
+          }
+        }
+      } else {
+        invalidate_account_caches(account_uuid);
+        bump_auth_failure_pause(account_uuid);
+      }
     }
     GeminiRotateOutcome::RateLimited => {
       set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
@@ -572,9 +659,16 @@ pub async fn resolve_session_info(
       effective_cookie_header(profile_dir, cookie_header)
     };
     if now_secs_u64().saturating_sub(entry.last_rotate_ms / 1000) >= GEMINI_ROTATE_INTERVAL_SECS {
+      // v35.2（P3）：轮转前先拿每账号异步锁；拿到锁后再读最新 rotated 1PSIDTS（前一个并发请求可能刚轮转完）。
+      let rotate_lock = account_rotation_lock(account_uuid);
+      let _rotate_guard = rotate_lock.lock().await;
+      if let Some(latest_ts) = latest_rotated_1psidts(profile_dir, account_uuid, cookie_header) {
+        effective_cookie = merge_rotated_cookie_header(cookie_header, &latest_ts);
+      }
       match rotate_cookies_detailed(proxy_url, &effective_cookie).await {
         GeminiRotateOutcome::Rotated(new_ts) => {
           save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
+          clear_auth_failures(account_uuid);
           effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
           if let Ok(mut guard) = sessions_map().lock() {
             if let Some(cur) = guard.get_mut(account_uuid) {
@@ -585,9 +679,25 @@ pub async fn resolve_session_info(
           }
         }
         GeminiRotateOutcome::AuthFailed(msg) => {
-          invalidate_account_caches(account_uuid);
-          set_keepalive_pause(account_uuid, u64::MAX);
-          return ProtocolOutcome::NeedsAuth(msg);
+          // v35.2（P3）：并发失败先读最新缓存——若已有更新的 1PSIDTS 则本次只是用了旧值，不判失效；
+          // 确实失效也改为递增退避暂停（不再 u64::MAX 永久暂停）。
+          let used_ts = extract_cookie_value(&effective_cookie, "__Secure-1PSIDTS");
+          let latest = latest_rotated_1psidts(profile_dir, account_uuid, cookie_header);
+          if latest.is_some() && latest != used_ts {
+            if let Some(ts) = latest {
+              effective_cookie = merge_rotated_cookie_header(cookie_header, &ts);
+              if let Ok(mut guard) = sessions_map().lock() {
+                if let Some(cur) = guard.get_mut(account_uuid) {
+                  cur.rotated_1psidts = Some(ts);
+                  cur.info.cookie_header = effective_cookie.clone();
+                }
+              }
+            }
+          } else {
+            invalidate_account_caches(account_uuid);
+            bump_auth_failure_pause(account_uuid);
+            return ProtocolOutcome::NeedsAuth(msg);
+          }
         }
         GeminiRotateOutcome::RateLimited => {
           set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
@@ -606,20 +716,39 @@ pub async fn resolve_session_info(
   }
 
   let mut effective_cookie = effective_cookie_header(profile_dir, cookie_header);
-  match rotate_cookies_detailed(proxy_url, &effective_cookie).await {
-    GeminiRotateOutcome::Rotated(new_ts) => {
-      save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
-      effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
+  {
+    // v35.2（P3）：同样每账号串行化首次轮转，拿锁后再读最新值，避免与后台保活并发用旧值轮转。
+    let rotate_lock = account_rotation_lock(account_uuid);
+    let _rotate_guard = rotate_lock.lock().await;
+    if let Some(latest_ts) = latest_rotated_1psidts(profile_dir, account_uuid, cookie_header) {
+      effective_cookie = merge_rotated_cookie_header(cookie_header, &latest_ts);
     }
-    GeminiRotateOutcome::AuthFailed(msg) => {
-      invalidate_account_caches(account_uuid);
-      set_keepalive_pause(account_uuid, u64::MAX);
-      return ProtocolOutcome::NeedsAuth(msg);
+    match rotate_cookies_detailed(proxy_url, &effective_cookie).await {
+      GeminiRotateOutcome::Rotated(new_ts) => {
+        save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
+        clear_auth_failures(account_uuid);
+        effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
+      }
+      GeminiRotateOutcome::AuthFailed(msg) => {
+        let used_ts = extract_cookie_value(&effective_cookie, "__Secure-1PSIDTS");
+        let latest = latest_rotated_1psidts(profile_dir, account_uuid, cookie_header);
+        if latest.is_some() && latest != used_ts {
+          if let Some(ts) = latest {
+            effective_cookie = merge_rotated_cookie_header(cookie_header, &ts);
+          }
+        } else {
+          invalidate_account_caches(account_uuid);
+          bump_auth_failure_pause(account_uuid);
+          return ProtocolOutcome::NeedsAuth(msg);
+        }
+      }
+      GeminiRotateOutcome::RateLimited => {
+        set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
+      }
+      GeminiRotateOutcome::Unchanged | GeminiRotateOutcome::TransientError(_) => {
+        clear_auth_failures(account_uuid);
+      }
     }
-    GeminiRotateOutcome::RateLimited => {
-      set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
-    }
-    GeminiRotateOutcome::Unchanged | GeminiRotateOutcome::TransientError(_) => {}
   }
 
   // v34：cookie 轮转 → 拉取 Gemini 页面 之间插 100–400ms 随机抖动
@@ -1019,6 +1148,7 @@ pub async fn send_and_stream_reply(
   attachments: &[DirectUploadAttachment],
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   let session = match resolve_session_info(profile_dir, account_uuid, proxy_url, cookie_header, false).await {
     ProtocolOutcome::Ok(s) => s,
@@ -1130,6 +1260,14 @@ pub async fn send_and_stream_reply(
     h.insert(COOKIE, v);
   }
 
+  // v35.2（P4）：Gemini 群聊提交 checkpoint——真正 POST 之前标记「可能已提交」（unconfirmed=true），
+  // 此后流式读取中断 / 超时（例如 connection reset / unexpected eof）都不会触发 pre-send 自动重试，
+  // 避免同一 prompt 被重复发送两次。发送前明确失败（POST 本身 Err）不影响 pre-send 重试路径判定。
+  if let Some(checkpoint) = checkpoint {
+    if let Err(error) = checkpoint(true).await {
+      return ProtocolOutcome::FallbackWebView(error);
+    }
+  }
   let mut resp = match client.post(url).headers(h).body(form_body).send().await {
     Ok(r) => r,
     Err(err) => {

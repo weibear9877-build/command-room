@@ -1489,6 +1489,8 @@ mod stub {
   }
   /// v33.0：非 Windows 无主窗口 HTMAXBUTTON 子类化。
   pub fn ensure_main_subclass(_hwnd: isize) {}
+  /// v35.2：非 Windows 无最大化按钮命中测试，忽略 UI 缩放同步。
+  pub fn set_hittest_ui_zoom_percent(_percent: u16) {}
   pub fn os_resize_end() -> Result<(), String> {
     Ok(())
   }
@@ -2144,8 +2146,13 @@ mod imp {
   const WM_PARENTNOTIFY: u32 = 0x0210;
   const WM_NCHITTEST: u32 = 0x0084;
   const HTTRANSPARENT: isize = -1;
+  /// v35.2：WM_PARENTNOTIFY 的 LOWORD(wParam) 事件值——只在子窗口创建/销毁时重挂子类。
+  const WM_CREATE_NOTIFY: u32 = 0x0001;
+  const WM_DESTROY_NOTIFY: u32 = 0x0002;
   /// v35.1：子窗口轻量子类化 id（与主窗口 0x4650_444B 区分）。
   const CHILD_SUBCLASS_ID_MAXHIT: usize = 0x4650_4348;
+  /// v35.2：补挂深层 WebView2 子窗口的最低间隔（毫秒）——轮询线程低频节流补挂，防深层后代漏挂。
+  const CHILD_SUBCLASS_SWEEP_INTERVAL_MS: u64 = 1000;
   /// v28（问题 #3）：优雅关闭消息，让 Chromium 正常退出并把内存 Cookie 刷入 SQLite。
   const WM_CLOSE: u32 = 0x0010;
 
@@ -2715,10 +2722,11 @@ mod imp {
   /// 让网页端 `Accept-Language` / `navigator.language` 与协议端 en-US 请求头 100% 对齐；
   /// 小豆（xiaodou）是国内平台，保持中文（不追加该参数）。绝不改动任何 `--moltskin-*` 指纹参数。
   fn provider_uses_overseas_lang(provider_id: &str) -> bool {
-    matches!(
-      provider_id.trim().to_ascii_lowercase().as_str(),
-      "cue" | "hark" | "muse" | "dot" | "gemini"
-    )
+    // v35.2：由白名单改为「黑名单除外」——除国内平台 xiaodou（保持中文 zh-CN）之外，
+    // 所有平台（含 cue / hark / muse / dot / gemini / outlook / grok / instinct 以及
+    // momo、Pickle 等全部自定义平台）都统一追加 --lang=en-US，使网页端语言/请求头与协议端一致。
+    let trimmed = provider_id.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("xiaodou")
   }
 
   fn append_overseas_lang_arg(cmd: &mut Command, provider_id: Option<&str>) {
@@ -6887,6 +6895,15 @@ mod imp {
   static DOCK_TARGETS: OnceLock<Mutex<Vec<DockTarget>>> = OnceLock::new();
   static MAIN_SUBCLASS_HWND: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
+  /// v35.2（W1）：SetWindowSubclass 失败计数（0 表示本轮无失败；仅首次失败打日志，后续由低频补挂自动重试）。
+  static CHILD_SUBCLASS_FAIL_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+  /// v35.2：上一次低频补挂 EnumChildWindows 的 now_ms 时间戳。
+  static CHILD_SUBCLASS_SWEEP_LAST_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+  /// v35.2（W2）：前端 UI 缩放百分比（80–125，默认 100），用于把命中测试坐标按 dpi * zoom 换算成 CSS 像素。
+  static HITTEST_UI_ZOOM_PERCENT: std::sync::atomic::AtomicU16 =
+    std::sync::atomic::AtomicU16::new(100);
   /// v14：防止主窗口子类回调重入（拖动/缩放/层级消息里再次触发自身）。
   static DOCK_SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
   /// v17：尺寸拖拽防重影。
@@ -7029,8 +7046,13 @@ mod imp {
         install_child_subclasses(hwnd as isize);
       }
       // v35.1：子窗口创建/销毁通知 —— 新出现的 WebView2 子窗口立即补挂「最大化按钮命中透传」子类。
+      // v35.2（W1）：只处理 WM_CREATE / WM_DESTROY（LOWORD(wParam)），过滤鼠标按下等高频通知，
+      // 不再每次点击都做一次全树 EnumChildWindows。
       WM_PARENTNOTIFY => {
-        install_child_subclasses(hwnd as isize);
+        let notify_event = (wparam & 0xFFFF) as u32;
+        if notify_event == WM_CREATE_NOTIFY || notify_event == WM_DESTROY_NOTIFY {
+          install_child_subclasses(hwnd as isize);
+        }
       }
       // v33.0：鼠标悬停右上角「□」最大化按钮时返回 HTMAXBUTTON(9) —— Win11 原生弹出 Snap Layouts 分屏布局框。
       0x0084 /* WM_NCHITTEST */ => {
@@ -7069,14 +7091,38 @@ mod imp {
     }
   }
 
+  /// v35.2（W1）：轮询线程低频节流补挂——WebView2 的深层后代（Chrome_WidgetWin_0/1 →
+  /// Chrome_RenderWidgetHostHWND）可能晚于主窗口/直接子窗口创建，靠主窗口 WM_PARENTNOTIFY 收不到；
+  /// 每 1 秒最多枚举一次整棵子窗口树，把新出现的深层窗口补挂上命中透传子类。
+  fn maybe_install_child_subclasses_throttled(main_hwnd: isize) {
+    if main_hwnd == 0 {
+      return;
+    }
+    let now = now_ms();
+    let last = CHILD_SUBCLASS_SWEEP_LAST_MS.load(Ordering::SeqCst);
+    if now.saturating_sub(last) < CHILD_SUBCLASS_SWEEP_INTERVAL_MS {
+      return;
+    }
+    CHILD_SUBCLASS_SWEEP_LAST_MS.store(now, Ordering::SeqCst);
+    install_child_subclasses(main_hwnd);
+  }
+
   unsafe extern "system" fn fp_child_maxhit_enum_proc(child: Hwnd, lparam: isize) -> Bool {
     if !child.is_null() {
-      SetWindowSubclass(
+      // v35.2（W1）：检查 SetWindowSubclass 返回值；失败只记录首次日志，1 秒节流补挂会自动重试。
+      let ok = SetWindowSubclass(
         child,
         fp_child_maxhit_subclass_proc,
         CHILD_SUBCLASS_ID_MAXHIT,
         lparam as usize,
       );
+      if ok == 0 {
+        if CHILD_SUBCLASS_FAIL_COUNT.swap(1, Ordering::SeqCst) == 0 {
+          eprintln!("[fp-browser] SetWindowSubclass(maxhit) 失败，将低频重试: child={child:p}");
+        }
+      } else {
+        CHILD_SUBCLASS_FAIL_COUNT.store(0, Ordering::SeqCst);
+      }
     }
     1 // 继续枚举
   }
@@ -7136,14 +7182,28 @@ mod imp {
         return false;
       }
       let dpi = GetDpiForWindow(hwnd);
-      let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+      let dpi_scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+      // v35.2（W2）：manager WebView 被 set_zoom(ui_zoom) 缩放后，标题栏按钮的物理位置与宽度
+      // 同时受 dpi 与 UI 缩放影响：scale_eff = dpi/96 * zoom（80%–125%）。原实现只除 dpi，
+      // 缩放后「□」的悬停命中区会横向偏移。
+      let zoom_raw = HITTEST_UI_ZOOM_PERCENT.load(Ordering::SeqCst);
+      let zoom = if (80..=125).contains(&zoom_raw) { zoom_raw as f64 / 100.0 } else { 1.0 };
+      let scale = dpi_scale * zoom;
       let vw_css = cw as f64 / scale;
+      if vw_css < 360.0 {
+        return false;
+      }
       let x_css = pt.x as f64 / scale;
       let y_css = pt.y as f64 / scale;
       let left = vw_css - 71.0;
       let right = vw_css - 39.0;
       x_css >= left && x_css <= right && y_css >= 3.0 && y_css <= 35.0
     }
+  }
+
+  /// v35.2（W2）：由 session_manager 在启动 / 修改「界面缩放」时同步过来，供命中测试换算 CSS 像素。
+  pub fn set_hittest_ui_zoom_percent(percent: u16) {
+    HITTEST_UI_ZOOM_PERCENT.store(percent, Ordering::SeqCst);
   }
 
   /// v33.0：HTMAXBUTTON 点击 → 最大化 / 还原（与前端「最大化 / 还原」按钮同一效果）。
@@ -7163,10 +7223,44 @@ mod imp {
   }
 
   /// 在主窗口线程内安装窗口子类化（只装一次），拖动/缩放/尺寸变化时同步毫秒级跟随。
+  /// v35.2（真机追加）：确保主窗口样式带 WS_MAXIMIZEBOX —— Win11 DWM 只有在窗口样式包含
+  /// WS_MAXIMIZEBOX 且 WM_NCHITTEST 返回 HTMAXBUTTON(9) 时才可靠弹出 Snap Layouts 分屏布局框。
+  /// `decorations(false)` 的无边框窗口若被去掉了该样式位，这里补回（只补样式位，不动 WS_CAPTION、
+  /// 不改窗口可见外观，也不影响 fp_browser 的贴靠裁剪）。返回是否补加了样式。
+  fn ensure_main_maximizebox_style(main_hwnd: isize) -> bool {
+    if main_hwnd == 0 {
+      return false;
+    }
+    unsafe {
+      let main = main_hwnd as Hwnd;
+      if IsWindow(main) == 0 {
+        return false;
+      }
+      let style = GetWindowLongPtrW(main, GWL_STYLE);
+      if (style & WS_MAXIMIZEBOX) != 0 {
+        return false;
+      }
+      SetWindowLongPtrW(main, GWL_STYLE, style | WS_MAXIMIZEBOX);
+      // 只让样式变更生效：不移动、不改尺寸、不改 Z 序、不激活。
+      SetWindowPos(
+        main,
+        std::ptr::null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+      );
+      true
+    }
+  }
+
   fn install_main_subclass(main_hwnd: isize) {
     if main_hwnd == 0 {
       return;
     }
+    // v35.2：无论是否已装过子类，都确保 WS_MAXIMIZEBOX 存在（Win11 Snap Layouts 前提）。
+    let _ = ensure_main_maximizebox_style(main_hwnd);
     if MAIN_SUBCLASS_HWND.load(Ordering::SeqCst) == main_hwnd {
       // v35.1：主窗口子类已装过时也补挂一次子窗口（WebView2 子窗口可能晚于主窗口出现）。
       install_child_subclasses(main_hwnd);
@@ -8610,6 +8704,11 @@ mod imp {
         {
           let mut st = lock_state();
           app_opt = st.app.clone();
+          let main = st.main_hwnd;
+          // v35.2（W1）：无论是否已有账号，轮询线程都低频（≤1 次/秒）补挂深层 WebView2 子窗口
+          // （含页面加载后才延迟创建的 Chrome_RenderWidgetHostHWND）的命中透传子类——即使没开浏览器窗口，
+          // 主窗口标题栏的「□」也必须能弹 Win11 Snap Layouts。
+          maybe_install_child_subclasses_throttled(main as isize);
           if st.accounts.is_empty() {
             drop(st);
             if let Ok(mut t) = dock_targets().lock() {
@@ -8618,7 +8717,6 @@ mod imp {
             wait_ms = FP_POLL_INTERVAL_MS;
             continue;
           }
-          let main = st.main_hwnd;
           let main_ok = main != 0
             && unsafe { IsWindowVisible(main as Hwnd) != 0 && IsIconic(main as Hwnd) == 0 };
           // 主窗口客户区当前物理尺寸（用于把前端 CSS 像素矩形等比换算为物理像素）。

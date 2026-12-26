@@ -882,6 +882,10 @@ pub struct CfSyncConfig {
   /// 房间加密口令（两端填同一个；房间 ID / 校验令牌 / 同步包加密密钥都由它在本机派生，绝不原样上传）。
   #[serde(default)]
   pub passphrase: String,
+  /// v35.2：本机已合并过的远端同步包 `exportedAtMs`（持久化）。
+  /// 防止应用重启后重放同一份远端旧快照，覆盖本机离线修改的别名 / 代理 / 配置。
+  #[serde(default)]
+  pub last_applied_remote_at_ms: u64,
 }
 
 /// v24：内置常用国内/局域网直连域名规则（仅在「国内网站直连」开关开启时生效）。

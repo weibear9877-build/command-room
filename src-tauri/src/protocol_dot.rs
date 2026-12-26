@@ -1855,6 +1855,29 @@ fn extract_room_dot_reply_inner(
   }
 }
 
+/// v35.2（P1）：按账号实际时区换算 Dot 消息体的 `timezone_offset_min`。
+/// 采用与浏览器 JS `Date.getTimezoneOffset()` 相同的符号约定：UTC - 本地（分钟），
+/// 例如东八区 Asia/Shanghai = -480、纽约夏令时 America/New_York = +240。
+/// 账号没有时区 / 无法解析时返回 None —— 调用方不发送该字段，绝不硬编码兜底中国时区。
+fn dot_timezone_offset_min(timezone: Option<&str>) -> Option<i32> {
+  let tz = timezone?.trim();
+  if tz.is_empty() {
+    return None;
+  }
+  let now_utc = chrono::Utc::now().naive_utc();
+  let offset_secs = if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") {
+    0
+  } else {
+    use chrono::{Offset as _, TimeZone as _};
+    let parsed = tz.parse::<chrono_tz::Tz>().ok()?;
+    parsed
+      .offset_from_utc_datetime(&now_utc)
+      .fix()
+      .local_minus_utc()
+  };
+  Some(-(offset_secs / 60))
+}
+
 async fn send_and_receive_via_messaging_room(
   client: &reqwest::Client,
   proxy_url: Option<&Url>,
@@ -1867,6 +1890,7 @@ async fn send_and_receive_via_messaging_room(
   await_dispatch: bool,
   await_media: bool,
   studio_multi_msg_grace: bool,
+  timezone: Option<&str>,
 ) -> ProtocolOutcome<DotSendResult> {
   let canonical_url = format!("https://chatgpt.com/dots/{dot_id}");
   let room_info = match fetch_room_info(client, proxy_url, session, room_id).await {
@@ -1895,18 +1919,22 @@ async fn send_and_receive_via_messaging_room(
   let mut send_fallback_err: Option<String> = None;
   // v34：取房间信息与发出消息之间插 100–400ms 随机微停顿
   crate::protocol_client::step_jitter().await;
+  // v35.2（P1）：去掉写死的 timezone_offset_min=-480（中国时区兜底）；按键入口账号的实际时区换算。
+  let mut dot_msg_body = serde_json::json!({
+    "content": { "text": prompt },
+    "request_id": req_id,
+    "idempotency_token": req_id,
+  });
+  if let Some(offset_min) = dot_timezone_offset_min(timezone) {
+    dot_msg_body["timezone_offset_min"] = serde_json::json!(offset_min);
+  }
   match backend_api_json(
     client,
     proxy_url,
     session,
     reqwest::Method::POST,
     &format!("/messaging/rooms/{room_id}/messages"),
-    Some(serde_json::json!({
-      "content": { "text": prompt },
-      "request_id": req_id,
-      "idempotency_token": req_id,
-      "timezone_offset_min": -480,
-    })),
+    Some(dot_msg_body),
   )
   .await
   {
@@ -4010,6 +4038,7 @@ async fn send_and_stream_with_session(
   await_dispatch: bool,
   await_media: bool,
   studio_multi_msg_grace: bool,
+  timezone: Option<&str>,
 ) -> ProtocolOutcome<DotSendResult> {
   let client = match build_protocol_http_client(proxy_url, 240) {
     Ok(c) => c,
@@ -4054,6 +4083,7 @@ async fn send_and_stream_with_session(
           await_dispatch,
           await_media,
           studio_multi_msg_grace,
+          timezone,
         )
         .await;
         match room_reply {
@@ -4125,6 +4155,7 @@ pub async fn send_and_stream_reply_with_meta(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   group_checkpoint: Option<SubmissionCheckpoint<'_, Option<DotFollowupMeta>>>,
   await_dispatch: bool,
+  timezone: Option<&str>,
 ) -> ProtocolOutcome<DotSendResult> {
   let session = match resolve_session_info(profile_dir, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(s) => s,
@@ -4143,6 +4174,7 @@ pub async fn send_and_stream_reply_with_meta(
     await_dispatch,
     false,
     false,
+    timezone,
   )
   .await;
   if let ProtocolOutcome::NeedsAuth(_) = &first {
@@ -4160,6 +4192,7 @@ pub async fn send_and_stream_reply_with_meta(
             await_dispatch,
             false,
             false,
+            timezone,
           )
           .await;
         }
@@ -4194,6 +4227,7 @@ pub async fn send_and_stream_reply_for_studio(
     false,
     await_media,
     true,
+    None,
   )
   .await;
   if let ProtocolOutcome::NeedsAuth(_) = &outcome {
@@ -4211,6 +4245,7 @@ pub async fn send_and_stream_reply_for_studio(
             false,
             await_media,
             true,
+            None,
           )
           .await;
         }
@@ -4240,6 +4275,7 @@ pub async fn send_and_stream_reply_with_profile(
   prompt: &str,
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  timezone: Option<&str>,
 ) -> ProtocolOutcome<ProtocolReply> {
   match send_and_stream_reply_with_meta(
     profile_dir,
@@ -4250,6 +4286,7 @@ pub async fn send_and_stream_reply_with_profile(
     progress_tx,
     None,
     false,
+    timezone,
   )
   .await
   {
@@ -4282,7 +4319,7 @@ pub async fn send_and_stream_reply(
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
-  match send_and_stream_with_session(proxy_url, &session, prompt, bound_thread_url, progress_tx, None, false, false, false).await {
+  match send_and_stream_with_session(proxy_url, &session, prompt, bound_thread_url, progress_tx, None, false, false, false, None).await {
     ProtocolOutcome::Ok(res) => ProtocolOutcome::Ok(res.reply),
     ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),

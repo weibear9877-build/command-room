@@ -2960,6 +2960,18 @@ async fn cf_sync_sync_now(
 }
 
 #[tauri::command]
+async fn cf_sync_clear_room(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以清空 Cloudflare 云端房间数据".to_string());
+  }
+  mgr.cf_sync_clear_room(&app).await
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn self_hosted_sync_auth(
   app: AppHandle,
@@ -5262,6 +5274,7 @@ pub fn run() {
       cf_sync_start,
       cf_sync_stop,
       cf_sync_sync_now,
+      cf_sync_clear_room,
       self_hosted_sync_auth,
       self_hosted_sync_list_devices,
       self_hosted_sync_revoke_device,

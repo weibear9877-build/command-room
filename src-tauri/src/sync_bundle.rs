@@ -150,6 +150,27 @@ pub struct SyncBundlePayload {
   /// 方便 iOS 无需打开网页授权就能直接拉取/上传谷歌云盘同步包。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub synced_google_drive: Option<SyncedGoogleDriveConfig>,
+  /// v35.2：随同步包内嵌的小体积本地附件（key = 媒体缓存文件名 local_path，值 = 附件元数据 + base64 原文）。
+  /// Cloudflare 实时同步打包时把电脑端本地上传的图片/文档（单个 ≤ 4MB）一并带给手机端，
+  /// 接收端写入本地媒体缓存目录，破解此前只传直链不传本地原文件的限制。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub sync_media_blobs: BTreeMap<String, SyncMediaBlob>,
+}
+
+/// v35.2：随同步包内嵌的小体积本地附件（整包仍由同步口令 AES-256-GCM 加密）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncMediaBlob {
+  #[serde(default)]
+  pub sha256: String,
+  #[serde(default)]
+  pub mime_type: Option<String>,
+  #[serde(default)]
+  pub name: Option<String>,
+  #[serde(default)]
+  pub size_bytes: u64,
+  #[serde(default)]
+  pub data_base64: String,
 }
 
 /// v35：随同步包携带的电脑端 Google Drive 同步配置（整体仍由同步口令 AES-256-GCM 加密）。
@@ -297,6 +318,25 @@ pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
     return Err("同步口令长度不能超过 256 字节".to_string());
   }
   Ok(trimmed.to_string())
+}
+
+/// v35.2：新设 / 修改同步口令的强度校验（至少 10 个字符、不能是纯数字、不能全部是同一个字符）。
+/// 注意：解密、连接既有房间、旧口令兼容仍走 `validate_sync_passphrase`（至少 4 个字符），
+/// 保证用户现有房间与旧备份不断连。
+pub fn validate_sync_passphrase_strong(raw: &str) -> Result<String, String> {
+  let trimmed = raw.trim();
+  if trimmed.chars().count() < 10 {
+    return Err("同步口令至少需要 10 个字符（建议字母 + 数字混合，不能是纯数字）".to_string());
+  }
+  let trimmed = validate_sync_passphrase(trimmed)?;
+  if trimmed.chars().all(|c| c.is_ascii_digit()) {
+    return Err("同步口令不能是纯数字，请混入字母或符号（至少 10 个字符）".to_string());
+  }
+  let first = trimmed.chars().next().unwrap_or(' ');
+  if trimmed.chars().all(|c| c == first) {
+    return Err("同步口令过于简单（不能全部是同一个字符），请至少 10 个字符".to_string());
+  }
+  Ok(trimmed)
 }
 
 pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Result<String, String> {
@@ -523,6 +563,9 @@ pub fn decrypt_sync_event_json<T: DeserializeOwned>(
 }
 
 pub const MAX_SYNC_BLOB_RAW_BYTES: usize = 14 * 1024 * 1024;
+/// v35.2：随同步包内嵌的单个本地附件上限（4MB）与整包内嵌总量上限（12MB）。
+pub const EMBED_MEDIA_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const EMBED_MEDIA_MAX_TOTAL_BYTES: u64 = 12 * 1024 * 1024;
 
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
   let digest = Sha256::digest(bytes);
@@ -1769,6 +1812,13 @@ struct GithubGistApiResp {
   files: BTreeMap<String, Option<GithubGistFileEntry>>,
 }
 
+/// v35.2（Y5）：按请求体大小动态计算 HTTP 总超时（基础 120 秒 + 每 16KB 1 秒，上限 900 秒 = 15 分钟），
+/// 避免原先固定 60 秒总超时把 30–50MB 的加密同步包上传/下载截断。
+fn sync_http_timeout(body: Option<&String>) -> Duration {
+  let extra = body.map(|b| (b.len() as u64) / 16_384).unwrap_or(0);
+  Duration::from_secs(120u64.saturating_add(extra).min(900))
+}
+
 pub(crate) async fn cloud_http_request(
   app: &tauri::AppHandle,
   method: &str,
@@ -1780,6 +1830,7 @@ pub(crate) async fn cloud_http_request(
   #[cfg(desktop)]
   {
     let _ = app;
+    let timeout = sync_http_timeout(body.as_ref());
     let policy = if allow_redirect {
       reqwest::redirect::Policy::limited(3)
     } else {
@@ -1789,7 +1840,7 @@ pub(crate) async fn cloud_http_request(
       .user_agent("MultiAgentAccountManager/0.5")
       .redirect(policy)
       .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(60))
+      .timeout(timeout)
       .build()
       .map_err(|e| format!("初始化云同步请求失败: {e}"))?;
     let http_method = reqwest::Method::from_bytes(method.as_bytes())
@@ -2934,11 +2985,12 @@ async fn webdav_http_request(
   #[cfg(desktop)]
   {
     let _ = app;
+    let timeout = sync_http_timeout(body.as_ref());
     let client = crate::platform::new_reqwest_client_builder()
       .user_agent("MultiAgentAccountManager/0.2")
       .redirect(reqwest::redirect::Policy::none())
       .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(60))
+      .timeout(timeout)
       .build()
       .map_err(|e| format!("初始化 WebDAV 请求失败: {e}"))?;
     let http_method = reqwest::Method::from_bytes(method.as_bytes())
@@ -3203,6 +3255,7 @@ mod tests {
         }),
         ..SyncAppConfigBundle::default()
       }),
+      sync_media_blobs: BTreeMap::new(),
       synced_chrome_version: Some("159.0.8154.59".to_string()),
       synced_google_drive: Some(SyncedGoogleDriveConfig {
         client_id: "cid".to_string(),

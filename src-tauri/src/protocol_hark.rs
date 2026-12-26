@@ -1340,15 +1340,20 @@ async fn fetch_main_hark_conversation(
   client: &mut reqwest::Client,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
-  tz: &str,
+  tz: Option<&str>,
 ) -> ProtocolOutcome<String> {
   let main_url = format!("{HARK_API_BASE}/conversations/main");
+  // v35.2（P1）：无时区时不带 timezone 查询参数（不再伪造 Asia/Shanghai）。
+  let mut main_query: Vec<(&str, &str)> = Vec::new();
+  if let Some(tz) = tz {
+    main_query.push(("timezone", tz));
+  }
   let (status, headers, bytes) = match send_hark_get_v23(
     client,
     proxy_url,
     cookie_header,
     &main_url,
-    &[("timezone", tz)],
+    &main_query,
     20,
   )
   .await
@@ -1622,7 +1627,9 @@ pub async fn send_and_poll_reply(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  let tz = timezone.filter(|s| !s.trim().is_empty()).unwrap_or("Asia/Shanghai");
+  // v35.2（P1）：去掉 "Asia/Shanghai" 硬编码兜底——账号没有时区时这几处请求一律省略时区参数/字段，
+  // 绝不向平台伪造中国时区（海外代理出口 + 中国时区是明显的不一致信号）。
+  let tz: Option<&str> = timezone.map(str::trim).filter(|s| !s.is_empty());
 
   let bound_cid = bound_thread_url.and_then(parse_hark_cid_from_thread_url);
   let mut cid = if let Some(ref c) = bound_cid {
@@ -1732,12 +1739,15 @@ pub async fn send_and_poll_reply(
     crate::protocol_client::step_jitter().await;
     let idempotency_key = Uuid::new_v4().hyphenated().to_string();
     let mut send_body = serde_json::json!({
-      "timezone": tz,
       "conversationId": cid,
       "message": prompt,
       "idempotencyKey": idempotency_key,
       "responseMessageId": response_message_id,
     });
+    // v35.2（P1）：只有账号确实配置了时区才发送 timezone 字段。
+    if let Some(tz) = tz {
+      send_body["timezone"] = Value::String(tz.to_string());
+    }
     if !uploaded_atts.is_empty() {
       send_body["attachments"] = Value::Array(uploaded_atts);
     }
