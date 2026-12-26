@@ -3191,6 +3191,7 @@ dependencies = [
  "webpki-roots 1.0.12",
  "webview2-com",
  "windows 0.62.2",
+ "windows-core 0.62.2",
  "wry",
  "xcap",
  "zip",
