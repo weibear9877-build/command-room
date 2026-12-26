@@ -2083,4 +2083,7 @@ export const english = {
   "测试代理连通性": "Test proxy connection",
   "等待授权登录": "Waiting for sign-in",
   "已同步登录 Cookie，并切换到协议界面": "Login cookies synced — switched to protocol",
+  "内置只读": "Built-in · read-only",
+  "内置平台的站点名称、短名称、入口地址与允许域名仅只读展示，不能修改（避免误改协议接口与 Cookie 规则）；可修改下方的浏览器启动语言。": "For built-in platforms, site name, short name, entry URL and allowed hosts are shown read-only and cannot be edited (to avoid breaking protocol endpoints and cookie rules). You can change the browser launch language below.",
+  "单池运行时最多同时启用前 64 个节点": "At runtime a pool enables at most the first 64 nodes",
 } as const;
