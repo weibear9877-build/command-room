@@ -11,6 +11,7 @@ export function Dock() {
   const snapshot = useStore((s) => s.snapshot);
   const showDock = useStore((s) => s.showDock);
   const platformFilter = useStore((s) => s.platformFilter);
+  const hiddenProviders = useStore((s) => s.hiddenProviders);
   const unread = useStore((s) => s.unread);
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
@@ -25,7 +26,11 @@ export function Dock() {
     return () => window.removeEventListener("mousedown", close);
   }, [moreOpen]);
 
-  const enabledProviders = useMemo(() => (snapshot?.providers ?? []).filter((p) => p.enabled), [snapshot]);
+  // v35.1：被「管理账号与平台」隐藏的平台不在 Dock 显示（与左栏列表 / + 号菜单一致）。
+  const enabledProviders = useMemo(
+    () => (snapshot?.providers ?? []).filter((p) => p.enabled && !hiddenProviders[p.id]),
+    [snapshot, hiddenProviders]
+  );
   const countByProvider = useMemo(() => {
     const m = new Map<string, number>();
     for (const a of snapshot?.accounts ?? []) m.set(a.providerId, (m.get(a.providerId) ?? 0) + 1);

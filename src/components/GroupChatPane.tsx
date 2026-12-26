@@ -212,16 +212,16 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
           />
         </div>
         <div className="pane-head-actions">
-          <IconButton name="search" title={t("搜索当前群聊")} active={searchOpen} onClick={() => setSearchOpen((v) => !v)} />
-          <IconButton name="download" title={t("导出为 Markdown")} disabled={messages.length === 0} onClick={() => void exportMd()} />
-          <button type="button" className="hdr-btn" onClick={newTopic} title={t("开始新话题")}>
+          <IconButton name="search" className="hdr-sec1" title={t("搜索当前群聊")} active={searchOpen} onClick={() => setSearchOpen((v) => !v)} />
+          <IconButton name="download" className="hdr-sec1" title={t("导出为 Markdown")} disabled={messages.length === 0} onClick={() => void exportMd()} />
+          <button type="button" className="hdr-btn hdr-sec2" onClick={newTopic} title={t("开始新话题")}>
             {t("新话题")}
           </button>
-          <IconButton name="edit" title={t("编辑群名与成员")} onClick={() => void setModal({ kind: "group", group })} />
-          <IconButton name="trash" title={t("清空群聊记录")} disabled={messages.length === 0} onClick={clearMessages} />
-          <IconButton name="more" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
+          <IconButton name="edit" className="hdr-sec2" title={t("编辑群名与成员")} onClick={() => void setModal({ kind: "group", group })} />
+          <IconButton name="trash" className="hdr-sec2" title={t("清空群聊记录")} disabled={messages.length === 0} onClick={clearMessages} />
+          <IconButton name="more" className="hdr-sec2" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
           {/* v33.0：单屏顶栏 × —— 只清空右侧舞台（保留群聊记录与全部账号） */}
-          <IconButton name="close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
+          <IconButton name="close" className="hdr-close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
         </div>
       </header>
       {memberChips}

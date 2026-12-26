@@ -392,23 +392,22 @@ export function DirectChatPane({
         <div className="pane-head-left">
           <PresenceDot state={presence.state} title={presence.label} />
           <span className="pane-title">{displayName}</span>
-          <span className={`tag ${isCue || acc.providerId === "dot" || acc.providerId === "gemini" ? "proto" : "web"}`}>
+          {/* v35.1：浅灰底短名称胶囊只显示极简短名，去掉重复的「· 协议 / 原生协议」绿色长胶囊 */}
+          <span className="tag" title={provider?.name ?? provider?.shortName ?? acc.providerId}>
             {provider?.shortName ?? acc.providerId}
           </span>
           {supportsMode ? (
             <Segmented
               ariaLabel={t("对话模式切换")}
               options={[
-                { value: "proto", label: t("协议") },
-                { value: "web", label: t("网页") },
+                { value: "proto", label: t("协议"), tone: "proto" },
+                { value: "web", label: t("网页"), tone: "web" },
               ]}
               value="proto"
               onChange={(v) => {
                 if (v === "web") void switchToWeb();
               }}
             />
-          ) : isCue || acc.providerId === "dot" || acc.providerId === "gemini" || platform === "ios" ? (
-            <span className="tag proto">{t("原生协议")}</span>
           ) : null}
           {presence.state === "limited" ? (
             <button
@@ -423,7 +422,7 @@ export function DirectChatPane({
               {t("已限额{0} · 智能切号", resetShort ? ` · ${resetShort}` : "")}
             </button>
           ) : quotaPill ? (
-            <span className={`pill-pill ${quotaState.status}`} title={quotaPill}>
+            <span className={`pill-pill pane-quota ${quotaState.status}`} title={quotaPill}>
               {quotaPill}
             </span>
           ) : null}
@@ -439,10 +438,10 @@ export function DirectChatPane({
           ) : null}
         </div>
         <div className="pane-head-actions">
-          <IconButton name="search" title={t("搜索当前对话")} active={searchOpen} onClick={() => setSearchOpen((v) => !v)} />
-          <IconButton name="download" title={t("导出为 Markdown")} disabled={allMessages.length === 0} onClick={() => void exportMd()} />
+          <IconButton name="search" className="hdr-sec1" title={t("搜索当前对话")} active={searchOpen} onClick={() => setSearchOpen((v) => !v)} />
+          <IconButton name="download" className="hdr-sec1" title={t("导出为 Markdown")} disabled={allMessages.length === 0} onClick={() => void exportMd()} />
           {hasTopics ? (
-            <div className="topics-wrap" ref={topicsRef}>
+            <div className="topics-wrap hdr-sec2" ref={topicsRef}>
               <button type="button" className={`hdr-btn ${topicsOpen ? "active" : ""}`} onClick={() => setTopicsOpen((v) => !v)} title={t("切换历史话题")}>
                 <Icon name="history" size={14} />
                 <span>{t("话题({0})", archivedTopics.length)}</span>
@@ -483,11 +482,12 @@ export function DirectChatPane({
               ) : null}
             </div>
           ) : null}
-          <button type="button" className="hdr-btn" disabled={!canNewTopic} onClick={newTopic} title={t("新对话")}>
+          <button type="button" className="hdr-btn hdr-sec2" disabled={!canNewTopic} onClick={newTopic} title={t("新对话")}>
             {t("新对话")}
           </button>
           <IconButton
             name="refresh"
+            className="hdr-sec1"
             title={t("刷新额度与连接状态")}
             onClick={() => {
               void api
@@ -496,9 +496,9 @@ export function DirectChatPane({
                 .catch((err) => notifyInlineError(err));
             }}
           />
-          <IconButton name="more" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
+          <IconButton name="more" className="hdr-sec2" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
           {/* v33.0：单屏顶栏 × —— 只清空右侧舞台，不关闭/不休眠该账号或浏览器窗口 */}
-          <IconButton name="close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
+          <IconButton name="close" className="hdr-close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
         </div>
       </header>
 

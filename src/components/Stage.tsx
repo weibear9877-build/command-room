@@ -166,7 +166,10 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
         <div className="pane-head-left">
           <PresenceDot state={presence.state} title={presence.label} />
           <span className="pane-title">{localizeAccountAlias(acc.alias)}</span>
-          <span className="tag">{provider?.shortName ?? acc.providerId}</span>
+          {/* v35.1：浅灰底短名称胶囊只显示极简短名（Hark / Muse / Cue / 小豆 / Dot / Gemini），不再拼「· 协议」 */}
+          <span className="tag" title={provider?.name ?? provider?.shortName ?? acc.providerId}>
+            {provider?.shortName ?? acc.providerId}
+          </span>
           {supportsMode ? (
             <Segmented
               ariaLabel={t("对话模式切换")}
@@ -180,8 +183,8 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
                 }
               }}
               options={[
-                { value: "proto", label: t("协议") },
-                { value: "web", label: t("网页") },
+                { value: "proto", label: t("协议"), tone: "proto" },
+                { value: "web", label: t("网页"), tone: "web" },
               ]}
             />
           ) : null}
@@ -198,7 +201,7 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
               {t("已限额 · 智能切号")}
             </button>
           ) : pill ? (
-            <span className={`pill-pill ${quotaState.status}`} title={pill}>
+            <span className={`pill-pill pane-quota ${quotaState.status}`} title={pill}>
               {pill}
             </span>
           ) : null}
@@ -221,10 +224,11 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
           ) : null}
           <IconButton
             name="refresh"
+            className="hdr-sec1"
             title={t("重新加载网页窗口")}
             onClick={() => void api.reloadAccount(acc.providerId, acc.uuid).then(acceptSnapshot).catch(notifyInlineError)}
           />
-          <IconButton name="more" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
+          <IconButton name="more" className="hdr-sec2" title={t("展开详情面板")} onClick={() => toggleDetailDrawer()} />
           {/* v33.0：单屏顶栏 × —— 只清空右侧舞台，不关闭/不休眠任何后台账号与浏览器窗口 */}
           <IconButton name="close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
         </div>
@@ -381,7 +385,9 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
         <div className="pane-head-left">
           <Spinner size={13} />
           <span className="pane-title">{localizeAccountAlias(acc.alias)}</span>
-          <span className="tag proto">{provider?.shortName ?? acc.providerId}</span>
+          <span className="tag" title={provider?.name ?? provider?.shortName ?? acc.providerId}>
+            {provider?.shortName ?? acc.providerId}
+          </span>
           <span className="pill-pill warn">{t("等待授权登录")}</span>
           {route.label ? (
             <span className="pill-pill route" title={route.label}>
@@ -395,7 +401,7 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
           ) : null}
         </div>
         <div className="pane-head-actions">
-          <button type="button" className="hdr-btn" onClick={() => void cancelWaiting()}>
+          <button type="button" className="hdr-btn hdr-sec2" onClick={() => void cancelWaiting()}>
             {t("取消等待")}
           </button>
           <IconButton name="close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
@@ -408,7 +414,9 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
             <div className="wsc-id">
               <div className="wsc-name">{localizeAccountAlias(acc.alias)}</div>
               <div className="wsc-sub">
-                <span className="tag proto">{provider?.shortName ?? acc.providerId}</span>
+                <span className="tag" title={provider?.name ?? provider?.shortName ?? acc.providerId}>
+                  {provider?.shortName ?? acc.providerId}
+                </span>
                 <span className={`wsc-status ${running ? "running" : "sleeping"}`}>
                   <i className="wsc-dot" />
                   {running ? t("授权窗口运行中") : t("等待授权窗口")}

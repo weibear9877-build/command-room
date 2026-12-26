@@ -520,7 +520,15 @@ function AccountContextMenu({
 }
 
 // ---------- Quick add menu ----------
-function QuickAddMenu({ snapshot, onClose }: { snapshot: ManagerSnapshot; onClose: () => void }) {
+function QuickAddMenu({
+  snapshot,
+  hiddenProviders,
+  onClose,
+}: {
+  snapshot: ManagerSnapshot;
+  hiddenProviders: Record<string, true>;
+  onClose: () => void;
+}) {
   useEffect(() => {
     const close = () => onClose();
     window.addEventListener("mousedown", close);
@@ -530,7 +538,8 @@ function QuickAddMenu({ snapshot, onClose }: { snapshot: ManagerSnapshot; onClos
       window.removeEventListener("blur", close);
     };
   }, [onClose]);
-  const providers = snapshot.providers.filter((p) => p.enabled);
+  // v35.1：被「管理账号与平台」隐藏的平台不在 + 号新增菜单出现。
+  const providers = snapshot.providers.filter((p) => p.enabled && !hiddenProviders[p.id]);
   return (
     <div className="quick-add-menu" onMouseDown={(ev) => ev.stopPropagation()} role="menu">
       <button
@@ -557,6 +566,18 @@ function QuickAddMenu({ snapshot, onClose }: { snapshot: ManagerSnapshot; onClos
           <ProviderLogo provider={p} size={15} /> {t("新增 {0} 账号", p.shortName)}
         </button>
       ))}
+      <div className="ctx-sep" />
+      {/* v35.1：管理账号与平台 —— 批量删除账号 / 编辑删除自定义平台 / 隐藏恢复内置平台 */}
+      <button
+        type="button"
+        className="ctx-item quick-add-manage"
+        onClick={() => {
+          onClose();
+          void setModal({ kind: "manage" });
+        }}
+      >
+        <Icon name="settings" size={14} /> {t("管理账号与平台")}
+      </button>
     </div>
   );
 }
@@ -574,6 +595,7 @@ export function Sidebar() {
   const proxyLatency = useStore((s) => s.proxyLatency);
   const latencyTesting = useStore((s) => s.proxyLatencyTesting);
   const fpRunningUuids = useStore((s) => s.fpRunningUuids);
+  const hiddenProviders = useStore((s) => s.hiddenProviders);
   // v33.1：侧栏账号行代理延迟徽标 —— 低频（v33.2 起 5 分钟）+ 后端探测完成事件刷新，只拉轻量缓存快照。
   useProxyLatencyWatcher();
   // v33.2：运行中独立网页窗口（侧栏蓝条）—— 后端事件 + 3 秒低频兜底同步。
@@ -818,7 +840,11 @@ export function Sidebar() {
   }, []);
 
   const q = query.trim().toLowerCase();
-  const enabledProviders = useMemo(() => (snapshot?.providers ?? []).filter((p) => p.enabled), [snapshot]);
+  // v35.1：被「管理账号与平台」隐藏的平台在左栏列表不显示（账号与数据保留，可随时恢复显示）。
+  const enabledProviders = useMemo(
+    () => (snapshot?.providers ?? []).filter((p) => p.enabled && !hiddenProviders[p.id]),
+    [snapshot, hiddenProviders]
+  );
   const providerMap = useMemo(() => new Map((snapshot?.providers ?? []).map((p) => [p.id, p])), [snapshot]);
 
   // Build visible account sections
@@ -1188,7 +1214,7 @@ export function Sidebar() {
         </button>
       ) : null}
       {ctxMenu ? <AccountContextMenu ctx={ctxMenu} snapshot={snapshot} onOpenWindow={handleOpenWindow} onClose={() => setCtxMenu(null)} /> : null}
-      {quickAdd ? <QuickAddMenu snapshot={snapshot} onClose={() => setQuickAdd(null)} /> : null}
+      {quickAdd ? <QuickAddMenu snapshot={snapshot} hiddenProviders={hiddenProviders} onClose={() => setQuickAdd(null)} /> : null}
       {hoverAcc ? (
         <div
           className="quota-hover-card"

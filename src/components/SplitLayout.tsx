@@ -241,82 +241,85 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
         onPointerUp={onHeadPointerUp}
         onPointerCancel={endHeadDrag}
       >
-        {acc ? (
-          <button
-            type="button"
-            className={`split-pick-pill ${isSelected ? "on" : ""}`}
-            title={isSelected ? t("取消选择本格") : t("选择本格（用于切换 2 分屏 / 单屏）")}
-            aria-pressed={isSelected}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              toggleSplitSelect(idx);
-            }}
-          >
-            {isSelected ? selectedOrder : null}
-          </button>
-        ) : null}
-        {presence ? <PresenceDot state={presence.state} title={presence.label} /> : null}
-        <span className="split-cell-index">{idx + 1}</span>
-        <span className="split-cell-name" title={acc ? localizeAccountAlias(acc.alias) : ""}>
-          {acc ? localizeAccountAlias(acc.alias) : t("空位")}
-        </span>
-        {acc && provider ? (
-          <span className={`tag ${native ? "proto" : ""}`}>
-            {provider.shortName}
-            {native ? ` · ${t("协议")}` : ""}
+        {/* v35.1 窄分屏顶栏优先级重排：左侧可收缩区（次要胶囊按容器宽度逐级折叠隐藏），
+            右侧 .split-cell-actions 永不被挤出 —— 死保「账号名称」与最右「×」完整可见。 */}
+        <div className="split-cell-main">
+          {acc ? (
+            <button
+              type="button"
+              className={`split-pick-pill ${isSelected ? "on" : ""}`}
+              title={isSelected ? t("取消选择本格") : t("选择本格（用于切换 2 分屏 / 单屏）")}
+              aria-pressed={isSelected}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                toggleSplitSelect(idx);
+              }}
+            >
+              {isSelected ? selectedOrder : null}
+            </button>
+          ) : null}
+          {presence ? <PresenceDot state={presence.state} title={presence.label} /> : null}
+          <span className="split-cell-index">{idx + 1}</span>
+          <span className="split-cell-name" title={acc ? localizeAccountAlias(acc.alias) : ""}>
+            {acc ? localizeAccountAlias(acc.alias) : t("空位")}
           </span>
-        ) : null}
-        {acc && provider && supportsLightweightMode(acc, snapshot.platform) ? (
-          <Segmented
-            ariaLabel={t("对话模式切换")}
-            value={native ? "proto" : "web"}
-            onChange={(v) => {
-              const target = v === "proto";
-              if (target === native) return;
-              // v32.3 Route B: switching mode only flips the slot UI (protocol chat ↔ web status card);
-              // opening a browser window is always an explicit click on 「打开 / 置顶窗口」.
-              void api
-                .setAccountLightweightChat(acc.providerId, acc.uuid, target)
-                .then((snap) => acceptSnapshot(snap))
-                .catch((err) => notifyInlineError(err));
-            }}
-            options={[
-              { value: "proto", label: t("协议") },
-              { value: "web", label: t("网页") },
-            ]}
-          />
-        ) : null}
-        {acc && routeText ? (
-          <span className="pill-pill route" title={routeText}>
-            {routeShort}
-          </span>
-        ) : null}
-        {acc && !native && snapshot.platform === "windows" ? (
-          <span className={`pill-pill fp ${fp.state?.customSeed ? "custom" : ""}`} title={t("当前指纹种子号")}>
-            FP #{fp.state ? fp.state.seed : "…"}
-          </span>
-        ) : null}
+          {acc && provider ? (
+            <span className="tag" title={provider.name ?? provider.shortName}>
+              {provider.shortName}
+            </span>
+          ) : null}
+          {acc && provider && supportsLightweightMode(acc, snapshot.platform) ? (
+            <Segmented
+              ariaLabel={t("对话模式切换")}
+              value={native ? "proto" : "web"}
+              onChange={(v) => {
+                const target = v === "proto";
+                if (target === native) return;
+                // v32.3 Route B: switching mode only flips the slot UI (protocol chat ↔ web status card);
+                // opening a browser window is always an explicit click on 「打开 / 置顶窗口」.
+                void api
+                  .setAccountLightweightChat(acc.providerId, acc.uuid, target)
+                  .then((snap) => acceptSnapshot(snap))
+                  .catch((err) => notifyInlineError(err));
+              }}
+              options={[
+                { value: "proto", label: t("协议"), tone: "proto" },
+                { value: "web", label: t("网页"), tone: "web" },
+              ]}
+            />
+          ) : null}
+          {acc && routeText ? (
+            <span className="pill-pill route" title={routeText}>
+              {routeShort}
+            </span>
+          ) : null}
+          {acc && !native && snapshot.platform === "windows" ? (
+            <span className={`pill-pill fp ${fp.state?.customSeed ? "custom" : ""}`} title={t("当前指纹种子号")}>
+              FP #{fp.state ? fp.state.seed : "…"}
+            </span>
+          ) : null}
+        </div>
         <span className="split-cell-actions">
           {acc ? (
             native ? (
               <>
-                <button type="button" className="hdr-btn sm" onClick={() => setState({ splitPickerSlot: idx, splitDetailSlot: -1 })}>
+                <button type="button" className="hdr-btn sm split-pick-btn" onClick={() => setState({ splitPickerSlot: idx, splitDetailSlot: -1 })}>
                   {t("选号")}
                 </button>
                 {waitingKind ? (
-                  <button type="button" className="hdr-btn sm" onClick={() => openAuthModal(acc.providerId, acc.uuid)}>
+                  <button type="button" className="hdr-btn sm split-auth-btn" onClick={() => openAuthModal(acc.providerId, acc.uuid)}>
                     {t("授权选项")}
                   </button>
                 ) : null}
-                <IconButton name="more" size={14} title={t("查看该账号详情信息")} active={detailSlot === idx} onClick={() => setState({ splitDetailSlot: detailSlot === idx ? -1 : idx })} />
-                <IconButton name="close" size={14} danger title={t("清空本格")} onClick={() => clearSplitSlot(idx)} />
+                <IconButton name="more" className="hdr-sec2" size={14} title={t("查看该账号详情信息")} active={detailSlot === idx} onClick={() => setState({ splitDetailSlot: detailSlot === idx ? -1 : idx })} />
+                <IconButton name="close" className="hdr-close" size={14} danger title={t("清空本格")} onClick={() => clearSplitSlot(idx)} />
               </>
             ) : (
               <>
-                <button type="button" className="hdr-btn sm" onClick={() => setState({ splitPickerSlot: idx, splitDetailSlot: -1 })}>
+                <button type="button" className="hdr-btn sm split-pick-btn" onClick={() => setState({ splitPickerSlot: idx, splitDetailSlot: -1 })}>
                   {t("选号")}
                 </button>
-                <IconButton name="close" size={14} danger title={t("清空本格")} onClick={() => clearSplitSlot(idx)} />
+                <IconButton name="close" className="hdr-close" size={14} danger title={t("清空本格")} onClick={() => clearSplitSlot(idx)} />
               </>
             )
           ) : (
@@ -427,7 +430,6 @@ function SplitPicker({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot
           const prov = snapshot.providers.find((p) => p.id === acc.providerId);
           const key = `${acc.providerId}:${acc.uuid}`;
           const occupiedIdx = slots.indexOf(key);
-          const native = usesNativeDirectStage(acc, snapshot.platform);
           return (
             <button
               key={key}
@@ -437,9 +439,8 @@ function SplitPicker({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot
             >
               <span className="split-pick-name">{localizeAccountAlias(acc.alias)}</span>
               {prov ? (
-                <span className={`tag ${native ? "proto" : ""}`}>
+                <span className="tag" title={prov.name}>
                   {prov.shortName}
-                  {native ? ` · ${t("协议")}` : ` · ${t("网页")}`}
                 </span>
               ) : null}
               <span className="split-pick-route">{fpAccountRouteLabel(snapshot, acc)}</span>

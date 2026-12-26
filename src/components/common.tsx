@@ -77,7 +77,7 @@ export function Segmented<T extends string | number>({
   onChange,
   ariaLabel,
 }: {
-  options: Array<{ value: T; label: React.ReactNode; title?: string }>;
+  options: Array<{ value: T; label: React.ReactNode; title?: string; tone?: "proto" | "web" }>;
   value: T;
   onChange: (v: T) => void;
   ariaLabel?: string;
@@ -89,7 +89,7 @@ export function Segmented<T extends string | number>({
           key={String(o.value)}
           type="button"
           title={o.title}
-          className={`mac-seg-btn ${value === o.value ? "active" : ""}`}
+          className={`mac-seg-btn ${value === o.value ? "active" : ""} ${o.tone ? `tone-${o.tone}` : ""}`}
           onClick={() => {
             if (value !== o.value) onChange(o.value);
           }}
