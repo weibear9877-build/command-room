@@ -3,7 +3,7 @@ use crate::storage::{
   now_ms, AccountRecord, BrowserBridgeConfig, CloudSyncProvider, ComputerUseSettings,
   CueDirectChatRecord, CustomProviderRecord, ExternalAgentRecord, GroupChatRecord,
   ImChannelConfig, LocalGatewayConfig, LocalMcpServerConfig, McpServerConfig, NoteRecord,
-  PromptTemplate, ProxyPool, RelayProxyConfig, WebDavConfig,
+  PromptTemplate, ProxyPool, RelayProxyConfig, SyncContentSelection, WebDavConfig,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -165,6 +165,10 @@ pub struct SyncBundlePayload {
   /// 绝不包含一次性的 `login_session_token`（ls_…）刷新链。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub pickle_short_tickets: BTreeMap<String, crate::storage::PickleShortTicket>,
+  /// v36.2：生成这份同步包时发送端的 6 项内容勾选（接收端据此只合并发送端真正带上的内容类别；
+  /// 旧版同步包没有该字段 → 视为全部勾选，行为与旧版一致）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sync_selection: Option<SyncContentSelection>,
 }
 
 /// v35.2：随同步包内嵌的小体积本地附件（整包仍由同步口令 AES-256-GCM 加密）。
@@ -3162,6 +3166,126 @@ pub async fn download_webdav_bundle(
   }
 }
 
+// ---------- v36.2：6 项同步内容勾选（推送前裁剪 + 拉取过滤共用） ----------
+
+/// v36.2：剔除正文里的内联 base64 数据 URI（`data:...;base64,....`），纯文字原样保留。
+/// 只处理看起来像 data URI 且 `;base64,` 出现在头部 80 字节内且不含空白/括号的片段，避免误伤普通文字。
+pub fn strip_inline_base64_data(content: &str) -> String {
+  if !content.contains("data:") || !content.contains(";base64,") {
+    return content.to_string();
+  }
+  let mut out = String::with_capacity(content.len());
+  let mut rest = content;
+  while let Some(pos) = rest.find("data:") {
+    out.push_str(&rest[..pos]);
+    let after = &rest[pos..];
+    let mut stripped = false;
+    if let Some(b64_pos) = after.find(";base64,") {
+      let header = &after[..b64_pos];
+      let header_clean = b64_pos <= 80
+        && !header.chars().any(|c| {
+          c.is_whitespace() || matches!(c, ')' | '(' | '"' | '\'' | ']' | '[' | '>' | '<')
+        });
+      if header_clean {
+        let payload_start = pos + b64_pos + ";base64,".len();
+        let tail = &rest[payload_start..];
+        let end_rel = tail
+          .char_indices()
+          .find(|(_, c)| {
+            c.is_whitespace() || matches!(c, ')' | '(' | '"' | '\'' | ']' | '[' | '>' | '<')
+          })
+          .map(|(i, _)| i)
+          .unwrap_or(tail.len());
+        rest = &rest[payload_start + end_rel..];
+        stripped = true;
+      }
+    }
+    if !stripped {
+      out.push_str("data:");
+      rest = &rest[pos + "data:".len()..];
+    }
+  }
+  out.push_str(rest);
+  out
+}
+
+/// v36.2：去掉一条聊天消息里的图片/附件（media 字段 + 正文内联 base64），不影响文字内容。
+pub fn strip_message_media(msg: &mut crate::storage::GroupChatMessage) {
+  if !msg.media.is_empty() {
+    msg.media.clear();
+  }
+  if msg.content.contains("data:") && msg.content.contains(";base64,") {
+    msg.content = strip_inline_base64_data(&msg.content);
+  }
+}
+
+/// v36.2：按 6 项内容勾选裁剪待上传的同步包。
+/// 取消勾选的类别在加密上传前就被剔除（云端永远收不到这些内容）；不改变本机任何数据。
+pub fn filter_sync_payload_by_selection(payload: &mut SyncBundlePayload, sel: &SyncContentSelection) {
+  if !sel.accounts_and_cookies {
+    payload.accounts.clear();
+    payload.account_cookies.clear();
+    payload.dot_oauth_credentials.clear();
+    payload.fp_seeds.clear();
+    payload.pickle_short_tickets.clear();
+    payload.external_agents.clear();
+  }
+  if !sel.proxies {
+    payload.proxy_pools.clear();
+    for acc in &mut payload.accounts {
+      acc.proxy_url = None;
+      acc.proxy_via_relay = false;
+      acc.proxy_pool_id = None;
+      acc.proxy_pool_node_id = None;
+      acc.proxy_session_nonce = None;
+    }
+  }
+  if !sel.settings {
+    payload.app_config = None;
+    payload.synced_google_drive = None;
+    payload.prompt_templates.clear();
+    payload.notes.clear();
+    payload.custom_providers.clear();
+    payload.provider_order.clear();
+  }
+  if !sel.group_defs {
+    for grp in &mut payload.group_chats {
+      grp.members.clear();
+      grp.member_roles.clear();
+      grp.thread_bindings.clear();
+      grp.commander = None;
+      grp.shared_context.clear();
+      grp.shared_skills.clear();
+      grp.task_cards.clear();
+      grp.relay_templates.clear();
+    }
+  }
+  if !sel.chat_text {
+    for grp in &mut payload.group_chats {
+      grp.messages.clear();
+    }
+    payload.direct_chats.clear();
+  }
+  if !sel.chat_media {
+    for grp in &mut payload.group_chats {
+      for msg in &mut grp.messages {
+        strip_message_media(msg);
+      }
+    }
+    for dc in &mut payload.direct_chats {
+      for msg in &mut dc.messages {
+        strip_message_media(msg);
+      }
+      for topic in &mut dc.archived_topics {
+        for msg in &mut topic.messages {
+          strip_message_media(msg);
+        }
+      }
+    }
+    payload.sync_media_blobs.clear();
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -3275,6 +3399,7 @@ mod tests {
       }),
       sync_media_blobs: BTreeMap::new(),
       pickle_short_tickets: BTreeMap::new(),
+      sync_selection: None,
       synced_chrome_version: Some("159.0.8154.59".to_string()),
       synced_google_drive: Some(SyncedGoogleDriveConfig {
         client_id: "cid".to_string(),

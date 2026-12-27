@@ -1953,6 +1953,7 @@ async fn update_app_settings(
   reply_sound_custom_data_url: Option<String>,
   clear_reply_sound_custom: Option<bool>,
   notify_only_when_background: Option<bool>,
+  local_reply_notify_enabled: Option<bool>,
   download_directory: Option<String>,
   translation_engine: Option<String>,
   translation_target_lang: Option<String>,
@@ -1988,6 +1989,7 @@ async fn update_app_settings(
       reply_sound_custom_data_url,
       clear_reply_sound_custom,
       notify_only_when_background,
+      local_reply_notify_enabled,
       download_directory,
       translation_engine,
       translation_target_lang,
@@ -3253,6 +3255,62 @@ async fn cf_sync_clear_room(
     return Err("仅账号管理页可以清空 Cloudflare 云端房间数据".to_string());
   }
   mgr.cf_sync_clear_room(&app).await
+}
+
+/// v36.2：保存 6 项独立同步内容勾选（推送与拉取共用）。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn cf_sync_set_content(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  accounts_and_cookies: bool,
+  proxies: bool,
+  settings: bool,
+  group_defs: bool,
+  chat_text: bool,
+  chat_media: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改同步内容勾选".to_string());
+  }
+  mgr
+    .cf_sync_set_content(
+      &app,
+      accounts_and_cookies,
+      proxies,
+      settings,
+      group_defs,
+      chat_text,
+      chat_media,
+    )
+    .await
+}
+
+/// v36.2：读取 Cloudflare 云端占用面板数据（GET /meta，不含密文）。
+#[tauri::command]
+async fn cf_sync_room_meta(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<session_manager::CfRoomMeta, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取云端占用信息".to_string());
+  }
+  mgr.cf_sync_room_meta(&app).await
+}
+
+/// v36.2：推送前每类内容预估体积。
+#[tauri::command]
+async fn cf_sync_estimate_sizes(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<session_manager::CfSyncEstimate, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以预估同步体积".to_string());
+  }
+  mgr.cf_sync_estimate_sizes(&app).await
 }
 
 #[tauri::command]
@@ -5620,6 +5678,9 @@ pub fn run() {
       cf_sync_stop,
       cf_sync_sync_now,
       cf_sync_clear_room,
+      cf_sync_set_content,
+      cf_sync_room_meta,
+      cf_sync_estimate_sizes,
       self_hosted_sync_auth,
       self_hosted_sync_list_devices,
       self_hosted_sync_revoke_device,

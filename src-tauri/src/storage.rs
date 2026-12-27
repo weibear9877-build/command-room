@@ -786,6 +786,9 @@ pub struct AppSettings {
   pub reply_sound_custom_data_url: Option<String>,
   #[serde(default)]
   pub notify_only_when_background: bool,
+  /// v36.2：本地消息提醒总开关（前端/本地新回复提示、本地通知与轻量震动反馈）。
+  #[serde(default = "default_true")]
+  pub local_reply_notify_enabled: bool,
   #[serde(default)]
   pub ai_note_access_enabled: bool,
   #[serde(default)]
@@ -855,6 +858,7 @@ impl Default for AppSettings {
       reply_sound_custom_name: None,
       reply_sound_custom_data_url: None,
       notify_only_when_background: false,
+      local_reply_notify_enabled: true,
       ai_note_access_enabled: false,
       relay_proxy: RelayProxyConfig::default(),
       webdav: WebDavConfig::default(),
@@ -878,6 +882,44 @@ impl Default for AppSettings {
   }
 }
 
+/// v36.2：Cloudflare 实时同步的 6 项独立内容勾选项（推送与拉取共用同一套持久化选择）。
+/// 铁律：取消勾选只影响本次推送上云的内容与拉取合并的字段，绝不删除本机已有的任何数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncContentSelection {
+  /// 账号与登录态（Cookie / OAuth 凭据 / FP 种子 / Pickle 短票）。
+  #[serde(default = "default_true")]
+  pub accounts_and_cookies: bool,
+  /// 代理与代理池配置。
+  #[serde(default = "default_true")]
+  pub proxies: bool,
+  /// 软件设置与界面偏好（应用配置 / Google Drive 授权 / 提示词 / 笔记）。
+  #[serde(default = "default_true")]
+  pub settings: bool,
+  /// 群聊名单与配置（群成员 / 角色 / 工作流 / 自动化）。
+  #[serde(default = "default_true")]
+  pub group_defs: bool,
+  /// 协议聊天记录（纯文字）。
+  #[serde(default = "default_true")]
+  pub chat_text: bool,
+  /// 聊天里的图片与附件（内联媒体 / 随包附件）。
+  #[serde(default = "default_true")]
+  pub chat_media: bool,
+}
+
+impl Default for SyncContentSelection {
+  fn default() -> Self {
+    Self {
+      accounts_and_cookies: true,
+      proxies: true,
+      settings: true,
+      group_defs: true,
+      chat_text: true,
+      chat_media: true,
+    }
+  }
+}
+
 /// v35：Cloudflare Worker 实时同步（Windows / iOS 通用）持久化配置。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -895,6 +937,9 @@ pub struct CfSyncConfig {
   /// 防止应用重启后重放同一份远端旧快照，覆盖本机离线修改的别名 / 代理 / 配置。
   #[serde(default)]
   pub last_applied_remote_at_ms: u64,
+  /// v36.2：6 项独立同步内容勾选（默认全开，保持与旧版行为一致）。
+  #[serde(default)]
+  pub content: SyncContentSelection,
 }
 
 /// v24：内置常用国内/局域网直连域名规则（仅在「国内网站直连」开关开启时生效）。
