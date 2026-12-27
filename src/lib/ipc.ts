@@ -54,6 +54,7 @@ import type {
   ScanQrResult,
   CfRoomMeta,
   CfSyncEstimate,
+  ChatMediaKinds,
   LoginCookieSyncResult,
   BrowserEnvConfig,
   MobileKernelConfig,
@@ -526,7 +527,7 @@ export const cfSyncStart = (url: string, passphrase: string) =>
 export const cfSyncStop = () => call<ManagerSnapshot>("cf_sync_stop");
 export const cfSyncSyncNow = () => call<ManagerSnapshot>("cf_sync_sync_now");
 export const cfSyncClearRoom = () => call<ManagerSnapshot>("cf_sync_clear_room");
-/** v36.2：保存 6 项独立同步内容勾选（推送与拉取共用）。 */
+/** v36.2：保存 6 项独立同步内容勾选（推送与拉取共用）；v38：新增图片/附件细分勾选 chatMediaKinds。 */
 export const cfSyncSetContent = (content: {
   accountsAndCookies: boolean;
   proxies: boolean;
@@ -534,6 +535,7 @@ export const cfSyncSetContent = (content: {
   groupDefs: boolean;
   chatText: boolean;
   chatMedia: boolean;
+  chatMediaKinds?: ChatMediaKinds | null;
 }) => call<ManagerSnapshot>("cf_sync_set_content", content);
 /** v36.2：云端占用面板（/meta，不含密文）。 */
 export const cfSyncRoomMeta = () => call<CfRoomMeta>("cf_sync_room_meta");
