@@ -337,9 +337,8 @@ export class HelmSyncRoom {
     return generation;
   }
 
-  /** v35.4/v36.2：写完全部新代号块后原子切换 manifest，最后清理旧代号与孤儿分块（释放存储）。 */
-  async switchManifestAndCleanup({ generation, chunkCount, totalChars, updatedAt, deviceId, deviceName, platform }) {
-    const genPrefix = `chunk:${generation}:`;
+  /** v35.4/v36.2：写完全部新代号块后原子切换 manifest，最后按块号清理旧代号（绝不把旧分块值读进内存）。 */
+  async switchManifestAndCleanup({ generation, chunkCount, totalChars, updatedAt, deviceId, deviceName, platform, previousGeneration = 0, previousChunkCount = 0 }) {
     await this.ctx.storage.put(MANIFEST_KEY, {
       version: 4,
       generation,
@@ -351,9 +350,23 @@ export class HelmSyncRoom {
       deviceName,
       platform,
     });
-    const staleKeys = ["ciphertext", "updatedAt", "deviceId", "deviceName", "platform"];
+    const staleKeys = ["ciphertext", "updatedAt", "deviceId", "deviceName", "platform", `${UPLOAD_PREFIX}${generation}`];
+    if (previousGeneration > 0 && previousGeneration !== generation && previousChunkCount > 0) {
+      for (let i = 0; i < previousChunkCount; i++) staleKeys.push(`chunk:${previousGeneration}:${i}`);
+      staleKeys.push(`${UPLOAD_PREFIX}${previousGeneration}`);
+    }
     try {
-      if (typeof this.ctx.storage.list === "function") {
+      // 优先使用 SQLite 仅查键名（零 value 内存开销），避免 list() 把旧/新全部大块载入 Worker 128MB 内存！
+      const genPrefix = `chunk:${generation}:`;
+      if (this.ctx.storage.sql && typeof this.ctx.storage.sql.exec === "function") {
+        const rows = this.ctx.storage.sql
+          .exec("SELECT key FROM kv WHERE key LIKE ? OR key LIKE ?", "chunk:%", `${UPLOAD_PREFIX}%`)
+          .toArray();
+        for (const r of rows) {
+          const k = r && typeof r.key === "string" ? r.key : "";
+          if (k && !k.startsWith(genPrefix)) staleKeys.push(k);
+        }
+      } else if (typeof this.ctx.storage.list === "function" && chunkCount * CHUNK_CHARS < 8 * 1024 * 1024) {
         const listedChunks = await this.ctx.storage.list({ prefix: "chunk:" });
         for (const key of listedChunks.keys()) {
           if (!key.startsWith(genPrefix)) staleKeys.push(key);
@@ -362,11 +375,14 @@ export class HelmSyncRoom {
         for (const key of listedUploads.keys()) staleKeys.push(key);
       }
     } catch {
-      // 列目录失败时仍按上面已知的旧键清理
+      // 键名枚举失败时仍按已知 previousGeneration 精确删除
     }
     try {
       const uniqueStale = [...new Set(staleKeys)];
-      if (uniqueStale.length) await this.ctx.storage.delete(uniqueStale);
+      // 分批 delete（每批最多 64 键）避免单批超出限制
+      for (let i = 0; i < uniqueStale.length; i += 64) {
+        await this.ctx.storage.delete(uniqueStale.slice(i, i + 64));
+      }
     } catch {
       // 清理失败不影响本次写入结果
     }
@@ -536,6 +552,7 @@ export class HelmSyncRoom {
       });
     }
     await this.ctx.storage.put(`chunk:${gen}:${index}`, chunk);
+    await this.ctx.storage.put(`chunkmeta:${gen}:${index}`, chunk.length);
     return json(200, {
       ok: true,
       room,
@@ -557,20 +574,22 @@ export class HelmSyncRoom {
     if (chunkCount <= 0 || chunkCount > MAX_CHUNKS || totalChars <= 0 || totalChars > MAX_TOTAL_CHARS) {
       return json(400, { ok: false, error: "invalid_upload_meta" });
     }
-    const keys = [];
-    for (let i = 0; i < chunkCount; i++) keys.push(`chunk:${gen}:${i}`);
-    const stored = await this.ctx.storage.get(keys);
-    const get = (k) => (stored && stored.get ? stored.get(k) : undefined);
+    // v36.2.1：零大内存校验！优先读轻量 chunkmeta:<gen>:<i>（仅整数长度），缺失时再逐块单读兜底，
+    // 绝不把所有 2MB 分块同时读进 Cloudflare Worker 128MB 内存（否则大包 commit 必爆 HTTP 500）。
     const missing = [];
     let total = 0;
     for (let i = 0; i < chunkCount; i++) {
-      const part = get(`chunk:${gen}:${i}`);
       const expected = expectedChunkLength(totalChars, chunkCount, i);
-      if (typeof part !== "string" || part.length !== expected) {
+      let len = await this.ctx.storage.get(`chunkmeta:${gen}:${i}`);
+      if (typeof len !== "number") {
+        const part = await this.ctx.storage.get(`chunk:${gen}:${i}`);
+        len = typeof part === "string" ? part.length : -1;
+      }
+      if (len !== expected) {
         missing.push(i);
         continue;
       }
-      total += part.length;
+      total += len;
     }
     if (missing.length > 0 || total !== totalChars) {
       return json(409, {
@@ -581,6 +600,7 @@ export class HelmSyncRoom {
         actualTotal: total,
       });
     }
+    const prevInfo = await this.readManifestInfo();
     const updatedAt = Number.isFinite(upload.updatedAt) ? Math.floor(upload.updatedAt) : 0;
     const deviceId = typeof upload.deviceId === "string" ? upload.deviceId.slice(0, 80) : "";
     const deviceName = typeof upload.deviceName === "string" ? upload.deviceName.slice(0, 120) : "";
@@ -593,7 +613,19 @@ export class HelmSyncRoom {
       deviceId,
       deviceName,
       platform,
+      previousGeneration: prevInfo.hasGeneration ? prevInfo.generation : 0,
+      previousChunkCount: prevInfo.chunkCount || 0,
     });
+    // 清理本代号的 chunkmeta（轻量键）
+    try {
+      const metaKeys = [];
+      for (let i = 0; i < chunkCount; i++) metaKeys.push(`chunkmeta:${gen}:${i}`);
+      for (let i = 0; i < metaKeys.length; i += 64) {
+        await this.ctx.storage.delete(metaKeys.slice(i, i + 64));
+      }
+    } catch {
+      // 忽略
+    }
     this.broadcast(
       { type: "updated", updatedAt, deviceId, deviceName, platform, size: totalChars },
       deviceId
