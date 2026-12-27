@@ -67,7 +67,8 @@ const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, 
 
 // ---------- snapshot / state ----------
 export const getManagerState = () => call<ManagerSnapshot>("get_manager_state");
-export const setModalActive = (active: boolean) => call<ManagerSnapshot>("set_modal_active", { active });
+// v38：桌面端返回 null（不再为弹窗开关返回整份快照）；移动端仍返回最新快照。
+export const setModalActive = (active: boolean) => call<ManagerSnapshot | null>("set_modal_active", { active });
 export const setDesktopDrawerOpen = (open: boolean) => call<void>("set_desktop_drawer_open", { open });
 export const setDesktopLeftPaneWidth = (args: {
   width: number;

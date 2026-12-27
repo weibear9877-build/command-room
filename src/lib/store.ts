@@ -17,6 +17,7 @@ import { loadCueAgentAvatarPrefs } from "./cue";
 import { onEvent } from "./ipc";
 import { notifyLocalReply } from "./localNotify";
 import { tBackend } from "../i18n";
+import { useActivePoll } from "./activePoll";
 
 export type PlatformFilter = string;
 
@@ -92,6 +93,9 @@ export interface AppState {
   iosTab: IosTab;
   /** v37：iOS 端是否处于全屏聊天页（false = 主 Tab 列表 / 同步 / 设置；true = 进入某个单聊或群聊）。 */
   iosChatOpen: boolean;
+  /** v38（H7）：流式回复的文本覆盖（key = `${ownerKey}#${msgId}` → 累计正文）。
+   *  60fps 的流式事件只更新这一独立槽位，不再重建整份 snapshot、不连累 Sidebar / TitleBar / Dock 重绘。 */
+  streamText: Record<string, string>;
 }
 
 const FP_SPLIT_LAYOUT_KEY = "maam_fp_split_layout_v1";
@@ -302,6 +306,7 @@ let state: AppState = {
   hiddenProviders: loadHiddenProviders(),
   iosTab: "messages",
   iosChatOpen: false,
+  streamText: {},
 };
 
 const listeners = new Set<() => void>();
@@ -417,6 +422,7 @@ export async function refreshFpRunningUuids(): Promise<void> {
 }
 
 /** v33.2：订阅后端运行窗口变化事件 `fp-running-changed` + 3 秒低频兜底同步。 */
+/** v38（M4）：3 秒兜底轮询改走 useActivePoll——仅页面可见且窗口聚焦时才发 IPC，后台/最小化零开销。 */
 export function useFpRunningWatcher(): void {
   useEffect(() => {
     let disposed = false;
@@ -424,15 +430,14 @@ export function useFpRunningWatcher(): void {
     const unlistenPromise = onEvent("fp-running-changed", () => {
       if (!disposed) void refreshFpRunningUuids();
     });
-    const timer = window.setInterval(() => {
-      if (!disposed) void refreshFpRunningUuids();
-    }, 3000);
     return () => {
       disposed = true;
-      window.clearInterval(timer);
       void unlistenPromise.then((fn) => fn()).catch(() => {});
     };
   }, []);
+  useActivePoll(() => {
+    void refreshFpRunningUuids();
+  }, 3000);
 }
 
 export function getState(): AppState {
@@ -673,12 +678,33 @@ export function acceptSnapshot(next: ManagerSnapshot | null | undefined, force =
     if (!exists) state = { ...state, platformFilter: "all" };
   }
   reconcileUnreadFromSnapshot(next);
+  // v38（H7）：清理已经定稿的流式文本覆盖（后端快照已接管该消息），避免残留覆盖 / 内存增长。
+  if (Object.keys(state.streamText).length > 0) {
+    let pruned: Record<string, string> | null = null;
+    for (const k of Object.keys(state.streamText)) {
+      const sep = k.lastIndexOf("#");
+      const ownerKey = sep > 0 ? k.slice(0, sep) : "";
+      const msgId = sep > 0 ? k.slice(sep + 1) : "";
+      const m = ownerKey && msgId ? findStreamMessage(next, ownerKey, msgId) : undefined;
+      if (!m || !STREAMING_STATUSES.includes(m.status)) {
+        if (!pruned) pruned = { ...state.streamText };
+        delete pruned[k];
+      }
+    }
+    if (pruned) state = { ...state, streamText: pruned };
+  }
   emit();
   return true;
 }
 
 // ---------- modal ----------
 let modalActiveSynced = false;
+
+/** v38：桌面端（windows / macos / linux）与移动端区分。 */
+function isMobileShell(): boolean {
+  const p = state.snapshot?.platform;
+  return p === "ios" || p === "android";
+}
 
 function modalLayerActive(): boolean {
   return state.modal.kind !== "none" || state.confirm !== null;
@@ -690,8 +716,9 @@ async function syncModalLayerActive(wasActive: boolean): Promise<void> {
   if (wasActive !== isActive || modalActiveSynced !== isActive) {
     modalActiveSynced = isActive;
     try {
+      // v38：桌面端返回 null，只在非空时接受快照，避免无谓的全树重绘。
       const snap = await api.setModalActive(isActive);
-      acceptSnapshot(snap);
+      if (snap) acceptSnapshot(snap);
     } catch {
       // ignore — native windows stay hidden only while modal is open
     }
@@ -730,6 +757,8 @@ export function confirmAction(title: string, message: string, confirmLabel: stri
   // v35.5：确认框使用独立叠加槽位 state.confirm，绝不覆盖 / 关闭底下正在打开的设置或管理弹窗。
   const wasActive = modalLayerActive();
   setState({ confirm: { title, message, confirmLabel, danger, onConfirm } });
+  // v38（H1）：桌面端确认框开关不再调用 set_modal_active（不再触发一次全量快照往返 + 全树重绘）。
+  if (!isMobileShell()) return;
   void syncModalLayerActive(wasActive);
 }
 
@@ -737,6 +766,7 @@ export function closeConfirm(): void {
   if (state.confirm === null) return;
   const wasActive = modalLayerActive();
   setState({ confirm: null });
+  if (!isMobileShell()) return;
   void syncModalLayerActive(wasActive);
 }
 
@@ -1061,8 +1091,48 @@ export function setCueAvatarPref(uid: string | null, name: string | null, value:
 }
 
 // ---------- streaming text (throttled to animation frames) ----------
+// v38（H7）：流式文本不再重建整份 snapshot（原实现每帧 groupChats.map / cueDirectChats.map + 新 snapshot 引用，
+// 会让 Sidebar / TitleBar / Dock 等所有订阅 snapshot 的组件跟着 60fps 重绘）。
+// 现在只更新独立槽位 state.streamText；只有聊天窗（DirectChatPane / GroupChatPane）订阅它并套用到对应消息上。
+const STREAMING_STATUSES = ["streaming", "queued", "sending"];
 const pendingStreams = new Map<string, { key: string; id: string; content: string }>();
 let streamRaf: number | null = null;
+
+function findStreamMessage(snap: ManagerSnapshot, key: string, id: string): GroupChatMessage | undefined {
+  if (key.startsWith("group:")) {
+    const gid = key.slice("group:".length);
+    return snap.groupChats.find((g) => g.id === gid)?.messages.find((m) => m.id === id);
+  }
+  const chat = (snap.cueDirectChats ?? []).find(
+    (c) => `direct:${c.providerId ?? "cue"}:${c.accountUuid}` === key
+  );
+  if (!chat) return undefined;
+  const hit = chat.messages.find((m) => m.id === id);
+  if (hit) return hit;
+  for (const topic of chat.archivedTopics ?? []) {
+    const inTopic = topic.messages.find((m) => m.id === id);
+    if (inTopic) return inTopic;
+  }
+  return undefined;
+}
+
+/** v38（H7）：把流式文本覆盖套用到消息列表上（仅对仍在 streaming/queued/sending 的消息生效；定稿后由后端快照接管）。 */
+export function applyStreamOverrides(
+  key: string,
+  messages: GroupChatMessage[],
+  streamText: Record<string, string>
+): GroupChatMessage[] {
+  let changed = false;
+  const prefix = `${key}#`;
+  const out = messages.map((m) => {
+    if (!STREAMING_STATUSES.includes(m.status)) return m;
+    const content = streamText[`${prefix}${m.id}`];
+    if (content === undefined || content === m.content) return m;
+    changed = true;
+    return { ...m, status: "streaming" as const, content };
+  });
+  return changed ? out : messages;
+}
 
 function flushStreams(): void {
   streamRaf = null;
@@ -1070,40 +1140,16 @@ function flushStreams(): void {
   if (!snap || pendingStreams.size === 0) return;
   const updates = Array.from(pendingStreams.values());
   pendingStreams.clear();
-  let nextSnap = snap;
-  let changed = false;
+  const cur = state.streamText;
+  let nextStream: Record<string, string> | null = null;
   for (const upd of updates) {
-    const isGroup = upd.key.startsWith("group:");
-    if (isGroup) {
-      const groupId = upd.key.slice("group:".length);
-      const groups = nextSnap.groupChats.map((g) => {
-        if (g.id !== groupId) return g;
-        const messages = g.messages.map((m) => {
-          if (m.id !== upd.id) return m;
-          if (!["streaming", "queued", "sending"].includes(m.status)) return m;
-          changed = true;
-          return { ...m, status: "streaming" as const, content: upd.content };
-        });
-        return messages === g.messages ? g : { ...g, messages };
-      });
-      if (groups !== nextSnap.groupChats) nextSnap = { ...nextSnap, groupChats: groups };
-    } else {
-      const chats = (nextSnap.cueDirectChats ?? []).map((chat) => {
-        const ck = `direct:${chat.providerId ?? "cue"}:${chat.accountUuid}`;
-        if (ck !== upd.key) return chat;
-        const messages = chat.messages.map((m) => {
-          if (m.id !== upd.id) return m;
-          if (!["streaming", "queued", "sending"].includes(m.status)) return m;
-          changed = true;
-          return { ...m, status: "streaming" as const, content: upd.content };
-        });
-        return messages === chat.messages ? chat : { ...chat, messages };
-      });
-      if (chats !== nextSnap.cueDirectChats) nextSnap = { ...nextSnap, cueDirectChats: chats };
-    }
+    const msg = findStreamMessage(snap, upd.key, upd.id);
+    if (!msg || !STREAMING_STATUSES.includes(msg.status)) continue;
+    if (!nextStream) nextStream = { ...cur };
+    nextStream[`${upd.key}#${upd.id}`] = upd.content;
   }
-  if (changed) {
-    state = { ...state, snapshot: nextSnap };
+  if (nextStream) {
+    state = { ...state, streamText: nextStream };
     emit();
   }
 }
