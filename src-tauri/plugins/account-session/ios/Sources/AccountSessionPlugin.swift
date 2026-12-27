@@ -1,7 +1,9 @@
 import AuthenticationServices
+import AVFoundation
 import Foundation
 import Photos
 import Security
+import Speech
 import Tauri
 import UIKit
 import WebKit
@@ -257,6 +259,186 @@ enum IosMediaSaver {
 @_cdecl("init_plugin_account_session")
 func initPlugin() -> Plugin {
   return AccountSessionPlugin()
+}
+
+/// v39：iOS 输入框语音听写（连续语音转文字）——点一下开始、再点一下（或点发送）停止。
+/// - 使用系统 SFSpeechRecognizer（中文优先），部分结果实时通过事件通道回传；
+/// - 优先在线高精度识别（requiresOnDeviceRecognition = false），iOS 16+ 自动标点 + 听写提示。
+final class VoiceDictationManager {
+  static let shared = VoiceDictationManager()
+
+  private let audioEngine = AVAudioEngine()
+  private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+  private var recognitionTask: SFSpeechRecognitionTask?
+  private var recognizer: SFSpeechRecognizer?
+  private var tapInstalled = false
+  private var listening = false
+
+  private init() {}
+
+  func start() {
+    if Thread.isMainThread {
+      requestPermissionsAndStart()
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        self?.requestPermissionsAndStart()
+      }
+    }
+  }
+
+  func stop() {
+    let run = { [weak self] in
+      self?.stopInternal(emitState: true, error: nil)
+    }
+    if Thread.isMainThread {
+      run()
+    } else {
+      DispatchQueue.main.async(execute: run)
+    }
+  }
+
+  private func requestPermissionsAndStart() {
+    if listening {
+      stopInternal(emitState: false, error: nil)
+    }
+    SFSpeechRecognizer.requestAuthorization { [weak self] speechStatus in
+      DispatchQueue.main.async {
+        guard let self = self else { return }
+        guard speechStatus == .authorized else {
+          AccountSessionCoordinator.shared.emitVoiceDictationState(
+            listening: false,
+            error: AccountSessionLanguage.text(
+              "未获得语音识别权限，请在系统设置中允许 Helm 使用语音识别",
+              "Speech recognition permission was denied. Please allow Helm in Settings."
+            )
+          )
+          return
+        }
+        AVAudioSession.sharedInstance().requestRecordPermission { granted in
+          DispatchQueue.main.async {
+            guard let self = self else { return }
+            guard granted else {
+              AccountSessionCoordinator.shared.emitVoiceDictationState(
+                listening: false,
+                error: AccountSessionLanguage.text(
+                  "未获得麦克风权限，请在系统设置中允许 Helm 使用麦克风",
+                  "Microphone permission was denied. Please allow Helm in Settings."
+                )
+              )
+              return
+            }
+            self.beginListening()
+          }
+        }
+      }
+    }
+  }
+
+  private func beginListening() {
+    stopInternal(emitState: false, error: nil)
+    let rec = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
+    guard let recognizer = rec, recognizer.isAvailable else {
+      AccountSessionCoordinator.shared.emitVoiceDictationState(
+        listening: false,
+        error: AccountSessionLanguage.text(
+          "当前设备暂时无法使用语音识别，请稍后重试",
+          "Speech recognition is not available right now. Please try again."
+        )
+      )
+      return
+    }
+    self.recognizer = recognizer
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    request.shouldReportPartialResults = true
+    request.requiresOnDeviceRecognition = false
+    if #available(iOS 16.0, *) {
+      request.addsPunctuation = true
+      request.taskHint = .dictation
+    }
+    recognitionRequest = request
+
+    let audioSession = AVAudioSession.sharedInstance()
+    do {
+      try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
+      try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+      let inputNode = audioEngine.inputNode
+      let format = inputNode.outputFormat(forBus: 0)
+      if tapInstalled {
+        inputNode.removeTap(onBus: 0)
+        tapInstalled = false
+      }
+      inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        self?.recognitionRequest?.append(buffer)
+      }
+      tapInstalled = true
+      audioEngine.prepare()
+      try audioEngine.start()
+    } catch {
+      stopInternal(emitState: false, error: nil)
+      AccountSessionCoordinator.shared.emitVoiceDictationState(
+        listening: false,
+        error: AccountSessionLanguage.text(
+          "无法启动麦克风：\(error.localizedDescription)",
+          "Could not start the microphone: \(error.localizedDescription)"
+        )
+      )
+      return
+    }
+
+    listening = true
+    AccountSessionCoordinator.shared.emitVoiceDictationState(listening: true, error: nil)
+
+    recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+      DispatchQueue.main.async {
+        guard let self = self else { return }
+        if let result = result {
+          let text = result.bestTranscription.formattedString
+          AccountSessionCoordinator.shared.emitVoiceDictationText(text: text, isFinal: result.isFinal)
+          if result.isFinal {
+            self.stopInternal(emitState: true, error: nil)
+            return
+          }
+        }
+        if let error = error, self.listening {
+          let ns = error as NSError
+          self.stopInternal(emitState: false, error: nil)
+          // 用户主动停止 / 音频收尾时系统常报 1110、216、301，属正常结束，不提示错误。
+          if ns.code != 1110 && ns.code != 216 && ns.code != 301 {
+            AccountSessionCoordinator.shared.emitVoiceDictationState(
+              listening: false,
+              error: AccountSessionLanguage.text(
+                "语音识别中断：\(error.localizedDescription)",
+                "Speech recognition stopped: \(error.localizedDescription)"
+              )
+            )
+          } else {
+            AccountSessionCoordinator.shared.emitVoiceDictationState(listening: false, error: nil)
+          }
+        }
+      }
+    }
+  }
+
+  private func stopInternal(emitState: Bool, error: String?) {
+    let wasListening = listening
+    listening = false
+    if audioEngine.isRunning {
+      audioEngine.stop()
+    }
+    if tapInstalled {
+      audioEngine.inputNode.removeTap(onBus: 0)
+      tapInstalled = false
+    }
+    recognitionRequest?.endAudio()
+    recognitionRequest = nil
+    recognitionTask?.cancel()
+    recognitionTask = nil
+    recognizer = nil
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    if emitState && (wasListening || error != nil) {
+      AccountSessionCoordinator.shared.emitVoiceDictationState(listening: false, error: error)
+    }
+  }
 }
 
 public class AccountSessionPlugin: Plugin {
@@ -1442,6 +1624,21 @@ public class AccountSessionPlugin: Plugin {
       }
     } catch {
       invoke.reject(AccountSessionLanguage.text("解析保存参数失败", "Invalid save arguments"))
+    }
+  }
+
+  // v39：iOS 输入框语音听写——点一下开始连续识别，再点一下停止。
+  @objc public func startVoiceDictation(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      VoiceDictationManager.shared.start()
+      invoke.resolve()
+    }
+  }
+
+  @objc public func stopVoiceDictation(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      VoiceDictationManager.shared.stop()
+      invoke.resolve()
     }
   }
 

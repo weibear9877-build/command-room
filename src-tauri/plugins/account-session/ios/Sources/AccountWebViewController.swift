@@ -418,6 +418,33 @@ final class AccountSessionCoordinator {
     ]))
   }
 
+  // v39：iOS 输入框语音听写 —— 实时识别结果（部分 / 最终）经同一事件通道回传。
+  func emitVoiceDictationText(text: String, isFinal: Bool) {
+    lock.lock()
+    let ch = eventChannel
+    lock.unlock()
+    ch?.send(.dictionary([
+      "kind": "voiceDictationText",
+      "text": text,
+      "isFinal": isFinal,
+    ]))
+  }
+
+  // v39：iOS 输入框语音听写 —— 监听状态变化（开始 / 停止 / 错误信息）。
+  func emitVoiceDictationState(listening: Bool, error: String?) {
+    lock.lock()
+    let ch = eventChannel
+    lock.unlock()
+    var payload: JsonObject = [
+      "kind": "voiceDictationState",
+      "listening": listening,
+    ]
+    if let error = error, !error.isEmpty {
+      payload["error"] = error
+    }
+    ch?.send(.dictionary(payload))
+  }
+
   func emitExternalAuthUnavailable(spec: MobileAccountSessionSpec, reason: String, url: String? = nil) {
     var payload: JsonObject = [
       "kind": "externalAuthUnavailable",
