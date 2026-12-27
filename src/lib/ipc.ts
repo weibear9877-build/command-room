@@ -52,6 +52,8 @@ import type {
   GoogleDriveAuthResult,
   LanSyncShareInfo,
   ScanQrResult,
+  CfRoomMeta,
+  CfSyncEstimate,
   LoginCookieSyncResult,
   BrowserEnvConfig,
   MobileKernelConfig,
@@ -523,6 +525,19 @@ export const cfSyncStart = (url: string, passphrase: string) =>
 export const cfSyncStop = () => call<ManagerSnapshot>("cf_sync_stop");
 export const cfSyncSyncNow = () => call<ManagerSnapshot>("cf_sync_sync_now");
 export const cfSyncClearRoom = () => call<ManagerSnapshot>("cf_sync_clear_room");
+/** v36.2：保存 6 项独立同步内容勾选（推送与拉取共用）。 */
+export const cfSyncSetContent = (content: {
+  accountsAndCookies: boolean;
+  proxies: boolean;
+  settings: boolean;
+  groupDefs: boolean;
+  chatText: boolean;
+  chatMedia: boolean;
+}) => call<ManagerSnapshot>("cf_sync_set_content", content);
+/** v36.2：云端占用面板（/meta，不含密文）。 */
+export const cfSyncRoomMeta = () => call<CfRoomMeta>("cf_sync_room_meta");
+/** v36.2：推送前每类内容预估体积。 */
+export const cfSyncEstimateSizes = () => call<CfSyncEstimate>("cf_sync_estimate_sizes");
 
 export const exportSyncBundle = (args: {
   passphrase: string;

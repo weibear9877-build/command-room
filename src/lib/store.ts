@@ -15,6 +15,7 @@ import { applyTheme, loadSavedTheme, type ThemeMode } from "./theme";
 import { isCustomProviderId } from "./quota";
 import { loadCueAgentAvatarPrefs } from "./cue";
 import { onEvent } from "./ipc";
+import { notifyLocalReply } from "./localNotify";
 import { tBackend } from "../i18n";
 
 export type PlatformFilter = string;
@@ -518,28 +519,52 @@ function collectAssistantTs(messages: GroupChatMessage[]): number {
   return ts;
 }
 
+function lastAssistantPreview(messages: GroupChatMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.role === "assistant") {
+      const text = (m.content ?? "").trim().replace(/\s+/g, " ");
+      if (text) return text.slice(0, 80);
+      if (m.media?.length) return "[附件]";
+    }
+  }
+  return "";
+}
+
 function reconcileUnreadFromSnapshot(next: ManagerSnapshot): void {
   const prevUnread = { ...state.unread };
   let changed = false;
   const active = activeChatOwner();
-  const entries: Array<{ ownerKey: string; unreadKey: string; chatOwner: string; messages: GroupChatMessage[] }> = [];
+  const entries: Array<{
+    ownerKey: string;
+    unreadKey: string;
+    chatOwner: string;
+    messages: GroupChatMessage[];
+    title: string;
+  }> = [];
   for (const g of next.groupChats) {
     entries.push({
       ownerKey: ownerKeyForGroup(g.id),
       unreadKey: ownerKeyForGroup(g.id),
       chatOwner: chatOwnerKeyForGroup(g.id),
       messages: g.messages,
+      title: g.name,
     });
   }
   for (const dc of next.cueDirectChats ?? []) {
     const pid = dc.providerId ?? "cue";
+    const acc = next.accounts.find((a) => a.providerId === pid && a.uuid === dc.accountUuid);
     entries.push({
       ownerKey: ownerKeyForDirect(pid, dc.accountUuid),
       unreadKey: ownerKeyForDirect(pid, dc.accountUuid),
       chatOwner: chatOwnerKeyForDirect(pid, dc.accountUuid),
       messages: dc.messages,
+      title: acc?.alias?.trim() || pid,
     });
   }
+  // v36.2：本地消息提醒开关（设置里持久化；关闭后不弹本地通知、不震动，未读角标照常）。
+  const notifyAllowed = next.settings?.localReplyNotifyEnabled !== false;
+  const newReplies: Array<{ title: string; body: string }> = [];
   for (const e of entries) {
     const ts = collectAssistantTs(e.messages);
     const prevTs = lastSeenMessageTs.get(e.ownerKey);
@@ -560,6 +585,7 @@ function reconcileUnreadFromSnapshot(next: ManagerSnapshot): void {
       if (prevTs !== undefined) {
         prevUnread[e.unreadKey] = (prevUnread[e.unreadKey] ?? 0) + 1;
         changed = true;
+        newReplies.push({ title: e.title, body: lastAssistantPreview(e.messages) });
       }
     } else if (prevTs === undefined) {
       lastSeenMessageTs.set(e.ownerKey, ts);
@@ -570,6 +596,13 @@ function reconcileUnreadFromSnapshot(next: ManagerSnapshot): void {
     state = { ...state, unread: prevUnread };
   }
   unreadInitialized = true;
+  if (notifyAllowed && newReplies.length > 0) {
+    const first = newReplies[0];
+    notifyLocalReply(
+      newReplies.length > 1 ? `${first.title} +${newReplies.length - 1}` : first.title,
+      first.body || "收到新回复"
+    );
+  }
 }
 
 export function clearUnread(target: "group" | "acc", providerId: string, uuid: string): void {
@@ -1150,6 +1183,8 @@ function installPrimedListeners(): void {
   void onEvent("notification-open-target", (t) => handleNotificationOpenTarget(t)).catch(() => {});
   void onEvent("ai-reply-notify", (payload: AiReplyNotificationPayload) => {
     const snap = state.snapshot;
+    // v36.2：「本地消息提醒」开关关闭时不再触发任何前端提醒/声音/震动。
+    if (snap?.settings.localReplyNotifyEnabled === false) return;
     if (!snap?.settings.replyNotificationEnabled) return;
     if (payload.playSound !== false && snap.settings.replySoundEnabled) playReplyChime();
   }).catch(() => {});
