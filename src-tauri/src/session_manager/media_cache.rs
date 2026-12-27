@@ -150,7 +150,12 @@ impl SessionManager {
     if let Some(dir) = new_dir {
       locked.media_cache_dir_cache = dir;
     }
-    if let Ok(mut map) = locked.media_cache_exists_cache.lock() {
+    {
+      // 单独作用域：让内存缓存锁守卫在 `locked` 释放前先释放（否则 E0597 临时值生命周期报错）。
+      let mut map = locked
+        .media_cache_exists_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
       map.clear();
     }
   }
