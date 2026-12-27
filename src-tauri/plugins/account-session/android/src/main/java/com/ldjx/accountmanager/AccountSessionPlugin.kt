@@ -796,7 +796,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             totalRead += n
-                            if (totalRead > 24 * 1024 * 1024) {
+                            // v36.2：Google Drive / 旧整包同步兼容安全垫从 24MB 提高到 68MB；日常 Cloudflare 分段拉取每块只有 ~2MB。
+                            if (totalRead > 68 * 1024 * 1024) {
                                 throw IllegalStateException(AccountSessionLanguage.text("响应内容过大", "Response body too large"))
                             }
                             out.write(buf, 0, n)
