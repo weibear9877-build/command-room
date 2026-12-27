@@ -188,6 +188,25 @@ pub struct CfSyncEstimate {
   pub chat_text: u64,
   #[serde(default)]
   pub chat_media: u64,
+  /// v38：图片/附件 9 个细分类型的预估字节数。
+  #[serde(default)]
+  pub media_image: u64,
+  #[serde(default)]
+  pub media_video: u64,
+  #[serde(default)]
+  pub media_audio: u64,
+  #[serde(default)]
+  pub media_word: u64,
+  #[serde(default)]
+  pub media_ppt: u64,
+  #[serde(default)]
+  pub media_excel: u64,
+  #[serde(default)]
+  pub media_pdf: u64,
+  #[serde(default)]
+  pub media_archive: u64,
+  #[serde(default)]
+  pub media_other: u64,
   #[serde(default)]
   pub total_bytes: u64,
   #[serde(default)]
@@ -1204,6 +1223,7 @@ impl SessionManager {
   }
 
   /// v36.2：保存 6 项独立同步内容勾选（推送与拉取共用同一套持久化选择，默认全开）。
+  /// v38：`chat_media_kinds` 为图片/附件 6 个细分类型勾选（None = 全开，兼容旧前端）。
   #[allow(clippy::too_many_arguments)]
   pub async fn cf_sync_set_content(
     self: &Arc<Self>,
@@ -1214,15 +1234,19 @@ impl SessionManager {
     group_defs: bool,
     chat_text: bool,
     chat_media: bool,
+    chat_media_kinds: Option<crate::storage::ChatMediaKinds>,
   ) -> Result<ManagerSnapshot, String> {
+    // v38：核心同步（账号与登录态 / 代理与代理池 / 群聊名单与配置）锁定开启，软件设置与界面偏好恒不同步（settings 恒 false）。
     let next = crate::storage::SyncContentSelection {
-      accounts_and_cookies,
-      proxies,
-      settings,
-      group_defs,
+      accounts_and_cookies: true,
+      proxies: true,
+      settings: false,
+      group_defs: true,
       chat_text,
       chat_media,
+      chat_media_kinds,
     };
+    let _ = (accounts_and_cookies, proxies, settings, group_defs);
     {
       let mut locked = self.inner.lock().await;
       let prev = locked.store.settings.cf_sync.content.clone();
@@ -1276,6 +1300,8 @@ impl SessionManager {
     }
     // 6 类内容的明文字节数估算（对同一份 payload 按字段序列化统计，不再反复打包 / 加密）。
     let cats = crate::sync_bundle::estimate_sync_payload_categories(&payload);
+    // v38：图片/附件 6 个细分类型的估算字节数。
+    let media_kinds = crate::sync_bundle::estimate_chat_media_kind_bytes(&payload);
     // 整包仅真实加密 1 次（在 spawn_blocking 里）得到与推送口径一致的密文长度。
     let pass_owned = pass.clone();
     let full_len = tokio::task::spawn_blocking(move || {
@@ -1291,6 +1317,15 @@ impl SessionManager {
       group_defs: cats[3],
       chat_text: cats[4],
       chat_media: cats[5],
+      media_image: media_kinds[0],
+      media_video: media_kinds[1],
+      media_audio: media_kinds[2],
+      media_word: media_kinds[3],
+      media_ppt: media_kinds[4],
+      media_excel: media_kinds[5],
+      media_pdf: media_kinds[6],
+      media_archive: media_kinds[7],
+      media_other: media_kinds[8],
       total_bytes: full_len,
       chunk_count: ((full_len as usize + CF_SYNC_CHUNK_CHARS - 1) / CF_SYNC_CHUNK_CHARS).max(1) as u32,
       chunk_chars: CF_SYNC_CHUNK_CHARS as u32,

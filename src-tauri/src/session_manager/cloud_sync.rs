@@ -411,17 +411,23 @@ impl SessionManager {
     sel: &crate::storage::SyncContentSelection,
     account_keys: Option<&[String]>,
   ) -> Result<(crate::sync_bundle::SyncBundlePayload, usize), String> {
+    // v38：归一化勾选——核心同步（账号 / 代理 / 群聊）锁定开启，软件设置与界面偏好恒不同步（settings 恒 false）。
+    let mut effective = sel.clone();
+    effective.accounts_and_cookies = true;
+    effective.proxies = true;
+    effective.group_defs = true;
+    effective.settings = false;
     let (mut payload, count) = self
       .build_sync_bundle_payload(
         app,
-        sel.proxies,
+        effective.proxies,
         account_keys,
         true,
-        sel.settings,
+        effective.settings,
       )
       .await?;
-    payload.sync_selection = Some(sel.clone());
-    crate::sync_bundle::filter_sync_payload_by_selection(&mut payload, sel);
+    payload.sync_selection = Some(effective.clone());
+    crate::sync_bundle::filter_sync_payload_by_selection(&mut payload, &effective);
     Ok((payload, count))
   }
 
@@ -544,17 +550,44 @@ impl SessionManager {
       .sync_selection
       .clone()
       .unwrap_or_else(crate::storage::SyncContentSelection::default);
+    let from_cf_content = selection.is_some();
     let local_sel = selection.unwrap_or_default();
-    let sel = crate::storage::SyncContentSelection {
-      accounts_and_cookies: sender_sel.accounts_and_cookies && local_sel.accounts_and_cookies,
-      proxies: sender_sel.proxies && local_sel.proxies,
-      settings: sender_sel.settings && local_sel.settings,
-      group_defs: sender_sel.group_defs && local_sel.group_defs,
-      chat_text: sender_sel.chat_text && local_sel.chat_text,
-      chat_media: sender_sel.chat_media && local_sel.chat_media,
+    // v38：图片/附件细分类型也取「发送端 ∩ 本机」交集（旧包缺字段 / 未设置 = 全开）。
+    let media_kinds = sender_sel
+      .effective_media_kinds()
+      .and(&local_sel.effective_media_kinds());
+    let sel = if from_cf_content {
+      // v38：Cloudflare 实时同步新口径——核心同步（账号 / 代理 / 群聊）锁定开启，软件设置与界面偏好不同步（settings 恒 false），
+      // 只按「文字 + 图片/视频/Word/PDF/Excel/其他附件」7 项取两端交集。
+      crate::storage::SyncContentSelection {
+        accounts_and_cookies: true,
+        proxies: true,
+        settings: false,
+        group_defs: true,
+        chat_text: sender_sel.chat_text && local_sel.chat_text,
+        chat_media: sender_sel.chat_media && local_sel.chat_media,
+        chat_media_kinds: Some(media_kinds),
+      }
+    } else {
+      // 谷歌云盘 / 备份导入：沿用旧口径（发送端选择 ∩ 本机默认全开）。
+      crate::storage::SyncContentSelection {
+        accounts_and_cookies: sender_sel.accounts_and_cookies && local_sel.accounts_and_cookies,
+        proxies: sender_sel.proxies && local_sel.proxies,
+        settings: sender_sel.settings && local_sel.settings,
+        group_defs: sender_sel.group_defs && local_sel.group_defs,
+        chat_text: sender_sel.chat_text && local_sel.chat_text,
+        chat_media: sender_sel.chat_media && local_sel.chat_media,
+        chat_media_kinds: Some(media_kinds),
+      }
     };
     let include_proxy = include_proxy && sel.proxies;
-    let include_full_config = include_full_config && sel.settings;
+    // v38：Cloudflare 实时同步不再合并软件设置（sel.settings=false）；include_full_config 仍保留给
+    // 外部代理等既有开关判定，而发送端已把 payload.app_config 剔除（None），不会恢复任何应用设置。
+    let include_full_config = if from_cf_content {
+      include_full_config
+    } else {
+      include_full_config && sel.settings
+    };
     let mut added_accounts = 0usize;
     let mut updated_accounts = 0usize;
     let mut merged_groups = 0usize;
@@ -596,6 +629,9 @@ impl SessionManager {
         }
       }
       payload.sync_media_blobs.clear();
+    } else if !media_kinds.all_enabled() {
+      // v38：按细分类型交集裁剪（例如本机或发送端关闭「视频」→ 远端视频附件不再合并）。
+      crate::sync_bundle::filter_payload_media_by_kinds(&mut payload, &media_kinds);
     }
     // v35.2：随同步包内嵌的小体积本地附件（正文见 sync_media_blobs），导入后写入本机媒体缓存目录。
     let embedded_media_blobs = if sel.chat_media {
