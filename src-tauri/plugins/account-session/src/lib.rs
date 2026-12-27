@@ -104,6 +104,20 @@ pub enum MobileSessionEvent {
   },
   #[serde(rename_all = "camelCase")]
   AppForegrounded {},
+  /// v39：iOS 输入框语音听写 —— 实时识别文本（部分 / 最终）。
+  #[serde(rename_all = "camelCase")]
+  VoiceDictationText {
+    text: String,
+    #[serde(default)]
+    is_final: bool,
+  },
+  /// v39：iOS 输入框语音听写 —— 监听状态（开始 / 停止 / 错误）。
+  #[serde(rename_all = "camelCase")]
+  VoiceDictationState {
+    listening: bool,
+    #[serde(default)]
+    error: Option<String>,
+  },
   #[serde(rename_all = "camelCase")]
   UpdateProgress {
     stage: String,
@@ -548,6 +562,30 @@ pub async fn scan_qr_code(app: &AppHandle) -> Result<MobileScanQrResponse, Strin
     .0
     .run_mobile_plugin_async("scanQrCode", serde_json::json!({}))
     .await
+    .map_err(|e| e.to_string())
+}
+
+/// v39：iOS 输入框语音听写（连续识别，点一下开始）。
+#[cfg(target_os = "ios")]
+pub async fn start_voice_dictation(app: &AppHandle) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>("startVoiceDictation", serde_json::json!({}))
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// v39：iOS 输入框语音听写（点一下停止）。
+#[cfg(target_os = "ios")]
+pub async fn stop_voice_dictation(app: &AppHandle) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>("stopVoiceDictation", serde_json::json!({}))
+    .await
+    .map(|_| ())
     .map_err(|e| e.to_string())
 }
 
