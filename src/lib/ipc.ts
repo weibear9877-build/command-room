@@ -569,6 +569,9 @@ export const pullLanSyncShare = (args: {
   includeFullConfig?: boolean;
 }) => call<ImportSyncBundleResponse>("pull_lan_sync_share", args);
 export const scanSyncQrCode = () => call<ScanQrResult>("scan_sync_qr_code");
+// v39：iOS 输入框语音听写（连续语音转文字，点一下开始、再点一下 / 点发送停止）。
+export const startVoiceDictation = () => call<void>("start_voice_dictation");
+export const stopVoiceDictation = () => call<void>("stop_voice_dictation");
 
 export const testCloudSync = (config: CloudSyncRequestConfig) =>
   call<CloudSyncTestResult>("test_cloud_sync", { config });
@@ -623,6 +626,9 @@ type EventMap = {
   "fp-running-changed": FpRunningUuidsEvent;
   "proxy-pool-node-test": ProxyPoolNodeTestProgressPayload;
   "update-progress": UpdateProgressEvent;
+  // v39：iOS 输入框语音听写（连续识别，点一下开始 / 再点一下停止）。
+  "voice-dictation-text": { text: string; isFinal?: boolean };
+  "voice-dictation-state": { listening: boolean; error?: string | null };
   "ai-reply-notify": AiReplyNotificationPayload;
   "notification-open-target": {
     kind: string;
