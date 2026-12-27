@@ -932,18 +932,19 @@ impl SessionManager {
       }
       Ok(Some(v.to_string()))
     };
-    cfg.platform = clean_val(&cfg.platform, "platform")?;
-    cfg.webgl = clean_val(&cfg.webgl, "webgl")?;
-    cfg.screen = clean_val(&cfg.screen, "screen")?;
-    cfg.user_agent = clean_val(&cfg.user_agent, "userAgent")?;
-    if let Some(preset) = cfg.preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-      if !crate::fp_browser::MOBILE_ENV_PRESETS.iter().any(|p| p.id == preset) {
-        return Err(format!("未知的手机预设：{preset}"));
-      }
-      cfg.preset = Some(preset.to_string());
-    } else {
-      cfg.preset = None;
-    }
+    // v36.1：手机型号、预设与所有手机参数统一在「设置 → 手机指纹内核」集中管理（fp_mobile_kernel.json）；
+    // 平台级「浏览器环境」只保存 desktop / mobile 开关本身，这里清掉 v36 遗留在平台配置里的旧参数。
+    let _ = clean_val(&cfg.platform, "platform")?;
+    let _ = clean_val(&cfg.webgl, "webgl")?;
+    let _ = clean_val(&cfg.screen, "screen")?;
+    let _ = clean_val(&cfg.user_agent, "userAgent")?;
+    cfg.platform = None;
+    cfg.webgl = None;
+    cfg.screen = None;
+    cfg.concurrency = None;
+    cfg.memory = None;
+    cfg.user_agent = None;
+    cfg.preset = None;
     {
       let mut locked = self.inner.lock().await;
       if !resolve_provider(&provider_id).is_some_and(|s| s.info.enabled) {
