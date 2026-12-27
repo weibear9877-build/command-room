@@ -48,7 +48,7 @@ const NAV_ITEMS: Array<{
   { id: "mediaCache", label: t("协议缓存"), icon: "download" },
 ];
 
-function ProtoFontCard() {
+export function ProtoFontCard() {
   const [font, setFont] = useState<ProtoChatFontSettings>(() => {
     try {
       return JSON.parse(localStorage.getItem("commandroom.protoChatFont.v1") || "null") ?? { ...PROTO_FONT_DEFAULT };
@@ -1151,7 +1151,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v36.2</div>
+          <div className="settings-nav-footer">Helm v37</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

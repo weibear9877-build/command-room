@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DirectUploadAttachment, GroupChatMessage, GroupChatRecord, ManagerSnapshot } from "../types";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, clearStage, confirmAction, notifyInlineError, setModal, setSidebarCollapsed, toggleDetailDrawer } from "../lib/store";
+import { acceptSnapshot, clearStage, closeIosChat, confirmAction, notifyInlineError, setModal, toggleDetailDrawer } from "../lib/store";
 import { useIosEdgeSwipe } from "../lib/ios";
 import { formatChatDividerTime } from "../lib/format";
 import { localizeAccountAlias } from "../lib/quota";
@@ -20,8 +20,8 @@ type GroupOptimisticBatch = {
 };
 
 export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; snapshot: ManagerSnapshot }) {
-  // v36.2：iOS 群聊详情页左边缘右滑返回列表抽屉（桌面端不绑定，零开销）。
-  useIosEdgeSwipe(() => setSidebarCollapsed(false), snapshot.platform === "ios");
+  // v37：iOS 群聊详情页左边缘右滑返回主列表（桌面端不绑定，零开销）。
+  useIosEdgeSwipe(() => closeIosChat(), snapshot.platform === "ios");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   // v36.1：群聊乐观秒上屏（对齐单聊）：点击发送瞬间立即渲染自己的蓝气泡 + 各回复成员的「思考中…」占位。
@@ -288,6 +288,19 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
 
   return (
     <div className="group-pane">
+      {snapshot.platform === "ios" ? (
+        <header className="pane-header ios-chat-header">
+          <button type="button" className="ios-chat-back" onClick={() => closeIosChat()} aria-label={t("返回")}>
+            <Icon name="chevron-left" size={22} strokeWidth={2.4} />
+            <span>{t("返回")}</span>
+          </button>
+          <div className="ios-chat-title">
+            <div className="ios-chat-name">{group.name}</div>
+            <div className="ios-chat-sub">{t("群聊 · {0} 人", group.members.length)}</div>
+          </div>
+          <div className="ios-chat-spacer" />
+        </header>
+      ) : (
       <header className="pane-header wx-drag-region">
         <div className="pane-head-left">
           <GroupAvatar snapshot={snapshot} group={group} size={26} />
@@ -328,6 +341,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
           <IconButton name="close" className="hdr-close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
         </div>
       </header>
+      )}
       {memberChips}
       {searchOpen ? (
         <div className="chat-search-bar">

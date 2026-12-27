@@ -67,6 +67,16 @@ export function MobileKernelPane() {
   const [notice, setNotice] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<MobileKernelPreset | null>(null);
+  // v37：每张手机预设卡片默认折叠 9 行命令行参数预览，点「详细参数」才展开/收起（与「高级编辑参数」互不干扰）。
+  const [detailOpen, setDetailOpen] = useState<Set<string>>(() => new Set());
+  const toggleDetail = useCallback((id: string) => {
+    setDetailOpen((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
   const [official, setOfficial] = useState<OfficialPresetFetchResult | null>(null);
   const [fetching, setFetching] = useState(false);
   const [officialError, setOfficialError] = useState("");
@@ -307,6 +317,14 @@ export function MobileKernelPane() {
                     </button>
                     <button
                       type="button"
+                      className={`btn sm ${detailOpen.has(p.id) ? "primary" : ""}`}
+                      aria-expanded={detailOpen.has(p.id)}
+                      onClick={() => toggleDetail(p.id)}
+                    >
+                      {detailOpen.has(p.id) ? t("收起参数") : t("详细参数")}
+                    </button>
+                    <button
+                      type="button"
                       className="btn sm"
                       disabled={busy}
                       onClick={() => (isEditing ? cancelEdit() : startEdit(p))}
@@ -338,11 +356,13 @@ export function MobileKernelPane() {
                   </div>
                 ) : null}
 
-                <div className="mk-preview mono">
-                  {previewLines(p).map((line) => (
-                    <div key={line}>{line}</div>
-                  ))}
-                </div>
+                {detailOpen.has(p.id) ? (
+                  <div className="mk-preview mono">
+                    {previewLines(p).map((line) => (
+                      <div key={line}>{line}</div>
+                    ))}
+                  </div>
+                ) : null}
 
                 {isIosPreset(p) ? (
                   <div className="mk-ios-hint">

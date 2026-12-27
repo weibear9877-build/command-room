@@ -17,12 +17,15 @@ export function Modal({
   width = 560,
   className = "",
   dismissable = true,
+  page = false,
 }: {
   children: React.ReactNode;
   onClose: () => void;
   width?: number | string;
   className?: string;
   dismissable?: boolean;
+  /** v37：iOS 全宽全屏页面式弹窗（贴顶、不裁边、无灰白留白）。 */
+  page?: boolean;
 }) {
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
@@ -36,12 +39,12 @@ export function Modal({
   }, [onClose, dismissable]);
   return (
     <div
-      className="modal-scrim"
+      className={`modal-scrim ${page ? "modal-page-scrim" : ""}`}
       onMouseDown={(ev) => {
         if (ev.target === ev.currentTarget && dismissable) onClose();
       }}
     >
-      <div className={`modal-card ${className}`} style={{ width }} role="dialog" aria-modal="true">
+      <div className={`modal-card ${className} ${page ? "modal-page-card" : ""}`} style={{ width }} role="dialog" aria-modal="true">
         {children}
       </div>
     </div>

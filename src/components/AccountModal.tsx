@@ -4,6 +4,7 @@ import * as api from "../lib/ipc";
 import { acceptSnapshot, closeModal, confirmAction, useStore } from "../lib/store";
 import { forceResyncCurrentFp } from "../lib/fp";
 import { Modal, Segmented } from "./common";
+import { Icon } from "./Icons";
 import { LaunchLangField } from "./LaunchLangField";
 import { PickleSettingsPanel } from "./PickleLogin";
 import { effectiveProviderLaunchLang } from "../lib/launchLang";
@@ -306,15 +307,30 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
     }
   };
 
+  const isIosPage = snapshot.platform === "ios";
   return (
-    <Modal onClose={closeModal} width={520} dismissable={!saving}>
-      <div className="modal-head">
-        <div className="modal-title">{creating ? t("新增 {0} 账号", provShort) : t("账号设置")}</div>
-        <button type="button" className="modal-x" onClick={closeModal} disabled={saving} aria-label={t("关闭")}>
-          ×
-        </button>
-      </div>
-      {!creating && account ? <div className="modal-sub">{account.alias}</div> : null}
+    <Modal onClose={closeModal} width={520} dismissable={!saving} page={isIosPage}>
+      {isIosPage ? (
+        <header className="pane-header ios-chat-header">
+          <button type="button" className="ios-chat-back" onClick={closeModal} disabled={saving} aria-label={t("返回")}>
+            <Icon name="chevron-left" size={22} strokeWidth={2.4} />
+            <span>{t("返回")}</span>
+          </button>
+          <div className="ios-chat-title">
+            <div className="ios-chat-name">{creating ? t("新增 {0} 账号", provShort) : t("账号设置")}</div>
+            <div className="ios-chat-sub">{provShort}</div>
+          </div>
+          <div className="ios-chat-spacer" />
+        </header>
+      ) : (
+        <div className="modal-head">
+          <div className="modal-title">{creating ? t("新增 {0} 账号", provShort) : t("账号设置")}</div>
+          <button type="button" className="modal-x" onClick={closeModal} disabled={saving} aria-label={t("关闭")}>
+            ×
+          </button>
+        </div>
+      )}
+      {!creating && account && !isIosPage ? <div className="modal-sub">{account.alias}</div> : null}
       {creating && snapshot.platform === "ios" ? (
         <div className="ios-protocol-banner">
           {t("iOS 版仅支持纯协议模式：建议在电脑端指纹浏览器登录账号后通过同步导入；新增时请尽量直接粘贴 Cookie / Token。")}
@@ -499,7 +515,8 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           />
         </div>
 
-        {/* v36：账号级「浏览器环境」覆盖（桌面（默认）/ 手机），优先于平台级「浏览器环境」 */}
+        {/* v36：账号级「浏览器环境」覆盖（桌面（默认）/ 手机），优先于平台级「浏览器环境」；v37 iOS 全宽账号设置页不显示电脑端专属项 */}
+        {!isIosPage ? (
         <div className="field">
           <span className="field-label">{t("浏览器环境")}</span>
           <Segmented
@@ -516,6 +533,7 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
             {t("账号级覆盖平台级：「桌面」= 指纹参数与原来完全一致；选「手机」套用『设置 → 手机指纹内核』的当前默认手机预设。")}
           </span>
         </div>
+        ) : null}
 
         {/* v35.3：指纹种子与「换新指纹」——不用退出「账号设置」弹窗就能看指纹、换指纹 */}
         {!creating && account && snapshot.platform === "windows" ? (
@@ -599,9 +617,11 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
       </div>
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}
       <div className="modal-foot">
-        <button type="button" className="btn" onClick={closeModal} disabled={saving}>
-          {t("取消")}
-        </button>
+        {!isIosPage ? (
+          <button type="button" className="btn" onClick={closeModal} disabled={saving}>
+            {t("取消")}
+          </button>
+        ) : null}
         <button type="button" className="btn primary" onClick={() => void save()} disabled={saving}>
           {saving ? t("保存中…") : creating ? t("新增") : t("保存")}
         </button>

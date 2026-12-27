@@ -4,9 +4,9 @@ import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
   clearStage,
+  closeIosChat,
   confirmAction,
   notifyInlineError,
-  setSidebarCollapsed,
   switchToAccount,
   toggleDetailDrawer,
   useStore,
@@ -107,8 +107,10 @@ export function DirectChatPane({
   const fpState = useFpAccountState(acc.uuid);
   const platform = snapshot.platform;
   const supportsMode = supportsLightweightMode(acc, platform);
-  // v36.2：iOS 详情页左边缘右滑返回账号/会话列表抽屉（桌面端不绑定，零开销）。
-  useIosEdgeSwipe(() => setSidebarCollapsed(false), platform === "ios" && !compact);
+  // v37：iOS 聊天页顶栏副标题「协议 · xxx ms」（无延迟数据时仅「协议」）。
+  const proxyLatency = useStore((s) => s.proxyLatency[`${acc.providerId}:${acc.uuid}`]);
+  // v37：iOS 详情页左边缘右滑返回主列表（桌面端不绑定，零开销）。
+  useIosEdgeSwipe(() => closeIosChat(), platform === "ios" && !compact);
 
   const [sending, setSending] = useState(false);
   const [stageError, setStageError] = useState("");
@@ -542,8 +544,27 @@ export function DirectChatPane({
     );
   }
 
+  const iosChatSubtitle = `${t("协议")}${
+    proxyLatency && proxyLatency.status === "ok" && typeof proxyLatency.latencyMs === "number"
+      ? ` · ${Math.max(0, Math.round(proxyLatency.latencyMs))} ms`
+      : ""
+  }`;
+
   return (
     <div className="direct-pane" data-direct-provider={acc.providerId} data-cue-uuid={acc.uuid}>
+      {platform === "ios" ? (
+        <header className="pane-header ios-chat-header">
+          <button type="button" className="ios-chat-back" onClick={() => closeIosChat()} aria-label={t("返回")}>
+            <Icon name="chevron-left" size={22} strokeWidth={2.4} />
+            <span>{t("返回")}</span>
+          </button>
+          <div className="ios-chat-title">
+            <div className="ios-chat-name">{displayName}</div>
+            <div className="ios-chat-sub">{iosChatSubtitle}</div>
+          </div>
+          <div className="ios-chat-spacer" />
+        </header>
+      ) : (
       <header className="pane-header wx-drag-region">
         <div className="pane-head-left">
           <PresenceDot state={presence.state} title={presence.label} />
@@ -657,6 +678,7 @@ export function DirectChatPane({
           <IconButton name="close" className="hdr-close" title={t("关闭右侧屏幕")} onClick={() => clearStage()} />
         </div>
       </header>
+      )}
 
       {isCue ? <CueHeaderBar acc={acc} snapshot={snapshot} /> : null}
 

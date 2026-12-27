@@ -4,6 +4,7 @@ import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
   clearStage,
+  closeIosChat,
   notifyInlineError,
   openSettings,
   setModal,
@@ -11,6 +12,7 @@ import {
   toggleDetailDrawer,
   useStore,
 } from "../lib/store";
+import { useIosEdgeSwipe } from "../lib/ios";
 import {
   findBestAvailableAccount,
   fpAccountRouteLabel,
@@ -732,60 +734,129 @@ function waitingKindFor(snapshot: ManagerSnapshot, acc: AccountRecord): "cue" | 
 }
 
 // ---------- v35: iOS 纯协议提示卡（绝不渲染网页舞台 / 网页弹窗） ----------
+// v37：新增「‹ 返回」顶栏（居中账号名 + 「协议 · xxx ms」）、「切换为协议聊天」与「重新检测登录态」，避免卡死在拦截页。
 function IosProtocolOnlyStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: ProviderInfo; snapshot: ManagerSnapshot }) {
   const presence = resolveAccountPresence(snapshot, acc);
   const isPickle = acc.providerId === "pickle";
-  const refreshPickle = async () => {
+  const proxyLatency = useStore((s) => s.proxyLatency[`${acc.providerId}:${acc.uuid}`]);
+  const [busy, setBusy] = useState<"" | "switch" | "recheck">("");
+  const [hint, setHint] = useState("");
+  useIosEdgeSwipe(() => closeIosChat(), true);
+  const isProtocolCapable = acc.providerId === "hark" || acc.providerId === "muse" || acc.providerId === "xiaodou";
+  const subtitle = `${t("协议")}${
+    proxyLatency && proxyLatency.status === "ok" && typeof proxyLatency.latencyMs === "number"
+      ? ` · ${Math.max(0, Math.round(proxyLatency.latencyMs))} ms`
+      : ""
+  }`;
+
+  // v37：「切换为协议聊天」——标记 lightweightChat 后立即进入原生协议聊天页（不再卡在「待检测」拦截页）。
+  const switchToProtocol = async () => {
+    if (busy) return;
+    setBusy("switch");
+    setHint("");
     try {
-      acceptSnapshot(await api.refreshPickleAccountStatus(acc.uuid));
+      acceptSnapshot(await api.setAccountLightweightChat(acc.providerId, acc.uuid, true));
     } catch (err) {
-      notifyInlineError(err);
+      setHint(String(err));
+    } finally {
+      setBusy("");
     }
   };
+
+  // v37：一键重新检测登录态（Muse / Hark → 后台重测协议登录态；Pickle → refresh 状态；Cue → refresh；其他 → 刷新快照）。
+  const recheckLogin = async () => {
+    if (busy) return;
+    setBusy("recheck");
+    setHint("");
+    try {
+      if (acc.providerId === "pickle") acceptSnapshot(await api.refreshPickleAccountStatus(acc.uuid));
+      else if (acc.providerId === "cue") acceptSnapshot(await api.refreshCueAccountStatus(acc.uuid));
+      else if (
+        acc.providerId === "hark" ||
+        acc.providerId === "muse" ||
+        acc.providerId === "xiaodou" ||
+        acc.providerId === "dot" ||
+        acc.providerId === "gemini"
+      ) {
+        acceptSnapshot(await api.reloadAccount(acc.providerId, acc.uuid));
+      } else {
+        acceptSnapshot(await api.getManagerState());
+      }
+      setHint(t("已重新检测登录态"));
+    } catch (err) {
+      setHint(String(err));
+    } finally {
+      setBusy("");
+    }
+  };
+
   return (
-    <div className="ios-proto-stage">
-      <div className="ios-proto-card">
-        <div className="ios-proto-icon">
-          <Icon name="proto-chat" size={30} />
+    <div className="ios-proto-page">
+      <header className="pane-header ios-chat-header">
+        <button type="button" className="ios-chat-back" onClick={() => closeIosChat()} aria-label={t("返回")}>
+          <Icon name="chevron-left" size={22} strokeWidth={2.4} />
+          <span>{t("返回")}</span>
+        </button>
+        <div className="ios-chat-title">
+          <div className="ios-chat-name">{localizeAccountAlias(acc.alias)}</div>
+          <div className="ios-chat-sub">{subtitle}</div>
         </div>
-        <div className="ios-proto-title">
-          {isPickle ? t("Pickle 请在电脑端登录后同步") : t("iOS 版仅支持纯协议模式")}
-        </div>
-        <div className="ios-proto-desc">
-          {isPickle
-            ? t("手机端不支持 Pickle 登录（短信与谷歌授权均不提供）。请在电脑端 Helm 登录 Pickle，保持电脑端在线自动续票，iPhone 端用同步过来的 5 分钟短票直接发消息；短票过期时仍可查看全部历史记录。")
-            : t("请在电脑端指纹浏览器登录后同步账号（谷歌云盘 / Cloudflare 实时同步 / 局域网直传均可）；iPhone 端不再打开网页聊天与网页弹窗。")}
-        </div>
-        <div className="ios-proto-acc">
-          <AccountAvatar acc={acc} provider={provider} size={36} presence={presence.state} />
-          <div className="ios-proto-acc-meta">
-            <div className="ios-proto-acc-name">{localizeAccountAlias(acc.alias)}</div>
-            <div className="ios-proto-acc-sub">
-              {provider?.shortName ?? acc.providerId}
-              {acc.pickleWaitState ? ` · ${t("等待队列（{0}）", acc.pickleWaitState)}` : ""}
-              {presence.state === "offline" ? ` · ${t("需在电脑端重新登录后同步")}` : ` · ${presence.label}`}
+        <div className="ios-chat-spacer" />
+      </header>
+      <div className="ios-proto-stage">
+        <div className="ios-proto-card">
+          <div className="ios-proto-icon">
+            <Icon name="proto-chat" size={30} />
+          </div>
+          <div className="ios-proto-title">
+            {isPickle ? t("Pickle 请在电脑端登录后同步") : t("iOS 版仅支持纯协议模式")}
+          </div>
+          <div className="ios-proto-desc">
+            {isPickle
+              ? t("手机端不支持 Pickle 登录（短信与谷歌授权均不提供）。请在电脑端 Helm 登录 Pickle，保持电脑端在线自动续票，iPhone 端用同步过来的 5 分钟短票直接发消息；短票过期时仍可查看全部历史记录。")
+              : t("请在电脑端指纹浏览器登录后同步账号（谷歌云盘 / Cloudflare 实时同步均可）；iPhone 端不再打开网页聊天与网页弹窗。")}
+          </div>
+          <div className="ios-proto-acc">
+            <AccountAvatar acc={acc} provider={provider} size={36} presence={presence.state} />
+            <div className="ios-proto-acc-meta">
+              <div className="ios-proto-acc-name">{localizeAccountAlias(acc.alias)}</div>
+              <div className="ios-proto-acc-sub">
+                {provider?.shortName ?? acc.providerId}
+                {acc.pickleWaitState ? ` · ${t("等待队列（{0}）", acc.pickleWaitState)}` : ""}
+                {presence.state === "offline" ? ` · ${t("需在电脑端重新登录后同步")}` : ` · ${presence.label}`}
+              </div>
             </div>
           </div>
-        </div>
-        <div className="ios-proto-actions">
-          <button type="button" className="btn primary" onClick={() => openSettings("sync")}>
-            {t("打开同步设置")}
-          </button>
-          {isPickle ? (
-            <button type="button" className="btn" onClick={() => void refreshPickle()}>
-              {t("重新检测")}
+          <div className="ios-proto-actions">
+            {isProtocolCapable ? (
+              <button type="button" className="btn primary" disabled={Boolean(busy)} onClick={() => void switchToProtocol()}>
+                {busy === "switch" ? t("切换中…") : t("切换为协议聊天")}
+              </button>
+            ) : (
+              <button type="button" className="btn primary" onClick={() => openSettings("sync")}>
+                {t("打开同步设置")}
+              </button>
+            )}
+            <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void recheckLogin()}>
+              {busy === "recheck" ? t("检测中…") : t("重新检测登录态")}
             </button>
-          ) : (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                void setModal({ kind: "auth", providerId: acc.providerId, uuid: acc.uuid });
-              }}
-            >
-              {t("协议登录方式")}
-            </button>
-          )}
+            {!isPickle ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  void setModal({ kind: "auth", providerId: acc.providerId, uuid: acc.uuid });
+                }}
+              >
+                {t("协议登录方式")}
+              </button>
+            ) : (
+              <button type="button" className="btn" onClick={() => openSettings("sync")}>
+                {t("打开同步设置")}
+              </button>
+            )}
+          </div>
+          {hint ? <div className="ios-proto-hint">{tBackend(hint)}</div> : null}
         </div>
       </div>
     </div>
@@ -845,18 +916,28 @@ export function Stage() {
   } else if (acc) {
     const waitKind = waitingKindFor(snapshot, acc);
     if (isIos) {
-      content =
-        acc.providerId === "pickle" ? (
+      if (acc.providerId === "pickle") {
+        content =
           acc.authState === "authenticated" ? (
             <DirectChatPane acc={acc} provider={provider} snapshot={snapshot} />
           ) : (
             <IosProtocolOnlyStage acc={acc} provider={provider} snapshot={snapshot} />
-          )
-        ) : usesNativeDirectStage(acc, snapshot.platform) ? (
-          <DirectChatPane acc={acc} provider={provider} snapshot={snapshot} />
-        ) : (
+          );
+      } else if (usesNativeDirectStage(acc, snapshot.platform)) {
+        // v37：Muse / Hark 在 iOS 永远按协议展示（绿色「协议」徽标）；
+        // 未登录 / 待检测时仍先显示拦截卡，除非用户点了「切换为协议聊天」（lightweightChat=true）。
+        const needsBlockingCard =
+          (acc.providerId === "hark" || acc.providerId === "muse") &&
+          acc.authState !== "authenticated" &&
+          !acc.lightweightChat;
+        content = needsBlockingCard ? (
           <IosProtocolOnlyStage acc={acc} provider={provider} snapshot={snapshot} />
+        ) : (
+          <DirectChatPane acc={acc} provider={provider} snapshot={snapshot} />
         );
+      } else {
+        content = <IosProtocolOnlyStage acc={acc} provider={provider} snapshot={snapshot} />;
+      }
     } else if (waitKind) {
       content = <AuthWaitStage acc={acc} provider={provider} snapshot={snapshot} kind={waitKind} />;
     } else if (shouldShowWebStatusCard(snapshot, acc)) {
@@ -874,7 +955,7 @@ export function Stage() {
           title={t("选择左侧账号开始对话")}
           desc={
             isIos
-              ? t("iOS 版仅支持纯协议模式：请在电脑端登录账号后，用同步（谷歌云盘 / Cloudflare 实时同步 / 局域网直传）把账号带到 iPhone。")
+              ? t("iOS 版仅支持纯协议模式：请在电脑端登录账号后，用同步（谷歌云盘 / Cloudflare 实时同步）把账号带到 iPhone。")
               : t("支持 Muse / Hark / Cue / Dot / Gemini / Pickle / 小豆 等协议与指纹网页多开。")
           }
         >

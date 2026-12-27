@@ -885,6 +885,23 @@ export function MessageList({
     atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
   }, []);
 
+  // v37：iOS 键盘弹起 / 收起时可视视口高度变化——原本贴在底部的消息列表继续贴着最新消息，
+  // 配合全屏聊天页高度跟随可视视口，输入栏永远在键盘上方且不遮最新消息。
+  useEffect(() => {
+    const stick = () => {
+      if (!atBottomRef.current) return;
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    };
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    if (vv) vv.addEventListener("resize", stick);
+    window.addEventListener("resize", stick);
+    return () => {
+      if (vv) vv.removeEventListener("resize", stick);
+      window.removeEventListener("resize", stick);
+    };
+  }, []);
+
   const loadOlder = async () => {
     if (loadingOlder) return;
     setLoadingOlder(true);

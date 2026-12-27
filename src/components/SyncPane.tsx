@@ -6,8 +6,6 @@ import type {
   CfRoomMeta,
   CfSyncEstimate,
   CloudSyncRequestConfig,
-  ImportSyncBundleResponse,
-  LanSyncShareInfo,
   SyncImportSummary,
 } from "../types";
 import { Switch } from "./common";
@@ -705,184 +703,20 @@ function GoogleDriveCard() {
   );
 }
 
-// ============ 局域网直传卡片 ============
-function LanSyncCard() {
-  const snapshot = useStore((s) => s.snapshot);
-  const platform = snapshot?.platform ?? "";
-  const isMobile = platform === "ios" || platform === "android";
-  const [sharePass, setSharePass] = useState("");
-  const [includeProxy, setIncludeProxy] = useState(false);
-  const [includeFull, setIncludeFull] = useState(true);
-  const [shareInfo, setShareInfo] = useState<LanSyncShareInfo | null>(null);
-  const [address, setAddress] = useState("");
-  const [pass, setPass] = useState("");
-  const [busy, setBusy] = useState("");
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-
-  const run = async (tag: string, fn: () => Promise<void>) => {
-    if (busy) return;
-    setBusy(tag);
-    setError("");
-    setNotice("");
-    try {
-      await fn();
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const applyPullResult = (res: ImportSyncBundleResponse) => {
-    acceptSnapshot(res.snapshot);
-    setNotice(t("已拉取并合并：{0}", summaryText(res.summary)));
-  };
-
-  return (
-    <div className="card sync-card">
-      <div className="card-title">{t("局域网直传 / 加密中转分享")}</div>
-      <div className="card-sub">
-        {t("同一 Wi-Fi 下电脑直接发给 iPhone（或反向），全程 AES-256-GCM 加密、一次有效；不需要任何云服务。")}
-      </div>
-      <div className="sync-switch-row">
-        <label className="switch-row">
-          <span>{t("分享时包含代理配置")}</span>
-          <Switch checked={includeProxy} onChange={setIncludeProxy} disabled={Boolean(busy)} />
-        </label>
-        <label className="switch-row">
-          <span>{t("分享时包含完整应用配置与协议聊天记录")}</span>
-          <Switch checked={includeFull} onChange={setIncludeFull} disabled={Boolean(busy)} />
-        </label>
-      </div>
-      <div className="sync-actions">
-        <input
-          className="input sync-pass-input"
-          placeholder={t("分享口令（选填，至少 10 个字符，留空自动生成）")}
-          value={sharePass}
-          disabled={Boolean(busy)}
-          onChange={(ev) => setSharePass(ev.target.value)}
-        />
-        <button
-          type="button"
-          className="btn primary"
-          disabled={Boolean(busy) || Boolean(shareInfo)}
-          onClick={() =>
-            void run("share", async () => {
-              const info = await api.startLanSyncShare({
-                passphrase: sharePass.trim() || null,
-                includeProxy,
-                includeFullConfig: includeFull,
-              });
-              setShareInfo(info);
-            })
-          }
-        >
-          {busy === "share" ? t("准备中…") : t("开启分享（生成二维码）")}
-        </button>
-        <button
-          type="button"
-          className="btn"
-          disabled={Boolean(busy) || !shareInfo}
-          onClick={() =>
-            void run("stop", async () => {
-              await api.stopLanSyncShare();
-              setShareInfo(null);
-              setNotice(t("已停止分享"));
-            })
-          }
-        >
-          {t("停止分享")}
-        </button>
-      </div>
-      {shareInfo ? (
-        <div className="sync-qr-wrap">
-          <div className="sync-qr-svg" dangerouslySetInnerHTML={{ __html: shareInfo.qrSvg }} />
-          <div className="card-sub">
-            {t("共 {0} 个账号（{1} 个登录态）；地址：{2}；口令：{3}；{4} 分钟内有效。对方用「扫描二维码 / 拉取」即可导入。", shareInfo.accountCount, shareInfo.cookieAccountCount, shareInfo.address, shareInfo.passphrase, Math.max(1, Math.round((shareInfo.expiresAtMs - Date.now()) / 60000)))}
-          </div>
-        </div>
-      ) : null}
-      <div className="sync-subcard">
-        <div className="card-title small">{t("接收 / 拉取")}</div>
-        <div className="sync-actions">
-          {isMobile ? (
-            <button
-              type="button"
-              className="btn primary"
-              disabled={Boolean(busy)}
-              onClick={() =>
-                void run("scanpull", async () => {
-                  const scanned = await api.scanSyncQrCode();
-                  if (!scanned.content.trim()) return;
-                  setAddress(scanned.content.trim());
-                  const res = await api.pullLanSyncShare({
-                    address: scanned.content.trim(),
-                    passphrase: "",
-                    includeProxy,
-                    includeFullConfig: includeFull,
-                  });
-                  applyPullResult(res);
-                })
-              }
-            >
-              {busy === "scanpull" ? t("拉取中…") : t("扫码拉取")}
-            </button>
-          ) : null}
-          <input
-            className="input grow mono"
-            placeholder={t("同步地址 / 二维码内容（maam-sync://… 或 192.168.1.10:52345）")}
-            value={address}
-            disabled={Boolean(busy)}
-            onChange={(ev) => setAddress(ev.target.value)}
-          />
-          <input
-            className="input sync-pass-input"
-            placeholder={t("口令（地址里已带可留空）")}
-            value={pass}
-            disabled={Boolean(busy)}
-            onChange={(ev) => setPass(ev.target.value)}
-          />
-          <button
-            type="button"
-            className="btn primary"
-            disabled={Boolean(busy) || !address.trim()}
-            onClick={() =>
-              void run("pull", async () => {
-                const res = await api.pullLanSyncShare({
-                  address: address.trim(),
-                  passphrase: pass.trim(),
-                  includeProxy,
-                  includeFullConfig: includeFull,
-                });
-                applyPullResult(res);
-              })
-            }
-          >
-            {busy === "pull" ? t("拉取中…") : t("拉取并合并")}
-          </button>
-        </div>
-      </div>
-      {notice ? <div className="result-box">{notice}</div> : null}
-      {error ? <div className="inline-error">{tBackend(error)}</div> : null}
-    </div>
-  );
-}
-
 // ============ 加密备份文件（导入 / 导出）卡片 ============
+// v37：精简为仅 2 个按钮 —— 左「导出加密备份」、右「导入 .maam 文件」（点后直接弹出文件选择器并自动读取、解密导入合并）；
+// 彻底删除「导入上面的加密备份并合并」按钮与整个粘贴 textarea。
 function BackupFileCard() {
   const [pass, setPass] = useState("");
   const [includeProxy, setIncludeProxy] = useState(true);
   const [includeFull, setIncludeFull] = useState(true);
-  const [bundleDraft, setBundleDraft] = useState("");
-  const [pickedFile, setPickedFile] = useState<{ name: string; size: number } | null>(null);
-  const pickedContentRef = useRef<string>("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [busy, setBusy] = useState("");
+  const passRef = useRef<HTMLInputElement | null>(null);
+  const [busy, setBusy] = useState<"" | "export" | "import">("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  const run = async (tag: string, fn: () => Promise<void>) => {
+  const run = async (tag: "export" | "import", fn: () => Promise<void>) => {
     if (busy) return;
     setBusy(tag);
     setError("");
@@ -896,57 +730,54 @@ function BackupFileCard() {
     }
   };
 
-  const importBundleText = async (rawText: string) => {
-    const trimmed = rawText.trim();
-    if (!trimmed) {
-      throw new Error(t("备份内容为空，请重新选择 .maam 文件"));
-    }
-    const res = await api.importSyncBundle({
-      bundleJson: trimmed,
-      passphrase: pass.trim(),
-      includeProxy,
-      includeFullConfig: includeFull,
-    });
-    acceptSnapshot(res.snapshot);
-    setNotice(t("已导入并合并：{0}", summaryText(res.summary)));
-  };
-
-  // v36.2：直接选择 .maam 文件读取内容导入（避免手动粘贴几十 MB 密文导致手机卡死）。
+  // v37：选中 .maam 文件后直接读取、解密并导入合并（无需再点第二个导入按钮，也没有粘贴文本框）。
   const onPickFile = (ev: ChangeEvent<HTMLInputElement>) => {
     const file = ev.target.files?.[0];
     ev.target.value = "";
     if (!file) return;
-    void run("pick", async () => {
+    const passphrase = pass.trim();
+    if (passphrase.length < 4) {
+      setError(t("请先填写上面的「备份口令」，再点「导入 .maam 文件」选择文件"));
+      passRef.current?.focus();
+      return;
+    }
+    void run("import", async () => {
+      setNotice(t("已读取文件 {0}（{1}），正在解密导入并合并…", file.name, fmtMB(file.size)));
       const text = await file.text();
-      pickedContentRef.current = text;
-      setBundleDraft("");
-      setPickedFile({ name: file.name, size: file.size });
       const trimmed = text.trim();
-      if (!trimmed) {
-        throw new Error(t("文件内容为空：{0}", file.name));
-      }
-      if (pass.trim().length < 4) {
-        setNotice(
-          t("已读取文件 {0}（{1}）。请先填写上面的「备份口令」，再点「导入已选文件并合并」。", file.name, fmtMB(file.size))
-        );
-        return;
-      }
-      setNotice(t("已读取文件 {0}（{1}），正在导入并合并…", file.name, fmtMB(file.size)));
-      await importBundleText(trimmed);
+      if (!trimmed) throw new Error(t("备份内容为空：{0}", file.name));
+      const res = await api.importSyncBundle({
+        bundleJson: trimmed,
+        passphrase,
+        includeProxy,
+        includeFullConfig: includeFull,
+      });
+      acceptSnapshot(res.snapshot);
+      setNotice(t("已导入并合并：{0}", summaryText(res.summary)));
     });
   };
 
-  const hasContent = Boolean(bundleDraft.trim() || pickedContentRef.current.trim());
+  const openPicker = () => {
+    if (busy) return;
+    if (pass.trim().length < 4) {
+      setError(t("请先填写上面的「备份口令」，再点「导入 .maam 文件」选择文件"));
+      passRef.current?.focus();
+      return;
+    }
+    setError("");
+    fileInputRef.current?.click();
+  };
 
   return (
     <div className="card sync-card">
       <div className="card-title">{t("加密备份文件（导入 / 导出）")}</div>
       <div className="card-sub">
-        {t("导出一份 .maam 加密备份文件（AES-256-GCM），可自行通过隔空投送 / 文件 / 微信传到另一台设备；可以直接选择 .maam 文件导入，也可以把内容粘贴到下面导入合并。")}
+        {t("导出一份 .maam 加密备份文件（AES-256-GCM），可自行通过隔空投送 / 文件 / 微信传到另一台设备；导入时点「导入 .maam 文件」选择文件即可自动读取、解密导入并合并。")}
       </div>
       <div className="kv-row">
         <span className="kv-label">{t("备份口令")}</span>
         <input
+          ref={passRef}
           className="input grow"
           type="password"
           placeholder={t("至少 10 个字符")}
@@ -965,7 +796,7 @@ function BackupFileCard() {
           <Switch checked={includeFull} onChange={setIncludeFull} disabled={Boolean(busy)} />
         </label>
       </div>
-      <div className="sync-actions">
+      <div className="sync-actions sync-backup-actions">
         <button
           type="button"
           className="btn"
@@ -977,13 +808,10 @@ function BackupFileCard() {
                 includeProxy,
                 includeFullConfig: includeFull,
               });
-              pickedContentRef.current = "";
-              setPickedFile(null);
-              setBundleDraft(res.bundleJson);
               setNotice(
                 res.savedPath
                   ? t("已导出加密备份（{0} 个账号，{1} 个登录态）：{2}", res.accountCount, res.cookieAccountCount, res.savedPath)
-                  : t("已生成加密备份（{0} 个账号，{1} 个登录态），请复制下面的密文保存", res.accountCount, res.cookieAccountCount)
+                  : t("已导出加密备份（{0} 个账号，{1} 个登录态）", res.accountCount, res.cookieAccountCount)
               );
             })
           }
@@ -997,47 +825,10 @@ function BackupFileCard() {
           className="sync-file-input"
           onChange={onPickFile}
         />
-        <button
-          type="button"
-          className="btn"
-          disabled={Boolean(busy)}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          {busy === "pick" ? t("读取中…") : t("选择 .maam 文件")}
-        </button>
-        <button
-          type="button"
-          className="btn primary"
-          disabled={Boolean(busy) || pass.trim().length < 4 || !hasContent}
-          onClick={() =>
-            void run("import", async () => {
-              const raw = bundleDraft.trim() || pickedContentRef.current.trim();
-              await importBundleText(raw);
-            })
-          }
-        >
-          {busy === "import" ? t("导入中…") : pickedFile && !bundleDraft.trim() ? t("导入已选文件并合并") : t("导入上面的加密备份并合并")}
+        <button type="button" className="btn primary" disabled={Boolean(busy)} onClick={openPicker}>
+          {busy === "import" ? t("导入中…") : t("导入 .maam 文件")}
         </button>
       </div>
-      {pickedFile ? (
-        <div className="card-sub cf-picked-file">
-          {t("已选文件：{0}（{1}）", pickedFile.name, fmtMB(pickedFile.size))}
-        </div>
-      ) : null}
-      <textarea
-        className="textarea mono sync-bundle-text"
-        rows={4}
-        placeholder={t("或把 .maam 备份文件的全部内容粘贴到这里，再点「导入上面的加密备份并合并」")}
-        value={bundleDraft}
-        disabled={Boolean(busy)}
-        onChange={(ev) => {
-          setBundleDraft(ev.target.value);
-          if (ev.target.value.trim()) {
-            pickedContentRef.current = "";
-            setPickedFile(null);
-          }
-        }}
-      />
       {notice ? <div className="result-box">{notice}</div> : null}
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}
     </div>
@@ -1059,7 +850,6 @@ export function SyncPane() {
       ) : null}
       <CloudflareSyncCard />
       <GoogleDriveCard />
-      <LanSyncCard />
       <BackupFileCard />
     </div>
   );
