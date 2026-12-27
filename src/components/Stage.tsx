@@ -340,20 +340,35 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
           </div>
 
           <div className="wsc-actions">
-            <button type="button" className="btn primary wsc-open" disabled={busy !== ""} onClick={() => void openOrFocus()}>
-              {status === "launching" ? <Spinner size={13} /> : <Icon name="globe" size={15} />}
-              {isAuthWindowProvider ? t("打开登录授权窗口") : t("打开 / 置顶浏览器窗口")}
-            </button>
-            <div className="wsc-sub-actions">
-              {acc.providerId === "pickle" ? (
+            {acc.providerId === "pickle" ? (
+              /* v38（需求 8）：Pickle 状态卡两个并排主按钮 ——「短信登录」「谷歌授权登录」（弹窗里不再重复谷歌等待入口）。 */
+              <div className="wsc-pickle-primary">
                 <button
                   type="button"
-                  className="btn"
+                  className="btn primary wsc-open"
+                  disabled={busy !== ""}
                   onClick={() => setModal({ kind: "auth", providerId: acc.providerId, uuid: acc.uuid })}
                 >
-                  {t("短信验证码 / 邀请码登录")}
+                  <Icon name="chat" size={15} />
+                  {t("短信登录")}
                 </button>
-              ) : null}
+                <button
+                  type="button"
+                  className="btn primary wsc-open"
+                  disabled={busy !== ""}
+                  onClick={() => void openOrFocus()}
+                >
+                  {status === "launching" ? <Spinner size={13} /> : <Icon name="globe" size={15} />}
+                  {t("谷歌授权登录")}
+                </button>
+              </div>
+            ) : (
+              <button type="button" className="btn primary wsc-open" disabled={busy !== ""} onClick={() => void openOrFocus()}>
+                {status === "launching" ? <Spinner size={13} /> : <Icon name="globe" size={15} />}
+                {isAuthWindowProvider ? t("打开登录授权窗口") : t("打开 / 置顶浏览器窗口")}
+              </button>
+            )}
+            <div className="wsc-sub-actions">
               {canSyncLoginCookies ? (
                 <button
                   type="button"
@@ -405,7 +420,7 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
 
           <div className="wsc-note">
             {acc.providerId === "pickle"
-              ? t("Pickle 纯协议平台：无网页聊天；已登录后自动进入协议聊天窗。未登录时主按钮拉起独立指纹浏览器做谷歌授权，也可点「短信验证码 / 邀请码登录」。")
+              ? t("Pickle 纯协议平台：无网页聊天；已登录后自动进入协议聊天窗。未登录时可点「短信登录」（含邀请码）或「谷歌授权登录」（独立指纹浏览器授权）。")
               : t("独立原生浏览器窗口（Moltskin 159）：同一资料目录、FP # 种子、代理、时区完全隔离；分屏请用 Win11 自带贴靠（鼠标悬停窗口右上角 □ 或 Win + ← / →）。")}
           </div>
         </div>
@@ -522,6 +537,8 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
   const [busy, setBusy] = useState(false);
   const [syncingLogin, setSyncingLogin] = useState(false);
   const [syncHint, setSyncHint] = useState<{ ok: boolean; text: string } | null>(null);
+  // v38（需求 9）：等待授权登录页直接内嵌回调 URL / Token 粘贴框，不用先点「取消等待」。
+  const [callbackDraft, setCallbackDraft] = useState("");
   const isWindows = snapshot.platform === "windows";
   const running = Boolean(fp.state?.running);
 
@@ -605,6 +622,27 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
       setBusy(false);
     }
   };
+  // v38（需求 9）：在等待授权页直接提交粘贴的回调 URL / Token（无需先取消等待）。
+  const submitPickleCallback = async () => {
+    if (busy || !callbackDraft.trim()) return;
+    setBusy(true);
+    setSyncHint(null);
+    try {
+      const snap = await api.importPickleCallbackOrToken(acc.uuid, callbackDraft.trim());
+      acceptSnapshot(snap);
+      setCallbackDraft("");
+      const updated = snap.accounts.find((a) => a.providerId === "pickle" && a.uuid === acc.uuid);
+      if (updated?.pickleWaitState) {
+        setSyncHint({ ok: true, text: t("谷歌授权成功，但账号处于等待队列：请完成邀请激活（可点「短信登录」填邀请码）。") });
+      } else if (updated?.authState === "authenticated") {
+        setSyncHint({ ok: true, text: t("Pickle 已登录，进入协议聊天") });
+      }
+    } catch (err) {
+      setSyncHint({ ok: false, text: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <div className="web-stage auth-stage">
       <header className="pane-header wx-drag-region">
@@ -669,7 +707,7 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
           </div>
           <div className="wsc-hint">
             {kind === "pickle"
-              ? t("已在独立的指纹浏览器窗口中打开 Pickle Google 授权页；默认不抢注系统协议，若没有自动捕获，请在登录弹窗（短信验证码 / 邀请码登录）里粘贴回调 URL 或 Token。")
+              ? t("已在独立的指纹浏览器窗口中打开 Pickle Google 授权页；默认不抢注系统协议，若没有自动捕获，直接把回调 URL / Token 粘贴到下面的输入框提交即可（不用先点「取消等待」）。")
               : t("已在独立的指纹浏览器窗口中打开 {0} 授权页，完成登录后会自动回传凭据；窗口被关闭可点下方按钮重新打开。", provider?.shortName ?? acc.providerId)}
           </div>
           <div className="wsc-actions">
@@ -712,6 +750,27 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
           {syncHint ? (
             <div className={`wsc-sync-hint ${syncHint.ok ? "ok" : "err"}`} role="status">
               {tBackend(syncHint.text)}
+            </div>
+          ) : null}
+          {kind === "pickle" ? (
+            <div className="auth-form pickle-wait-callback">
+              <div className="auth-label">{t("粘贴回调 URL / Token（自动没捕到时直接粘在这里）")}</div>
+              <textarea
+                className="textarea"
+                rows={3}
+                placeholder="com.pickle.client.auth://google?token=… 或裸 token"
+                value={callbackDraft}
+                disabled={busy}
+                onChange={(e) => setCallbackDraft(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy || !callbackDraft.trim()}
+                onClick={() => void submitPickleCallback()}
+              >
+                {t("验证并写入")}
+              </button>
             </div>
           ) : null}
           <div className="wsc-note">

@@ -126,11 +126,12 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
       setBrowserEnv(acc.browserEnv === "mobile" ? "mobile" : acc.browserEnv === "desktop" ? "desktop" : "follow");
     }
     // v35.3：编辑已有账号（Windows）时挂载即拉取指纹种子，在弹窗内直接展示。
+    // v38（需求 15）：iOS 账号设置里也展示 FP #xxxx，但只读不改（不显示「换新指纹」按钮）。
     setFpSeed(null);
     setFpCustomSeed(false);
     setFpMsg("");
     setFpErr("");
-    if (!creating && accountUuid && platform === "windows") {
+    if (!creating && accountUuid && (platform === "windows" || platform === "ios")) {
       const targetUuid = accountUuid;
       void api
         .getFpAccountState(targetUuid)
@@ -536,28 +537,40 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
         ) : null}
 
         {/* v35.3：指纹种子与「换新指纹」——不用退出「账号设置」弹窗就能看指纹、换指纹 */}
-        {!creating && account && snapshot.platform === "windows" ? (
+        {/* v38（需求 15）：iOS 账号设置里 FP #xxxx 只读展示，绝不提供「换新指纹」按钮（回避误触轮换指纹同步回电脑端）；桌面端不变。 */}
+        {!creating && account && (snapshot.platform === "windows" || isIosPage) ? (
           <div className="field fp-seed-field">
             <span className="field-label">{t("指纹种子")}</span>
             <div className="fp-seed-row">
-              <button
-                type="button"
-                className="fp-seed-value"
-                disabled={fpSeed == null}
-                title={t("点击复制指纹种子")}
-                onClick={copySeedInModal}
-              >
-                <strong>FP #{fpSeed != null ? fpSeed : "…"}</strong>
-                {fpCustomSeed ? <span className="fp-seed-tag">{t("自定义")}</span> : null}
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={fpRotating || saving}
-                onClick={() => void rotateSeedInModal()}
-              >
-                {fpRotating ? t("更换中…") : t("换新指纹")}
-              </button>
+              {isIosPage ? (
+                <span className="fp-seed-value fp-seed-readonly">
+                  <strong>FP #{fpSeed != null ? fpSeed : "…"}</strong>
+                  {fpCustomSeed ? <span className="fp-seed-tag">{t("自定义")}</span> : null}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="fp-seed-value"
+                  disabled={fpSeed == null}
+                  title={t("点击复制指纹种子")}
+                  onClick={copySeedInModal}
+                >
+                  <strong>FP #{fpSeed != null ? fpSeed : "…"}</strong>
+                  {fpCustomSeed ? <span className="fp-seed-tag">{t("自定义")}</span> : null}
+                </button>
+              )}
+              {!isIosPage ? (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={fpRotating || saving}
+                  onClick={() => void rotateSeedInModal()}
+                >
+                  {fpRotating ? t("更换中…") : t("换新指纹")}
+                </button>
+              ) : (
+                <span className="fp-seed-msg">{t("只读")}</span>
+              )}
               {fpMsg ? <span className="fp-seed-msg ok">{fpMsg}</span> : null}
               {fpErr ? <span className="fp-seed-msg err">{tBackend(fpErr)}</span> : null}
             </div>

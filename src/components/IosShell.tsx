@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type { AccountRecord, GroupChatMessage, GroupChatRecord, ManagerSnapshot, ProviderInfo } from "../types";
 import { onEvent } from "../lib/ipc";
+import * as api from "../lib/ipc";
 import {
+  acceptSnapshot,
   closeIosChat,
   closeModal,
+  notifyInlineError,
   refreshProxyLatencies,
   selectGroup,
   setIosTab,
@@ -25,7 +28,55 @@ import { Stage } from "./Stage";
 import { t, tBackend } from "../i18n";
 
 const PINNED_KEY = "maam.desktop.pinnedIds";
+// v38（需求 14）：iOS「仅从消息列表移出」的会话隐藏记录（key → 隐藏时的最后消息时间戳；本地持久化）。
+const HIDDEN_CONVS_KEY = "maam.ios.hiddenConversations.v1";
 const TAB_ORDER: IosTab[] = ["messages", "contacts", "sync", "settings"];
+
+function loadHiddenConvs(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(HIDDEN_CONVS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveHiddenConvs(next: Record<string, number>): void {
+  try {
+    localStorage.setItem(HIDDEN_CONVS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+}
+
+/** v38：按会话 key 计算当前最新消息时间戳（用于「隐藏后有新消息就自动重新出现」）。 */
+function conversationTs(snapshot: ManagerSnapshot, key: string): number {
+  if (key.startsWith("group:")) {
+    const gid = key.slice("group:".length);
+    const g = snapshot.groupChats.find((x) => x.id === gid);
+    if (!g) return 0;
+    return latestMessageTimestamp(g.messages) || g.createdAtMs || 0;
+  }
+  const rest = key.startsWith("acc:") ? key.slice("acc:".length) : "";
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return 0;
+  const pid = rest.slice(0, sep);
+  const uuid = rest.slice(sep + 1);
+  const dc = (snapshot.cueDirectChats ?? []).find(
+    (c) => (c.providerId ?? "cue") === pid && c.accountUuid === uuid
+  );
+  if (!dc) return 0;
+  const acc = snapshot.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
+  return latestMessageTimestamp(dc.messages) || acc?.createdAtMs || 0;
+}
+
 
 function loadPinnedIds(): Set<string> {
   try {
@@ -156,6 +207,8 @@ function IosMessagesTab({
   pins,
   onTogglePin,
   onOpenAccountSettings,
+  hiddenConvs,
+  onHideConversation,
   openKey,
   onOpenKeyChange,
 }: {
@@ -164,10 +217,31 @@ function IosMessagesTab({
   pins: Set<string>;
   onTogglePin: (id: string) => void;
   onOpenAccountSettings: (acc: AccountRecord) => void;
+  hiddenConvs: Record<string, number>;
+  onHideConversation: (key: string, ts: number) => void;
   openKey: string;
   onOpenKeyChange: (key: string) => void;
 }) {
   const unread = useStore((s) => s.unread);
+  // v38（需求 14）：删除会话确认弹窗（仅从消息列表移出 / 清空当前聊天记录 / 取消）。
+  const [deleteTarget, setDeleteTarget] = useState<IosConversation | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const clearConversationMessages = async (c: IosConversation) => {
+    if (deleteBusy) return;
+    setDeleteBusy(true);
+    try {
+      if (c.kind === "group" && c.group) {
+        acceptSnapshot(await api.clearGroupMessages(c.group.id));
+      } else if (c.acc) {
+        acceptSnapshot(await api.clearDirectChat(c.acc.providerId, c.acc.uuid));
+      }
+      setDeleteTarget(null);
+    } catch (err) {
+      notifyInlineError(err);
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
   const conversations = useMemo<IosConversation[]>(() => {
     const out: IosConversation[] = [];
     for (const dc of snapshot.cueDirectChats ?? []) {
@@ -204,8 +278,12 @@ function IosMessagesTab({
       if (pa !== pb) return pb - pa;
       return b.ts - a.ts;
     });
-    return out;
-  }, [snapshot, providerMap, pins]);
+    // v38（需求 14）：「仅从消息列表移出」的会话不再显示；若有新消息（ts 更新）则自动重新出现。
+    return out.filter((c) => {
+      const hiddenAt = hiddenConvs[c.key];
+      return hiddenAt === undefined || c.ts > hiddenAt;
+    });
+  }, [snapshot, providerMap, pins, hiddenConvs]);
 
   if (conversations.length === 0) {
     return (
@@ -219,19 +297,13 @@ function IosMessagesTab({
   }
 
   return (
+    <>
     <div className="ios-msg-list">
       {conversations.map((c) => {
         const pinned = pins.has(c.key);
         const count = unread[c.key] ?? 0;
-        const actions: IosSwipeAction[] = [
-          {
-            key: "pin",
-            label: pinned ? t("取消置顶") : t("置顶"),
-            icon: "pin",
-            className: `pin ${pinned ? "active" : ""}`,
-            onClick: () => onTogglePin(c.key),
-          },
-        ];
+        // v38（需求 14）：左滑操作顺序严格固定 —— 单聊：账号设置 → 置顶 → 删除；群聊：置顶 → 删除。
+        const actions: IosSwipeAction[] = [];
         if (c.kind === "direct" && c.acc) {
           const target = c.acc;
           actions.push({
@@ -242,6 +314,20 @@ function IosMessagesTab({
             onClick: () => onOpenAccountSettings(target),
           });
         }
+        actions.push({
+          key: "pin",
+          label: pinned ? t("取消置顶") : t("置顶"),
+          icon: "pin",
+          className: `pin ${pinned ? "active" : ""}`,
+          onClick: () => onTogglePin(c.key),
+        });
+        actions.push({
+          key: "delete",
+          label: t("删除"),
+          icon: "trash",
+          className: "delete",
+          onClick: () => setDeleteTarget(c),
+        });
         return (
           <IosSwipeRow
             key={c.key}
@@ -285,6 +371,50 @@ function IosMessagesTab({
         );
       })}
     </div>
+    {deleteTarget ? (
+      <div className="ios-sheet-scrim" onClick={() => { if (!deleteBusy) setDeleteTarget(null); }}>
+        <div className="ios-sheet" role="dialog" aria-modal="true" onClick={(ev) => ev.stopPropagation()}>
+          <div className="ios-sheet-title">{t("删除会话")}</div>
+          <div className="ios-sheet-desc">
+            {deleteTarget.kind === "group" && deleteTarget.group
+              ? t("「{0}」：仅处理本机聊天记录；群聊成员、账号与登录凭据（Cookie / 代理 / 指纹）全部保留。", deleteTarget.group.name)
+              : t("「{0}」：仅处理本机聊天记录；账号、登录凭据（Cookie / 代理 / 指纹）全部保留，不会退出登录。", deleteTarget.acc ? localizeAccountAlias(deleteTarget.acc.alias) : "")}
+          </div>
+          <button
+            type="button"
+            className="ios-sheet-btn"
+            disabled={deleteBusy}
+            onClick={() => {
+              onHideConversation(deleteTarget.key, deleteTarget.ts);
+              setDeleteTarget(null);
+            }}
+          >
+            {t("仅从消息列表移出")}
+          </button>
+          <div className="ios-sheet-sub">
+            {t("只是不在「消息」列表里显示，聊天记录完整保留；有新消息到达、或从「通讯录」点开会自动重新出现。")}
+          </div>
+          <button
+            type="button"
+            className="ios-sheet-btn danger"
+            disabled={deleteBusy}
+            onClick={() => void clearConversationMessages(deleteTarget)}
+          >
+            {deleteBusy ? t("清空中…") : t("清空当前聊天记录")}
+          </button>
+          <div className="ios-sheet-sub">{t("只清空当前会话的消息内容，账号与登录凭据保持不变。")}</div>
+          <button
+            type="button"
+            className="ios-sheet-btn cancel"
+            disabled={deleteBusy}
+            onClick={() => setDeleteTarget(null)}
+          >
+            {t("取消")}
+          </button>
+        </div>
+      </div>
+    ) : null}
+    </>
   );
 }
 
@@ -303,6 +433,7 @@ function IosContactsTab({
   pins,
   onTogglePin,
   onOpenAccountSettings,
+  onUnhideConversation,
   openKey,
   onOpenKeyChange,
 }: {
@@ -311,6 +442,7 @@ function IosContactsTab({
   pins: Set<string>;
   onTogglePin: (id: string) => void;
   onOpenAccountSettings: (acc: AccountRecord) => void;
+  onUnhideConversation: (key: string) => void;
   openKey: string;
   onOpenKeyChange: (key: string) => void;
 }) {
@@ -374,6 +506,8 @@ function IosContactsTab({
                       ]}
                       onClick={() => {
                         onOpenKeyChange("");
+                        // v38（需求 14）：从「通讯录」点开自动取消「仅从消息列表移出」的隐藏。
+                        onUnhideConversation(key);
                         selectGroup(g.id);
                       }}
                     >
@@ -411,22 +545,24 @@ function IosContactsTab({
                       className={pinned ? "pinned" : ""}
                       actions={[
                         {
-                          key: "pin",
-                          label: pinned ? t("取消置顶") : t("置顶"),
-                          icon: "pin",
-                          className: `pin ${pinned ? "active" : ""}`,
-                          onClick: () => onTogglePin(key),
-                        },
-                        {
                           key: "settings",
                           label: t("账号设置"),
                           icon: "settings",
                           className: "settings",
                           onClick: () => onOpenAccountSettings(acc),
                         },
+                        {
+                          key: "pin",
+                          label: pinned ? t("取消置顶") : t("置顶"),
+                          icon: "pin",
+                          className: `pin ${pinned ? "active" : ""}`,
+                          onClick: () => onTogglePin(key),
+                        },
                       ]}
                       onClick={() => {
                         onOpenKeyChange("");
+                        // v38（需求 14）：从「通讯录」点开自动取消「仅从消息列表移出」的隐藏。
+                        onUnhideConversation(key);
                         void switchToAccount(acc.providerId, acc.uuid);
                       }}
                     >
@@ -517,6 +653,8 @@ export function IosShell() {
   const modal = useStore((s) => s.modal);
 
   const [pins, setPins] = useState<Set<string>>(() => loadPinnedIds());
+  // v38（需求 14）：仅从消息列表移出的会话（key → 隐藏时的最后消息时间戳，本地持久化）。
+  const [hiddenConvs, setHiddenConvs] = useState<Record<string, number>>(() => loadHiddenConvs());
   const [openKey, setOpenKey] = useState("");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [settingsSub, setSettingsSub] = useState<IosSettingsSub>(null);
@@ -595,6 +733,45 @@ export function IosShell() {
     });
   }, []);
 
+  // v38（需求 14）：「仅从消息列表移出」——隐藏会话（记录隐藏时的时间戳）。
+  const hideConversation = useCallback((key: string, ts: number) => {
+    setHiddenConvs((prev) => {
+      const next = { ...prev, [key]: ts || Date.now() };
+      saveHiddenConvs(next);
+      return next;
+    });
+  }, []);
+  // v38（需求 14）：从「通讯录」点开会话 → 自动取消隐藏。
+  const unhideConversation = useCallback((key: string) => {
+    setHiddenConvs((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      saveHiddenConvs(next);
+      return next;
+    });
+  }, []);
+  // v38（需求 14）：隐藏后有新消息到达 → 自动重新出现（清除隐藏记录）。
+  useEffect(() => {
+    if (!snapshot) return;
+    setHiddenConvs((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const k of keys) {
+        const ts = conversationTs(snapshot, k);
+        if (ts > prev[k]) {
+          delete next[k];
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      saveHiddenConvs(next);
+      return next;
+    });
+  }, [snapshot]);
+
   const openAccountSettings = useCallback((acc: AccountRecord) => {
     void setModal({ kind: "account", mode: "rename", providerId: acc.providerId, account: acc });
   }, []);
@@ -642,6 +819,8 @@ export function IosShell() {
                 pins={pins}
                 onTogglePin={togglePin}
                 onOpenAccountSettings={openAccountSettings}
+                hiddenConvs={hiddenConvs}
+                onHideConversation={hideConversation}
                 openKey={openKey}
                 onOpenKeyChange={setOpenKey}
               />
@@ -653,6 +832,7 @@ export function IosShell() {
                 pins={pins}
                 onTogglePin={togglePin}
                 onOpenAccountSettings={openAccountSettings}
+                onUnhideConversation={unhideConversation}
                 openKey={openKey}
                 onOpenKeyChange={setOpenKey}
               />

@@ -211,11 +211,18 @@ export function KernelModal() {
   }, []);
 
   useEffect(() => {
-    void api.checkFpKernelStatus().then(setStatus).catch(() => {});
-    void refreshKernels();
-    void refreshScan();
     let unlisten: (() => void) | null = null;
     let disposed = false;
+    let scanTimer: number | undefined;
+    void api.checkFpKernelStatus().then(setStatus).catch(() => {});
+    // v38（H3）：错峰扫描——先列出已安装内核，列表渲染后再扫描旧内核目录，
+    // 避免挂载瞬间对同一批内核目录并发递归统计两遍。
+    void refreshKernels().then(() => {
+      if (disposed) return;
+      scanTimer = window.setTimeout(() => {
+        if (!disposed) void refreshScan();
+      }, 80);
+    });
     const scheduleClearProgress = (delay: number) => {
       if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
       progressTimerRef.current = window.setTimeout(() => {
@@ -242,6 +249,7 @@ export function KernelModal() {
     });
     return () => {
       disposed = true;
+      if (scanTimer !== undefined) window.clearTimeout(scanTimer);
       if (progressTimerRef.current) {
         window.clearTimeout(progressTimerRef.current);
         progressTimerRef.current = undefined;

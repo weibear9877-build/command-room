@@ -253,3 +253,85 @@ export function Icon({ name, size = 16, className, strokeWidth = 1.8 }: { name: 
     </svg>
   );
 }
+
+export type IosTabIconName = "messages" | "contacts" | "sync" | "settings";
+
+/**
+ * v38（需求 16）：iOS 底部四 Tab 专用 Apple SF Symbols 极简风图标。
+ * - 未选中（active=false）：统一 1.65 细描边纯线性，干净克制；
+ * - 选中（active=true）：填充 / 加粗的清晰态（message.fill / person.2.fill / 粗箭头 / gearshape.fill）。
+ * 仅用于 IosTabBar，桌面端原有 Icon 不变。
+ */
+export function IosTabIcon({
+  name,
+  size = 25,
+  active,
+}: {
+  name: IosTabIconName;
+  size?: number;
+  active: boolean;
+}) {
+  const sw = active ? 2.05 : 1.65;
+  const fill = active ? "currentColor" : "none";
+  return (
+    <svg
+      className={`icon ios-tab-svg ${active ? "active" : ""}`}
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={sw}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {name === "messages" ? (
+        // SF Symbol message / message.fill：圆润气泡 + 左下小尾
+        <>
+          <path
+            d="M12 4.3c-4.7 0-8.5 3.15-8.5 7.05 0 1.92 1.01 3.65 2.66 4.9L4.9 19.85l3.95-1.68c.99.28 2.05.43 3.15.43 4.7 0 8.5-3.15 8.5-7.05S16.7 4.3 12 4.3Z"
+            fill={fill}
+          />
+          {!active ? (
+            <path d="M8.8 11.3h.01M12 11.3h.01M15.2 11.3h.01" strokeWidth={2.1} />
+          ) : null}
+        </>
+      ) : null}
+      {name === "contacts" ? (
+        // SF Symbol person.2 / person.2.fill：主人物 + 右侧次级人物肩线
+        <>
+          <circle cx="9.1" cy="8.1" r="3.45" fill={fill} />
+          <path
+            d="M2.9 19.5c.5-3.2 2.95-5.05 6.2-5.05s5.7 1.85 6.2 5.05Z"
+            fill={fill}
+          />
+          <path d="M15.35 5.15a3.1 3.1 0 0 1 0 5.9" />
+          <path d="M17.5 14.5c1.85.55 3.1 2 3.55 4.3" />
+        </>
+      ) : null}
+      {name === "sync" ? (
+        // SF Symbol arrow.triangle.2.circlepath：两条环形箭头
+        <>
+          <path d="M5.3 9.1a7.4 7.4 0 0 1 13.9-.85" />
+          <path d="M19.45 4.45v3.95h-3.95" />
+          <path d="M18.7 14.9a7.4 7.4 0 0 1-13.9.85" />
+          <path d="M4.55 19.55v-3.95h3.95" />
+        </>
+      ) : null}
+      {name === "settings" ? (
+        // SF Symbol gearshape / gearshape.fill：圆环 + 8 齿，选中态实心
+        <>
+          <path
+            d="M12 5.2a6.8 6.8 0 1 0 0 13.6 6.8 6.8 0 0 0 0-13.6Zm0 4.2a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2Z"
+            fillRule="evenodd"
+            clipRule="evenodd"
+            fill={fill}
+          />
+          <path d="M12 5.2V2.5M18.8 12h2.7M12 18.8v2.7M5.2 12H2.5" />
+          <path d="m16.81 7.19 1.91-1.91M16.81 16.81l1.91 1.91M7.19 16.81l-1.91 1.91M7.19 7.19 5.28 5.28" />
+        </>
+      ) : null}
+    </svg>
+  );
+}

@@ -1,5 +1,5 @@
 import { setIosTab, useStore, type IosTab } from "../lib/store";
-import { Icon, type IconName } from "./Icons";
+import { IosTabIcon, type IosTabIconName } from "./Icons";
 import { t } from "../i18n";
 
 /**
@@ -14,8 +14,8 @@ export function IosTabBar() {
   for (const [k, v] of Object.entries(unread)) {
     if (v > 0 && (k.startsWith("acc:") || k.startsWith("group:"))) totalUnread += v;
   }
-  const items: Array<{ key: IosTab; label: string; icon: IconName; badge: number }> = [
-    { key: "messages", label: t("消息"), icon: "chat", badge: totalUnread },
+  const items: Array<{ key: IosTab; label: string; icon: IosTabIconName; badge: number }> = [
+    { key: "messages", label: t("消息"), icon: "messages", badge: totalUnread },
     { key: "contacts", label: t("通讯录"), icon: "contacts", badge: 0 },
     { key: "sync", label: t("同步"), icon: "sync", badge: 0 },
     { key: "settings", label: t("设置"), icon: "settings", badge: 0 },
@@ -33,7 +33,8 @@ export function IosTabBar() {
             onClick={() => setIosTab(it.key)}
           >
             <span className="ios-tab-icon">
-              <Icon name={it.icon} size={24} strokeWidth={active ? 2.2 : 1.9} />
+              {/* v38（需求 16）：SF Symbols 极简风四 Tab 图标（未选中细描边线框，选中填充 / 加粗清晰态）。 */}
+              <IosTabIcon name={it.icon} size={25} active={active} />
               {it.badge > 0 ? (
                 <span className="ios-tab-badge">{it.badge > 99 ? "99+" : it.badge}</span>
               ) : null}

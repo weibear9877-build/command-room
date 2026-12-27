@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "../lib/ipc";
 import { formatFileBytes } from "../lib/format";
 import type { CachedMediaPayload, MediaCacheFileItem, MediaCacheOverview } from "../types";
@@ -527,7 +527,13 @@ function MediaCachePane() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const filterMountedRef = useRef(false);
   useEffect(() => {
+    // v38（M3）：首次挂载已由上面的 reloadAll 统一扫过一遍，这里跳过首跑，避免同一目录连扫两遍。
+    if (!filterMountedRef.current) {
+      filterMountedRef.current = true;
+      return;
+    }
     void reloadFiles(filter, false);
   }, [filter, reloadFiles]);
 
@@ -1151,7 +1157,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v37</div>
+          <div className="settings-nav-footer">Helm v38</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DirectUploadAttachment, GroupChatMessage, GroupChatRecord, ManagerSnapshot } from "../types";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, clearStage, closeIosChat, confirmAction, notifyInlineError, setModal, toggleDetailDrawer } from "../lib/store";
+import { acceptSnapshot, applyStreamOverrides, clearStage, closeIosChat, confirmAction, notifyInlineError, setModal, toggleDetailDrawer, useStore } from "../lib/store";
 import { useIosEdgeSwipe } from "../lib/ios";
 import { formatChatDividerTime } from "../lib/format";
 import { localizeAccountAlias } from "../lib/quota";
@@ -35,9 +35,14 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   const [approvalBusy, setApprovalBusy] = useState(false);
   const owner = `group:${group.id}`;
   const historyStart = snapshot.historyStarts?.[owner] ?? 0;
+  // v38（H7）：流式文本覆盖（60fps 只更新这个独立槽位，不再重建整份 snapshot）。
+  const streamText = useStore((s) => s.streamText);
   const messages = group.messages;
   const workflowMode = group.workflowMode ?? "parallel";
-  const formalMessages = group.messages;
+  const formalMessages = useMemo(
+    () => applyStreamOverrides(owner, group.messages, streamText),
+    [owner, group.messages, streamText]
+  );
   // 正式快照中同内容用户消息数量已增加 → 正式气泡已接管，移除对应乐观批次（避免同一句话显示两遍）。
   const visibleBatches = useMemo(() => {
     if (optimisticBatches.length === 0) return optimisticBatches;

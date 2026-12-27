@@ -221,7 +221,54 @@ export function GroupAvatar({
   group: GroupChatRecord;
   size?: number;
 }) {
-  const members = group.members.slice(0, 9);
+  // v38（H7）：拆成「先算单元格数据 → 再渲染」两步；侧栏 GroupRow 直接拿算好的 cells，
+  // 不再把整份 snapshot 传给每一行（避免每行缓存失效）。
+  return <GroupAvatarCells cells={groupAvatarCells(snapshot, group)} size={size} />;
+}
+
+/** v38（H7）：群聊拼图头像的单元格数据（提前从 snapshot 解析，GroupRow 可按内容比较保持引用稳定）。 */
+export interface GroupAvatarCell {
+  key: string;
+  avatarUrl: string;
+  initial: string;
+  provider?: ProviderInfo | null;
+}
+
+export function groupAvatarCells(snapshot: ManagerSnapshot, group: GroupChatRecord): GroupAvatarCell[] {
+  return group.members.slice(0, 9).map((m) => {
+    const acc = snapshot.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
+    const prov = snapshot.providers.find((p) => p.id === m.providerId);
+    return {
+      key: `${m.providerId}:${m.uuid}`,
+      avatarUrl: acc ? (resolveAccountAvatarUrl(acc) ?? "") : "",
+      initial: acc ? avatarText(acc) : "",
+      provider: acc ? null : prov ?? null,
+    };
+  });
+}
+
+export function sameGroupAvatarCells(a: GroupAvatarCell[], b: GroupAvatarCell[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x.key !== y.key || x.avatarUrl !== y.avatarUrl || x.initial !== y.initial) return false;
+    if ((x.provider?.id ?? "") !== (y.provider?.id ?? "") || (x.provider?.shortName ?? "") !== (y.provider?.shortName ?? "")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const GroupAvatarCells = React.memo(function GroupAvatarCells({
+  cells,
+  size = 38,
+}: {
+  cells: GroupAvatarCell[];
+  size?: number;
+}) {
+  const members = cells.slice(0, 9);
   const count = members.length;
   const pad = 2;
   const gap = count <= 1 ? 0 : count <= 2 ? 2 : count <= 4 ? 2 : 1;
@@ -243,34 +290,29 @@ export function GroupAvatar({
         gridTemplateRows: `repeat(${rows}, ${cell}px)`,
       }}
     >
-      {members.map((m, i) => {
-        const acc = snapshot.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
-        const prov = snapshot.providers.find((p) => p.id === m.providerId);
-        const av = acc ? resolveAccountAvatarUrl(acc) : "";
-        return (
-          <span
-            key={`${m.providerId}:${m.uuid}`}
-            className="group-avatar-cell"
-            style={{
-              width: cell,
-              height: cell,
-              fontSize,
-              ...(layout === "g3" && i === 0 ? { gridColumn: "1 / -1", justifySelf: "center" } : null),
-            }}
-          >
-            {av ? (
-              <img src={av} alt="" className="avatar-img" draggable={false} />
-            ) : acc ? (
-              <span className="group-avatar-initial">{avatarText(acc)}</span>
-            ) : (
-              <ProviderLogo provider={prov} size={Math.max(6, Math.round(cell * 0.72))} />
-            )}
-          </span>
-        );
-      })}
+      {members.map((c, i) => (
+        <span
+          key={c.key}
+          className="group-avatar-cell"
+          style={{
+            width: cell,
+            height: cell,
+            fontSize,
+            ...(layout === "g3" && i === 0 ? { gridColumn: "1 / -1", justifySelf: "center" } : null),
+          }}
+        >
+          {c.avatarUrl ? (
+            <img src={c.avatarUrl} alt="" className="avatar-img" draggable={false} />
+          ) : c.initial ? (
+            <span className="group-avatar-initial">{c.initial}</span>
+          ) : (
+            <ProviderLogo provider={c.provider} size={Math.max(6, Math.round(cell * 0.72))} />
+          )}
+        </span>
+      ))}
     </span>
   );
-}
+});
 
 export function presenceTitle(state: AccountPresenceState): string {
   switch (state) {

@@ -123,6 +123,11 @@ export function PickleSettingsPanel({ acc, onError }: { acc: AccountRecord; onEr
   const [note, setNote] = useState("");
   const dirtyRef = useRef(false);
 
+  // v38（需求 11）：画像按钮与账号真实保存的画像双向同步（外部快照更新 / 首次登录自动锁定后也会跟着变）。
+  useEffect(() => {
+    setProfile(acc.pickleProfile === "android" ? "android" : "ios");
+  }, [acc.pickleProfile]);
+
   const loadPreview = useCallback(async () => {
     try {
       const res = await api.getPickleEffectiveHeaders(uuid);
@@ -155,7 +160,9 @@ export function PickleSettingsPanel({ acc, onError }: { acc: AccountRecord; onEr
 
   const saveHeaders = (d: PickleHeaderDraft) =>
     run(async () => {
-      const snap = await api.setPickleAccountSettings({ uuid, headersJson: draftToJson(d) });
+      // v38（需求 11）：保存请求头时一并提交当前选中的画像（模板也可能改了画像），
+      // 保证「画像按钮 / 模板 / 请求头预览 / 模板保存」四处一致。
+      const snap = await api.setPickleAccountSettings({ uuid, headersJson: draftToJson(d), profile });
       acceptSnapshot(snap);
       dirtyRef.current = false;
       setNote(t("已保存，预览已刷新"));
@@ -395,20 +402,16 @@ export function PickleSettingsPanel({ acc, onError }: { acc: AccountRecord; onEr
 
 /** 登录弹窗里的 Pickle 登录面板：手机短信（纯协议）+ 谷歌授权（Stytch PKCE）+ 邀请链接联动 + 等待队列。 */
 export function PickleLogin({ acc, onError, isIos }: { acc: AccountRecord; onError: (msg: string) => void; isIos?: boolean }) {
-  const snapshot = useStore((s) => s.snapshot);
   const uuid = acc.uuid;
-  const [tab, setTab] = useState<"sms" | "google">("sms");
   const [phone, setPhone] = useState(acc.picklePhone ?? "");
   const [code, setCode] = useState("");
   const [sent, setSent] = useState(false);
   const [countdown, setCountdown] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [callbackDraft, setCallbackDraft] = useState("");
   const [inviteDraft, setInviteDraft] = useState(acc.pickleInvite ?? "");
   const [inviteCheck, setInviteCheck] = useState<PickleInviteCheck | null>(null);
   const [note, setNote] = useState("");
   const timerRef = useRef<number | null>(null);
-  const waitingBrowser = snapshot?.pickleBrowserWaitingUuid === uuid;
 
   useEffect(() => {
     return () => {
@@ -473,7 +476,25 @@ export function PickleLogin({ acc, onError, isIos }: { acc: AccountRecord; onErr
       setCode("");
       const updated = snap.accounts.find((a) => a.providerId === "pickle" && a.uuid === uuid);
       if (updated?.pickleWaitState) {
-        setNote(t("登录成功，但账号处于等待队列：请看下面的「邀请链接 / 邀请码」完成激活。验证码不会再要第二次。"));
+        // v38（需求 13）：已填了邀请链接 / 邀请码 → 短信验证码登录成功后自动提交一次邀请码校验 / 激活。
+        const invite = inviteDraft.trim();
+        if (invite) {
+          try {
+            const res = await api.verifyPickleInvite(uuid, invite);
+            setInviteCheck(res);
+            setNote(
+              res.ok
+                ? t("登录成功，已自动提交邀请码：{0}；若仍在等待队列，系统会每 6–8 秒自动复查。", res.message)
+                : t("登录成功但账号处于等待队列；自动提交邀请码未通过：{0}", res.message)
+            );
+          } catch (err) {
+            setNote(
+              t("登录成功，但账号处于等待队列；自动提交邀请码出错：{0}", String(err))
+            );
+          }
+        } else {
+          setNote(t("登录成功，但账号处于等待队列：请看上面的「邀请链接 / 邀请码」完成激活。验证码不会再要第二次。"));
+        }
       } else if (updated?.authState === "authenticated") {
         closeModal();
       }
@@ -571,22 +592,12 @@ export function PickleLogin({ acc, onError, isIos }: { acc: AccountRecord; onErr
               {t("我已接受邀请，立即检测")}
             </button>
           </div>
-          <hr className="pickle-hr" />
+      <hr className="pickle-hr" />
         </>
       }
 
-      <Segmented
-        ariaLabel={t("Pickle 登录方式")}
-        value={tab}
-        onChange={setTab}
-        options={[
-          { value: "sms", label: t("手机短信（纯协议）") },
-          { value: "google", label: t("谷歌授权登录") },
-        ]}
-      />
-
-      {tab === "sms" ? (
-        <div className="auth-form">
+      {/* v38（需求 8）：谷歌授权登录已改为状态卡主按钮 → 内嵌回调粘贴框的「等待授权登录」页，弹窗内不再重复提供谷歌等待入口。 */}
+      <div className="auth-form">
           <div className="auth-label">{t("手机号（美区默认 +1，E.164 国际格式）")}</div>
           <input
             className="input"
@@ -622,90 +633,7 @@ export function PickleLogin({ acc, onError, isIos }: { acc: AccountRecord; onErr
           <button type="button" className="btn primary" disabled={busy || !phone.trim() || !code.trim()} onClick={() => void submitSms()}>
             {t("验证码登录")}
           </button>
-          <div className="pickle-small">{t("Windows 与 iOS 均可用此纯协议短信登录（iOS 端不执行登录，请用电脑端）。")}</div>
         </div>
-      ) : null}
-
-      {tab === "google" ? (
-        <>
-          <div className="auth-actions">
-            <button
-              type="button"
-              className="btn primary"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  acceptSnapshot(await api.startPickleBrowserLogin(uuid));
-                  setNote(t("已拉起带代理 / 时区 / FP# / 启动语言的 Moltskin 指纹授权窗，请在其中完成 Google 授权。"));
-                })
-              }
-            >
-              {waitingBrowser ? t("等待浏览器授权…（可重新打开）") : t("打开独立指纹浏览器登录 Pickle")}
-            </button>
-            {waitingBrowser ? (
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={() =>
-                  void run(async () => {
-                    acceptSnapshot(await api.cancelPickleBrowserWaiting(uuid));
-                  })
-                }
-              >
-                {t("取消等待")}
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="btn sm"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  acceptSnapshot(await api.openPickleInviteWindow(uuid, "https://pickle.com/", true));
-                  setNote(t("已用「📱 手机环境」临时打开 pickle.com（不改平台设置）。"));
-                })
-              }
-            >
-              {t("📱 手机环境打开")}
-            </button>
-          </div>
-          <div className="auth-hint">
-            {t("默认不抢注系统协议 com.pickle.client.auth（避免截断官方客户端）：会尽力自动捕获回调；若没有自动完成，请把浏览器地址栏里的 com.pickle.client.auth://google?token=… 整条粘贴到下面。")}
-          </div>
-          <div className="auth-form">
-            <div className="auth-label">{t("粘贴回调 URL / Token（兜底）")}</div>
-            <textarea
-              className="textarea"
-              rows={3}
-              placeholder="com.pickle.client.auth://google?token=… 或裸 token"
-              value={callbackDraft}
-              disabled={busy}
-              onChange={(e) => setCallbackDraft(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn primary"
-              disabled={busy || !callbackDraft.trim()}
-              onClick={() =>
-                void run(async () => {
-                  const snap = await api.importPickleCallbackOrToken(uuid, callbackDraft.trim());
-                  acceptSnapshot(snap);
-                  setCallbackDraft("");
-                  const updated = snap.accounts.find((a) => a.providerId === "pickle" && a.uuid === uuid);
-                  if (updated?.pickleWaitState) {
-                    setNote(t("谷歌授权成功，但账号处于等待队列：请看上面的「邀请链接 / 邀请码」完成激活。"));
-                  } else if (updated?.authState === "authenticated") {
-                    closeModal();
-                  }
-                })
-              }
-            >
-              {t("验证并写入")}
-            </button>
-          </div>
-        </>
-      ) : null}
 
       <PickleSettingsPanel acc={acc} onError={onError} />
 

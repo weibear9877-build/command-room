@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AccountProxyLatency, AccountRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo } from "../types";
+import type { AccountProxyLatency, AccountRecord, CueDirectChatRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo } from "../types";
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
@@ -35,7 +35,16 @@ import {
   type SidebarQuotaSummary,
 } from "../lib/quota";
 import { formatShortTime, latestMessageTimestamp } from "../lib/format";
-import { AccountAvatar, GroupAvatar, PresenceDot, ProviderLogo, QuotaCard } from "./common";
+import {
+  AccountAvatar,
+  GroupAvatarCells,
+  groupAvatarCells,
+  PresenceDot,
+  ProviderLogo,
+  QuotaCard,
+  sameGroupAvatarCells,
+  type GroupAvatarCell,
+} from "./common";
 import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
 
@@ -275,7 +284,90 @@ const AccountRow = React.memo(function AccountRow({
       ) : null}
     </div>
   );
-});
+}, accountRowPropsEqual);
+
+// v38（H7）：AccountRow 自定义比较器——按实际渲染的标量 props 比较（不依赖对象引用），
+// 快照重建时未变化的账号行直接跳过重绘。
+function sameQuota(a: SidebarQuotaSummary | null, b: SidebarQuotaSummary | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.tone === b.tone &&
+    a.barPct === b.barPct &&
+    a.wideText === b.wideText &&
+    a.narrowText === b.narrowText &&
+    a.resetText === b.resetText &&
+    a.title === b.title
+  );
+}
+
+function sameLatency(a?: AccountProxyLatency, b?: AccountProxyLatency): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.status === b.status && a.latencyMs === b.latencyMs && a.providerId === b.providerId && a.uuid === b.uuid;
+}
+
+function accountRowPropsEqual(prev: AccountRowProps, next: AccountRowProps): boolean {
+  const a = prev.acc;
+  const b = next.acc;
+  if (a !== b) {
+    if (
+      a.providerId !== b.providerId ||
+      a.uuid !== b.uuid ||
+      a.alias !== b.alias ||
+      a.autoAlias !== b.autoAlias ||
+      (a.avatarUrl ?? "") !== (b.avatarUrl ?? "")
+    ) {
+      return false;
+    }
+  }
+  if (prev.provider !== next.provider) {
+    if (
+      prev.provider?.id !== next.provider?.id ||
+      prev.provider?.name !== next.provider?.name ||
+      prev.provider?.shortName !== next.provider?.shortName
+    ) {
+      return false;
+    }
+  }
+  if (
+    prev.active !== next.active ||
+    prev.litKind !== next.litKind ||
+    prev.stageSelected !== next.stageSelected ||
+    prev.presence.state !== next.presence.state ||
+    prev.preview !== next.preview ||
+    prev.previewWarn !== next.previewWarn ||
+    prev.timeText !== next.timeText ||
+    prev.pinned !== next.pinned ||
+    prev.unread !== next.unread ||
+    prev.batchMode !== next.batchMode ||
+    prev.checked !== next.checked ||
+    prev.switching !== next.switching ||
+    prev.dragging !== next.dragging ||
+    prev.dragOver !== next.dragOver ||
+    prev.canOpenWindow !== next.canOpenWindow ||
+    prev.canOpenProtocol !== next.canOpenProtocol ||
+    prev.modeKind !== next.modeKind
+  ) {
+    return false;
+  }
+  if (!sameQuota(prev.quota, next.quota) || !sameLatency(prev.latency, next.latency)) return false;
+  return (
+    prev.onClick === next.onClick &&
+    prev.onContextMenu === next.onContextMenu &&
+    prev.onToggleCheck === next.onToggleCheck &&
+    prev.onTogglePin === next.onTogglePin &&
+    prev.onRemove === next.onRemove &&
+    prev.onHoverQuota === next.onHoverQuota &&
+    prev.onOpenWindow === next.onOpenWindow &&
+    prev.onOpenProtocol === next.onOpenProtocol &&
+    prev.onDragStart === next.onDragStart &&
+    prev.onDragOver === next.onDragOver &&
+    prev.onDragLeave === next.onDragLeave &&
+    prev.onDrop === next.onDrop &&
+    prev.onDragEnd === next.onDragEnd
+  );
+}
 
 // v33.1：代理延迟小徽标（协议/网页徽标右侧、时间左侧）——绿 <200ms / 橙 200-599ms / 红 ≥600ms 或超时，直连淡灰，未测出 --。
 // 只读 store 里后端去重缓存的轻量数字，无高频轮询、不挤占账号名（white-space: nowrap + flex-shrink: 0）。
@@ -318,7 +410,8 @@ const LatencyBadge = React.memo(function LatencyBadge({ latency }: { latency: Ac
 
 // ---------- Group row ----------
 interface GroupRowProps {
-  snapshot: ManagerSnapshot;
+  /** v38（H7）：不再传整份 snapshot，只传算好的群头像单元格数据（按内容比较）。 */
+  avatarCells: GroupAvatarCell[];
   group: GroupChatRecord;
   active: boolean;
   preview: string;
@@ -329,11 +422,27 @@ interface GroupRowProps {
   onTogglePin: (id: string) => void;
 }
 
-const GroupRow = React.memo(function GroupRow({ snapshot, group, active, preview, timeText, pinned, unread, onClick, onTogglePin }: GroupRowProps) {
+function groupRowPropsEqual(prev: GroupRowProps, next: GroupRowProps): boolean {
+  return (
+    prev.active === next.active &&
+    prev.preview === next.preview &&
+    prev.timeText === next.timeText &&
+    prev.pinned === next.pinned &&
+    prev.unread === next.unread &&
+    prev.onClick === next.onClick &&
+    prev.onTogglePin === next.onTogglePin &&
+    prev.group.id === next.group.id &&
+    prev.group.name === next.group.name &&
+    prev.group.members.length === next.group.members.length &&
+    sameGroupAvatarCells(prev.avatarCells, next.avatarCells)
+  );
+}
+
+const GroupRow = React.memo(function GroupRow({ avatarCells, group, active, preview, timeText, pinned, unread, onClick, onTogglePin }: GroupRowProps) {
   const id = `group:${group.id}`;
   return (
     <div className={`sb-row sb-group-row ${active ? "open active" : ""} ${pinned ? "pinned" : ""}`} onClick={() => onClick(group.id)} role="button" tabIndex={0}>
-      <GroupAvatar snapshot={snapshot} group={group} />
+      <GroupAvatarCells cells={avatarCells} />
       <div className="sb-row-main">
         <div className="sb-row-top">
           <span className="sb-name">{group.name}</span>
@@ -354,7 +463,7 @@ const GroupRow = React.memo(function GroupRow({ snapshot, group, active, preview
       </span>
     </div>
   );
-});
+}, groupRowPropsEqual);
 
 // v32.3 路线B：这些纯协议服务的账号没有可打开的网页窗口（其余 Windows 账号都可一键打开/置顶独立浏览器窗口）。
 function providerHasWebWindow(providerId: string): boolean {
@@ -423,6 +532,19 @@ function AccountContextMenu({
       <button type="button" className="ctx-item" onClick={() => run(() => switchToAccount(acc.providerId, acc.uuid))}>
         {t("切换到该账号")}
       </button>
+      {/* v38（需求 10）：Pickle 账号右键菜单补「重新登录」入口（打开 Pickle 登录弹窗：短信登录 / 邀请码 / 画像设置）。 */}
+      {acc.providerId === "pickle" ? (
+        <button
+          type="button"
+          className="ctx-item"
+          onClick={() => {
+            onClose();
+            void setModal({ kind: "auth", providerId: acc.providerId, uuid: acc.uuid });
+          }}
+        >
+          <Icon name="refresh" size={13} /> {t("重新登录")}
+        </button>
+      ) : null}
       <div className="ctx-sep" />
       <button type="button" className="ctx-item" onClick={() => run(async () => acceptSnapshot(await api.reloadAccount(acc.providerId, acc.uuid)))}>
         {t("刷新网页")}
@@ -738,7 +860,9 @@ export function Sidebar() {
       ev.preventDefault();
       ev.stopPropagation();
       if (payload.providerId !== target.providerId || payload.uuid === target.uuid) return;
-      const list = (snapshot?.accounts ?? [])
+      // v38（H7）：从最新 store 读账号列表（不再依赖 snapshot 闭包），保持回调引用稳定，
+      // 让 AccountRow 的自定义比较器在快照重建时仍能跳过重绘。
+      const list = (getState().snapshot?.accounts ?? [])
         .filter((a) => a.providerId === target.providerId)
         .map((a) => a.uuid);
       const i = list.indexOf(payload.uuid);
@@ -748,7 +872,7 @@ export function Sidebar() {
       [next[i], next[j]] = [next[j], next[i]];
       void api.reorderAccounts(target.providerId, next).then(acceptSnapshot).catch(notifyInlineError);
     },
-    [snapshot?.accounts]
+    []
   );
 
   const handleRowDragEnd = useCallback(() => {
@@ -906,6 +1030,28 @@ export function Sidebar() {
   );
   const providerMap = useMemo(() => new Map((snapshot?.providers ?? []).map((p) => [p.id, p])), [snapshot]);
 
+  // v38（H7）：一次性算好「账号 → 直聊记录」与「ownerKey → 最新消息时间戳」映射，
+  // renderAccountRow 里不再对每个账号重复 find 直聊 / 遍历全部消息（原 O(账号×对话×消息)）。
+  const directChatByKey = useMemo(() => {
+    const map = new Map<string, CueDirectChatRecord>();
+    for (const c of snapshot?.cueDirectChats ?? []) {
+      const key = `${c.providerId ?? "cue"}:${c.accountUuid}`;
+      if (!map.has(key)) map.set(key, c);
+    }
+    return map;
+  }, [snapshot?.cueDirectChats]);
+
+  const latestTsByOwner = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const [key, c] of directChatByKey) {
+      map.set(key, latestMessageTimestamp(c.messages) || 0);
+    }
+    for (const g of snapshot?.groupChats ?? []) {
+      map.set(`group:${g.id}`, latestMessageTimestamp(g.messages) || 0);
+    }
+    return map;
+  }, [directChatByKey, snapshot?.groupChats]);
+
   // Build visible account sections
   const sections = useMemo(() => {
     if (!snapshot) return [] as Array<{ provider: ProviderInfo; accounts: AccountRecord[] }>;
@@ -934,8 +1080,13 @@ export function Sidebar() {
     let gs = snapshot.groupChats;
     if (platformFilter !== "all" && platformFilter !== "group") return [];
     if (q) gs = gs.filter((g) => g.name.toLowerCase().includes(q));
-    return gs.slice().sort((a, b) => latestMessageTimestamp(b.messages) - latestMessageTimestamp(a.messages));
-  }, [snapshot, platformFilter, q]);
+    return gs
+      .slice()
+      .sort(
+        (a, b) =>
+          (latestTsByOwner.get(`group:${b.id}`) ?? 0) - (latestTsByOwner.get(`group:${a.id}`) ?? 0)
+      );
+  }, [snapshot, platformFilter, q, latestTsByOwner]);
 
   const visibleAccounts = useMemo(() => sections.flatMap((s) => s.accounts), [sections]);
   const checkedAccountKeys = useMemo(() => Array.from(checked).filter((k) => k.startsWith("acc:")).map((k) => k.slice(4)), [checked]);
@@ -944,7 +1095,7 @@ export function Sidebar() {
 
   const renderAccountRow = (acc: AccountRecord, provider: ProviderInfo) => {
     const id = `acc:${acc.providerId}:${acc.uuid}`;
-    const dc = (snapshot.cueDirectChats ?? []).find((c) => (c.providerId ?? "cue") === acc.providerId && c.accountUuid === acc.uuid);
+    const dc = directChatByKey.get(`${acc.providerId}:${acc.uuid}`);
     const lastDirect = dc?.messages[dc.messages.length - 1];
     const presence = resolveAccountPresence(snapshot, acc);
     const quotaState = resolveQuotaState(acc);
@@ -959,7 +1110,7 @@ export function Sidebar() {
       preview = lastDirect.content.trim().replace(/\s+/g, " ").slice(0, 80) || (lastDirect.media?.length ? t("[附件]") : "");
       if (lastDirect.role === "user") preview = `${t("我")}: ${preview}`;
     }
-    const latestTs = latestMessageTimestamp(dc?.messages);
+    const latestTs = latestTsByOwner.get(`${acc.providerId}:${acc.uuid}`) ?? 0;
     const key = splitKeyOf(acc);
     const switching = Boolean(switchingKey && switchingKey.providerId === acc.providerId && switchingKey.uuid === acc.uuid);
     const canOpenWindow = snapshot.platform === "windows" && providerHasWebWindow(acc.providerId);
@@ -1020,11 +1171,11 @@ export function Sidebar() {
           ? t("{0}: [附件 {1}]", last.senderName || "AI", last.media.length)
           : t("{0} 位成员协同", g.members.length)
       : t("{0} 个 AI 成员 · 点击进入协同", g.members.length);
-    const ts = latestMessageTimestamp(g.messages) || g.createdAtMs;
+    const ts = (latestTsByOwner.get(`group:${g.id}`) ?? 0) || g.createdAtMs;
     return (
       <GroupRow
         key={g.id}
-        snapshot={snapshot}
+        avatarCells={groupAvatarCells(snapshot, g)}
         group={g}
         active={snapshot.activeGroupId === g.id}
         preview={preview}

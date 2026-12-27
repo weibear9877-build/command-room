@@ -3,6 +3,7 @@ import type { AccountRecord, CueAgentProfile, DirectUploadAttachment, GroupChatM
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
+  applyStreamOverrides,
   clearStage,
   closeIosChat,
   confirmAction,
@@ -99,7 +100,14 @@ export function DirectChatPane({
   compact?: boolean;
 }) {
   const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
+  // v38（H7）：流式文本覆盖（60fps 只更新这个独立槽位，不再重建整份 snapshot）。
+  const streamText = useStore((s) => s.streamText);
   const { chat, allMessages, owner, historyStart, cueAgents, activeCueAgent, typing } = directChatView(acc, snapshot);
+  const streamKey = `direct:${acc.providerId}:${acc.uuid}`;
+  const displayMessages = useMemo(
+    () => applyStreamOverrides(streamKey, allMessages, streamText),
+    [streamKey, allMessages, streamText]
+  );
   const isCue = acc.providerId === "cue";
   const displayName = localizeAccountAlias(acc.alias);
   const presence = resolveAccountPresence(snapshot, acc);
@@ -469,10 +477,11 @@ export function DirectChatPane({
   }, [thinkingPlaceholder, visibleThinking]);
 
   // v35.2：把尚未落库的乐观用户气泡接在真实消息末尾（按时间顺序）；v35.5 紧跟 AI「思考中…」占位气泡。
+  // v38（H7）：真实消息先套用流式文本覆盖（displayMessages），流式效果与之前一致。
   const messages =
     visibleOptimistic.length > 0 || visibleThinking
-      ? [...allMessages, ...visibleOptimistic, ...(visibleThinking ? [visibleThinking] : [])]
-      : allMessages;
+      ? [...displayMessages, ...visibleOptimistic, ...(visibleThinking ? [visibleThinking] : [])]
+      : displayMessages;
 
   const body = (
     <>
