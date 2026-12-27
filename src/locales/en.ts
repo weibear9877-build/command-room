@@ -2330,4 +2330,18 @@ export const english = {
   "查看缓存文件明细（{0} 个）": "View cached file details ({0})",
   "分类清理": "Clear by category",
   "将扫描 %LOCALAPPDATA% 下旧内核残留（apostate-* / fingerprint-chromium* / moltskin-* 及旧版数据目录）并清理；当前在用内核与 com.commandroom.app 的全部指纹 / Cookie / 配置都会保留。确定继续？": "Will scan %LOCALAPPDATA% for leftover old kernels (apostate-* / fingerprint-chromium* / moltskin-* and legacy data folders) and clean them; the active kernel and all fingerprints / cookies / config of com.commandroom.app are kept. Continue?",
+  // v38 sync content groups
+  "核心同步": "Core sync",
+  "核心同步（账号 · 代理 · 群聊）": "Core sync (accounts · proxies · groups)",
+  "账号与登录态（Cookie）· 代理与代理池配置 · 群聊名单与配置 —— 默认开启，不可关闭": "Accounts & login state (Cookies) · proxies & proxy pools · group rosters & config — on by default, cannot be turned off",
+  "已开启": "On",
+  "文字": "Text",
+  "视频": "Video",
+  "其他附件": "Other files",
+  "协议聊天记录的纯文字消息（单聊 / 群聊）": "Plain-text protocol chat messages (direct / group)",
+  "协议聊天字体格式与字号": "Protocol chat font & size",
+  "音频": "Audio",
+  "PPT": "PPT",
+  "压缩包": "Archive",
+  "文字 = 协议聊天记录的纯文字消息（单聊 / 群聊）；其余为图片与附件明细。取消勾选只影响本次推送上云的内容和拉取合并的字段，绝不删除本机已有的任何数据。": "Text = plain-text protocol chat messages (direct / group); the rest are attachment types. Unchecking only affects what is pushed to the cloud and merged on pull — nothing already on this device is ever deleted.",
 } as const;
