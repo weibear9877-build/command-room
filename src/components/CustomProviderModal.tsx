@@ -1,7 +1,7 @@
 import { useState } from "react";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, closeModal } from "../lib/store";
-import { Modal } from "./common";
+import { acceptSnapshot, closeModal, getState } from "../lib/store";
+import { Modal, Segmented } from "./common";
 import { LaunchLangField } from "./LaunchLangField";
 import { t, tBackend } from "../i18n";
 
@@ -25,6 +25,8 @@ export function CustomProviderModal() {
   const [allowedHosts, setAllowedHosts] = useState("");
   // v35.5：「新增自定义平台」同样提供统一五档「语言」控件（默认跟随系统）。
   const [launchLang, setLaunchLang] = useState("system");
+  // v36.1：语言下方补上「浏览器环境」（桌面（默认）| 手机）开关，新建时一并保存。
+  const [browserEnv, setBrowserEnv] = useState<"desktop" | "mobile">("desktop");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -35,6 +37,7 @@ export function CustomProviderModal() {
     setBusy(true);
     setError("");
     try {
+      const beforeIds = new Set((getState().snapshot?.customProviders ?? []).map((c) => c.id));
       const snap = await api.addCustomProvider({
         name: name.trim(),
         shortName: shortName.trim() || null,
@@ -43,6 +46,10 @@ export function CustomProviderModal() {
         launchLang,
       });
       acceptSnapshot(snap);
+      if (browserEnv === "mobile") {
+        const created = (snap.customProviders ?? []).find((c) => !beforeIds.has(c.id));
+        if (created) acceptSnapshot(await api.setProviderBrowserEnv(created.id, { mode: "mobile" }));
+      }
       closeModal();
     } catch (err) {
       setError(String(err));
@@ -113,6 +120,23 @@ export function CustomProviderModal() {
             disabled={busy}
             onChange={setLaunchLang}
           />
+        </div>
+        <div className="field">
+          <span className="field-label">{t("浏览器环境")}</span>
+          <Segmented<"desktop" | "mobile">
+            ariaLabel={t("浏览器环境")}
+            value={browserEnv}
+            onChange={setBrowserEnv}
+            options={[
+              { value: "desktop", label: t("桌面（默认）") },
+              { value: "mobile", label: t("手机") },
+            ]}
+          />
+          <span className="field-hint">
+            {browserEnv === "mobile"
+              ? t("手机：套用「设置 → 手机指纹内核」的当前默认手机预设。")
+              : t("桌面（默认）：指纹参数与原来完全一致。")}
+          </span>
         </div>
       </div>
       <div className="modal-foot">

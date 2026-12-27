@@ -35,7 +35,7 @@ import {
   type SidebarQuotaSummary,
 } from "../lib/quota";
 import { formatShortTime, latestMessageTimestamp } from "../lib/format";
-import { AccountAvatar, PresenceDot, ProviderLogo, QuotaCard, avatarText } from "./common";
+import { AccountAvatar, GroupAvatar, PresenceDot, ProviderLogo, QuotaCard } from "./common";
 import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
 
@@ -77,31 +77,6 @@ function QuotaStrip({ acc, summary }: { acc: AccountRecord; summary: SidebarQuot
       <span className="qs-text qs-text-mid">{summary.narrowText}</span>
       {summary.resetText ? <span className="qs-reset">· {summary.resetText}</span> : null}
     </div>
-  );
-}
-
-// ---------- Group avatar grid ----------
-function GroupAvatarGrid({ snapshot, group, size = 38 }: { snapshot: ManagerSnapshot; group: GroupChatRecord; size?: number }) {
-  const members = group.members.slice(0, 4);
-  const cell = Math.floor((size - 4) / 2);
-  return (
-    <span className="group-avatar" style={{ width: size, height: size }}>
-      {members.map((m, i) => {
-        const acc = snapshot.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
-        const prov = snapshot.providers.find((p) => p.id === m.providerId);
-        return (
-          <span key={`${m.providerId}:${m.uuid}`} className="group-avatar-cell" style={{ width: cell, height: cell, order: i }}>
-            {acc?.avatarUrl ? (
-              <img src={acc.avatarUrl} alt="" className="avatar-img" draggable={false} />
-            ) : acc ? (
-              <span className="group-avatar-initial">{avatarText(acc)}</span>
-            ) : (
-              <ProviderLogo provider={prov} size={cell - 4} />
-            )}
-          </span>
-        );
-      })}
-    </span>
   );
 }
 
@@ -358,7 +333,7 @@ const GroupRow = React.memo(function GroupRow({ snapshot, group, active, preview
   const id = `group:${group.id}`;
   return (
     <div className={`sb-row sb-group-row ${active ? "open active" : ""} ${pinned ? "pinned" : ""}`} onClick={() => onClick(group.id)} role="button" tabIndex={0}>
-      <GroupAvatarGrid snapshot={snapshot} group={group} />
+      <GroupAvatar snapshot={snapshot} group={group} />
       <div className="sb-row-main">
         <div className="sb-row-top">
           <span className="sb-name">{group.name}</span>

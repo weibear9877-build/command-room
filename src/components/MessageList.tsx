@@ -5,6 +5,7 @@ import type {
   GroupChatMessage,
   GroupMediaAttachment,
   ManagerSnapshot,
+  ProviderInfo,
 } from "../types";
 import * as api from "../lib/ipc";
 import { notifyInlineError, useStore } from "../lib/store";
@@ -19,8 +20,9 @@ import {
 } from "../lib/media";
 import { formatChatDividerTime, formatFileBytes, shouldShowChatTimeDivider } from "../lib/format";
 import { resolveCueAgentAvatar } from "../lib/cue";
+import { localizeAccountAlias, resolveAccountAvatarUrl } from "../lib/quota";
 import { renderMarkdown, stripInternalWidgetTags } from "../lib/markdown";
-import { Spinner } from "./common";
+import { ProviderLogo, Spinner } from "./common";
 import { t, tBackend } from "../i18n";
 
 const CHAT_PAGE_SIZE = 100;
@@ -302,6 +304,16 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
   );
 }
 
+// ---------- v36.1：群聊成员身份（实际回复成员的备注名 + 头像 + 平台徽标） ----------
+export interface GroupMemberView {
+  key: string;
+  name: string;
+  avatarUrl: string;
+  providerId: string;
+  providerShort: string;
+  initial: string;
+}
+
 // ---------- single message bubble ----------
 interface BubbleProps {
   msg: GroupChatMessage;
@@ -312,6 +324,8 @@ interface BubbleProps {
   avatar: React.ReactNode;
   cueAgents?: CueAgentProfile[];
   cueActiveAgent?: CueAgentProfile;
+  /** v36.1：群聊里实际回复的成员（账号备注名 + 头像 + 平台徽标） */
+  member?: GroupMemberView;
   compact?: boolean;
   onCancel?: (msgId: string) => void;
   onRetry?: (msgId: string) => void;
@@ -330,6 +344,7 @@ const MessageBubble = React.memo(function MessageBubble({
   avatar,
   cueAgents,
   cueActiveAgent,
+  member,
   compact,
   onCancel,
   onRetry,
@@ -427,6 +442,30 @@ const MessageBubble = React.memo(function MessageBubble({
           {av.initial}
         </span>
       );
+  } else if (variant === "group") {
+    // v36.1：群聊 AI 回复显示实际回复成员（账号备注名 + 对应头像 + 平台徽标），不再一律显示群名。
+    if (member) {
+      senderLabel = member.name;
+      bubbleAvatar = (
+        <span className="msg-member-avatar">
+          {member.avatarUrl ? (
+            <img src={member.avatarUrl} alt="" className="msg-avatar-img" draggable={false} />
+          ) : (
+            <span className="msg-avatar-initial" style={{ background: "var(--accent)" }}>
+              {member.initial}
+            </span>
+          )}
+          <span className="msg-member-badge">
+            <ProviderLogo
+              provider={{ id: member.providerId, shortName: member.providerShort } as ProviderInfo}
+              size={11}
+            />
+          </span>
+        </span>
+      );
+    } else if (senderClean) {
+      senderLabel = senderClean;
+    }
   }
 
   if (
@@ -581,6 +620,7 @@ interface MessageRowProps {
   avatar: React.ReactNode;
   cueAgents?: CueAgentProfile[];
   cueActiveAgent?: CueAgentProfile;
+  member?: GroupMemberView;
   compact?: boolean;
   onCancel?: (msgId: string) => void;
   onRetry?: (msgId: string) => void;
@@ -638,6 +678,7 @@ const MessageRow = React.memo(
     avatar,
     cueAgents,
     cueActiveAgent,
+    member,
     compact,
     onCancel,
     onRetry,
@@ -662,6 +703,7 @@ const MessageRow = React.memo(
           avatar={avatar}
           cueAgents={cueAgents}
           cueActiveAgent={cueActiveAgent}
+          member={member}
           compact={compact}
           onCancel={onCancel}
           onRetry={onRetry}
@@ -682,6 +724,7 @@ const MessageRow = React.memo(
     prev.avatar === next.avatar &&
     prev.cueAgents === next.cueAgents &&
     prev.cueActiveAgent === next.cueActiveAgent &&
+    prev.member === next.member &&
     prev.compact === next.compact &&
     prev.onCancel === next.onCancel &&
     prev.onRetry === next.onRetry &&
@@ -719,7 +762,7 @@ export interface MessageListProps {
 }
 
 export function MessageList({
-  snapshot: _snapshot,
+  snapshot,
   owner,
   messages,
   historyStart,
@@ -771,6 +814,35 @@ export function MessageList({
   const cueAgentsStable = useMemo(() => cueAgents, [cueAgentsSig]);
   const cueActiveSig = cueActiveAgent ? JSON.stringify(cueActiveAgent) : "";
   const cueActiveStable = useMemo(() => cueActiveAgent, [cueActiveSig]);
+
+  // v36.1：群聊里按每条消息的 sender（providerId + uuid）解析实际回复成员；按内容签名缓存稳定引用，
+  // 让 React.memo 的历史消息行在流式刷新时跳过重绘。
+  const memberCacheRef = useRef(new Map<string, GroupMemberView>());
+  const memberFor = (msg: GroupChatMessage): GroupMemberView | undefined => {
+    if (variant !== "group") return undefined;
+    const sender = msg.sender;
+    if (!sender) return undefined;
+    const acc = snapshot.accounts.find((a) => a.providerId === sender.providerId && a.uuid === sender.uuid);
+    const prov = snapshot.providers.find((p) => p.id === sender.providerId);
+    const name = acc ? localizeAccountAlias(acc.alias) : (msg.senderName || sender.uuid.slice(0, 6));
+    const avatarUrl = acc ? (resolveAccountAvatarUrl(acc) ?? "") : "";
+    const providerShort = prov?.shortName ?? sender.providerId;
+    const initial = Array.from(name.trim())[0]?.toUpperCase() || "AI";
+    const key = `${sender.providerId}|${sender.uuid}|${name}|${providerShort}|${initial}|${avatarUrl}`;
+    const cache = memberCacheRef.current;
+    const hit = cache.get(key);
+    if (hit) return hit;
+    const view: GroupMemberView = {
+      key,
+      name,
+      avatarUrl,
+      providerId: sender.providerId,
+      providerShort,
+      initial,
+    };
+    cache.set(key, view);
+    return view;
+  };
 
   const q = searchQuery.trim().toLowerCase();
   const filtered = useMemo(() => {
@@ -893,6 +965,7 @@ export function MessageList({
             avatar={avatar}
             cueAgents={cueAgentsStable}
             cueActiveAgent={cueActiveStable}
+            member={memberFor(msg)}
             compact={compact}
             onCancel={onCancel}
             onRetry={onRetry}

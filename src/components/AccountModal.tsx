@@ -88,6 +88,12 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
   const accountUuid = account?.uuid ?? "";
   const accountProviderId = account?.providerId ?? "";
   const platform = snapshot?.platform;
+  // v36.1：「跟随平台默认」动态显示当前平台实际值（跟随平台（桌面）/ 跟随平台（手机））。
+  const envProviderId = account?.providerId ?? providerId;
+  const providerEnvCfg =
+    snapshot?.settings.providerBrowserEnv?.[envProviderId] ??
+    snapshot?.settings.providerBrowserEnv?.[envProviderId.toLowerCase()];
+  const platformEnvIsMobile = providerEnvCfg?.mode === "mobile";
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const accountKeyRef = useRef(accountUuid);
@@ -501,13 +507,13 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
             value={browserEnv}
             onChange={setBrowserEnv}
             options={[
-              { value: "follow", label: t("跟随平台默认") },
+              { value: "follow", label: platformEnvIsMobile ? t("跟随平台（手机）") : t("跟随平台（桌面）") },
               { value: "desktop", label: t("桌面") },
               { value: "mobile", label: t("手机") },
             ]}
           />
           <span className="field-hint">
-            {t("账号级覆盖平台级；默认「桌面」= 指纹参数与原来完全一致。选「手机」时套用该平台设置里的手机预设 / 手动微调（在「管理账号与平台」里设置）。")}
+            {t("账号级覆盖平台级：「桌面」= 指纹参数与原来完全一致；选「手机」套用『设置 → 手机指纹内核』的当前默认手机预设。")}
           </span>
         </div>
 

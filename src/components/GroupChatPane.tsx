@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DirectUploadAttachment, GroupChatMessage, GroupChatRecord, ManagerSnapshot } from "../types";
 import * as api from "../lib/ipc";
 import { acceptSnapshot, clearStage, confirmAction, notifyInlineError, setModal, toggleDetailDrawer } from "../lib/store";
@@ -6,31 +6,27 @@ import { formatChatDividerTime } from "../lib/format";
 import { localizeAccountAlias } from "../lib/quota";
 import { MessageList } from "./MessageList";
 import { Composer } from "./Composer";
-import { AccountAvatar, IconButton, ProviderLogo, Segmented } from "./common";
+import { AccountAvatar, GroupAvatar, IconButton, ProviderLogo, Segmented } from "./common";
 import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
 
-function GroupAvatar({ snapshot, group, size = 34 }: { snapshot: ManagerSnapshot; group: GroupChatRecord; size?: number }) {
-  const members = group.members.slice(0, 4);
-  const cell = Math.floor((size - 4) / 2);
-  return (
-    <span className="group-avatar" style={{ width: size, height: size }}>
-      {members.map((m, i) => {
-        const acc = snapshot.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
-        const prov = snapshot.providers.find((p) => p.id === m.providerId);
-        return (
-          <span key={`${m.providerId}:${m.uuid}`} className="group-avatar-cell" style={{ width: cell, height: cell, order: i }}>
-            {acc?.avatarUrl ? <img src={acc.avatarUrl} alt="" className="avatar-img" draggable={false} /> : acc ? <span className="group-avatar-initial">{localizeAccountAlias(acc.alias)[0]?.toUpperCase()}</span> : <ProviderLogo provider={prov} size={cell - 4} />}
-          </span>
-        );
-      })}
-    </span>
-  );
-}
+type GroupOptimisticBatch = {
+  tempId: string;
+  userMsg: GroupChatMessage;
+  placeholders: GroupChatMessage[];
+  /** 发送前正式消息里同内容用户气泡的数量（用于判断正式快照已接管后隐藏乐观气泡） */
+  prevMatchCount: number;
+};
 
 export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; snapshot: ManagerSnapshot }) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  // v36.1：群聊乐观秒上屏（对齐单聊）：点击发送瞬间立即渲染自己的蓝气泡 + 各回复成员的「思考中…」占位。
+  const [optimisticBatches, setOptimisticBatches] = useState<GroupOptimisticBatch[]>([]);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const groupRef = useRef(group);
+  groupRef.current = group;
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [approvalBusy, setApprovalBusy] = useState(false);
@@ -38,12 +34,35 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   const historyStart = snapshot.historyStarts?.[owner] ?? 0;
   const messages = group.messages;
   const workflowMode = group.workflowMode ?? "parallel";
+  const formalMessages = group.messages;
+  // 正式快照中同内容用户消息数量已增加 → 正式气泡已接管，移除对应乐观批次（避免同一句话显示两遍）。
+  const visibleBatches = useMemo(() => {
+    if (optimisticBatches.length === 0) return optimisticBatches;
+    return optimisticBatches.filter((b) => {
+      const text = (b.userMsg.content ?? "").trim();
+      const count = formalMessages.filter((m) => m.role === "user" && (m.content ?? "").trim() === text).length;
+      return count <= b.prevMatchCount;
+    });
+  }, [optimisticBatches, formalMessages]);
+  useEffect(() => {
+    if (visibleBatches !== optimisticBatches && visibleBatches.length !== optimisticBatches.length) {
+      setOptimisticBatches(visibleBatches);
+    }
+  }, [visibleBatches, optimisticBatches]);
+  useEffect(() => {
+    setOptimisticBatches([]);
+  }, [group.id]);
+  const optimisticMessages = useMemo(
+    () => visibleBatches.flatMap((b) => [b.userMsg, ...b.placeholders]),
+    [visibleBatches]
+  );
+  const renderedMessages = optimisticMessages.length > 0 ? [...formalMessages, ...optimisticMessages] : formalMessages;
   const busyMembers = useMemo(
     () =>
-      messages
+      renderedMessages
         .filter((m) => m.role !== "user" && ["queued", "sending", "streaming"].includes(m.status))
         .map((m) => m.senderName || t("AI")),
-    [messages]
+    [renderedMessages]
   );
   const typingNames = Array.from(new Set(busyMembers));
 
@@ -59,6 +78,60 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
     async (text: string, attachments: DirectUploadAttachment[]) => {
       setSending(true);
       setError("");
+      const tempId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const now = Date.now();
+      // v36.1 乐观上屏：用户蓝气泡 + 每个预期回复成员的「思考中…」占位（带 sender，气泡显示成员头像与备注名）。
+      const optimisticUser: GroupChatMessage = {
+        id: tempId,
+        role: "user",
+        sender: null,
+        senderName: "",
+        content: text,
+        createdAtMs: now,
+        status: "done",
+        targets: [],
+        error: null,
+        media: attachments.map((att, idx) => {
+          const isImage = Boolean(att.mimeType?.startsWith("image/"));
+          return {
+            kind: isImage ? "image" : "file",
+            url: isImage ? `data:${att.mimeType || "image/png"};base64,${att.dataBase64}` : "",
+            mimeType: att.mimeType || null,
+            name: att.name || `attachment-${idx + 1}`,
+            sizeBytes: att.size ?? null,
+          };
+        }),
+      };
+      const snapNow = snapshotRef.current;
+      const grpNow = snapNow.groupChats?.find((g) => g.id === groupId) ?? groupRef.current;
+      const membersNow = grpNow?.members ?? [];
+      const aliasOf = (m: { providerId: string; uuid: string }) => {
+        const acc = snapNow.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
+        return acc ? localizeAccountAlias(acc.alias) : m.uuid.slice(0, 6);
+      };
+      // 文本里 @ 了具体成员就只给这些成员占位，否则给全部成员占位（与后端并行群发一致）。
+      const lowerText = text.toLowerCase();
+      const mentioned = membersNow.filter((m) => {
+        const alias = aliasOf(m);
+        return Boolean(alias) && lowerText.includes(`@${alias.toLowerCase()}`);
+      });
+      const replyTargets = mentioned.length > 0 ? mentioned : membersNow;
+      const placeholders: GroupChatMessage[] = replyTargets.map((m, i) => ({
+        id: `optimistic-thinking-${now}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+        role: "assistant",
+        sender: m,
+        senderName: aliasOf(m),
+        content: "",
+        createdAtMs: now + i + 1,
+        status: "sending",
+        targets: [],
+        error: null,
+        media: [],
+      }));
+      const prevMatchCount = (grpNow?.messages ?? []).filter(
+        (m) => m.role === "user" && (m.content ?? "").trim() === text.trim()
+      ).length;
+      setOptimisticBatches((prev) => [...prev, { tempId, userMsg: optimisticUser, placeholders, prevMatchCount }]);
       try {
         const snap = await api.sendGroupMessage({
           groupId,
@@ -68,8 +141,11 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
           attachments: attachments.length > 0 ? attachments : undefined,
           replyToId: null,
         });
+        // 正式快照已包含用户气泡与各成员的 queued 占位 → 撤下乐观批次，无缝交给正式消息。
+        setOptimisticBatches((prev) => prev.filter((b) => b.tempId !== tempId));
         acceptSnapshot(snap);
       } catch (err) {
+        setOptimisticBatches((prev) => prev.filter((b) => b.tempId !== tempId));
         setError(String(err));
         notifyInlineError(err);
         throw err;
@@ -280,7 +356,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
       <MessageList
         snapshot={snapshot}
         owner={owner}
-        messages={messages}
+        messages={renderedMessages}
         historyStart={historyStart}
         providerId="__group__"
         accountUuid={group.id}

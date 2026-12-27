@@ -1,5 +1,5 @@
 import React, { useEffect } from "react";
-import type { AccountRecord, ProviderInfo, QuotaDetail } from "../types";
+import type { AccountRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo, QuotaDetail } from "../types";
 import { Icon, type IconName } from "./Icons";
 import {
   buildQuotaBlocks,
@@ -197,6 +197,74 @@ export function AccountAvatar({
         </span>
       ) : null}
       {presence ? <span className={`presence-dot ${presence}`} title={presenceTitle(presence)} /> : null}
+    </span>
+  );
+}
+
+/**
+ * v36.1：群组合头像——清爽的苹果/微信风拼图网格（display: grid 等比居中），修复 v36 侧栏与群聊顶栏把头像挤成一竖排的问题。
+ * - 1 人：单头像居中铺满；
+ * - 2 人：左右并排（2 列 × 1 行）；
+ * - 3 人：上 1 居中 + 下 2 并排（经典三角形拼图）；
+ * - 4 人：2×2 田字格；
+ * - 5–9 人：3×3 九宫格（最多取前 9 个）。
+ */
+export function GroupAvatar({
+  snapshot,
+  group,
+  size = 38,
+}: {
+  snapshot: ManagerSnapshot;
+  group: GroupChatRecord;
+  size?: number;
+}) {
+  const members = group.members.slice(0, 9);
+  const count = members.length;
+  const pad = 2;
+  const gap = count <= 1 ? 0 : count <= 2 ? 2 : count <= 4 ? 2 : 1;
+  const inner = Math.max(8, size - pad * 2);
+  const cols = count <= 1 ? 1 : count === 2 ? 2 : count === 3 ? 2 : count === 4 ? 2 : 3;
+  const rows = count <= 2 ? 1 : count === 3 || count === 4 ? 2 : 3;
+  const cell = Math.max(4, Math.floor((inner - gap * (cols - 1)) / cols));
+  const layout = count <= 1 ? "g1" : count === 2 ? "g2" : count === 3 ? "g3" : count === 4 ? "g4" : "g9";
+  const fontSize = Math.max(7, Math.round(cell * 0.5));
+  return (
+    <span
+      className={`group-avatar ${layout}`}
+      style={{
+        width: size,
+        height: size,
+        padding: pad,
+        gap,
+        gridTemplateColumns: `repeat(${cols}, ${cell}px)`,
+        gridTemplateRows: `repeat(${rows}, ${cell}px)`,
+      }}
+    >
+      {members.map((m, i) => {
+        const acc = snapshot.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
+        const prov = snapshot.providers.find((p) => p.id === m.providerId);
+        const av = acc ? resolveAccountAvatarUrl(acc) : "";
+        return (
+          <span
+            key={`${m.providerId}:${m.uuid}`}
+            className="group-avatar-cell"
+            style={{
+              width: cell,
+              height: cell,
+              fontSize,
+              ...(layout === "g3" && i === 0 ? { gridColumn: "1 / -1", justifySelf: "center" } : null),
+            }}
+          >
+            {av ? (
+              <img src={av} alt="" className="avatar-img" draggable={false} />
+            ) : acc ? (
+              <span className="group-avatar-initial">{avatarText(acc)}</span>
+            ) : (
+              <ProviderLogo provider={prov} size={Math.max(6, Math.round(cell * 0.72))} />
+            )}
+          </span>
+        );
+      })}
     </span>
   );
 }

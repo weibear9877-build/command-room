@@ -28,17 +28,20 @@ import { Modal, Segmented, Spinner, Switch } from "./common";
 import { SyncPane } from "./SyncPane";
 import { Icon } from "./Icons";
 import { KernelModal } from "./KernelModal";
+import { MobileKernelPane } from "./MobileKernelPane";
 import { ProxyPoolModal } from "./ProxyPoolModal";
 
 const NAV_ITEMS: Array<{
   id: SettingsSection;
   label: string;
-  icon: "settings" | "sun" | "fingerprint" | "globe" | "bolt" | "download" | "sync";
+  icon: "settings" | "sun" | "fingerprint" | "smartphone" | "globe" | "bolt" | "download" | "sync";
 }> = [
   { id: "general", label: t("常规"), icon: "settings" },
   { id: "appearance", label: t("外观"), icon: "sun" },
   { id: "sync", label: t("同步"), icon: "sync" },
-  { id: "kernel", label: t("指纹内核"), icon: "fingerprint" },
+  // v36.1：原「指纹内核」改名「电脑指纹内核」，正下方新增「手机指纹内核」（全软件唯一集中管理手机型号、预设与参数）。
+  { id: "kernel", label: t("电脑指纹内核"), icon: "fingerprint" },
+  { id: "mobileKernel", label: t("手机指纹内核"), icon: "smartphone" },
   { id: "proxy", label: t("代理池"), icon: "globe" },
   { id: "optimize", label: t("后台优化"), icon: "bolt" },
   { id: "mediaCache", label: t("协议缓存"), icon: "download" },
@@ -1089,7 +1092,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v36</div>
+          <div className="settings-nav-footer">Helm v36.1</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">
@@ -1107,6 +1110,7 @@ export function SettingsModal() {
                 <KernelModal />
               </div>
             ) : null}
+            {section === "mobileKernel" ? <MobileKernelPane /> : null}
             {section === "proxy" ? <ProxyPoolModal /> : null}
             {section === "optimize" ? <OptimizePane /> : null}
             {section === "mediaCache" ? <MediaCachePane /> : null}

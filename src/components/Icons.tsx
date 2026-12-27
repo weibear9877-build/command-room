@@ -38,9 +38,16 @@ export type IconName =
   | "chat"
   | "panel-left"
   | "chevron-left"
-  | "shield";
+  | "shield"
+  | "smartphone";
 
 const PATHS: Record<IconName, React.ReactNode> = {
+  "smartphone": (
+    <>
+      <rect x="6" y="2.5" width="12" height="19" rx="2.5" />
+      <path d="M10.5 18.2h3" />
+    </>
+  ),
   "panel-left": (
     <>
       <rect x="3" y="4" width="18" height="16" rx="2.5" />
