@@ -2344,4 +2344,8 @@ export const english = {
   "PPT": "PPT",
   "压缩包": "Archive",
   "文字 = 协议聊天记录的纯文字消息（单聊 / 群聊）；其余为图片与附件明细。取消勾选只影响本次推送上云的内容和拉取合并的字段，绝不删除本机已有的任何数据。": "Text = plain-text protocol chat messages (direct / group); the rest are attachment types. Unchecking only affects what is pushed to the cloud and merged on pull — nothing already on this device is ever deleted.",
+  // v39 iOS voice dictation
+  "语音输入": "Voice input",
+  "停止语音输入": "Stop voice input",
+  "语音输入（点一下开始，再点一下停止）": "Voice input (tap to start, tap again to stop)",
 } as const;
