@@ -67,11 +67,12 @@ export function usesNativeDirectStage(acc: AccountRecord | undefined, platform?:
   if (acc.providerId === "xiaodou") {
     return Boolean(acc.lightweightChat) || platform === "android" || platform === "ios";
   }
-  if (acc.authState !== "authenticated") return false;
-  // v35：iOS 端已登录的 Hark / Muse 一律走纯协议单聊，永远不落到网页模式。
+  // v37：iOS 纯协议平台判断提前到登录态判断之前 —— iOS 上 Hark / Muse 无论登录态如何都只按「协议」展示
+  // （绿色「协议」徽标），绝不再误显蓝色「网页」；未登录 / 待检测的拦截卡由 Stage 的 iOS 分支单独处理。
   if (isProtocolOnlyPlatform(platform)) {
     return acc.providerId === "hark" || acc.providerId === "muse";
   }
+  if (acc.authState !== "authenticated") return false;
   return (acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat);
 }
 

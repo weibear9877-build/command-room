@@ -20,6 +20,9 @@ import { tBackend } from "../i18n";
 
 export type PlatformFilter = string;
 
+/** v37：iOS 微信风全屏四 Tab（消息 · 通讯录 · 同步 · 设置）。 */
+export type IosTab = "messages" | "contacts" | "sync" | "settings";
+
 export type SettingsSection = "general" | "appearance" | "sync" | "kernel" | "mobileKernel" | "proxy" | "optimize" | "mediaCache";
 
 export type ModalState =
@@ -85,6 +88,10 @@ export interface AppState {
   showDock: boolean;
   /** v35.1：「管理账号与平台」里被隐藏的内置平台（持久化到 localStorage；只影响左栏列表与 + 号新增菜单，账号数据不动）。 */
   hiddenProviders: Record<string, true>;
+  /** v37：iOS 端当前主 Tab（App 打开默认「消息」）。 */
+  iosTab: IosTab;
+  /** v37：iOS 端是否处于全屏聊天页（false = 主 Tab 列表 / 同步 / 设置；true = 进入某个单聊或群聊）。 */
+  iosChatOpen: boolean;
 }
 
 const FP_SPLIT_LAYOUT_KEY = "maam_fp_split_layout_v1";
@@ -293,6 +300,8 @@ let state: AppState = {
   stageFocus: null,
   showDock: loadShowDock(),
   hiddenProviders: loadHiddenProviders(),
+  iosTab: "messages",
+  iosChatOpen: false,
 };
 
 const listeners = new Set<() => void>();
@@ -506,6 +515,8 @@ function chatOwnerKeyForGroup(groupId: string): string {
 function activeChatOwner(): string | null {
   const snap = state.snapshot;
   if (!snap) return null;
+  // v37：iOS 端只有在真正进入全屏聊天页时才算「正在看」，回到消息列表后新回复照常计入未读。
+  if (snap.platform === "ios" && !state.iosChatOpen) return null;
   if (snap.activeGroupId) return chatOwnerKeyForGroup(snap.activeGroupId);
   if (snap.activeAccount) return chatOwnerKeyForDirect(snap.activeAccount.providerId, snap.activeAccount.uuid);
   return null;
@@ -644,8 +655,10 @@ export function acceptSnapshot(next: ManagerSnapshot | null | undefined, force =
   if (!state.stageFocus && !next.activeAccount && next.switchingAccount) {
     state = { ...state, stageFocus: next.switchingAccount };
   }
-  // v35：iOS 端首次进入默认收起账号栏（抽屉式），全屏展示对话；可点左上角按钮随时展开。
+  // v37：iOS 端首次拿到快照时默认回到「消息」Tab 主列表（不自动进入某个聊天）；
+  // 旧抽屉式账号栏默认收起保留（兼容旧设置，但 v37 iOS 不再渲染抽屉）。
   if (next.platform === "ios" && prevPlatform !== "ios") {
+    state = { ...state, iosTab: "messages", iosChatOpen: false };
     try {
       if (localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === null) {
         state = { ...state, sidebarCollapsed: true };
@@ -732,9 +745,27 @@ export function setPlatformFilter(filter: PlatformFilter): void {
   setState({ platformFilter: filter });
 }
 
+/** v37：切换 iOS 主 Tab（消息 / 通讯录 / 同步 / 设置）。 */
+export function setIosTab(tab: IosTab): void {
+  if (state.iosTab === tab) return;
+  setState({ iosTab: tab });
+}
+
+/** v37：进入 / 退出 iOS 全屏聊天页。 */
+export function setIosChatOpen(open: boolean): void {
+  if (state.iosChatOpen === open) return;
+  setState({ iosChatOpen: open });
+}
+
+/** v37：iOS 聊天页「‹ 返回」回主列表。 */
+export function closeIosChat(): void {
+  setIosChatOpen(false);
+}
+
 export function selectGroup(groupId: string): void {
   clearUnread("group", "", groupId);
-  setState({ switchingKey: null, stageCleared: false, stageFocus: null });
+  const ios = state.snapshot?.platform === "ios";
+  setState({ switchingKey: null, stageCleared: false, stageFocus: null, ...(ios ? { iosChatOpen: true } : null) });
   void (async () => {
     try {
       const snap = await api.selectGroupChat(groupId);
@@ -747,6 +778,8 @@ export function selectGroup(groupId: string): void {
 
 export async function switchToAccount(providerId: string, uuid: string): Promise<void> {
   clearUnread("acc", providerId, uuid);
+  // v37：iOS 端点选会话 / 通讯录账号 → 直接进入全屏聊天页。
+  if (state.snapshot?.platform === "ios" && !state.iosChatOpen) setState({ iosChatOpen: true });
   // v33.0：选中账号一定重新显示右侧舞台（清除「× 关闭屏幕」的空白画布）。
   if (state.stageCleared) setState({ stageCleared: false });
   const snapNow = state.snapshot;

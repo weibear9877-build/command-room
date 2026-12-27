@@ -3,7 +3,7 @@ import { useEffect, useRef } from "react";
 /**
  * v36.2：iOS 详情页「左边缘右滑返回列表」手势。
  * 只在触摸起点位于屏幕左边缘 32px 内、且水平位移明显大于垂直位移时生效，不干扰正常滚动与长按；
- * 一旦识别成功在 touchend 触发 onBack（通常是展开侧栏账号列表抽屉）。
+ * 一旦识别成功在 touchend 触发 onBack（v37：返回主列表）。
  * 桌面端（非 platform-ios）不绑定任何监听，零开销。
  */
 export function useIosEdgeSwipe(onBack: () => void, enabled: boolean): void {
@@ -54,6 +54,160 @@ export function useIosEdgeSwipe(onBack: () => void, enabled: boolean): void {
       window.removeEventListener("touchmove", onMove);
       window.removeEventListener("touchend", onEnd);
       window.removeEventListener("touchcancel", onEnd);
+    };
+  }, [enabled]);
+}
+
+// ---------- v37：iOS 列表行左滑状态（避免与主 Tab 左右滑动冲突）----------
+let iosRowSwipeActive = false;
+
+/** 列表行正在左滑时置 true；主 Tab 滑动识别会立刻放弃，防止误切 Tab。 */
+export function setIosRowSwipeActive(active: boolean): void {
+  iosRowSwipeActive = active;
+}
+
+export function isIosRowSwipeActive(): boolean {
+  return iosRowSwipeActive;
+}
+
+/**
+ * v37：iOS 主 Tab 左右滑动切换（方向锁：垂直滚动不触发、列表行左滑不冲突、输入框 / 弹窗内不触发）。
+ * prev / next 为相邻 Tab 的回调；在 enabled=false（如聊天全屏页）时不绑定任何监听。
+ */
+export function useIosTabSwipe(
+  enabled: boolean,
+  onPrev: (() => void) | null,
+  onNext: (() => void) | null
+): void {
+  const prevRef = useRef(onPrev);
+  prevRef.current = onPrev;
+  const nextRef = useRef(onNext);
+  nextRef.current = onNext;
+  useEffect(() => {
+    if (!enabled || typeof window === "undefined") return;
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+    let lock: "" | "h" | "v" = "";
+    const reset = () => {
+      lock = "";
+      startX = 0;
+      startY = 0;
+      lastX = 0;
+    };
+    const onStart = (ev: TouchEvent) => {
+      reset();
+      if (ev.touches.length !== 1) {
+        lock = "v";
+        return;
+      }
+      if (isIosRowSwipeActive()) {
+        lock = "v";
+        return;
+      }
+      const target = ev.target as HTMLElement | null;
+      if (target && typeof target.closest === "function") {
+        if (target.closest("input, textarea, select, .mac-switch, .modal-scrim, .ios-swipe-actions, .ios-add-menu")) {
+          lock = "v";
+          return;
+        }
+      }
+      if (document.querySelector(".modal-scrim")) {
+        lock = "v";
+        return;
+      }
+      const t = ev.touches[0];
+      startX = t.clientX;
+      startY = t.clientY;
+      lastX = startX;
+    };
+    const onMove = (ev: TouchEvent) => {
+      if (lock === "v" || ev.touches.length !== 1) return;
+      if (isIosRowSwipeActive()) {
+        lock = "v";
+        return;
+      }
+      const t = ev.touches[0];
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      lastX = t.clientX;
+      if (lock === "") {
+        // 方向锁：先动够 10px 再判定；垂直方向优先（滚动列表绝不触发切 Tab）
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        if (Math.abs(dy) >= Math.abs(dx)) {
+          lock = "v";
+          return;
+        }
+        lock = "h";
+      }
+    };
+    const onEnd = () => {
+      if (lock === "h") {
+        const dx = lastX - startX;
+        if (dx <= -56) {
+          if (nextRef.current) nextRef.current();
+        } else if (dx >= 56) {
+          if (prevRef.current) prevRef.current();
+        }
+      }
+      reset();
+    };
+    window.addEventListener("touchstart", onStart, { passive: true });
+    window.addEventListener("touchmove", onMove, { passive: true });
+    window.addEventListener("touchend", onEnd, { passive: true });
+    window.addEventListener("touchcancel", onEnd, { passive: true });
+    return () => {
+      window.removeEventListener("touchstart", onStart);
+      window.removeEventListener("touchmove", onMove);
+      window.removeEventListener("touchend", onEnd);
+      window.removeEventListener("touchcancel", onEnd);
+      reset();
+    };
+  }, [enabled]);
+}
+
+/**
+ * v37：iOS 键盘 / 可视视口适配。
+ * 把 visualViewport 的可见高度与偏移写入 CSS 变量（--ios-vv-height / --ios-vv-top / --ios-kb-inset），
+ * 并给 <html> 打上 data-ios-kb=1/0（键盘弹起时输入栏贴合键盘上方、不再额外垫底部安全区）。
+ */
+export function useIosViewportFit(enabled: boolean): void {
+  useEffect(() => {
+    if (!enabled || typeof window === "undefined") return;
+    const vv = window.visualViewport;
+    const root = document.documentElement;
+    let raf = 0;
+    const apply = () => {
+      raf = 0;
+      if (!vv) return;
+      const h = Math.max(0, Math.round(vv.height));
+      const top = Math.max(0, Math.round(vv.offsetTop));
+      root.style.setProperty("--ios-vv-height", `${h}px`);
+      root.style.setProperty("--ios-vv-top", `${top}px`);
+      const kb = Math.max(0, Math.round(window.innerHeight - h - top));
+      root.style.setProperty("--ios-kb-inset", `${kb}px`);
+      root.dataset.iosKb = kb > 40 ? "1" : "0";
+    };
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(apply);
+    };
+    apply();
+    if (vv) {
+      vv.addEventListener("resize", schedule);
+      vv.addEventListener("scroll", schedule);
+    }
+    window.addEventListener("resize", schedule);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      if (vv) {
+        vv.removeEventListener("resize", schedule);
+        vv.removeEventListener("scroll", schedule);
+      }
+      window.removeEventListener("resize", schedule);
+      root.style.removeProperty("--ios-vv-height");
+      root.style.removeProperty("--ios-vv-top");
+      root.style.removeProperty("--ios-kb-inset");
+      delete root.dataset.iosKb;
     };
   }, [enabled]);
 }
