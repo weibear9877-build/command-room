@@ -419,6 +419,52 @@ export interface BrowserEnvConfig {
   userAgent?: string | null;
 }
 
+/** v36.1：手机屏幕规格变体（来自 Moltskin 官方 chromium_presets 的 screen_window_pairs）。 */
+export interface MobileScreenVariant {
+  /** `--moltskin-screen-metrics`：如 412x915x24@2.625|412x915 */
+  screenMetrics: string;
+  /** `--window-size`：如 412,915 */
+  windowSize: string;
+}
+
+/** v36.1：一套手机指纹预设（在「设置 → 手机指纹内核」集中管理）。 */
+export interface MobileKernelPreset {
+  id: string;
+  label: string;
+  /** 是否来自 Moltskin-Browser 官方 chromium_presets.py（显示「官方」徽标）。 */
+  official: boolean;
+  /** 是否内置预设（可「恢复内置默认」找回）。 */
+  builtin: boolean;
+  /** builtin / official / manual */
+  source: string;
+  platform: string;
+  webglVendor: string;
+  webglRenderer: string;
+  webgpuVendor: string;
+  webgpuArchitecture: string;
+  screenMetrics: string;
+  windowSize: string;
+  concurrency: number;
+  memory: number;
+  /** 留空 = 自动按 platform 与内核主版本生成官方缩减 UA */
+  userAgent: string;
+  variants: MobileScreenVariant[];
+}
+
+/** v36.1：手机指纹内核集中配置（fp_mobile_kernel.json）。 */
+export interface MobileKernelConfig {
+  defaultPresetId: string;
+  presets: MobileKernelPreset[];
+}
+
+/** v36.1：「获取官方推荐」结果（仅用户手动点击时联网读取一次）。 */
+export interface OfficialPresetFetchResult {
+  presets: MobileKernelPreset[];
+  fetchedAtMs: number;
+  sourceUrl: string;
+  note: string;
+}
+
 /** v36：Pickle 协议请求头高级设置（按账号覆盖）。 */
 export interface PickleHeaderPair {
   name: string;

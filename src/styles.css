@@ -765,33 +765,44 @@ body.sb-resizing * {
   font-weight: 700;
 }
 
+/* v36.1：群组合头像——清爽的苹果/微信风拼图网格（修复 v36 头像被挤成竖排）。 */
 .group-avatar {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 2px;
+  display: grid;
+  place-content: center;
+  place-items: center;
   padding: 2px;
   border-radius: 10px;
   background: var(--bg-hover);
   flex: 0 0 auto;
   overflow: hidden;
-  align-content: center;
-  justify-content: center;
+  box-sizing: border-box;
 }
 
 .group-avatar-cell {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   justify-content: center;
   border-radius: 50%;
   overflow: hidden;
   background: var(--bg-elevated);
   color: var(--text-2);
-  font-size: 9px;
   font-weight: 700;
+  line-height: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.group-avatar-cell .avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
 }
 
 .group-avatar-initial {
-  font-size: 9px;
+  font-size: inherit;
+  line-height: 1;
 }
 
 /* quota strip (sidebar row) */
@@ -6974,10 +6985,13 @@ body.helm-media-dragging * {
   width: 220px;
   max-width: 220px;
 }
+/* v36.1：设置 → 外观 的 [浅色 | 深色] 分段按钮改为紧凑 fit-content 宽度（不再拖出空白灰条），
+   右边缘与下方开关严格对齐（kv-row 与 switch-row 均为右对齐、相同右侧内边距）。 */
 .settings-pane .kv-row > .mac-seg {
-  flex: 0 0 220px;
-  width: 220px;
-  max-width: 220px;
+  flex: 0 0 auto;
+  width: fit-content;
+  max-width: none;
+  margin-left: auto;
 }
 .settings-pane .sync-actions > .btn {
   flex: 0 0 auto;
@@ -7046,3 +7060,228 @@ body.helm-media-dragging * {
 .pickle-wait-card { border: 1px solid rgba(215,129,28,0.5); border-radius: 10px; padding: 10px; margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .pickle-wait-title { font-size: 13px; font-weight: 700; color: #d7811c; }
 .pickle-hr { border: none; border-top: 1px solid rgba(127,127,127,0.2); margin: 8px 0; }
+
+/* ===== v36.1：设置 → 手机指纹内核 ===== */
+.mobile-kernel-pane .mk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mk-preset {
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-elevated);
+}
+
+.mk-preset.is-default {
+  border-color: var(--accent);
+}
+
+.mk-preset-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mk-preset-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mk-preset-name {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.mk-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  line-height: 1.4;
+}
+
+.mk-badge.official {
+  background: var(--bg-active);
+  color: var(--accent);
+}
+
+.mk-badge.common {
+  background: rgba(255, 149, 0, 0.16);
+  color: #b25000;
+}
+
+.mk-badge.custom {
+  background: var(--bg-hover);
+  color: var(--text-2);
+}
+
+.mk-badge.current {
+  background: var(--green);
+  color: #fff;
+}
+
+.mk-preset-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mk-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.mk-label {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.mk-preview {
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-2);
+  background: var(--bg-grouped, var(--bg-hover));
+  border-radius: 8px;
+  padding: 7px 10px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.mk-ios-hint {
+  font-size: 11px;
+  color: #b25000;
+  line-height: 1.5;
+}
+
+.mk-adv {
+  border-top: 1px dashed var(--divider);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mk-adv-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 10px;
+}
+
+.mk-adv-full {
+  grid-column: 1 / -1;
+}
+
+.mk-adv-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mk-adv-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.mk-official-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.mk-official-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 2px;
+}
+
+.mk-official-row + .mk-official-row {
+  border-top: 1px solid var(--divider);
+}
+
+.mk-official-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.mk-official-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  word-break: break-all;
+}
+
+.mk-add-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--bg-elevated);
+  color: var(--accent);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+
+.mk-add-btn:hover {
+  background: var(--bg-hover);
+}
+
+.mk-add-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ===== v36.1：群聊里每条 AI 回复显示实际成员的头像 + 平台徽标 ===== */
+.msg-member-avatar {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.msg-member-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px var(--divider);
+}
