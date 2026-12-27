@@ -1269,7 +1269,8 @@ public class AccountSessionPlugin: Plugin {
           return
         }
         let payload = data ?? Data()
-        if payload.count > 24 * 1024 * 1024 {
+        // v36.2：Google Drive / 旧整包同步兼容安全垫从 24MB 提高到 68MB；日常 Cloudflare 分段拉取每块只有 ~2MB。
+        if payload.count > 68 * 1024 * 1024 {
           invoke.reject(AccountSessionLanguage.text("响应内容过大", "Response body too large"))
           return
         }
