@@ -4406,6 +4406,20 @@ impl SessionManager {
           },
         );
       }
+      // v39：iOS 输入框语音听写 —— 实时识别文本只转发给前端输入框草稿状态（不重建快照）。
+      MobileSessionEvent::VoiceDictationText { text, is_final } => {
+        let _ = app.emit(
+          "voice-dictation-text",
+          serde_json::json!({ "text": text, "isFinal": is_final }),
+        );
+      }
+      // v39：iOS 输入框语音听写 —— 监听状态变化（开始 / 停止 / 错误）。
+      MobileSessionEvent::VoiceDictationState { listening, error } => {
+        let _ = app.emit(
+          "voice-dictation-state",
+          serde_json::json!({ "listening": listening, "error": error }),
+        );
+      }
       MobileSessionEvent::SessionLoggedOut {
         provider_id,
         uuid,
