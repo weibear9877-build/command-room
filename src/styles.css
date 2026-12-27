@@ -8262,3 +8262,98 @@ html[data-ios-kb="1"] .platform-ios.no-dock .app-toast { bottom: 14px; }
 .platform-ios .collapse-head { min-height: 48px; padding: 12px 16px; }
 .platform-ios .collapse-title { font-size: 14px; }
 .platform-ios .collapse-body { padding: 10px 16px 14px; }
+
+/* ---------- v38：同步内容（核心同步锁定行 + 7 项开关网格） ---------- */
+.cf-core-locked {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+.cf-core-locked-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cf-core-locked-title { font-size: 12.5px; font-weight: 650; color: var(--text); }
+.cf-core-locked-sub { font-size: 11px; color: var(--text-3); line-height: 1.45; }
+.cf-core-lock {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(52, 199, 89, 0.14);
+  color: #248a3d;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.cf-core-lock::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34c759;
+}
+[data-theme="dark"] .cf-core-lock { color: #5fe07c; background: rgba(48, 209, 88, 0.18); }
+.cf-kind-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+  padding: 8px 10px;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+.cf-kind-grid .cf-kind-row { min-height: 30px; padding: 0; font-size: 12.5px; }
+.cf-kind-grid .cf-kind-row.switch-row { justify-content: space-between; }
+.cf-content-panel .collapse-inset > .cf-content-row { padding: 2px 2px; }
+@media (max-width: 420px) {
+  .cf-kind-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; }
+}
+
+/* v38：账号设置「指纹种子」标签 + 图标（桌面 fingerprint-desktop / iOS fingerprint-mobile） */
+.fp-seed-label { display: inline-flex; align-items: center; gap: 5px; }
+
+/* ---------- v38：同步内容 10 项紧凑复选标签（文字 · 图片 · 视频 · 音频 · Word · PPT · Excel · PDF · 压缩包 · 其他附件） ---------- */
+.cf-check-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cf-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--divider);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.cf-check-pill input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.cf-check-pill.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--bg-hover);
+}
+.cf-check-pill:hover { border-color: var(--accent); }
+.platform-ios .cf-check-pill { height: 32px; padding: 0 12px 0 9px; font-size: 13px; }
+.platform-ios .cf-check-pill input[type="checkbox"] { width: 16px; height: 16px; }

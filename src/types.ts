@@ -37,7 +37,20 @@ export interface SelfHostedSyncStatus {
   lastError: string | null;
 }
 
-/** v36.2：Cloudflare 同步 6 项独立内容勾选（推送与拉取共用同一套持久化选择）。 */
+/** v38：聊天图片与附件的 9 个细分类型勾选（缺省 / 旧配置视为全开，向后兼容）。 */
+export interface ChatMediaKinds {
+  image: boolean;
+  video: boolean;
+  audio: boolean;
+  word: boolean;
+  ppt: boolean;
+  excel: boolean;
+  pdf: boolean;
+  archive: boolean;
+  other: boolean;
+}
+
+/** v36.2：Cloudflare 同步 6 项独立内容勾选（推送与拉取共用同一套持久化选择）；v38：新增图片/附件细分勾选。 */
 export interface SyncContentSelection {
   accountsAndCookies: boolean;
   proxies: boolean;
@@ -45,6 +58,8 @@ export interface SyncContentSelection {
   groupDefs: boolean;
   chatText: boolean;
   chatMedia: boolean;
+  /** v38：图片 / 视频 / 音频 / Word / PPT / Excel / PDF / 压缩包 / 其他附件（缺省 = 全开）。 */
+  chatMediaKinds?: ChatMediaKinds | null;
 }
 
 /** v36.2：云端占用面板数据（GET /meta，不含密文）。 */
@@ -71,6 +86,16 @@ export interface CfSyncEstimate {
   groupDefs: number;
   chatText: number;
   chatMedia: number;
+  /** v38：图片 / 视频 / 音频 / Word / PPT / Excel / PDF / 压缩包 / 其他附件 的预估字节数。 */
+  mediaImage: number;
+  mediaVideo: number;
+  mediaAudio: number;
+  mediaWord: number;
+  mediaPpt: number;
+  mediaExcel: number;
+  mediaPdf: number;
+  mediaArchive: number;
+  mediaOther: number;
   totalBytes: number;
   chunkCount: number;
   chunkChars: number;
