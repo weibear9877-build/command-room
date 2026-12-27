@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-mobile-kernel-config"
+description = "Enables the save_mobile_kernel_config command without any pre-configured scope."
+commands.allow = ["save_mobile_kernel_config"]
+
+[[permission]]
+identifier = "deny-save-mobile-kernel-config"
+description = "Denies the save_mobile_kernel_config command without any pre-configured scope."
+commands.deny = ["save_mobile_kernel_config"]

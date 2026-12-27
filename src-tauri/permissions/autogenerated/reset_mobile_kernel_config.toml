@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reset-mobile-kernel-config"
+description = "Enables the reset_mobile_kernel_config command without any pre-configured scope."
+commands.allow = ["reset_mobile_kernel_config"]
+
+[[permission]]
+identifier = "deny-reset-mobile-kernel-config"
+description = "Denies the reset_mobile_kernel_config command without any pre-configured scope."
+commands.deny = ["reset_mobile_kernel_config"]
