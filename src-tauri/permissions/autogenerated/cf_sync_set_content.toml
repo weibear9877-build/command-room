@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cf-sync-set-content"
+description = "Enables the cf_sync_set_content command without any pre-configured scope."
+commands.allow = ["cf_sync_set_content"]
+
+[[permission]]
+identifier = "deny-cf-sync-set-content"
+description = "Denies the cf_sync_set_content command without any pre-configured scope."
+commands.deny = ["cf_sync_set_content"]

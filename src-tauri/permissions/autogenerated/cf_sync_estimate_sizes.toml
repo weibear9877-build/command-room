@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cf-sync-estimate-sizes"
+description = "Enables the cf_sync_estimate_sizes command without any pre-configured scope."
+commands.allow = ["cf_sync_estimate_sizes"]
+
+[[permission]]
+identifier = "deny-cf-sync-estimate-sizes"
+description = "Denies the cf_sync_estimate_sizes command without any pre-configured scope."
+commands.deny = ["cf_sync_estimate_sizes"]
