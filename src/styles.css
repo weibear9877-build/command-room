@@ -8357,3 +8357,39 @@ html[data-ios-kb="1"] .platform-ios.no-dock .app-toast { bottom: 14px; }
 .cf-check-pill:hover { border-color: var(--accent); }
 .platform-ios .cf-check-pill { height: 32px; padding: 0 12px 0 9px; font-size: 13px; }
 .platform-ios .cf-check-pill input[type="checkbox"] { width: 16px; height: 16px; }
+
+/* ---------- v39：iOS 输入框语音听写麦克风按钮（Apple 极简风，紧挨发送按钮） ---------- */
+.composer-mic {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--divider);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  padding: 0;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.composer-mic:active { transform: scale(0.94); }
+.composer-mic.listening {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  animation: composer-mic-pulse 1.25s ease-out infinite;
+}
+.composer-mic.listening svg { animation: composer-mic-bob 1.25s ease-in-out infinite; }
+.composer-mic:disabled { opacity: 0.45; }
+.platform-ios .composer-mic { width: 36px; height: 36px; }
+@keyframes composer-mic-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(0, 122, 255, 0.38); }
+  70% { box-shadow: 0 0 0 9px rgba(0, 122, 255, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(0, 122, 255, 0); }
+}
+@keyframes composer-mic-bob {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.1); }
+}
