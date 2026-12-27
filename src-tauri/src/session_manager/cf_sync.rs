@@ -454,7 +454,7 @@ impl CfSyncRuntime {
               }
             }
             _ = push_tick.tick() => {
-              let cur_ver = mgr.store_mutation_version.load(Ordering::SeqCst);
+              let cur_ver = super::store_mutation_version();
               let pushed_ver = runtime.last_pushed_mutation_version.load(Ordering::SeqCst);
               if cur_ver == 0 || cur_ver == pushed_ver {
                 continue;
@@ -574,7 +574,7 @@ impl CfSyncRuntime {
       return false;
     }
     // 记录合并前本地未推送的变更版本：合并后不能把它们误标成“已推送”。
-    let local_ver_before = mgr.store_mutation_version.load(Ordering::SeqCst);
+    let local_ver_before = super::store_mutation_version();
     let pushed_ver_before = self.last_pushed_mutation_version.load(Ordering::SeqCst);
     // 写入前再次校验 generation（拉取/解密期间可能已停止或重配同步）。
     if self.generation.load(Ordering::SeqCst) != gen_id {
@@ -591,14 +591,14 @@ impl CfSyncRuntime {
       Ok(_res) => {
         self.last_applied_remote_at_ms.store(remote_at, Ordering::SeqCst);
         Self::persist_last_applied_remote(&mgr, remote_at).await;
-        let after_ver = mgr.store_mutation_version.load(Ordering::SeqCst);
+        let after_ver = super::store_mutation_version();
         // v35.2（Y3/Y4）：合并结果 = 远端新增 ∪ 本地未推变更，不能在合并后把当前版本标成“已推送”。
         // 只要本次合并带来了变化、或合并前本地还有未推送的变更，就把版本号推进一格并清掉已推送标记，
         // 让 WS 推送循环（/ 手动同步）主动把并集回推到 Worker，两端最终一致。
         let has_local_delta = after_ver != local_ver_before
           || (local_ver_before != 0 && local_ver_before != pushed_ver_before);
         if has_local_delta {
-          mgr.store_mutation_version.fetch_add(1, Ordering::SeqCst);
+          super::bump_store_mutation_version();
           self.last_pushed_mutation_version.store(0, Ordering::SeqCst);
         } else {
           self
@@ -636,7 +636,7 @@ impl CfSyncRuntime {
     pass: &str,
     device_id: &str,
   ) {
-    let target_ver = mgr.store_mutation_version.load(Ordering::SeqCst);
+    let target_ver = super::store_mutation_version();
     let sel = {
       let locked = mgr.inner.lock().await;
       locked.store.settings.cf_sync.content.clone()
@@ -660,8 +660,21 @@ impl CfSyncRuntime {
       payload.sync_media_blobs.clear();
     }
     let exported_at = payload.exported_at_ms;
-    let encrypted = match crate::sync_bundle::encrypt_sync_bundle(&payload, pass) {
-      Ok(v) => v,
+    // v38（H4）：同步包序列化 + gzip + AES-256-GCM 加密（PBKDF2）是纯 CPU 重活，放进 spawn_blocking，
+    // 不再堵住 tokio 工作线程（之前会把所有命令一起拖慢）。
+    let pass_owned = pass.to_string();
+    let encrypt_res = tokio::task::spawn_blocking(move || {
+      crate::sync_bundle::encrypt_sync_bundle(&payload, &pass_owned)
+    })
+    .await;
+    let encrypted = match encrypt_res {
+      Ok(Ok(v)) => v,
+      Ok(Err(err)) => {
+        self.update_status(gen_id, |st| {
+          st.last_error = Some(format!("加密实时同步包失败: {err}"));
+        });
+        return;
+      }
       Err(err) => {
         self.update_status(gen_id, |st| {
           st.last_error = Some(format!("加密实时同步包失败: {err}"));
@@ -1079,7 +1092,7 @@ impl SessionManager {
     }
     // v35.2：合并后如还有本地未推增量（apply_remote_payload 已把已推标记清零并推进版本号），
     // 立即把并集回推到 Worker，保证两端最终一致。
-    let cur_ver = self.store_mutation_version.load(Ordering::SeqCst);
+    let cur_ver = super::store_mutation_version();
     let pushed_ver = self.cf_sync_rt.last_pushed_mutation_version.load(Ordering::SeqCst);
     let need_push = !applied
       || (cur_ver != 0 && cur_ver != pushed_ver)
@@ -1096,7 +1109,13 @@ impl SessionManager {
         payload.sync_media_blobs.clear();
       }
       let exported_at = payload.exported_at_ms;
-      let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &pass)?;
+      // v38（H4）：加密移到 spawn_blocking，不堵 tokio 工作线程。
+      let pass_owned = pass.clone();
+      let encrypted = tokio::task::spawn_blocking(move || {
+        crate::sync_bundle::encrypt_sync_bundle(&payload, &pass_owned)
+      })
+      .await
+      .map_err(|e| format!("加密实时同步包失败: {e}"))??;
       match cf_upload_snapshot(app, &base, &room_id, &token, &encrypted, exported_at, &device_id).await {
         CfUploadOutcome::Ok => {}
         CfUploadOutcome::Forbidden => {
@@ -1112,7 +1131,7 @@ impl SessionManager {
       self
         .cf_sync_rt
         .last_pushed_mutation_version
-        .store(self.store_mutation_version.load(Ordering::SeqCst), Ordering::SeqCst);
+        .store(super::store_mutation_version(), Ordering::SeqCst);
       pushed_at = now_ms();
     }
     if applied || pushed_at > 0 {
@@ -1162,7 +1181,7 @@ impl SessionManager {
     self.cf_sync_rt.last_applied_remote_at_ms.store(0, Ordering::SeqCst);
     self.cf_sync_rt.last_pushed_exported_at_ms.store(0, Ordering::SeqCst);
     // 清空后不让推送循环马上把本机状态重新传上去：把当前版本记为“已对齐”。
-    let cur_ver = self.store_mutation_version.load(Ordering::SeqCst);
+    let cur_ver = super::store_mutation_version();
     self
       .cf_sync_rt
       .last_pushed_mutation_version
@@ -1234,23 +1253,9 @@ impl SessionManager {
     cf_fetch_room_meta(app, &base, &room_id, &token).await
   }
 
-  async fn cf_estimate_for(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    sel: &crate::storage::SyncContentSelection,
-    pass: &str,
-  ) -> Result<u64, String> {
-    let (mut payload, _) = self.build_sync_bundle_payload_with_selection(app, sel, None).await?;
-    if sel.chat_media {
-      self.attach_embedded_media_blobs(&mut payload).await;
-    } else {
-      payload.sync_media_blobs.clear();
-    }
-    Ok(crate::sync_bundle::encrypt_sync_bundle(&payload, pass)?.len() as u64)
-  }
-
-  /// v36.2：推送前每类内容预估体积（字节）。按「全开密文体积 − 去掉该类后密文体积」估算，
-  /// 反映每类内容对本机同步包的真实占用（千字节级误差来自加密信头）。
+  /// v36.2：推送前每类内容预估体积（字节）。
+  /// v38（H4）：不再做 7 次全量打包 + 加密——只打包 / 加密全量 1 次得到整包大小，
+  /// 其余 6 类按同一份 payload 的序列化字节数直接估算（千字节级误差，秒开不卡）。
   pub async fn cf_sync_estimate_sizes(self: &Arc<Self>, app: &AppHandle) -> Result<CfSyncEstimate, String> {
     use crate::storage::SyncContentSelection as S;
     let raw_pass = {
@@ -1263,32 +1268,29 @@ impl SessionManager {
       "helm-estimate-pass".to_string()
     };
     let all = S::default();
-    let full_len = self.cf_estimate_for(app, &all, &pass).await?;
-    let without_accounts = self
-      .cf_estimate_for(app, &S { accounts_and_cookies: false, ..all.clone() }, &pass)
-      .await?;
-    let without_proxies = self
-      .cf_estimate_for(app, &S { proxies: false, ..all.clone() }, &pass)
-      .await?;
-    let without_settings = self
-      .cf_estimate_for(app, &S { settings: false, ..all.clone() }, &pass)
-      .await?;
-    let without_groups = self
-      .cf_estimate_for(app, &S { group_defs: false, ..all.clone() }, &pass)
-      .await?;
-    let without_text = self
-      .cf_estimate_for(app, &S { chat_text: false, ..all.clone() }, &pass)
-      .await?;
-    let without_media = self
-      .cf_estimate_for(app, &S { chat_media: false, ..all.clone() }, &pass)
-      .await?;
+    let (mut payload, _) = self.build_sync_bundle_payload_with_selection(app, &all, None).await?;
+    if all.chat_media {
+      self.attach_embedded_media_blobs(&mut payload).await;
+    } else {
+      payload.sync_media_blobs.clear();
+    }
+    // 6 类内容的明文字节数估算（对同一份 payload 按字段序列化统计，不再反复打包 / 加密）。
+    let cats = crate::sync_bundle::estimate_sync_payload_categories(&payload);
+    // 整包仅真实加密 1 次（在 spawn_blocking 里）得到与推送口径一致的密文长度。
+    let pass_owned = pass.clone();
+    let full_len = tokio::task::spawn_blocking(move || {
+      crate::sync_bundle::encrypt_sync_bundle(&payload, &pass_owned)
+    })
+    .await
+    .map_err(|e| format!("估算同步包体积失败: {e}"))??
+    .len() as u64;
     Ok(CfSyncEstimate {
-      accounts_and_cookies: full_len.saturating_sub(without_accounts),
-      proxies: full_len.saturating_sub(without_proxies),
-      settings: full_len.saturating_sub(without_settings),
-      group_defs: full_len.saturating_sub(without_groups),
-      chat_text: full_len.saturating_sub(without_text),
-      chat_media: full_len.saturating_sub(without_media),
+      accounts_and_cookies: cats[0],
+      proxies: cats[1],
+      settings: cats[2],
+      group_defs: cats[3],
+      chat_text: cats[4],
+      chat_media: cats[5],
       total_bytes: full_len,
       chunk_count: ((full_len as usize + CF_SYNC_CHUNK_CHARS - 1) / CF_SYNC_CHUNK_CHARS).max(1) as u32,
       chunk_chars: CF_SYNC_CHUNK_CHARS as u32,
@@ -1373,7 +1375,14 @@ async fn cf_fetch_remote_payload_with_pass(
   };
   // v35.4（H2）：细化解密失败报错——只有明确是 AEAD 认证失败（口令错误 / 密文损坏）时才提示口令可能不一致，
   // 其它格式 / 版本 / 解压 / 解析类失败按「坏包或版本不兼容」如实报告，避免一律误报为「房间加密口令不一致」。
-  let payload = crate::sync_bundle::decrypt_sync_bundle(&ciphertext, passphrase).map_err(|err| {
+  // v38（H4）：解密（base64 + PBKDF2 + AES-GCM + 可能 gzip 解压 + JSON 解析）放进 spawn_blocking。
+  let pass_owned = passphrase.to_string();
+  let decrypt_res = tokio::task::spawn_blocking(move || {
+    crate::sync_bundle::decrypt_sync_bundle(&ciphertext, &pass_owned)
+  })
+  .await
+  .map_err(|e| format!("远端实时同步包解密中断: {e}"))?;
+  let payload = decrypt_res.map_err(|err| {
     if err == "同步口令错误或备份文件已损坏" {
       "远端实时同步包解密失败：房间加密口令可能不一致，或云端同步包损坏/校验失败（请确认两端房间口令完全一致；若仍失败可重新推送一次或清空云端房间后重试）".to_string()
     } else {

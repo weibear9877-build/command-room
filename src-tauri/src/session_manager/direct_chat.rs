@@ -2144,7 +2144,9 @@ impl SessionManager {
         }
       }
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
-      let mut ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
+      // v38（问题 7）：Muse 直聊不再拼接「以下是同一会话中的近期上下文……」提示词，直接发用户原文输入；
+      // 仅自定义外部站点（is_external）保留上下文拼接，群聊上下文不变。
+      let mut ctx_prompt = if key.provider_id.is_external() {
         let base_p = if content.is_empty() && !atts.is_empty() {
           "请查看并处理我上传的附件。"
         } else {
@@ -4411,7 +4413,8 @@ impl SessionManager {
       } else {
         None
       };
-      let mut ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
+      // v38（问题 7）：重试同样不拼接 Muse 近期上下文提示词，直接发用户原文输入（仅 is_external 保留）。
+      let mut ctx_prompt = if key.provider_id.is_external() {
         let base_p = if prompt.is_empty() && !retry_atts.is_empty() {
           "请查看并处理我上传的附件。"
         } else {

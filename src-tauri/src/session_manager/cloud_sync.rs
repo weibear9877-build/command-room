@@ -2388,7 +2388,7 @@ impl SessionManager {
         .ensure_self_hosted_media_blobs_uploaded(app, &cfg.url, &cfg.auth_token, &passphrase)
         .await;
     }
-    let ver = self.store_mutation_version.load(Ordering::SeqCst);
+    let ver = super::store_mutation_version();
     let (payload, cookie_account_count) = self
       .build_sync_bundle_payload(
         app,
@@ -3029,7 +3029,7 @@ impl SessionManager {
   }
 
   pub(super) async fn run_cloud_auto_push(self: &Arc<Self>, app: &AppHandle, bypass_interval: bool) {
-    let cur_ver = self.store_mutation_version.load(Ordering::SeqCst);
+    let cur_ver = super::store_mutation_version();
     let pushed_ver = self.last_pushed_mutation_version.load(Ordering::SeqCst);
     if !bypass_interval && (cur_ver == 0 || cur_ver == pushed_ver) {
       return;
@@ -3109,7 +3109,7 @@ impl SessionManager {
         )
         .await;
     }
-    let target_ver = self.store_mutation_version.load(Ordering::SeqCst);
+    let target_ver = super::store_mutation_version();
     let (payload, _) = match self
       .build_sync_bundle_payload(
         app,

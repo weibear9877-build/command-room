@@ -144,6 +144,17 @@ impl SessionManager {
     resolve_media_cache_dir_for(app_data_dir)
   }
 
+  /// v38（H2）：协议缓存目录 / 文件存在性缓存失效（清理、迁移、裁剪后调用；`new_dir` 有值时同步更新目录缓存）。
+  pub(crate) async fn refresh_media_cache_caches(&self, new_dir: Option<PathBuf>) {
+    let mut locked = self.inner.lock().await;
+    if let Some(dir) = new_dir {
+      locked.media_cache_dir_cache = dir;
+    }
+    if let Ok(mut map) = locked.media_cache_exists_cache.lock() {
+      map.clear();
+    }
+  }
+
   fn media_cache_overview_for(app_data_dir: &Path, migrated_files: u64, migrate_failed_files: u64) -> MediaCacheOverview {
     let prefs = Self::read_media_cache_prefs(app_data_dir);
     let default_dir = Self::default_media_cache_dir(app_data_dir);
@@ -193,15 +204,28 @@ impl SessionManager {
   }
 
   /// v33.2：协议缓存总览（当前目录、上限、总数量/体积、分类统计）。
-  pub async fn media_cache_overview(&self) -> MediaCacheOverview {
+  /// v38（H3）：目录遍历与逐文件 metadata 放到 spawn_blocking，不再堵 tokio 工作线程。
+  pub async fn media_cache_overview(&self) -> Result<MediaCacheOverview, String> {
     let app_data_dir = self.app_data_dir().await;
-    Self::media_cache_overview_for(&app_data_dir, 0, 0)
+    tokio::task::spawn_blocking(move || Self::media_cache_overview_for(&app_data_dir, 0, 0))
+      .await
+      .map_err(|e| format!("读取协议缓存总览失败: {e}"))
   }
 
   /// v33.2：协议缓存文件明细（filter: all / image / document / other），按修改时间倒序。
+  /// v38（H3）：目录遍历与逐文件 metadata 放到 spawn_blocking。
   pub async fn list_media_cache_files(&self, filter: Option<String>) -> Result<Vec<MediaCacheFileItem>, String> {
     let app_data_dir = self.app_data_dir().await;
-    let dir = Self::resolve_media_cache_dir(&app_data_dir);
+    tokio::task::spawn_blocking(move || Self::list_media_cache_files_blocking(&app_data_dir, filter))
+      .await
+      .map_err(|e| format!("读取协议缓存明细失败: {e}"))?
+  }
+
+  fn list_media_cache_files_blocking(
+    app_data_dir: &Path,
+    filter: Option<String>,
+  ) -> Result<Vec<MediaCacheFileItem>, String> {
+    let dir = Self::resolve_media_cache_dir(app_data_dir);
     let want = match filter.as_deref().map(str::trim).unwrap_or("all") {
       "image" | "document" | "other" => filter.as_deref().map(str::trim).unwrap_or("all"),
       _ => "all",
@@ -287,6 +311,8 @@ impl SessionManager {
     prefs.custom_dir = custom;
     Self::write_media_cache_prefs(&app_data_dir, &prefs)?;
     Self::prune_media_cache_for(&app_data_dir, &target_dir);
+    // v38（H2）：prefs 已写入——同步更新 InnerState 的目录缓存并清空文件存在性缓存。
+    self.refresh_media_cache_caches(Some(target_dir.clone())).await;
     Ok(Self::media_cache_overview_for(&app_data_dir, migrated, failed))
   }
 
@@ -299,6 +325,8 @@ impl SessionManager {
     Self::write_media_cache_prefs(&app_data_dir, &prefs)?;
     let dir = Self::resolve_media_cache_dir(&app_data_dir);
     Self::prune_media_cache_for(&app_data_dir, &dir);
+    // v38（H2）：按新上限裁剪后清空文件存在性缓存。
+    self.refresh_media_cache_caches(None).await;
     Ok(Self::media_cache_overview_for(&app_data_dir, 0, 0))
   }
 
@@ -313,6 +341,8 @@ impl SessionManager {
         let _ = std::fs::remove_file(&path);
       }
     }
+    // v38（H2）：删过缓存文件——清空文件存在性缓存。
+    self.refresh_media_cache_caches(None).await;
     Ok(Self::media_cache_overview_for(&app_data_dir, 0, 0))
   }
 
@@ -337,6 +367,8 @@ impl SessionManager {
         }
       }
     }
+    // v38（H2）：按分类清理后清空文件存在性缓存。
+    self.refresh_media_cache_caches(None).await;
     Ok(Self::media_cache_overview_for(&app_data_dir, 0, 0))
   }
 
@@ -495,6 +527,8 @@ impl SessionManager {
     let path = cache_dir.join(&cache_name);
     std::fs::write(&path, &bytes).map_err(|e| format!("写入媒体缓存失败: {e}"))?;
     Self::prune_media_cache_for(&app_data_dir, &cache_dir);
+    // v38（H2）：新文件已写入但可能触发了裁剪——清空存在性缓存让下次快照重新校验。
+    self.refresh_media_cache_caches(None).await;
     let mime_type = mime
       .clone()
       .filter(|m| !m.trim().is_empty())

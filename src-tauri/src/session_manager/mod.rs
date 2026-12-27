@@ -201,7 +201,7 @@ pub struct ManagerSnapshot {
 }
 
 /// v31.9：Cue 流式回复的「输入中」状态（不落盘，仅快照内存）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CueStreamTyping {
   pub names: Vec<String>,
@@ -490,6 +490,76 @@ impl InnerState {
     cache.clear();
   }
 
+  /// v38（H2）：计算当前瞬时字段签名（不含 store 字段，store 变化由 store_mutation_version 判定）。
+  fn snapshot_transient_sig(&self) -> SnapshotTransientSig {
+    #[cfg(desktop)]
+    let warm_accounts = self
+      .warm_pool
+      .values()
+      .filter(|e| e.paint_ready)
+      .map(|e| e.account_key.clone())
+      .collect::<Vec<_>>();
+    #[cfg(not(desktop))]
+    let warm_accounts: Vec<AccountKey> = Vec::new();
+    SnapshotTransientSig {
+      active_key: self.active_slot.as_ref().map(|s| s.account_key.clone()),
+      active_committed: self.active_slot.as_ref().is_some_and(|s| s.committed),
+      selected_provider: self.selected_provider_id.clone(),
+      notice: self.notice.clone(),
+      modal_active: self.modal_active,
+      conflicts_len: self.conflicts.len(),
+      account_errors_len: self.account_page_errors.len(),
+      global_shortcut_active: self.global_shortcut_active,
+      global_shortcut_error: self.global_shortcut_error.clone(),
+      active_group_id: self.active_group_id.clone(),
+      cue_stream_typing: self.cue_stream_typing.clone(),
+      cue_waiting: self.cue_browser_waiting_uuid.clone(),
+      hark_waiting: self.hark_browser_waiting_uuid.clone(),
+      dot_waiting: self.dot_browser_waiting_uuid.clone(),
+      dot_oauth_url: self.dot_oauth_authorize_url.clone(),
+      gemini_waiting: self.gemini_browser_waiting_uuid.clone(),
+      pickle_waiting: self.pickle_browser_waiting_uuid.clone(),
+      protocol_capture_enabled: self.protocol_capture_enabled,
+      last_committed: self.store.last_committed.clone(),
+      pending_cleanup_len: self.store.pending_cleanup.len(),
+      warm_accounts,
+      history_starts: self.storage.history_starts(),
+      remote_hosts_len: self.remote_hosts.len(),
+    }
+  }
+
+  /// v38（H2）：若缓存快照仍有效（store 未变化、瞬时字段一致、且未超过 TTL）则返回副本并补上最新同步状态。
+  fn cached_snapshot_if_valid(&self, store_version: u64, ttl_ms: u64) -> Option<ManagerSnapshot> {
+    let guard = self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.as_ref()?;
+    if entry.store_version != store_version {
+      return None;
+    }
+    if now_ms().saturating_sub(entry.built_at_ms) > ttl_ms {
+      return None;
+    }
+    if entry.transient_sig != self.snapshot_transient_sig() {
+      return None;
+    }
+    let mut snap = entry.snapshot.clone();
+    // 同步运行状态每次取最新（不参与瞬时签名）。
+    snap.self_hosted_sync_status = self.self_hosted_sync_status.clone();
+    snap.cf_sync_status = self.cf_sync_status.clone();
+    Some(snap)
+  }
+
+  /// v38（H2）：记下刚构建的快照，供后续纯读命令复用。
+  fn store_snapshot_cache(&self, snapshot: &ManagerSnapshot, store_version: u64) {
+    let sig = self.snapshot_transient_sig();
+    let mut guard = self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(SnapshotCacheEntry {
+      snapshot: snapshot.clone(),
+      store_version,
+      transient_sig: sig,
+      built_at_ms: now_ms(),
+    });
+  }
+
   pub(crate) fn persist(&mut self) -> Result<(), String> {
     self.storage.save(&mut self.store, MessageWrites::All)
   }
@@ -507,6 +577,58 @@ impl InnerState {
       self.notice = Some(error);
     }
   }
+}
+
+/// v38（H2）：全进程共享的「store 变更版本」——store 内任一会持久化字段变化（mark_store_dirty）
+/// 或同步合并写入时 +1；快照缓存用它判断 store 是否变化。
+static STORE_MUTATION_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// v38（H2）：快照缓存的最长复用时间（毫秒）——保证即使漏判了偶发瞬时变化，也不会长时间返回旧快照。
+const SNAPSHOT_CACHE_TTL_MS: u64 = 2000;
+
+pub(crate) fn store_mutation_version() -> u64 {
+  STORE_MUTATION_VERSION.load(Ordering::SeqCst)
+}
+
+pub(crate) fn bump_store_mutation_version() {
+  STORE_MUTATION_VERSION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// v38（H2）：快照里「不在 store 里、但会改变快照内容」的瞬时字段签名，
+/// 用来判断缓存的快照是否仍然有效。
+#[derive(Clone, PartialEq, Eq)]
+struct SnapshotTransientSig {
+  active_key: Option<AccountKey>,
+  active_committed: bool,
+  selected_provider: ProviderId,
+  notice: Option<String>,
+  modal_active: bool,
+  conflicts_len: usize,
+  account_errors_len: usize,
+  global_shortcut_active: bool,
+  global_shortcut_error: Option<String>,
+  active_group_id: Option<String>,
+  cue_stream_typing: HashMap<String, CueStreamTyping>,
+  cue_waiting: Option<String>,
+  hark_waiting: Option<String>,
+  dot_waiting: Option<String>,
+  dot_oauth_url: Option<String>,
+  gemini_waiting: Option<String>,
+  pickle_waiting: Option<String>,
+  protocol_capture_enabled: bool,
+  last_committed: Option<AccountKey>,
+  pending_cleanup_len: usize,
+  warm_accounts: Vec<AccountKey>,
+  history_starts: HashMap<String, usize>,
+  remote_hosts_len: usize,
+}
+
+/// v38（H2）：最近一次全量快照缓存条目（+ 构建时的 store 版本与瞬时签名）。
+struct SnapshotCacheEntry {
+  snapshot: ManagerSnapshot,
+  store_version: u64,
+  transient_sig: SnapshotTransientSig,
+  built_at_ms: u64,
 }
 
 pub(crate) struct InnerState {
@@ -591,6 +713,14 @@ pub(crate) struct InnerState {
   last_direct_stream_push_ms: HashMap<String, u64>,
   /// v31.9：Cue 流式中正在输入中的 Agent 名字（按账号 uuid），不落盘。
   pub(crate) cue_stream_typing: HashMap<String, CueStreamTyping>,
+  /// v38（H2）：协议缓存当前生效目录的缓存（写入 media_cache_prefs.json 时同步更新）——
+  /// 快照路径直接用缓存，不再每次同步读盘解析 prefs。
+  pub(crate) media_cache_dir_cache: PathBuf,
+  /// v38（H2）：快照剥离内联 data URL 时，「本地缓存文件是否存在」的结果缓存（按 local_path）；
+  /// 清理 / 迁移 / 裁剪缓存文件时清空。
+  pub(crate) media_cache_exists_cache: std::sync::Mutex<HashMap<String, bool>>,
+  /// v38（H2）：最近一次全量快照的缓存（仅纯读命令在 store 未变化时复用，见 `get_snapshot`）。
+  snapshot_cache: std::sync::Mutex<Option<SnapshotCacheEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1177,7 +1307,6 @@ pub struct SessionManager {
   notification_seq: std::sync::atomic::AtomicI32,
   notification_targets: std::sync::Mutex<HashMap<i32, NotificationClickTarget>>,
   alerted_account_states: std::sync::Mutex<HashSet<(AccountKey, String)>>,
-  store_mutation_version: AtomicU64,
   last_pushed_mutation_version: AtomicU64,
   auth_sync_push_seq: AtomicU64,
   last_resume_pull_ms: AtomicU64,
@@ -1418,6 +1547,8 @@ impl SessionManager {
     let im_channels = crate::im_channel::ImChannelRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
     let cf_sync_rt = cf_sync::CfSyncRuntime::new();
+    // v38（H2）：启动时解析一次协议缓存目录并缓存进 InnerState（此后只在写 prefs 时更新）。
+    let initial_media_cache_dir = Self::resolve_media_cache_dir(&app_data_dir);
     // v35.2（W2）：启动时把当前 UI 缩放同步给 Win32 最大化按钮命中测试。
     crate::fp_browser::set_hittest_ui_zoom_percent(initial_ui_zoom);
 
@@ -1437,7 +1568,6 @@ impl SessionManager {
       notification_seq: std::sync::atomic::AtomicI32::new(100),
       notification_targets: std::sync::Mutex::new(HashMap::new()),
       alerted_account_states: std::sync::Mutex::new(HashSet::new()),
-      store_mutation_version: AtomicU64::new(0),
       last_pushed_mutation_version: AtomicU64::new(0),
       auth_sync_push_seq: AtomicU64::new(0),
       last_resume_pull_ms: AtomicU64::new(0),
@@ -1541,6 +1671,9 @@ impl SessionManager {
         remote_hosts: HashMap::new(),
         last_direct_stream_push_ms: HashMap::new(),
         cue_stream_typing: HashMap::new(),
+        media_cache_dir_cache: initial_media_cache_dir,
+        media_cache_exists_cache: std::sync::Mutex::new(HashMap::new()),
+        snapshot_cache: std::sync::Mutex::new(None),
       }),
     }
   }
@@ -2142,7 +2275,8 @@ impl SessionManager {
   }
 
   pub(crate) fn mark_store_dirty(&self) {
-    self.store_mutation_version.fetch_add(1, Ordering::SeqCst);
+    // v38（H2）：store 变更版本改为全进程共享的静态计数（快照缓存用它判断 store 是否变化）。
+    bump_store_mutation_version();
   }
 
   fn send_system_notification(app: &AppHandle, notif_id: i32, title: &str, body: &str) {
@@ -2498,12 +2632,35 @@ impl SessionManager {
 
   /// v31.13：清理快照副本里「已落盘缓存」媒体的内联 base64 data URL（不修改内存 store）。
   /// 只有 media_cache 文件确实存在时才剥离；文件缺失时保留原 data URL 兜底，确保旧图片照常显示。
+  /// v38（H2）：`is_file()` 结果按 local_path 缓存在 InnerState 里（清理/迁移/裁剪缓存时清空），
+  /// 不再每次快照对每张图片都做一次同步磁盘 stat。
   fn strip_cached_inline_media_from_chats(
     cache_dir: &Path,
+    exists_cache: &std::sync::Mutex<HashMap<String, bool>>,
     groups: &mut [GroupChatRecord],
     chats: &mut [CueDirectChatRecord],
   ) {
-    fn strip(cache_dir: &Path, messages: &mut [GroupChatMessage]) {
+    fn cached_file_exists(
+      cache_dir: &Path,
+      exists_cache: &std::sync::Mutex<HashMap<String, bool>>,
+      local: &str,
+    ) -> bool {
+      if let Ok(map) = exists_cache.lock() {
+        if let Some(exists) = map.get(local) {
+          return *exists;
+        }
+      }
+      let exists = cache_dir.join(local).is_file();
+      if let Ok(mut map) = exists_cache.lock() {
+        map.insert(local.to_string(), exists);
+      }
+      exists
+    }
+    fn strip(
+      cache_dir: &Path,
+      exists_cache: &std::sync::Mutex<HashMap<String, bool>>,
+      messages: &mut [GroupChatMessage],
+    ) {
       for msg in messages.iter_mut() {
         for media in msg.media.iter_mut() {
           if !media.url.starts_with("data:") {
@@ -2517,19 +2674,19 @@ impl SessionManager {
           else {
             continue;
           };
-          if cache_dir.join(local).is_file() {
+          if cached_file_exists(cache_dir, exists_cache, local) {
             media.url.clear();
           }
         }
       }
     }
     for group in groups.iter_mut() {
-      strip(cache_dir, &mut group.messages);
+      strip(cache_dir, exists_cache, &mut group.messages);
     }
     for chat in chats.iter_mut() {
-      strip(cache_dir, &mut chat.messages);
+      strip(cache_dir, exists_cache, &mut chat.messages);
       for topic in chat.archived_topics.iter_mut() {
-        strip(cache_dir, &mut topic.messages);
+        strip(cache_dir, exists_cache, &mut topic.messages);
       }
     }
   }
@@ -2577,11 +2734,12 @@ impl SessionManager {
     static SNAPSHOT_STATE_VERSION: std::sync::atomic::AtomicU64 =
       std::sync::atomic::AtomicU64::new(1);
 
-    // v31.13：已缓存到本地 media_cache 的媒体不再把 base64 data URL 塞进每次广播的 ManagerSnapshot。
+    // v38（H2）：直接用 InnerState 里缓存的协议缓存目录 + 文件存在性缓存，避免快照路径同步读盘 / 逐张 stat。
     let mut group_chats = locked.store.group_chats.clone();
     let mut cue_direct_chats = locked.store.cue_direct_chats.clone();
     Self::strip_cached_inline_media_from_chats(
-      &Self::resolve_media_cache_dir(&locked.app_data_dir),
+      &locked.media_cache_dir_cache,
+      &locked.media_cache_exists_cache,
       &mut group_chats,
       &mut cue_direct_chats,
     );
@@ -3041,7 +3199,14 @@ impl SessionManager {
     let mut locked = self.inner.lock().await;
     locked.self_hosted_sync_status = self.self_hosted_rt.status();
     locked.cf_sync_status = self.cf_sync_rt.status();
-    Self::snapshot_from_locked(&locked)
+    // v38（H2）：纯读快照——store 未变化、瞬时字段一致且未过期时直接复用缓存，省掉重复深拷贝与逐张图片校验。
+    let ver = store_mutation_version();
+    if let Some(snap) = locked.cached_snapshot_if_valid(ver, SNAPSHOT_CACHE_TTL_MS) {
+      return snap;
+    }
+    let snap = Self::snapshot_from_locked(&locked);
+    locked.store_snapshot_cache(&snap, ver);
+    snap
   }
 
   pub(crate) async fn emit_current_snapshot(&self, app: &AppHandle) {
@@ -3214,7 +3379,7 @@ impl SessionManager {
       interval.tick().await;
       loop {
         interval.tick().await;
-        let cur_ver = mgr_sh_dirty.store_mutation_version.load(Ordering::SeqCst);
+        let cur_ver = store_mutation_version();
         let pushed_ver = mgr_sh_dirty
           .last_pushed_mutation_version
           .load(Ordering::SeqCst);

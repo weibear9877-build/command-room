@@ -146,7 +146,7 @@ impl SessionManager {
     &self,
     app: &AppHandle,
     active: bool,
-  ) -> Result<ManagerSnapshot, String> {
+  ) -> Result<Option<ManagerSnapshot>, String> {
     let mut locked = self.inner.lock().await;
     locked.modal_active = active;
     #[cfg(desktop)]
@@ -155,11 +155,22 @@ impl SessionManager {
     let _ = app;
     // v28（问题 #1）：弹窗关闭后立即解除贴靠抑制，并强制所有运行中的内核窗口重新贴靠显示
     // （修复新建账号关闭弹窗后因布局上报/节流时机导致的白板）。
+    // v38：独立原生窗口模式（NATIVE_STANDALONE_WINDOWS）下该重建对独立窗口是空作业，跳过以免白设 force_resync。
     #[cfg(windows)]
-    if !active {
+    if !active && !crate::fp_browser::NATIVE_STANDALONE_WINDOWS {
       crate::fp_browser::resync_all_accounts();
     }
-    Ok(Self::snapshot_from_locked(&locked))
+    // v38（H1）：桌面端不再为「弹窗/确认框开关」返回整份全量快照（省掉一次全量克隆+序列化+全树重绘）；
+    // 窗口贴靠仍按原逻辑执行。移动端照旧返回最新快照。
+    #[cfg(desktop)]
+    {
+      let _ = &locked;
+      Ok(None)
+    }
+    #[cfg(not(desktop))]
+    {
+      Ok(Some(Self::snapshot_from_locked(&locked)))
+    }
   }
 
   #[cfg(desktop)]
