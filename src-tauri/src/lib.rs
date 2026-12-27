@@ -3123,6 +3123,41 @@ async fn scan_sync_qr_code(
   mgr.scan_sync_qr_code(&app).await
 }
 
+/// v39：iOS 输入框语音听写（连续识别，点一下开始）。
+/// 只供 iOS 端的聊天输入框使用；结果与状态经事件 voice-dictation-text / voice-dictation-state 回传。
+#[tauri::command]
+async fn start_voice_dictation(app: AppHandle, webview: tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以调用语音输入".to_string());
+  }
+  #[cfg(target_os = "ios")]
+  {
+    crate::platform::mobile::start_voice_dictation(&app).await
+  }
+  #[cfg(not(target_os = "ios"))]
+  {
+    let _ = app;
+    Err("仅 iOS 端支持语音输入".to_string())
+  }
+}
+
+/// v39：iOS 输入框语音听写（点一下停止）。
+#[tauri::command]
+async fn stop_voice_dictation(app: AppHandle, webview: tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以调用语音输入".to_string());
+  }
+  #[cfg(target_os = "ios")]
+  {
+    crate::platform::mobile::stop_voice_dictation(&app).await
+  }
+  #[cfg(not(target_os = "ios"))]
+  {
+    let _ = app;
+    Err("仅 iOS 端支持语音输入".to_string())
+  }
+}
+
 #[tauri::command]
 async fn test_cloud_sync(
   app: AppHandle,
@@ -5671,6 +5706,8 @@ pub fn run() {
       stop_lan_sync_share,
       pull_lan_sync_share,
       scan_sync_qr_code,
+      start_voice_dictation,
+      stop_voice_dictation,
       test_webdav_sync,
       push_webdav_sync,
       pull_webdav_sync,
