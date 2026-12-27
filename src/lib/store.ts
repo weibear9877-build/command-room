@@ -19,7 +19,7 @@ import { tBackend } from "../i18n";
 
 export type PlatformFilter = string;
 
-export type SettingsSection = "general" | "appearance" | "sync" | "kernel" | "proxy" | "optimize" | "mediaCache";
+export type SettingsSection = "general" | "appearance" | "sync" | "kernel" | "mobileKernel" | "proxy" | "optimize" | "mediaCache";
 
 export type ModalState =
   | { kind: "none" }

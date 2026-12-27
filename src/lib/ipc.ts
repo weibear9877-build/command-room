@@ -54,6 +54,8 @@ import type {
   ScanQrResult,
   LoginCookieSyncResult,
   BrowserEnvConfig,
+  MobileKernelConfig,
+  OfficialPresetFetchResult,
   PickleSmsSendResult,
   PickleEffectiveHeadersResp,
   PickleInviteCheck,
@@ -178,6 +180,12 @@ export const setProviderBrowserEnv = (providerId: string, config: BrowserEnvConf
   call<ManagerSnapshot>("set_provider_browser_env", { providerId, configJson: JSON.stringify(config) });
 export const setAccountBrowserEnv = (providerId: string, uuid: string, env: string) =>
   call<ManagerSnapshot>("set_account_browser_env", { providerId, uuid, env });
+/** v36.1：手机指纹内核集中配置（设置 → 手机指纹内核）。 */
+export const getMobileKernelConfig = () => call<MobileKernelConfig>("get_mobile_kernel_config");
+export const saveMobileKernelConfig = (config: MobileKernelConfig) =>
+  call<MobileKernelConfig>("save_mobile_kernel_config", { config });
+export const resetMobileKernelConfig = () => call<MobileKernelConfig>("reset_mobile_kernel_config");
+export const fetchMoltskinOfficialPresets = () => call<OfficialPresetFetchResult>("fetch_moltskin_official_presets");
 /** v35.2：新增自定义平台（站点名称 / 短名 / HTTPS 入口 / 可选允许域名）→ 立即刷新平台列表。 */
 export const addCustomProvider = (args: {
   name: string;
