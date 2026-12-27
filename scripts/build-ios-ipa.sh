@@ -58,6 +58,11 @@ if "- sdk: AVFoundation.framework" not in text:
     anchor = "      - sdk: Network.framework\n"
     if anchor in text:
         text = text.replace(anchor, anchor + "      - sdk: AVFoundation.framework\n", 1)
+# v39：iOS 输入框语音听写（系统 Speech 语音识别 + 麦克风）。
+if "- sdk: Speech.framework" not in text:
+    anchor = "      - sdk: AVFoundation.framework\n"
+    if anchor in text:
+        text = text.replace(anchor, anchor + "      - sdk: Speech.framework\n", 1)
 for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "libresolv.tbd"):
     dep_line = f"- sdk: {sdk_dep}"
     if dep_line not in text:
@@ -99,8 +104,22 @@ if "        NSCameraUsageDescription:" not in text:
 if "        NSMicrophoneUsageDescription:" not in text:
     text = text.replace(
         "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n",
-        "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n",
+        "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n        NSMicrophoneUsageDescription: 用于在聊天输入框中语音听写（把您说的话实时转换成文字）\n",
         1,
+    )
+# v39：iOS 输入框语音听写——麦克风与语音识别权限说明（缺任一都会在首次调用时被系统立即终止 App）。
+text = re.sub(
+    r"(?m)^(\s*NSMicrophoneUsageDescription:\s*).*$",
+    r"\1用于在聊天输入框中语音听写（把您说的话实时转换成文字）",
+    text,
+    count=1,
+)
+if "        NSSpeechRecognitionUsageDescription:" not in text:
+    text = re.sub(
+        r"(?m)^(\s*NSMicrophoneUsageDescription:.*\n)",
+        r"\1        NSSpeechRecognitionUsageDescription: 用于语音听写，把您说的话实时转换成文字\n",
+        text,
+        count=1,
     )
 if "        NSAppTransportSecurity:" not in text:
     text = text.replace(
