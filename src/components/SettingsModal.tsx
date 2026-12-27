@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import * as api from "../lib/ipc";
 import { formatFileBytes } from "../lib/format";
 import type { CachedMediaPayload, MediaCacheFileItem, MediaCacheOverview } from "../types";
@@ -25,7 +25,7 @@ import {
   saveProtoChatFont,
   type ProtoChatFontSettings,
 } from "../lib/protoFont";
-import { Modal, Segmented, Spinner, Switch } from "./common";
+import { CollapseCard, Modal, Segmented, Spinner, Switch } from "./common";
 import { SyncPane } from "./SyncPane";
 import { Icon } from "./Icons";
 import { KernelModal } from "./KernelModal";
@@ -442,6 +442,8 @@ function MediaCachePane() {
   const [busy, setBusy] = useState<string>("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  // v38：单条缓存文件明细收进可折叠卡片（默认收起，展开后才扫描目录）。
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [pendingClear, setPendingClear] = useState<"image" | "document" | "other" | "all" | null>(null);
   // v35.5：正面居中确认框（保存上限并清理 / 删除所选）+ 居中结果弹窗（所有清理、删除类操作）。
   const [pendingSaveLimits, setPendingSaveLimits] = useState(false);
@@ -510,32 +512,28 @@ function MediaCachePane() {
   }, []);
 
   const reloadAll = useCallback(
-    async (keepSelection = false) => {
+    async (_keepSelection = false) => {
       try {
         const ov = await api.getMediaCacheOverview();
         applyOverview(ov);
-        await reloadFiles(filter, keepSelection);
       } catch (err) {
         setError(String(err));
       }
     },
-    [applyOverview, filter, reloadFiles]
+    [applyOverview]
   );
 
   useEffect(() => {
+    // v38：挂载时只读总览（不扫明细）；明细卡片展开后才扫文件列表。
     void reloadAll(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const filterMountedRef = useRef(false);
   useEffect(() => {
-    // v38（M3）：首次挂载已由上面的 reloadAll 统一扫过一遍，这里跳过首跑，避免同一目录连扫两遍。
-    if (!filterMountedRef.current) {
-      filterMountedRef.current = true;
-      return;
-    }
+    // v38：展开「查看缓存文件明细」后（以及已展开时切换筛选）才扫描缓存文件列表；收起时不扫。
+    if (!detailsOpen) return;
     void reloadFiles(filter, false);
-  }, [filter, reloadFiles]);
+  }, [detailsOpen, filter, reloadFiles]);
 
   const run = async (tag: string, fn: () => Promise<void>) => {
     if (busy) return;
@@ -557,7 +555,7 @@ function MediaCachePane() {
       if (!picked) return;
       const ov = await api.setMediaCacheDirectory(picked);
       applyOverview(ov);
-      await reloadFiles(filter, false);
+      if (detailsOpen) await reloadFiles(filter, false);
       setNotice(
         ov.migratedFiles > 0 || ov.migrateFailedFiles > 0
           ? t("已切换缓存位置，并自动迁移 {0} 个文件（失败 {1} 个）", ov.migratedFiles, ov.migrateFailedFiles)
@@ -569,7 +567,7 @@ function MediaCachePane() {
     run("dir", async () => {
       const ov = await api.setMediaCacheDirectory(null);
       applyOverview(ov);
-      await reloadFiles(filter, false);
+      if (detailsOpen) await reloadFiles(filter, false);
       setNotice(
         ov.migratedFiles > 0 || ov.migrateFailedFiles > 0
           ? t("已恢复默认缓存位置，并自动迁移 {0} 个文件（失败 {1} 个）", ov.migratedFiles, ov.migrateFailedFiles)
@@ -590,7 +588,7 @@ function MediaCachePane() {
       const beforeBytes = overview.totalBytes;
       const ov = await api.updateMediaCacheLimits(mf, ms);
       applyOverview(ov);
-      await reloadFiles(filter, true);
+      if (detailsOpen) await reloadFiles(filter, true);
       const cleanedFiles = Math.max(0, beforeFiles - ov.totalFiles);
       const cleanedBytes = Math.max(0, beforeBytes - ov.totalBytes);
       const msg = t(
@@ -626,7 +624,7 @@ function MediaCachePane() {
     try {
       const ov = await api.clearMediaCacheCategory(category);
       applyOverview(ov);
-      await reloadFiles(filter, false);
+      if (detailsOpen) await reloadFiles(filter, false);
       const msg = t(
         "已清理「{0}」共 {1} 个文件，释放 {2}（当前剩余 {3} 个文件，共 {4}）",
         label,
@@ -663,7 +661,7 @@ function MediaCachePane() {
       const ov = await api.deleteMediaCacheFiles(names);
       setSelected(new Set());
       applyOverview(ov);
-      await reloadFiles(filter, false);
+      if (detailsOpen) await reloadFiles(filter, false);
       const msg = t(
         "已删除所选 {0} 个文件，释放 {1}（当前剩余 {2} 个文件，共 {3}）",
         names.length,
@@ -800,7 +798,7 @@ function MediaCachePane() {
       </div>
 
       <div className="card">
-        <div className="card-title">{t("分类清理与部分清理")}</div>
+        <div className="card-title">{t("分类清理")}</div>
         <div className="mc-toolbar">
           <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => setPendingClear("image")}>
             {t("清空全部图片")}
@@ -815,6 +813,18 @@ function MediaCachePane() {
             {t("清空全部缓存")}
           </button>
         </div>
+        <div className="field-hint">
+          {t("按类别一键清空缓存文件；单条明细的筛选、全选、删除与预览请展开下方「查看缓存文件明细」。")}
+        </div>
+      </div>
+
+      {/* v38：长篇单条缓存文件明细默认折叠为一行（展开后才扫描目录并渲染列表）。 */}
+      <CollapseCard
+        title={t("查看缓存文件明细（{0} 个）", overview.totalFiles)}
+        summary={overview.totalFiles > 0 ? <span>{formatFileBytes(overview.totalBytes) || "0KB"}</span> : undefined}
+        open={detailsOpen}
+        onToggle={() => setDetailsOpen((v) => !v)}
+      >
         <div className="mc-toolbar">
           <div className="mc-filters">
             {(["all", "image", "document", "other"] as const).map((f) => (
@@ -867,7 +877,7 @@ function MediaCachePane() {
             ))
           )}
         </div>
-      </div>
+      </CollapseCard>
 
       {notice ? <div className="result-box">{notice}</div> : null}
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}

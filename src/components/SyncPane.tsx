@@ -8,7 +8,8 @@ import type {
   CloudSyncRequestConfig,
   SyncImportSummary,
 } from "../types";
-import { Switch } from "./common";
+import { CollapseCard, Switch } from "./common";
+import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
 
 function buildCloudConfig(settings: AppSettings, overrides?: Partial<CloudSyncRequestConfig>): CloudSyncRequestConfig {
@@ -88,6 +89,8 @@ function CloudflareSyncCard() {
   const [estimateBusy, setEstimateBusy] = useState(false);
   const [estimateErr, setEstimateErr] = useState("");
   const [toggling, setToggling] = useState("");
+  // v38：6 项同步内容收进可折叠摘要行（默认收起，标题上直接显示「已选 X/6 项」）。
+  const [contentOpen, setContentOpen] = useState(false);
 
   useEffect(() => {
     setUrl(settings?.cfSync?.url ?? "");
@@ -124,6 +127,7 @@ function CloudflareSyncCard() {
   }, [canQuery]);
 
   const content = { ...DEFAULT_CF_CONTENT, ...(settings?.cfSync?.content ?? {}) };
+  const contentSelectedCount = Object.values(content).filter(Boolean).length;
   const toggleContent = async (key: keyof typeof DEFAULT_CF_CONTENT, label: string) => {
     if (toggling) return;
     const next = { ...content, [key]: !content[key] };
@@ -290,27 +294,45 @@ function CloudflareSyncCard() {
         {estimateErr ? <div className="inline-error">{tBackend(estimateErr)}</div> : null}
       </div>
 
-      {/* v36.2：6 项独立同步内容勾选项（推送与拉取共用；取消勾选绝不删除本机数据） */}
-      <div className="cf-content-panel">
-        <div className="cf-content-title">{t("同步内容（推送 / 拉取共用）")}</div>
-        <div className="cf-content-grid">
-          {contentItems.map((item) => (
-            <label key={item.key} className="switch-row cf-content-row" title={item.hint}>
-              <span>
-                {item.label}
-                <span className="switch-sub">{item.hint}</span>
-              </span>
-              <Switch
-                checked={content[item.key]}
-                disabled={Boolean(busy) || Boolean(toggling)}
-                onChange={() => void toggleContent(item.key, item.label)}
-              />
-            </label>
-          ))}
-        </div>
-        <div className="field-hint">
-          {t("取消勾选只影响本次推送上云的内容和拉取合并的字段，绝不删除本机已有的任何数据。")}
-        </div>
+      {/* v36.2：6 项独立同步内容勾选项（推送与拉取共用；取消勾选绝不删除本机数据）
+          v38：收进可折叠摘要行（默认收起），标题直接显示已选数量，点击展开 / 收起。 */}
+      <div className={`cf-content-panel ${contentOpen ? "open" : ""}`}>
+        <button
+          type="button"
+          className="cf-content-head"
+          aria-expanded={contentOpen}
+          onClick={() => setContentOpen((v) => !v)}
+        >
+          <span className="cf-content-title">{t("同步内容（已选 {0}/{1} 项）", contentSelectedCount, contentItems.length)}</span>
+          <span className="cf-content-head-right">
+            <span className="field-hint">{t("推送 / 拉取共用")}</span>
+            <span className="collapse-chevron" aria-hidden="true">
+              <Icon name="chevron-down" size={14} strokeWidth={2.2} />
+            </span>
+          </span>
+        </button>
+        {contentOpen ? (
+          <div className="collapse-inset">
+            <div className="cf-content-grid">
+              {contentItems.map((item) => (
+                <label key={item.key} className="switch-row cf-content-row" title={item.hint}>
+                  <span>
+                    {item.label}
+                    <span className="switch-sub">{item.hint}</span>
+                  </span>
+                  <Switch
+                    checked={content[item.key]}
+                    disabled={Boolean(busy) || Boolean(toggling)}
+                    onChange={() => void toggleContent(item.key, item.label)}
+                  />
+                </label>
+              ))}
+            </div>
+            <div className="field-hint">
+              {t("取消勾选只影响本次推送上云的内容和拉取合并的字段，绝不删除本机已有的任何数据。")}
+            </div>
+          </div>
+        ) : null}
       </div>
 
       <div className="kv-row">
@@ -444,6 +466,8 @@ function GoogleDriveCard() {
   const [qrSvg, setQrSvg] = useState("");
   const [uriDraft, setUriDraft] = useState("");
   const [showHelp, setShowHelp] = useState(false);
+  // v38：谷歌云盘同步默认折叠成一行卡片（点标题栏展开）；已授权状态用右侧绿点显示。
+  const [open, setOpen] = useState(false);
 
   useEffect(() => {
     setIncludeProxy(Boolean(w?.autoIncludeProxy ?? true));
@@ -472,12 +496,18 @@ function GoogleDriveCard() {
   };
 
   return (
-    <div className="card sync-card">
-      <div className="card-title">
-        {t("谷歌云盘同步（Google Drive）")}
-        <span className={`sync-dot ${configured ? "on" : "off"}`} />
-        <span className="sync-state-text">{configured ? t("已授权") : t("未授权")}</span>
-      </div>
+    <CollapseCard
+      className="sync-card"
+      title={t("谷歌云盘同步（Google Drive）")}
+      summary={
+        <>
+          <span className={`sync-dot ${configured ? "on" : "off"}`} />
+          <span className="sync-state-text">{configured ? t("已授权") : t("未授权")}</span>
+        </>
+      }
+      open={open}
+      onToggle={() => setOpen((v) => !v)}
+    >
       <div className="card-sub">
         {t("所有账号、代理、Cookie、内核版本号与协议聊天记录在本机用同步口令 AES-256-GCM 加密后，才存到你的 Google Drive 私有备份文件；拉取采用增量合并，不删除本机已有账号。")}
       </div>
@@ -699,7 +729,7 @@ function GoogleDriveCard() {
           <li>{t("授权成功后回到这里点「生成同步配置码」，用 iPhone 版 Helm 扫码即可免网页授权拉取谷歌云盘同步包。")}</li>
         </ol>
       ) : null}
-    </div>
+    </CollapseCard>
   );
 }
 
@@ -715,6 +745,8 @@ function BackupFileCard() {
   const [busy, setBusy] = useState<"" | "export" | "import">("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // v38：加密备份文件默认折叠成一行卡片（点标题栏展开）。
+  const [open, setOpen] = useState(false);
 
   const run = async (tag: "export" | "import", fn: () => Promise<void>) => {
     if (busy) return;
@@ -769,8 +801,13 @@ function BackupFileCard() {
   };
 
   return (
-    <div className="card sync-card">
-      <div className="card-title">{t("加密备份文件（导入 / 导出）")}</div>
+    <CollapseCard
+      className="sync-card"
+      title={t("加密备份文件（导入 / 导出）")}
+      summary={<span className="sync-state-text">{t("本地 .maam 文件")}</span>}
+      open={open}
+      onToggle={() => setOpen((v) => !v)}
+    >
       <div className="card-sub">
         {t("导出一份 .maam 加密备份文件（AES-256-GCM），可自行通过隔空投送 / 文件 / 微信传到另一台设备；导入时点「导入 .maam 文件」选择文件即可自动读取、解密导入并合并。")}
       </div>
@@ -831,7 +868,7 @@ function BackupFileCard() {
       </div>
       {notice ? <div className="result-box">{notice}</div> : null}
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}
-    </div>
+    </CollapseCard>
   );
 }
 

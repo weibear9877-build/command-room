@@ -404,3 +404,39 @@ export function EmptyState({ title, desc, children }: { title: string; desc?: st
     </div>
   );
 }
+
+/**
+ * v38：设置页可折叠卡片（Apple / Helm 极简风）。点击整行标题栏展开/收起，右侧箭头旋转。
+ * - `title`：左侧标题；`summary`：标题右侧摘要（如状态点 / 已选 X/6 项 / 可释放空间）；
+ * - 默认收起时只占一行，展开后才渲染子内容（children 不会白白挂载）。
+ */
+export function CollapseCard({
+  title,
+  summary,
+  open,
+  onToggle,
+  children,
+  className = "",
+}: {
+  title: React.ReactNode;
+  summary?: React.ReactNode;
+  open: boolean;
+  onToggle: () => void;
+  children?: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={`card collapse-card ${open ? "open" : ""} ${className}`.trim()}>
+      <button type="button" className="collapse-head" aria-expanded={open} onClick={onToggle}>
+        <span className="card-title collapse-title">{title}</span>
+        <span className="collapse-head-right">
+          {summary ? <span className="collapse-summary">{summary}</span> : null}
+          <span className="collapse-chevron" aria-hidden="true">
+            <Icon name="chevron-down" size={15} strokeWidth={2.2} />
+          </span>
+        </span>
+      </button>
+      {open ? <div className="collapse-body">{children}</div> : null}
+    </div>
+  );
+}

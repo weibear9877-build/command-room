@@ -16,7 +16,7 @@ import * as api from "../lib/ipc";
 import { onEvent } from "../lib/ipc";
 import { formatFileBytes } from "../lib/format";
 import { t, tBackend } from "../i18n";
-import { Segmented, Spinner, Switch } from "./common";
+import { CollapseCard, Segmented, Spinner, Switch } from "./common";
 
 // v33.1：默认窗口位置与大小（DIP）。
 const DEFAULT_WINDOW_LAYOUT: FpWindowLayoutPref = {
@@ -142,7 +142,7 @@ export function KernelModal() {
   const [kernels, setKernels] = useState<InstalledKernelList | null>(null);
   const [kernelsLoading, setKernelsLoading] = useState(true);
   const [scan, setScan] = useState<OldKernelScan | null>(null);
-  const [scanLoading, setScanLoading] = useState(true);
+  const [scanLoading, setScanLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [update, setUpdate] = useState<FpKernelUpdateInfo | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -199,30 +199,37 @@ export function KernelModal() {
     }
   }, []);
 
+  // v38：旧内核扫描按需触发（只在展开「旧内核残留」时扫一次），不再随面板挂载自动递归全盘目录。
+  const scanRequestedRef = useRef(false);
   const refreshScan = useCallback(async () => {
     setScanLoading(true);
     try {
       setScan(await api.scanOldFpKernels());
     } catch {
       setScan(null);
+      scanRequestedRef.current = false; // 扫描失败时允许下次展开重试
     } finally {
       setScanLoading(false);
     }
   }, []);
 
+  const ensureScan = useCallback(() => {
+    if (scanRequestedRef.current) return;
+    scanRequestedRef.current = true;
+    void refreshScan();
+  }, [refreshScan]);
+  // v38：可折叠卡片默认收起状态（高级设置与旧内核列表不再把面板撑爆）。
+  const [layoutOpen, setLayoutOpen] = useState(false);
+  const [uiStyleOpen, setUiStyleOpen] = useState(false);
+  const [kernelsOpen, setKernelsOpen] = useState(false);
+  const [oldOpen, setOldOpen] = useState(false);
+
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let disposed = false;
-    let scanTimer: number | undefined;
     void api.checkFpKernelStatus().then(setStatus).catch(() => {});
-    // v38（H3）：错峰扫描——先列出已安装内核，列表渲染后再扫描旧内核目录，
-    // 避免挂载瞬间对同一批内核目录并发递归统计两遍。
-    void refreshKernels().then(() => {
-      if (disposed) return;
-      scanTimer = window.setTimeout(() => {
-        if (!disposed) void refreshScan();
-      }, 80);
-    });
+    // v38：挂载时只读「当前内核状态 + 已安装内核列表」；旧内核目录递归扫描改为展开「旧内核残留」折叠卡片时再触发（ensureScan）。
+    void refreshKernels();
     const scheduleClearProgress = (delay: number) => {
       if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
       progressTimerRef.current = window.setTimeout(() => {
@@ -249,14 +256,13 @@ export function KernelModal() {
     });
     return () => {
       disposed = true;
-      if (scanTimer !== undefined) window.clearTimeout(scanTimer);
       if (progressTimerRef.current) {
         window.clearTimeout(progressTimerRef.current);
         progressTimerRef.current = undefined;
       }
       if (unlisten) unlisten();
     };
-  }, [refreshKernels, refreshScan]);
+  }, [refreshKernels]);
 
   useEffect(() => {
     void api
@@ -626,9 +632,13 @@ export function KernelModal() {
         ) : null}
       </div>
 
-      {/* v33.1：默认窗口位置与大小（全局设置，老号新号统一按此排布） */}
-      <div className="card">
-        <div className="card-title">{t("默认窗口位置与大小")}</div>
+      {/* v33.1：默认窗口位置与大小（全局设置，老号新号统一按此排布）；v38：默认折叠为一行，点标题栏展开。 */}
+      <CollapseCard
+        title={t("默认窗口位置与大小")}
+        summary={<span>{t("高级")}</span>}
+        open={layoutOpen}
+        onToggle={() => setLayoutOpen((v) => !v)}
+      >
         <div className="card-sub">
           {t("独立原生浏览器窗口打开时的默认位置与大小。只作用于新打开的窗口，不会移动正在使用的窗口，也绝不改账号资料、Cookie、代理、时区与 FP # 种子。")}
         </div>
@@ -760,11 +770,15 @@ export function KernelModal() {
           <div className="card-empty">{t("正在读取窗口布局设置…")}</div>
         )}
         {layoutErr ? <div className="inline-error">{tBackend(layoutErr)}</div> : null}
-      </div>
+      </CollapseCard>
 
-      {/* v33.1：统一浏览器界面样式（快捷开关 + 从任意账号复制样式 + 默认折叠的高级自定义编辑器） */}
-      <div className="card">
-        <div className="card-title">{t("统一浏览器界面样式")}</div>
+      {/* v33.1：统一浏览器界面样式（快捷开关 + 从任意账号复制样式 + 默认折叠的高级自定义编辑器）；v38：整张卡片默认折叠为一行。 */}
+      <CollapseCard
+        title={t("统一浏览器界面样式")}
+        summary={<span>{t("已开启隐藏 {0} 项", countQuickHidden(uiOverrides))}</span>}
+        open={uiStyleOpen}
+        onToggle={() => setUiStyleOpen((v) => !v)}
+      >
         <div className="card-sub">
           {t("统一应用到所有独立浏览器窗口：写入各账号 Chrome 原生界面设置（Default/Preferences），不传命令行参数（零黄色警告条），绝不碰 Cookie、登录态、代理、时区、FP # 种子与指纹参数。每次打开窗口自动生效；改完点下方按钮立即同步到全部账号。")}
         </div>
@@ -941,10 +955,18 @@ export function KernelModal() {
             ) : null}
           </>
         )}
-      </div>
+      </CollapseCard>
 
-      <div className="card">
-        <div className="card-title">{t("切换 / 替换内核")}</div>
+      <CollapseCard
+        title={t("切换 / 替换内核")}
+        summary={
+          <span>
+            {kernels ? t("已安装 {0} 个", kernels.kernels.length) : kernelsLoading ? t("读取中…") : "-"}
+          </span>
+        }
+        open={kernelsOpen}
+        onToggle={() => setKernelsOpen((v) => !v)}
+      >
         <div className="card-sub">
           {t("本机已安装的全部内核（扫描 %LOCALAPPDATA%，列出含 chrome.exe 的目录）。点「切换到此内核」即可换用另一版本；只改当前内核选择，绝不动账号资料、Cookie、代理、时区与 FP # 种子。")}
         </div>
@@ -988,7 +1010,7 @@ export function KernelModal() {
         ) : (
           <div className="card-empty">{t("未扫描到已安装的内核目录")}</div>
         )}
-      </div>
+      </CollapseCard>
 
       <div className="card">
         <div className="kernel-action">
@@ -1078,7 +1100,9 @@ export function KernelModal() {
                       oldItemCount,
                       formatFileBytes(oldFreedBytes) || "0KB"
                     )
-                  : t("当前未发现可清理的旧内核残留，仍要执行一次清理扫描吗？当前在用内核与 com.commandroom.app 的全部指纹 / Cookie / 配置都会保留。"),
+                  : scan
+                    ? t("当前未发现可清理的旧内核残留，仍要执行一次清理扫描吗？当前在用内核与 com.commandroom.app 的全部指纹 / Cookie / 配置都会保留。")
+                    : t("将扫描 %LOCALAPPDATA% 下旧内核残留（apostate-* / fingerprint-chromium* / moltskin-* 及旧版数据目录）并清理；当前在用内核与 com.commandroom.app 的全部指纹 / Cookie / 配置都会保留。确定继续？"),
                 confirmLabel: t("确认清理"),
                 run: () => void cleanOld(),
               })
@@ -1169,10 +1193,30 @@ export function KernelModal() {
         </div>
       ) : null}
 
-      <div className="card">
-        <div className="card-title">{t("旧内核残留")}</div>
+      <CollapseCard
+        title={t("旧内核残留")}
+        summary={
+          <span>
+            {scanLoading
+              ? t("扫描中…")
+              : scan
+                ? hasOld
+                  ? t("可释放 {0}", formatFileBytes(oldFreedBytes) || "0KB")
+                  : t("无残留")
+                : t("点击展开扫描")}
+          </span>
+        }
+        open={oldOpen}
+        onToggle={() => {
+          const next = !oldOpen;
+          setOldOpen(next);
+          if (next) ensureScan();
+        }}
+      >
         {scanLoading ? (
           <div className="card-empty">{t("正在扫描旧内核目录…")}</div>
+        ) : !scan ? (
+          <div className="card-empty">{t("尚未扫描旧内核目录，重新展开本卡片即可扫描")}</div>
         ) : hasOld ? (
           <div className="kernel-old-list">
             {oldDirs.map((d) => (
@@ -1201,7 +1245,7 @@ export function KernelModal() {
         {scan?.currentName ? (
           <div className="card-sub">{t("当前保留（不删）：{0} 与 com.commandroom.app 全部指纹 / Cookie / 配置", scan.currentName)}</div>
         ) : null}
-      </div>
+      </CollapseCard>
 
       {removeRes ? (
         <div className="result-box">

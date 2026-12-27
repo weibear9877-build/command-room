@@ -221,7 +221,7 @@ export function IosSettingsPane({
       <div className="ios-settings-card">
         <button type="button" className="ios-cell" onClick={() => onSub("about")}>
           <span className="ios-cell-label">{t("关于 Helm")}</span>
-          <span className="ios-cell-value">v37</span>
+          <span className="ios-cell-value">v38</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
       </div>
