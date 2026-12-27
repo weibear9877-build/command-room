@@ -13,6 +13,7 @@ export type IconName =
   | "pin"
   | "send"
   | "stop"
+  | "microphone"
   | "attach"
   | "minimize"
   | "maximize"
@@ -45,6 +46,14 @@ export type IconName =
   | "contacts";
 
 const PATHS: Record<IconName, React.ReactNode> = {
+  // v39：iOS 输入框语音听写麦克风图标（Apple 风：圆头话筒 + 弧线托架 + 底座）。
+  "microphone": (
+    <>
+      <rect x="9" y="2.6" width="6" height="11.4" rx="3" />
+      <path d="M5.4 11.4a6.6 6.6 0 0 0 13.2 0" />
+      <path d="M12 18v3.1M8.6 21.1h6.8" />
+    </>
+  ),
   "contacts": (
     <>
       <rect x="5" y="3" width="15" height="18" rx="2.6" />

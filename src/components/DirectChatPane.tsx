@@ -539,6 +539,7 @@ export function DirectChatPane({
         placeholder={t("给 {0} 发消息", displayName)}
         sending={sending}
         compact={compact}
+        isIos={platform === "ios"}
         onSend={doSend}
         onError={(m) => setStageError(m)}
       />

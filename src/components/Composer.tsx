@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DirectUploadAttachment } from "../types";
 import { readFileAsBase64 } from "../lib/format";
 import { resolveDragAttachment, type HelmMediaDragPayload } from "../lib/media";
+import { onEvent, startVoiceDictation, stopVoiceDictation } from "../lib/ipc";
 import { Icon } from "./Icons";
 import { t } from "../i18n";
 
@@ -34,22 +35,49 @@ export interface ComposerProps {
   sending: boolean;
   compact?: boolean;
   disabled?: boolean;
+  /** v39：iOS 端在发送按钮旁显示语音听写麦克风按钮（点一下开始连续识别，再点一下停止）。 */
+  isIos?: boolean;
   onSend: (text: string, attachments: DirectUploadAttachment[]) => void | Promise<void>;
   onError?: (message: string) => void;
 }
 
-export function Composer({ draftKey, providerId, placeholder, sending, compact, disabled, onSend, onError }: ComposerProps) {
+/** v39：把语音听写结果接在用户开始听写前已输入的文字后面（中英混排不乱插空格）。 */
+function joinDictationText(base: string, recognized: string): string {
+  if (!recognized) return base;
+  if (!base) return recognized;
+  if (/\s$/.test(base)) return base + recognized;
+  const last = base.slice(-1);
+  const first = recognized.slice(0, 1);
+  if (/[A-Za-z0-9]/.test(last) && /[A-Za-z0-9]/.test(first)) return `${base} ${recognized}`;
+  return base + recognized;
+}
+
+export function Composer({ draftKey, providerId, placeholder, sending, compact, disabled, isIos, onSend, onError }: ComposerProps) {
   const [text, setText] = useState(() => draftTexts[draftKey] ?? "");
   const [files, setFiles] = useState<DraftFile[]>(() => draftFiles[draftKey] ?? []);
+  const [listening, setListening] = useState(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const keyRef = useRef(draftKey);
   const composingRef = useRef(false);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  // v39：iOS 语音听写独立于快照——这里只保存「开始听写前已输入的前缀」与最新识别结果。
+  const listeningRef = useRef(false);
+  const voiceBaseRef = useRef("");
+  const voiceLatestRef = useRef("");
+  const voiceDirtyRef = useRef(false);
+  const voiceTimerRef = useRef<number | null>(null);
 
   // swap draft when the chat key changes
   useEffect(() => {
     if (keyRef.current !== draftKey) {
+      if (listeningRef.current) {
+        listeningRef.current = false;
+        setListening(false);
+        void stopVoiceDictation().catch(() => {});
+      }
       keyRef.current = draftKey;
       setText(draftTexts[draftKey] ?? "");
       setFiles(draftFiles[draftKey] ?? []);
@@ -63,6 +91,114 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
   const updateFiles = (next: DraftFile[]) => {
     setFiles(next);
     draftFiles[draftKey] = next;
+  };
+
+  const applyVoiceText = useCallback((recognized: string) => {
+    const k = keyRef.current;
+    const next = joinDictationText(voiceBaseRef.current, recognized);
+    if ((draftTexts[k] ?? "") !== next) {
+      draftTexts[k] = next;
+      setText(next);
+    }
+  }, []);
+
+  const flushVoiceText = useCallback(() => {
+    if (voiceTimerRef.current != null) {
+      window.clearTimeout(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+    if (!voiceDirtyRef.current) return;
+    voiceDirtyRef.current = false;
+    applyVoiceText(voiceLatestRef.current);
+  }, [applyVoiceText]);
+
+  // v39：iOS 输入框语音听写——部分结果只更新本输入框自己的草稿状态（不触发 ManagerSnapshot 重建），
+  // 并用 ~100ms 合并刷新（节流）让实时文字顺滑不抖。
+  useEffect(() => {
+    if (!isIos) return;
+    let alive = true;
+    const unlisteners: Array<() => void> = [];
+    const track = (p: Promise<() => void>) => {
+      void p.then((fn) => {
+        if (alive) unlisteners.push(fn);
+        else fn();
+      });
+    };
+    track(
+      onEvent("voice-dictation-text", (p) => {
+        if (!listeningRef.current) return;
+        voiceLatestRef.current = p.text ?? "";
+        voiceDirtyRef.current = true;
+        if (p.isFinal) {
+          flushVoiceText();
+          return;
+        }
+        if (voiceTimerRef.current == null) {
+          voiceTimerRef.current = window.setTimeout(() => {
+            voiceTimerRef.current = null;
+            if (voiceDirtyRef.current) {
+              voiceDirtyRef.current = false;
+              applyVoiceText(voiceLatestRef.current);
+            }
+          }, 100);
+        }
+      })
+    );
+    track(
+      onEvent("voice-dictation-state", (p) => {
+        if (p.error) onErrorRef.current?.(p.error);
+        if (!p.listening && listeningRef.current) {
+          flushVoiceText();
+          listeningRef.current = false;
+          setListening(false);
+        }
+      })
+    );
+    return () => {
+      alive = false;
+      for (const fn of unlisteners) fn();
+      if (voiceTimerRef.current != null) {
+        window.clearTimeout(voiceTimerRef.current);
+        voiceTimerRef.current = null;
+      }
+    };
+  }, [isIos, applyVoiceText, flushVoiceText]);
+
+  // 离开输入框（切会话 / 关闭聊天页）时停止仍在进行的语音听写。
+  useEffect(() => {
+    return () => {
+      if (listeningRef.current) {
+        listeningRef.current = false;
+        void stopVoiceDictation().catch(() => {});
+      }
+    };
+  }, []);
+
+  const toggleDictation = async () => {
+    if (disabled) return;
+    if (listeningRef.current) {
+      flushVoiceText();
+      listeningRef.current = false;
+      setListening(false);
+      try {
+        await stopVoiceDictation();
+      } catch (err) {
+        onError?.(String(err));
+      }
+      return;
+    }
+    voiceBaseRef.current = draftTexts[keyRef.current] ?? "";
+    voiceLatestRef.current = "";
+    voiceDirtyRef.current = false;
+    listeningRef.current = true;
+    setListening(true);
+    try {
+      await startVoiceDictation();
+    } catch (err) {
+      listeningRef.current = false;
+      setListening(false);
+      onError?.(String(err));
+    }
   };
 
   // v33.2：把消息里拖过来的媒体卡片（图片 / 文档 / 其他文件）自动挂为待发送附件。
@@ -169,6 +305,13 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
 
   const submit = async () => {
     if (sending || disabled) return;
+    // v39：点发送时先收尾正在进行的语音听写，并把最新识别结果落进草稿再读取。
+    flushVoiceText();
+    if (listeningRef.current) {
+      listeningRef.current = false;
+      setListening(false);
+      void stopVoiceDictation().catch(() => {});
+    }
     const base = (draftTexts[draftKey] ?? "").trim();
     const picked = draftFiles[draftKey] ?? [];
     if (!base && picked.length === 0) return;
@@ -286,6 +429,19 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
             }}
           />
         </div>
+        {isIos ? (
+          <button
+            type="button"
+            className={`composer-mic${listening ? " listening" : ""}`}
+            title={listening ? t("停止语音输入") : t("语音输入（点一下开始，再点一下停止）")}
+            aria-label={listening ? t("停止语音输入") : t("语音输入")}
+            aria-pressed={listening}
+            disabled={disabled}
+            onClick={() => void toggleDictation()}
+          >
+            <Icon name="microphone" size={17} strokeWidth={2.0} />
+          </button>
+        ) : null}
         <button type="button" className="composer-send" title={t("发送（Enter）")} onClick={() => void submit().catch(() => {})}>
           {sending ? <span className="send-pulse" /> : <Icon name="send" size={15} strokeWidth={2.2} />}
           <span>{sending ? t("发送中…") : t("发送")}</span>

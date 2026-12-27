@@ -401,6 +401,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
         providerId="__group__"
         placeholder={t("给 {0} 发消息", group.name)}
         sending={sending}
+        isIos={snapshot.platform === "ios"}
         onSend={doSend}
         onError={(m) => setError(m)}
       />
