@@ -21,8 +21,11 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 pub const CF_SYNC_ROOM_ID_DOMAIN: &str = "helm-cf-sync-room-id-v1";
 pub const CF_SYNC_ROOM_TOKEN_DOMAIN: &str = "helm-cf-sync-room-token-v1";
-/// Worker 端单份密文上限（字符数，约 64MB）。
-pub const CF_SYNC_MAX_CIPHERTEXT_CHARS: usize = 64 * 1024 * 1024;
+/// v36.2：分段同步单块大小（字符 = 2MB；同步密文为 ASCII 的 JSON/base64，与字节等长）。
+/// 与 Worker 端 `CHUNK_CHARS = 2 * 1024 * 1024`、拉取 `GET /chunk/<gen>/<i>` 的切片粒度完全一致。
+pub const CF_SYNC_CHUNK_CHARS: usize = 2 * 1024 * 1024;
+/// v36.2：分段上传 / 拉取允许的最大块数保护（256 块 × 2MB = 512MB，与 Worker 端一致）。
+const CF_SYNC_MAX_CHUNKS: usize = 256;
 /// 两次自动推送之间的最小间隔（毫秒），避免聊天流式输出时高频打包上传。
 const CF_SYNC_MIN_PUSH_INTERVAL_MS: u64 = 2500;
 const CF_SYNC_PUSH_TICK_MS: u64 = 1200;
@@ -137,6 +140,60 @@ pub struct CfSyncStatus {
   pub last_push_at_ms: u64,
   #[serde(default)]
   pub last_error: Option<String>,
+}
+
+/// v36.2：Cloudflare 房间云端占用元信息（`GET /v1/room/<roomId>/meta`，不含任何密文）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfRoomMeta {
+  #[serde(default)]
+  pub has_snapshot: bool,
+  #[serde(default)]
+  pub total_bytes: u64,
+  #[serde(default)]
+  pub ciphertext_length: u64,
+  #[serde(default)]
+  pub total_chars: u64,
+  #[serde(default)]
+  pub chunk_count: u32,
+  #[serde(default)]
+  pub chunk_chars: u32,
+  #[serde(default)]
+  pub generation: u64,
+  #[serde(default)]
+  pub updated_at: u64,
+  #[serde(default)]
+  pub device_id: String,
+  #[serde(default)]
+  pub device_name: String,
+  #[serde(default)]
+  pub platform: String,
+  #[serde(default)]
+  pub upload_in_progress: bool,
+}
+
+/// v36.2：推送前每类内容的预估体积（字节，按「去掉该类后密文减小量」估算；界面换算成 MB）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfSyncEstimate {
+  #[serde(default)]
+  pub accounts_and_cookies: u64,
+  #[serde(default)]
+  pub proxies: u64,
+  #[serde(default)]
+  pub settings: u64,
+  #[serde(default)]
+  pub group_defs: u64,
+  #[serde(default)]
+  pub chat_text: u64,
+  #[serde(default)]
+  pub chat_media: u64,
+  #[serde(default)]
+  pub total_bytes: u64,
+  #[serde(default)]
+  pub chunk_count: u32,
+  #[serde(default)]
+  pub chunk_chars: u32,
 }
 
 pub struct CfSyncRuntime {
@@ -523,7 +580,14 @@ impl CfSyncRuntime {
     if self.generation.load(Ordering::SeqCst) != gen_id {
       return false;
     }
-    match mgr.apply_sync_bundle(app, payload, true, true).await {
+    let selection = {
+      let locked = mgr.inner.lock().await;
+      locked.store.settings.cf_sync.content.clone()
+    };
+    match mgr
+      .apply_sync_bundle_with_selection(app, payload, true, true, Some(selection))
+      .await
+    {
       Ok(_res) => {
         self.last_applied_remote_at_ms.store(remote_at, Ordering::SeqCst);
         Self::persist_last_applied_remote(&mgr, remote_at).await;
@@ -559,7 +623,7 @@ impl CfSyncRuntime {
     }
   }
 
-  /// 打包本机最新同步包 → AES-256-GCM 加密 → HTTP POST 到 Worker。
+  /// 打包本机最新同步包 → AES-256-GCM 加密 → v36.2 按 2MB 逐块分段上传到 Worker（兼容旧 Worker 整包 POST）。
   #[allow(clippy::too_many_arguments)]
   async fn push_local_payload(
     self: &Arc<Self>,
@@ -573,8 +637,12 @@ impl CfSyncRuntime {
     device_id: &str,
   ) {
     let target_ver = mgr.store_mutation_version.load(Ordering::SeqCst);
+    let sel = {
+      let locked = mgr.inner.lock().await;
+      locked.store.settings.cf_sync.content.clone()
+    };
     let (mut payload, _cookie_count) = match mgr
-      .build_sync_bundle_payload(app, true, None, true, true)
+      .build_sync_bundle_payload_with_selection(app, &sel, None)
       .await
     {
       Ok(v) => v,
@@ -585,8 +653,12 @@ impl CfSyncRuntime {
         return;
       }
     };
-    // v35.2：把电脑端本地上传的小体积图片/文档（单个 ≤4MB）随同步包一起带给手机端。
-    mgr.attach_embedded_media_blobs(&mut payload).await;
+    // v35.2：把电脑端本地上传的小体积图片/文档（单个 ≤4MB）随同步包一起带给手机端（未勾选图片与附件时不带）。
+    if sel.chat_media {
+      mgr.attach_embedded_media_blobs(&mut payload).await;
+    } else {
+      payload.sync_media_blobs.clear();
+    }
     let exported_at = payload.exported_at_ms;
     let encrypted = match crate::sync_bundle::encrypt_sync_bundle(&payload, pass) {
       Ok(v) => v,
@@ -597,26 +669,11 @@ impl CfSyncRuntime {
         return;
       }
     };
-    if encrypted.chars().count() > CF_SYNC_MAX_CIPHERTEXT_CHARS {
-      self.update_status(gen_id, |st| {
-        st.last_error = Some("同步包超过 64MB 上限，无法通过实时同步推送".to_string());
-      });
-      return;
-    }
     let previous_pushed_at = self.last_pushed_exported_at_ms.load(Ordering::SeqCst);
     // 先记下这次推送的 exportedAt，防止 Worker 广播早于 HTTP 响应到达时把自己刚推的快照当成远端合并回来。
     self.last_pushed_exported_at_ms.store(exported_at, Ordering::SeqCst);
-    let body = serde_json::json!({
-      "ciphertext": encrypted,
-      "updatedAt": exported_at,
-      "deviceId": device_id,
-      "deviceName": crate::self_hosted_sync::default_device_name(),
-      "platform": crate::platform::current_platform_name(),
-    })
-    .to_string();
-    let url = format!("{base}/v1/room/{room_id}");
-    match cf_sync_http_request(app, "POST", &url, token, Some(body)).await {
-      Ok((status, text)) if (200..300).contains(&status) => {
+    match cf_upload_snapshot(app, base, room_id, token, &encrypted, exported_at, device_id).await {
+      CfUploadOutcome::Ok => {
         self.last_pushed_exported_at_ms.store(exported_at, Ordering::SeqCst);
         self.last_pushed_mutation_version.store(target_ver, Ordering::SeqCst);
         self.update_status(gen_id, |st| {
@@ -624,9 +681,8 @@ impl CfSyncRuntime {
           st.last_sync_at_ms = now_ms();
           st.last_error = None;
         });
-        let _ = text;
       }
-      Ok((403, _)) => {
+      CfUploadOutcome::Forbidden => {
         self
           .last_pushed_exported_at_ms
           .store(previous_pushed_at, Ordering::SeqCst);
@@ -638,7 +694,7 @@ impl CfSyncRuntime {
         });
         mgr.emit_current_snapshot(app).await;
       }
-      Ok((429, _)) => {
+      CfUploadOutcome::RateLimited => {
         self
           .last_pushed_exported_at_ms
           .store(previous_pushed_at, Ordering::SeqCst);
@@ -647,17 +703,7 @@ impl CfSyncRuntime {
         });
         mgr.emit_current_snapshot(app).await;
       }
-      Ok((status, text)) => {
-        self
-          .last_pushed_exported_at_ms
-          .store(previous_pushed_at, Ordering::SeqCst);
-        let detail: String = text.chars().take(160).collect();
-        self.update_status(gen_id, |st| {
-          st.last_error = Some(format!("上传实时同步包失败（HTTP {status}）{detail}"));
-        });
-        mgr.emit_current_snapshot(app).await;
-      }
-      Err(err) => {
+      CfUploadOutcome::Failed(err) => {
         self
           .last_pushed_exported_at_ms
           .store(previous_pushed_at, Ordering::SeqCst);
@@ -670,6 +716,183 @@ impl CfSyncRuntime {
   }
 }
 
+/// v36.2：一次上传的结局（区别 403 / 429 以统一提示文案）。
+enum CfUploadOutcome {
+  Ok,
+  Forbidden,
+  RateLimited,
+  Failed(String),
+}
+
+fn cf_short_detail(text: &str) -> String {
+  text.chars().take(160).collect()
+}
+
+fn cf_str_total_chars(s: &str) -> usize {
+  if s.is_ascii() {
+    s.len()
+  } else {
+    s.chars().count()
+  }
+}
+
+/// v36.2：按 2MB（CF_SYNC_CHUNK_CHARS）切出第 index 块（ASCII 快速路径按字节切片，与 Worker 端 `slice(i*CHUNK, (i+1)*CHUNK)` 完全一致）。
+fn cf_chunk_slice(s: &str, index: usize) -> &str {
+  let start_char = index.saturating_mul(CF_SYNC_CHUNK_CHARS);
+  if s.is_ascii() {
+    if start_char >= s.len() {
+      return "";
+    }
+    let end = (start_char + CF_SYNC_CHUNK_CHARS).min(s.len());
+    return &s[start_char..end];
+  }
+  let mut iter = s.char_indices().skip(start_char);
+  let Some((start_byte, _)) = iter.next() else {
+    return "";
+  };
+  let end_byte = iter
+    .nth(CF_SYNC_CHUNK_CHARS.saturating_sub(1))
+    .map(|(i, _)| i)
+    .unwrap_or(s.len());
+  &s[start_byte..end_byte]
+}
+
+/// v36.2：分段上传一份密文（init → 逐块 PUT → commit）；旧版 Worker（无分段接口）自动回退整包 POST。
+async fn cf_upload_snapshot(
+  app: &AppHandle,
+  base: &str,
+  room_id: &str,
+  token: &str,
+  ciphertext: &str,
+  updated_at: u64,
+  device_id: &str,
+) -> CfUploadOutcome {
+  let total_chars = cf_str_total_chars(ciphertext);
+  if total_chars == 0 {
+    return CfUploadOutcome::Failed("同步包为空，无法上传".to_string());
+  }
+  let chunk_count = (total_chars + CF_SYNC_CHUNK_CHARS - 1) / CF_SYNC_CHUNK_CHARS;
+  if chunk_count > CF_SYNC_MAX_CHUNKS {
+    return CfUploadOutcome::Failed(format!(
+      "同步包过大（{chunk_count} 块 × 2MB，超过云端 {CF_SYNC_MAX_CHUNKS} 块上限）"
+    ));
+  }
+  let init_url = format!("{base}/v1/room/{room_id}/upload/init");
+  let init_body = serde_json::json!({
+    "totalChars": total_chars,
+    "totalBytes": total_chars,
+    "chunkCount": chunk_count,
+    "updatedAt": updated_at,
+    "deviceId": device_id,
+    "deviceName": crate::self_hosted_sync::default_device_name(),
+    "platform": crate::platform::current_platform_name(),
+  })
+  .to_string();
+  let generation: u64 = match cf_sync_http_request(app, "POST", &init_url, token, Some(init_body)).await {
+    Ok((status, text)) if (200..300).contains(&status) => {
+      let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return CfUploadOutcome::Failed("Worker 返回的分段上传应答不是合法 JSON".to_string()),
+      };
+      match value.get("generation").and_then(|v| v.as_u64()) {
+        Some(g) if g > 0 => g,
+        _ => return CfUploadOutcome::Failed("Worker 未返回有效的上传代号 generation".to_string()),
+      }
+    }
+    Ok((403, _)) => return CfUploadOutcome::Forbidden,
+    Ok((429, _)) => return CfUploadOutcome::RateLimited,
+    Ok((404, _)) | Ok((405, _)) => {
+      // 旧版 Worker 没有分段接口：回退整包 POST（兼容旧部署）。
+      return cf_upload_snapshot_legacy(app, base, room_id, token, ciphertext, updated_at, device_id).await;
+    }
+    Ok((status, text)) => {
+      return CfUploadOutcome::Failed(format!(
+        "开始分段上传失败（HTTP {status}）{}",
+        cf_short_detail(&text)
+      ));
+    }
+    Err(err) => return CfUploadOutcome::Failed(err),
+  };
+
+  for i in 0..chunk_count {
+    let chunk = cf_chunk_slice(ciphertext, i);
+    let put_url = format!("{base}/v1/room/{room_id}/upload/{generation}/{i}");
+    match cf_sync_http_request_ct(
+      app,
+      "PUT",
+      &put_url,
+      token,
+      Some(chunk.to_string()),
+      "text/plain; charset=utf-8",
+    )
+    .await
+    {
+      Ok((status, _)) if (200..300).contains(&status) => {}
+      Ok((403, _)) => return CfUploadOutcome::Forbidden,
+      Ok((429, _)) => return CfUploadOutcome::RateLimited,
+      Ok((status, text)) => {
+        return CfUploadOutcome::Failed(format!(
+          "上传第 {}/{} 块失败（HTTP {status}）{}",
+          i + 1,
+          chunk_count,
+          cf_short_detail(&text)
+        ));
+      }
+      Err(err) => {
+        return CfUploadOutcome::Failed(format!("上传第 {}/{} 块失败: {err}", i + 1, chunk_count));
+      }
+    }
+  }
+
+  let commit_url = format!("{base}/v1/room/{room_id}/upload/{generation}/commit");
+  let commit_body = serde_json::json!({
+    "totalChars": total_chars,
+    "chunkCount": chunk_count,
+  })
+  .to_string();
+  match cf_sync_http_request(app, "POST", &commit_url, token, Some(commit_body)).await {
+    Ok((status, _)) if (200..300).contains(&status) => CfUploadOutcome::Ok,
+    Ok((403, _)) => CfUploadOutcome::Forbidden,
+    Ok((429, _)) => CfUploadOutcome::RateLimited,
+    Ok((status, text)) => CfUploadOutcome::Failed(format!(
+      "提交分段上传失败（HTTP {status}）{}",
+      cf_short_detail(&text)
+    )),
+    Err(err) => CfUploadOutcome::Failed(err),
+  }
+}
+
+/// 旧版 Worker 整包 POST（兼容回退）。
+async fn cf_upload_snapshot_legacy(
+  app: &AppHandle,
+  base: &str,
+  room_id: &str,
+  token: &str,
+  ciphertext: &str,
+  updated_at: u64,
+  device_id: &str,
+) -> CfUploadOutcome {
+  let body = serde_json::json!({
+    "ciphertext": ciphertext,
+    "updatedAt": updated_at,
+    "deviceId": device_id,
+    "deviceName": crate::self_hosted_sync::default_device_name(),
+    "platform": crate::platform::current_platform_name(),
+  })
+  .to_string();
+  let url = format!("{base}/v1/room/{room_id}");
+  match cf_sync_http_request(app, "POST", &url, token, Some(body)).await {
+    Ok((status, _)) if (200..300).contains(&status) => CfUploadOutcome::Ok,
+    Ok((403, _)) => CfUploadOutcome::Forbidden,
+    Ok((429, _)) => CfUploadOutcome::RateLimited,
+    Ok((status, text)) => CfUploadOutcome::Failed(format!(
+      "上传实时同步包失败（HTTP {status}）{}",
+      cf_short_detail(&text)
+    )),
+    Err(err) => CfUploadOutcome::Failed(err),
+  }
+}
+
 /// HTTP 请求封装：桌面端走 reqwest（rustls），移动端走系统网络（原生 URLSession / OkHttp）。
 async fn cf_sync_http_request(
   app: &AppHandle,
@@ -678,9 +901,21 @@ async fn cf_sync_http_request(
   token: &str,
   body: Option<String>,
 ) -> Result<(u16, String), String> {
+  cf_sync_http_request_ct(app, method, url, token, body, "application/json").await
+}
+
+/// v36.2：可指定 Content-Type 的 HTTP 请求封装（分段 PUT 用 `text/plain` 原样上传 2MB 块，避免 JSON 转义开销）。
+async fn cf_sync_http_request_ct(
+  app: &AppHandle,
+  method: &str,
+  url: &str,
+  token: &str,
+  body: Option<String>,
+  content_type: &str,
+) -> Result<(u16, String), String> {
   let mut headers = HashMap::new();
   headers.insert("X-Helm-Room-Token".to_string(), token.to_string());
-  headers.insert("Content-Type".to_string(), "application/json".to_string());
+  headers.insert("Content-Type".to_string(), content_type.to_string());
   headers.insert("User-Agent".to_string(), "Helm-CFSync/1.0".to_string());
   #[cfg(desktop)]
   {
@@ -696,6 +931,7 @@ async fn cf_sync_http_request(
       .map_err(|e| format!("初始化实时同步请求失败: {e}"))?;
     let mut req = match method {
       "POST" => client.post(url),
+      "PUT" => client.put(url),
       "DELETE" => client.delete(url),
       _ => client.get(url),
     };
@@ -770,6 +1006,8 @@ impl SessionManager {
       url: base,
       passphrase: pass,
       last_applied_remote_at_ms: keep_last_applied,
+      // v36.2：保留用户已保存的 6 项内容勾选（不因重连/修改口令而重置）。
+      content: previous_last_applied.content.clone(),
     };
     {
       let mut locked = self.inner.lock().await;
@@ -848,31 +1086,24 @@ impl SessionManager {
       || (applied && self.cf_sync_rt.last_pushed_mutation_version.load(Ordering::SeqCst) == 0 && cur_ver != 0);
     let mut pushed_at = 0u64;
     if need_push {
+      let sel = cfg.content.clone();
       let (mut payload, _) = self
-        .build_sync_bundle_payload(app, true, None, true, true)
+        .build_sync_bundle_payload_with_selection(app, &sel, None)
         .await?;
-      self.attach_embedded_media_blobs(&mut payload).await;
+      if sel.chat_media {
+        self.attach_embedded_media_blobs(&mut payload).await;
+      } else {
+        payload.sync_media_blobs.clear();
+      }
       let exported_at = payload.exported_at_ms;
       let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &pass)?;
-      let body = serde_json::json!({
-        "ciphertext": encrypted,
-        "updatedAt": exported_at,
-        "deviceId": device_id,
-        "deviceName": crate::self_hosted_sync::default_device_name(),
-        "platform": crate::platform::current_platform_name(),
-      })
-      .to_string();
-      let url = format!("{base}/v1/room/{room_id}");
-      let (status, text) = cf_sync_http_request(app, "POST", &url, &token, Some(body)).await?;
-      if status == 403 {
-        return Err("房间口令校验失败（403）：Worker 里该房间已被另一口令占用".to_string());
-      }
-      if status == 429 {
-        return Err(cf_sync_429_message());
-      }
-      if !(200..300).contains(&status) {
-        let detail: String = text.chars().take(160).collect();
-        return Err(format!("推送实时同步包失败（HTTP {status}）{detail}"));
+      match cf_upload_snapshot(app, &base, &room_id, &token, &encrypted, exported_at, &device_id).await {
+        CfUploadOutcome::Ok => {}
+        CfUploadOutcome::Forbidden => {
+          return Err("房间口令校验失败（403）：Worker 里该房间已被另一口令占用".to_string());
+        }
+        CfUploadOutcome::RateLimited => return Err(cf_sync_429_message()),
+        CfUploadOutcome::Failed(err) => return Err(err),
       }
       self
         .cf_sync_rt
@@ -952,6 +1183,171 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
+
+  /// v36.2：保存 6 项独立同步内容勾选（推送与拉取共用同一套持久化选择，默认全开）。
+  #[allow(clippy::too_many_arguments)]
+  pub async fn cf_sync_set_content(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    accounts_and_cookies: bool,
+    proxies: bool,
+    settings: bool,
+    group_defs: bool,
+    chat_text: bool,
+    chat_media: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let next = crate::storage::SyncContentSelection {
+      accounts_and_cookies,
+      proxies,
+      settings,
+      group_defs,
+      chat_text,
+      chat_media,
+    };
+    {
+      let mut locked = self.inner.lock().await;
+      let prev = locked.store.settings.cf_sync.content.clone();
+      locked.store.settings.cf_sync.content = next;
+      if let Err(err) = locked.persist_metadata() {
+        locked.store.settings.cf_sync.content = prev;
+        return Err(err);
+      }
+    }
+    let snap = self.get_snapshot().await;
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// v36.2：云端占用面板数据——GET /v1/room/<roomId>/meta（不返回密文）。
+  pub async fn cf_sync_room_meta(self: &Arc<Self>, app: &AppHandle) -> Result<CfRoomMeta, String> {
+    let cfg = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.cf_sync.clone()
+    };
+    let pass = cfg.passphrase.trim().to_string();
+    if cfg.url.trim().is_empty() || pass.chars().count() < 4 {
+      return Err("请先填写 Cloudflare Worker 地址与房间加密口令".to_string());
+    }
+    let base = normalize_cf_sync_base_url(&cfg.url)?;
+    let room_id = cf_sync_room_id(&pass);
+    let token = cf_sync_room_token(&pass);
+    cf_fetch_room_meta(app, &base, &room_id, &token).await
+  }
+
+  async fn cf_estimate_for(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    sel: &crate::storage::SyncContentSelection,
+    pass: &str,
+  ) -> Result<u64, String> {
+    let (mut payload, _) = self.build_sync_bundle_payload_with_selection(app, sel, None).await?;
+    if sel.chat_media {
+      self.attach_embedded_media_blobs(&mut payload).await;
+    } else {
+      payload.sync_media_blobs.clear();
+    }
+    Ok(crate::sync_bundle::encrypt_sync_bundle(&payload, pass)?.len() as u64)
+  }
+
+  /// v36.2：推送前每类内容预估体积（字节）。按「全开密文体积 − 去掉该类后密文体积」估算，
+  /// 反映每类内容对本机同步包的真实占用（千字节级误差来自加密信头）。
+  pub async fn cf_sync_estimate_sizes(self: &Arc<Self>, app: &AppHandle) -> Result<CfSyncEstimate, String> {
+    use crate::storage::SyncContentSelection as S;
+    let raw_pass = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.cf_sync.passphrase.trim().to_string()
+    };
+    let pass = if raw_pass.chars().count() >= 4 {
+      raw_pass
+    } else {
+      "helm-estimate-pass".to_string()
+    };
+    let all = S::default();
+    let full_len = self.cf_estimate_for(app, &all, &pass).await?;
+    let without_accounts = self
+      .cf_estimate_for(app, &S { accounts_and_cookies: false, ..all.clone() }, &pass)
+      .await?;
+    let without_proxies = self
+      .cf_estimate_for(app, &S { proxies: false, ..all.clone() }, &pass)
+      .await?;
+    let without_settings = self
+      .cf_estimate_for(app, &S { settings: false, ..all.clone() }, &pass)
+      .await?;
+    let without_groups = self
+      .cf_estimate_for(app, &S { group_defs: false, ..all.clone() }, &pass)
+      .await?;
+    let without_text = self
+      .cf_estimate_for(app, &S { chat_text: false, ..all.clone() }, &pass)
+      .await?;
+    let without_media = self
+      .cf_estimate_for(app, &S { chat_media: false, ..all.clone() }, &pass)
+      .await?;
+    Ok(CfSyncEstimate {
+      accounts_and_cookies: full_len.saturating_sub(without_accounts),
+      proxies: full_len.saturating_sub(without_proxies),
+      settings: full_len.saturating_sub(without_settings),
+      group_defs: full_len.saturating_sub(without_groups),
+      chat_text: full_len.saturating_sub(without_text),
+      chat_media: full_len.saturating_sub(without_media),
+      total_bytes: full_len,
+      chunk_count: ((full_len as usize + CF_SYNC_CHUNK_CHARS - 1) / CF_SYNC_CHUNK_CHARS).max(1) as u32,
+      chunk_chars: CF_SYNC_CHUNK_CHARS as u32,
+    })
+  }
+}
+
+/// v36.2：读取云端房间 meta（云端占用面板）。
+async fn cf_fetch_room_meta(
+  app: &AppHandle,
+  base: &str,
+  room_id: &str,
+  token: &str,
+) -> Result<CfRoomMeta, String> {
+  let url = format!("{base}/v1/room/{room_id}/meta");
+  let (status, text) = cf_sync_http_request(app, "GET", &url, token, None).await?;
+  if status == 403 {
+    return Err("房间口令校验失败（403）：两台设备请填写完全相同的房间加密口令".to_string());
+  }
+  if status == 429 {
+    return Err(cf_sync_429_message());
+  }
+  if status == 404 || status == 405 {
+    return Err(
+      "Worker 还是旧版（不支持云端占用 / 分段同步），请先在 Cloudflare 重新部署最新的 scripts/cloudflare-sync-worker.js"
+        .to_string(),
+    );
+  }
+  if !(200..300).contains(&status) {
+    return Err(format!(
+      "读取云端占用信息失败（HTTP {status}）{}",
+      cf_short_detail(&text)
+    ));
+  }
+  let value: serde_json::Value =
+    serde_json::from_str(&text).map_err(|_| "Worker 返回的占用信息不是合法 JSON".to_string())?;
+  let u64_of = |k: &str| value.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+  let s_of = |k: &str| {
+    value
+      .get(k)
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .to_string()
+  };
+  let total_chars = u64_of("totalChars").max(u64_of("ciphertextLength")).max(u64_of("totalBytes"));
+  Ok(CfRoomMeta {
+    has_snapshot: value.get("hasSnapshot").and_then(|v| v.as_bool()).unwrap_or(false),
+    total_bytes: u64_of("totalBytes").max(total_chars),
+    ciphertext_length: u64_of("ciphertextLength").max(total_chars),
+    total_chars,
+    chunk_count: u64_of("chunkCount") as u32,
+    chunk_chars: u64_of("chunkChars") as u32,
+    generation: u64_of("generation"),
+    updated_at: u64_of("updatedAt"),
+    device_id: s_of("deviceId"),
+    device_name: s_of("deviceName"),
+    platform: s_of("platform"),
+    upload_in_progress: value.get("uploadInProgress").and_then(|v| v.as_bool()).unwrap_or(false),
+  })
 }
 
 /// v35.2：只读探测房间是否已存在且口令匹配（Worker `?check=1` 模式，绝不占用 / 登记新房间）。
@@ -963,7 +1359,8 @@ async fn cf_room_exists_with_token(app: &AppHandle, base: &str, room_id: &str, t
   }
 }
 
-/// HTTP GET 远端最新密文并用房间口令解密；没有远端快照时返回 Ok(None)。
+/// v36.2：HTTP 拉取远端最新密文（先 GET /meta 拿大小与代号 → 逐块 GET /chunk/<gen>/<i> 拼装；
+/// 旧版 Worker 没有 /meta 或 /chunk 时回退整包 GET `/v1/room/<roomId>`），并解密。没有远端快照时返回 Ok(None)。
 async fn cf_fetch_remote_payload_with_pass(
   app: &AppHandle,
   base: &str,
@@ -971,6 +1368,123 @@ async fn cf_fetch_remote_payload_with_pass(
   token: &str,
   passphrase: &str,
 ) -> Result<Option<crate::sync_bundle::SyncBundlePayload>, String> {
+  let Some(ciphertext) = cf_fetch_remote_ciphertext(app, base, room_id, token).await? else {
+    return Ok(None);
+  };
+  // v35.4（H2）：细化解密失败报错——只有明确是 AEAD 认证失败（口令错误 / 密文损坏）时才提示口令可能不一致，
+  // 其它格式 / 版本 / 解压 / 解析类失败按「坏包或版本不兼容」如实报告，避免一律误报为「房间加密口令不一致」。
+  let payload = crate::sync_bundle::decrypt_sync_bundle(&ciphertext, passphrase).map_err(|err| {
+    if err == "同步口令错误或备份文件已损坏" {
+      "远端实时同步包解密失败：房间加密口令可能不一致，或云端同步包损坏/校验失败（请确认两端房间口令完全一致；若仍失败可重新推送一次或清空云端房间后重试）".to_string()
+    } else {
+      format!("远端实时同步包解密失败（同步包损坏或格式/版本不兼容）: {err}")
+    }
+  })?;
+  Ok(Some(payload))
+}
+
+/// v36.2：先查 /meta 再逐块拉取拼装；旧 Worker 回退整包。
+async fn cf_fetch_remote_ciphertext(
+  app: &AppHandle,
+  base: &str,
+  room_id: &str,
+  token: &str,
+) -> Result<Option<String>, String> {
+  let meta_url = format!("{base}/v1/room/{room_id}/meta");
+  for _attempt in 0..2 {
+    let (status, text) = cf_sync_http_request(app, "GET", &meta_url, token, None).await?;
+    if status == 403 {
+      return Err("房间口令校验失败（403）：两台设备请填写完全相同的房间加密口令".to_string());
+    }
+    if status == 429 {
+      return Err(cf_sync_429_message());
+    }
+    if status == 404 || status == 405 {
+      // 旧版 Worker 没有 /meta：直接走整包 GET。
+      return cf_fetch_whole_ciphertext(app, base, room_id, token).await;
+    }
+    if !(200..300).contains(&status) {
+      return Err(format!(
+        "查询云端占用信息失败（HTTP {status}）{}",
+        cf_short_detail(&text)
+      ));
+    }
+    let value: serde_json::Value =
+      serde_json::from_str(&text).map_err(|_| "Worker 返回的 meta 不是合法 JSON".to_string())?;
+    if !value.get("hasSnapshot").and_then(|v| v.as_bool()).unwrap_or(false) {
+      return Ok(None);
+    }
+    let generation = value.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+    let chunk_count = value.get("chunkCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let total_chars = value
+      .get("totalChars")
+      .and_then(|v| v.as_u64())
+      .or_else(|| value.get("ciphertextLength").and_then(|v| v.as_u64()))
+      .unwrap_or(0) as usize;
+    if chunk_count == 0 {
+      return Ok(None);
+    }
+    if chunk_count > CF_SYNC_MAX_CHUNKS {
+      return Err(format!("云端同步包分块数异常（{chunk_count} 块），已超过上限"));
+    }
+    let mut out = String::with_capacity(total_chars);
+    let mut stale = false;
+    for i in 0..chunk_count {
+      let url = format!("{base}/v1/room/{room_id}/chunk/{generation}/{i}");
+      let (st, body) = cf_sync_http_request(app, "GET", &url, token, None).await?;
+      if st == 403 {
+        return Err("房间口令校验失败（403）：两台设备请填写完全相同的房间加密口令".to_string());
+      }
+      if st == 429 {
+        return Err(cf_sync_429_message());
+      }
+      if st == 409 {
+        // 拉取期间云端换了新代号：重新查一次 meta 再拉。
+        stale = true;
+        break;
+      }
+      if st == 404 || st == 405 {
+        // 理论上不会发生（meta 成功而 chunk 不支持）：回退整包。
+        return cf_fetch_whole_ciphertext(app, base, room_id, token).await;
+      }
+      if !(200..300).contains(&st) {
+        return Err(format!(
+          "拉取云端分块 {i}/{chunk_count} 失败（HTTP {st}）{}",
+          cf_short_detail(&body)
+        ));
+      }
+      let chunk_value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|_| format!("云端分块 {i} 应答不是合法 JSON"))?;
+      let chunk = chunk_value
+        .get("chunk")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+      if chunk.is_empty() && total_chars > 0 {
+        return Err(format!("云端分块 {i}/{chunk_count} 内容为空，无法拼装"));
+      }
+      out.push_str(chunk);
+    }
+    if stale {
+      continue;
+    }
+    if total_chars > 0 && cf_str_total_chars(&out) != total_chars {
+      return Err(format!(
+        "云端分块拼装长度不一致（期望 {total_chars}，实际 {}）",
+        cf_str_total_chars(&out)
+      ));
+    }
+    return Ok(Some(out));
+  }
+  Err("云端同步包在拉取过程中被反复替换，请稍后重试".to_string())
+}
+
+/// 旧版整包 GET（兼容旧 Worker）。
+async fn cf_fetch_whole_ciphertext(
+  app: &AppHandle,
+  base: &str,
+  room_id: &str,
+  token: &str,
+) -> Result<Option<String>, String> {
   let url = format!("{base}/v1/room/{room_id}");
   let (status, text) = cf_sync_http_request(app, "GET", &url, token, None).await?;
   if status == 403 {
@@ -980,8 +1494,10 @@ async fn cf_fetch_remote_payload_with_pass(
     return Err(cf_sync_429_message());
   }
   if !(200..300).contains(&status) {
-    let detail: String = text.chars().take(160).collect();
-    return Err(format!("拉取实时同步包失败（HTTP {status}）{detail}"));
+    return Err(format!(
+      "拉取实时同步包失败（HTTP {status}）{}",
+      cf_short_detail(&text)
+    ));
   }
   let value: serde_json::Value =
     serde_json::from_str(&text).map_err(|_| "Worker 返回内容不是合法 JSON".to_string())?;
@@ -989,20 +1505,9 @@ async fn cf_fetch_remote_payload_with_pass(
     .get("ciphertext")
     .and_then(|v| v.as_str())
     .map(str::trim)
-    .filter(|s| !s.is_empty());
-  let Some(ciphertext) = ciphertext else {
-    return Ok(None);
-  };
-  // v35.4（H2）：细化解密失败报错——只有明确是 AEAD 认证失败（口令错误 / 密文损坏）时才提示口令可能不一致，
-  // 其它格式 / 版本 / 解压 / 解析类失败按「坏包或版本不兼容」如实报告，避免一律误报为「房间加密口令不一致」。
-  let payload = crate::sync_bundle::decrypt_sync_bundle(ciphertext, passphrase).map_err(|err| {
-    if err == "同步口令错误或备份文件已损坏" {
-      "远端实时同步包解密失败：房间加密口令可能不一致，或云端同步包损坏/校验失败（请确认两端房间口令完全一致；若仍失败可重新推送一次或清空云端房间后重试）".to_string()
-    } else {
-      format!("远端实时同步包解密失败（同步包损坏或格式/版本不兼容）: {err}")
-    }
-  })?;
-  Ok(Some(payload))
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  Ok(ciphertext)
 }
 
 #[cfg(test)]

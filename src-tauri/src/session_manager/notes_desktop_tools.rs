@@ -3218,6 +3218,7 @@ impl SessionManager {
     reply_sound_custom_data_url: Option<String>,
     clear_reply_sound_custom: Option<bool>,
     notify_only_when_background: Option<bool>,
+    local_reply_notify_enabled: Option<bool>,
     download_directory: Option<String>,
     translation_engine: Option<String>,
     translation_target_lang: Option<String>,
@@ -3339,6 +3340,8 @@ impl SessionManager {
       };
       let next_notify_bg_only =
         notify_only_when_background.unwrap_or(previous.notify_only_when_background);
+      let next_local_reply_notify =
+        local_reply_notify_enabled.unwrap_or(previous.local_reply_notify_enabled);
       let next_domestic_enabled =
         domestic_direct_enabled.unwrap_or(previous.domestic_direct_enabled);
       let next_domestic_rules = domestic_direct_rules
@@ -3391,6 +3394,7 @@ impl SessionManager {
       locked.store.settings.reply_sound_custom_name = next_custom_name;
       locked.store.settings.reply_sound_custom_data_url = next_custom_data;
       locked.store.settings.notify_only_when_background = next_notify_bg_only;
+      locked.store.settings.local_reply_notify_enabled = next_local_reply_notify;
       locked.store.settings.domestic_direct_enabled = next_domestic_enabled;
       locked.store.settings.domestic_direct_rules = next_domestic_rules.clone();
       #[cfg(desktop)]

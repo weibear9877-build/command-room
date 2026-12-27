@@ -399,12 +399,33 @@ impl SessionManager {
       synced_google_drive,
       sync_media_blobs: std::collections::BTreeMap::new(),
       pickle_short_tickets,
+      sync_selection: None,
     };
     Ok((payload, cookie_account_count))
   }
 
-  /// v35.2（Y2）：同 ID 消息合并。
-  /// - 远端 `Done` 而本地仍是 Streaming / Error / Queued / Sending：用远端最终正文 / 状态 / 错误 /
+  /// v36.2：按 6 项内容勾选构建同步包（只带勾选上的内容类别；未勾选的类别在加密上传前就被剔除）。
+  pub(super) async fn build_sync_bundle_payload_with_selection(
+    &self,
+    app: &AppHandle,
+    sel: &crate::storage::SyncContentSelection,
+    account_keys: Option<&[String]>,
+  ) -> Result<(crate::sync_bundle::SyncBundlePayload, usize), String> {
+    let (mut payload, count) = self
+      .build_sync_bundle_payload(
+        app,
+        sel.proxies,
+        account_keys,
+        true,
+        sel.settings,
+      )
+      .await?;
+    payload.sync_selection = Some(sel.clone());
+    crate::sync_bundle::filter_sync_payload_by_selection(&mut payload, sel);
+    Ok((payload, count))
+  }
+
+  /// v35.2（Y2）：同 ID 消息合并。  /// - 远端 `Done` 而本地仍是 Streaming / Error / Queued / Sending：用远端最终正文 / 状态 / 错误 /
   ///   发送者 / task 与媒体覆盖（修掉“流式占位消息永久停在半截”）。
   /// - 双方都 `Done`：取内容更完整（更长）或更新（媒体更多 / 补上 task）的一方。
   /// - 双方都未 `Done`：取流式内容更长的一方。
@@ -502,7 +523,38 @@ impl SessionManager {
     include_proxy: bool,
     include_full_config: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
+    self
+      .apply_sync_bundle_with_selection(app, payload, include_proxy, include_full_config, None)
+      .await
+  }
+
+  /// v36.2：按 6 项内容勾选合并远端同步包。
+  /// 实际合并类别 = 发送端生成同步包时的勾选（payload.sync_selection，旧包缺省视为全开）∩ 本机当前勾选。
+  /// 取消勾选只影响本次拉取合并的字段，绝不删除本机已有的任何数据。
+  pub(super) async fn apply_sync_bundle_with_selection(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mut payload: crate::sync_bundle::SyncBundlePayload,
+    include_proxy: bool,
+    include_full_config: bool,
+    selection: Option<crate::storage::SyncContentSelection>,
+  ) -> Result<ImportSyncBundleResponse, String> {
     let include_proxy = include_proxy || include_full_config;
+    let sender_sel = payload
+      .sync_selection
+      .clone()
+      .unwrap_or_else(crate::storage::SyncContentSelection::default);
+    let local_sel = selection.unwrap_or_default();
+    let sel = crate::storage::SyncContentSelection {
+      accounts_and_cookies: sender_sel.accounts_and_cookies && local_sel.accounts_and_cookies,
+      proxies: sender_sel.proxies && local_sel.proxies,
+      settings: sender_sel.settings && local_sel.settings,
+      group_defs: sender_sel.group_defs && local_sel.group_defs,
+      chat_text: sender_sel.chat_text && local_sel.chat_text,
+      chat_media: sender_sel.chat_media && local_sel.chat_media,
+    };
+    let include_proxy = include_proxy && sel.proxies;
+    let include_full_config = include_full_config && sel.settings;
     let mut added_accounts = 0usize;
     let mut updated_accounts = 0usize;
     let mut merged_groups = 0usize;
@@ -526,10 +578,37 @@ impl SessionManager {
       crate::protocol_dot::DotOAuthCredentials,
     )> = Vec::new();
     let mut accepted_cookie_ts: HashMap<(ProviderId, String), u64> = HashMap::new();
+    // v36.2：本机/发送端任一未勾选「图片与附件」→ 合并前先剔除远端消息里的 media 与内联 base64（文字保留）。
+    if !sel.chat_media {
+      for grp in &mut payload.group_chats {
+        for msg in &mut grp.messages {
+          crate::sync_bundle::strip_message_media(msg);
+        }
+      }
+      for dc in &mut payload.direct_chats {
+        for msg in &mut dc.messages {
+          crate::sync_bundle::strip_message_media(msg);
+        }
+        for topic in &mut dc.archived_topics {
+          for msg in &mut topic.messages {
+            crate::sync_bundle::strip_message_media(msg);
+          }
+        }
+      }
+      payload.sync_media_blobs.clear();
+    }
     // v35.2：随同步包内嵌的小体积本地附件（正文见 sync_media_blobs），导入后写入本机媒体缓存目录。
-    let embedded_media_blobs = payload.sync_media_blobs.clone();
+    let embedded_media_blobs = if sel.chat_media {
+      payload.sync_media_blobs.clone()
+    } else {
+      std::collections::BTreeMap::new()
+    };
     // v36：Pickle 「电脑端唯一主人 + 同步短票」—— 移动端接收电脑端下发的 5 分钟 access_jwt（不含 ls_ 刷新链）。
-    let pickup_pickle_tickets = payload.pickle_short_tickets.clone();
+    let pickup_pickle_tickets = if sel.accounts_and_cookies {
+      payload.pickle_short_tickets.clone()
+    } else {
+      std::collections::BTreeMap::new()
+    };
 
     {
       let mut locked = self.inner.lock().await;
@@ -538,7 +617,7 @@ impl SessionManager {
       }
       let previous = locked.store.clone();
 
-      if !payload.custom_providers.is_empty() {
+      if sel.settings && !payload.custom_providers.is_empty() {
         for cp in payload.custom_providers {
           let Some(pid) = ProviderId::parse(&cp.id).filter(|p| p.is_custom()) else {
             continue;
@@ -562,6 +641,7 @@ impl SessionManager {
         crate::providers::sync_custom_providers(&locked.store.custom_providers);
       }
 
+      if sel.settings {
       for tpl in payload.prompt_templates {
         if tpl.id.trim().is_empty()
           || tpl.shortcut.trim().is_empty()
@@ -600,8 +680,9 @@ impl SessionManager {
       if locked.store.notes.len() > 500 {
         locked.store.notes.truncate(500);
       }
+      }
 
-      if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
+      if include_proxy && sel.proxies && platform::SUPPORTS_ACCOUNT_PROXY {
         for mut pool in payload.proxy_pools {
           let pool_id = pool.id.trim().to_string();
           let pool_name = pool.name.trim().to_string();
@@ -727,6 +808,7 @@ impl SessionManager {
         }
       }
 
+      if sel.accounts_and_cookies {
       for mut incoming in payload.accounts {
         let Some(norm_uuid) = normalize_uuid(&incoming.uuid) else {
           continue;
@@ -986,8 +1068,9 @@ impl SessionManager {
           }
         }
       }
+      }
 
-      if !payload.provider_order.is_empty() {
+      if sel.settings && !payload.provider_order.is_empty() {
         let valid_ids: HashSet<String> = all_provider_infos()
           .into_iter()
           .map(|p| p.id.as_str().to_string())
@@ -1012,6 +1095,7 @@ impl SessionManager {
       }
 
       let local_dev_id = locked.store.settings.webdav.ensure_device_id();
+      if sel.accounts_and_cookies {
       for ext in payload.external_agents {
         if ext.id.trim().is_empty() || ext.name.trim().is_empty() {
           continue;
@@ -1135,6 +1219,7 @@ impl SessionManager {
           merged_external_agents += 1;
         }
       }
+      }
 
       let mut incoming_group_order: HashMap<String, usize> = HashMap::new();
       for (idx, grp) in payload.group_chats.iter().enumerate() {
@@ -1144,6 +1229,7 @@ impl SessionManager {
         }
       }
 
+      if sel.group_defs || sel.chat_text {
       for mut grp in payload.group_chats {
         if grp.id.trim().is_empty() || grp.name.trim().is_empty() {
           continue;
@@ -1166,7 +1252,9 @@ impl SessionManager {
         if grp.commander.as_ref().is_some_and(|c| !grp.members.contains(c)) {
           grp.commander = grp.members.first().cloned();
         }
+        let merge_group_config = sel.group_defs;
         if let Some(existing) = locked.store.group_chats.iter_mut().find(|g| g.id == grp.id) {
+          if merge_group_config {
           for m in grp.members {
             if !existing.members.contains(&m) {
               existing.members.push(m);
@@ -1227,11 +1315,15 @@ impl SessionManager {
           };
           existing.automation = grp.automation;
           existing.automation.last_daily_report_date = merged_report_date;
-          Self::merge_chat_messages(&mut existing.messages, grp.messages);
-        } else if !grp.members.is_empty() {
+          }
+          if sel.chat_text {
+            Self::merge_chat_messages(&mut existing.messages, grp.messages);
+          }
+        } else if merge_group_config && !grp.members.is_empty() {
           locked.store.group_chats.push(grp);
           merged_groups += 1;
         }
+      }
       }
 
       if !incoming_group_order.is_empty() && locked.store.group_chats.len() > 1 {
@@ -1243,6 +1335,7 @@ impl SessionManager {
         });
       }
 
+      if sel.chat_text {
       for mut dc in payload.direct_chats {
         let Some(norm_uuid) = normalize_uuid(&dc.account_uuid) else {
           continue;
@@ -1320,6 +1413,7 @@ impl SessionManager {
         } else {
           locked.store.cue_direct_chats.push(dc);
         }
+      }
       }
 
       if include_full_config {
@@ -1514,6 +1608,7 @@ impl SessionManager {
         }
       }
       // v35：若本机还没有 Google Drive 授权（例如 iOS 端），采纳电脑端同步包带来的 Google Drive 同步配置。
+      if sel.settings {
       if let Some(gd) = payload.synced_google_drive.as_ref() {
         let has_refresh = !gd.refresh_token.trim().is_empty();
         let has_client = !gd.client_id.trim().is_empty();
@@ -1540,11 +1635,13 @@ impl SessionManager {
           }
         }
       }
+      }
       // v35：iOS 端导入后强制所有 Hark / Muse / 小豆账号进入纯协议模式。
       let _ = enforce_ios_protocol_only(&mut locked.store);
 
       let app_data_dir = locked.app_data_dir.clone();
       // 恢复各账号自定义指纹种子（.fp_seed_override）；下次拉起指纹浏览器即按新种子生效。
+      if sel.accounts_and_cookies {
       for (seed_uuid, seed) in &payload.fp_seeds {
         if !locked.store.accounts.iter().any(|a| a.uuid == *seed_uuid) {
           continue;
@@ -1555,6 +1652,7 @@ impl SessionManager {
         ) {
           eprintln!("[sync-fp-seed-import] failed {seed_uuid}: {err}");
         }
+      }
       }
       for acc in &locked.store.accounts {
         if !accepted_cookie_ts.contains_key(&(acc.provider_id.clone(), acc.uuid.clone())) {
@@ -1804,7 +1902,9 @@ impl SessionManager {
         );
       }
       // v36：移动端（iOS / Android）接收电脑端同步短票（auth_state 仍不随同步包覆盖）。
-      crate::protocol_pickle::adopt_passive_short_tickets(&pickup_pickle_tickets);
+      if sel.accounts_and_cookies {
+        crate::protocol_pickle::adopt_passive_short_tickets(&pickup_pickle_tickets);
+      }
       locked.persist_metadata()?;
       let mut notice = format!(
         "同步完成：新增 {} 个账号，更新 {} 个账号，写入 {} 个账号登录态",

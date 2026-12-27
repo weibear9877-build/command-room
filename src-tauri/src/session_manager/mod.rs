@@ -24,7 +24,8 @@ use crate::storage::{
   GroupChatRecord, GroupMediaAttachment, GroupMemberRole, GroupRelayTemplate,
   GroupRelayTemplateStep, GroupReplyStatus, GroupReplyTask, GroupSharedSkill, GroupTaskCard,
   GroupTaskCardStatus, GroupTaskKind, GroupWorkflowMode, MAX_GROUP_RELAY_HOPS, MessageWrites,
-  NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode, TaskDeliverable,
+  NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode, SyncContentSelection,
+  TaskDeliverable,
 };
 #[cfg_attr(not(desktop), allow(unused_imports))]
 use serde::{Deserialize, Serialize};
@@ -71,7 +72,7 @@ mod auth_providers;
 mod bridges_im;
 mod cloud_sync;
 mod cf_sync;
-pub use cf_sync::CfSyncStatus;
+pub use cf_sync::{CfRoomMeta, CfSyncEstimate, CfSyncStatus};
 mod direct_chat;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;
