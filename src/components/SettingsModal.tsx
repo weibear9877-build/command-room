@@ -12,6 +12,7 @@ import {
   type SettingsSection,
 } from "../lib/store";
 import { applyTheme } from "../lib/theme";
+import { requestLocalNotifyPermission } from "../lib/localNotify";
 import { getLanguage, setLanguage, t, tBackend } from "../i18n";
 import {
   applyProtoChatFontVars,
@@ -169,6 +170,9 @@ function GeneralPane({ onSaved }: { onSaved: () => void }) {
   const [language, setLang] = useState(getLanguage());
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  // v36.2：本地消息提醒（新回复的前端提示、本地通知与轻量震动；关闭后不再提醒/震动，仅保留未读角标）。
+  const [localNotify, setLocalNotify] = useState(settings?.localReplyNotifyEnabled !== false);
+  const [localNotifyHint, setLocalNotifyHint] = useState("");
 
   useEffect(() => {
     if (!settings) return;
@@ -177,6 +181,7 @@ function GeneralPane({ onSaved }: { onSaved: () => void }) {
     setGlobalShortcut(settings.globalShortcut ?? "");
     setDownloadDirectory(settings.downloadDirectory ?? "");
     setZoom(Number(settings.uiZoomPercent ?? 100));
+    setLocalNotify(settings.localReplyNotifyEnabled !== false);
   }, [settings]);
 
   if (!settings) return null;
@@ -211,6 +216,7 @@ function GeneralPane({ onSaved }: { onSaved: () => void }) {
         replySoundPreset: settings.replySoundPreset,
         replySoundVolume: settings.replySoundVolume,
         notifyOnlyWhenBackground: settings.notifyOnlyWhenBackground,
+        localReplyNotifyEnabled: localNotify,
         downloadDirectory: downloadDirectory !== (settings.downloadDirectory ?? "") ? downloadDirectory : undefined,
         domesticDirectEnabled: settings.domesticDirectEnabled,
         domesticDirectRules: settings.domesticDirectRules,
@@ -221,6 +227,49 @@ function GeneralPane({ onSaved }: { onSaved: () => void }) {
       setError(String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  // v36.2：本地消息提醒开关即时保存（点一下立刻生效，无需再点底部保存）。
+  const toggleLocalNotify = async (next: boolean) => {
+    const prev = localNotify;
+    setLocalNotify(next);
+    setLocalNotifyHint("");
+    setError("");
+    if (next) {
+      const perm = await requestLocalNotifyPermission();
+      if (perm === "granted") setLocalNotifyHint(t("已授权本地通知：新回复到达时会弹本地通知并轻量震动"));
+      else if (perm === "denied") setLocalNotifyHint(t("系统通知权限被拒绝：仅保留轻量震动与未读角标（可在系统设置里重新允许通知）"));
+      else if (perm === "unsupported") setLocalNotifyHint(t("当前环境不支持系统本地通知：新回复到达时会轻量震动并显示未读角标"));
+      else setLocalNotifyHint(t("本地消息提醒已开启（新回复到达时轻量提示）"));
+    } else {
+      setLocalNotifyHint(t("本地消息提醒已关闭：不再触发本地通知与震动，未读角标照常显示"));
+    }
+    try {
+      const snap = await api.updateAppSettings({
+        minimizeToTray,
+        preventSleep,
+        globalShortcut: globalShortcut.trim(),
+        autoApprove: settings?.autoApprove,
+        isolateSameProxyKeepAlive: settings?.isolateSameProxyKeepAlive,
+        maxWarmDesktopViews: settings?.maxWarmDesktopViews,
+        idleReclaimMins: settings?.idleReclaimMins,
+        silentSyncIntervalMins: settings?.silentSyncIntervalMins,
+        enableProtocolTransport: settings?.enableProtocolTransport,
+        uiZoomPercent: zoom,
+        replyNotificationEnabled: settings?.replyNotificationEnabled,
+        replySoundEnabled: settings?.replySoundEnabled,
+        replySoundPreset: settings?.replySoundPreset,
+        replySoundVolume: settings?.replySoundVolume,
+        notifyOnlyWhenBackground: settings?.notifyOnlyWhenBackground,
+        localReplyNotifyEnabled: next,
+        domesticDirectEnabled: settings?.domesticDirectEnabled,
+        domesticDirectRules: settings?.domesticDirectRules,
+      });
+      acceptSnapshot(snap);
+    } catch (err) {
+      setLocalNotify(prev);
+      setError(String(err));
     }
   };
 
@@ -293,6 +342,16 @@ function GeneralPane({ onSaved }: { onSaved: () => void }) {
         <label className="switch-row">
           <span>{t("防止电脑休眠（运行期间保持系统唤醒）")}</span>
           <Switch checked={preventSleep} onChange={setPreventSleep} disabled={saving} />
+        </label>
+        <label className="switch-row local-reply-notify-row">
+          <span>
+            {t("本地消息提醒")}
+            <span className="switch-sub">
+              {t("新回复到达时触发本地提示、本地通知（已授权时）与轻量震动；关闭后不再提醒或震动，仅保留未读角标。未签名 iOS 版无远程后台推送。")}
+            </span>
+            {localNotifyHint ? <span className="switch-sub local-reply-notify-hint">{localNotifyHint}</span> : null}
+          </span>
+          <Switch checked={localNotify} onChange={(v) => void toggleLocalNotify(v)} disabled={saving} />
         </label>
       </div>
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}
@@ -1092,7 +1151,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v36.1</div>
+          <div className="settings-nav-footer">Helm v36.2</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

@@ -6,6 +6,7 @@ import {
   clearStage,
   confirmAction,
   notifyInlineError,
+  setSidebarCollapsed,
   switchToAccount,
   toggleDetailDrawer,
   useStore,
@@ -27,6 +28,7 @@ import {
 import { shortRoutePillLabel as shortRoute } from "../lib/format";
 import { formatChatDividerTime } from "../lib/format";
 import { forceResyncCurrentFp } from "../lib/fp";
+import { useIosEdgeSwipe } from "../lib/ios";
 import { CueAgentAvatar, CueHeaderBar } from "./CueHeaderBar";
 import { MessageList } from "./MessageList";
 import { Composer, clearDraft } from "./Composer";
@@ -105,6 +107,8 @@ export function DirectChatPane({
   const fpState = useFpAccountState(acc.uuid);
   const platform = snapshot.platform;
   const supportsMode = supportsLightweightMode(acc, platform);
+  // v36.2：iOS 详情页左边缘右滑返回账号/会话列表抽屉（桌面端不绑定，零开销）。
+  useIosEdgeSwipe(() => setSidebarCollapsed(false), platform === "ios" && !compact);
 
   const [sending, setSending] = useState(false);
   const [stageError, setStageError] = useState("");

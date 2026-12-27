@@ -33,6 +33,7 @@ import { SplitLayout } from "./SplitLayout";
 import { DetailDrawer } from "./DetailDrawer";
 import { AccountAvatar, EmptyState, IconButton, PresenceDot, Segmented, Spinner } from "./common";
 import { Icon } from "./Icons";
+import { useActivePoll } from "../lib/activePoll";
 import { t, tBackend } from "../i18n";
 
 function quotaPillText(acc: AccountRecord): string {
@@ -104,18 +105,10 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
   const status: "running" | "launching" | "sleeping" = launching || fp.state === null ? "launching" : running ? "running" : "sleeping";
   const statusText = fp.state === null && !launching ? t("查询中…") : launching ? t("启动中") : running ? t("浏览器窗口运行中") : t("已休眠释放");
 
-  // v32.3：实时状态——每 2 秒（以及窗口重新聚焦时）查一次内核运行表：
+  // v32.3：实时状态——查一次内核运行表：
   // 手动点浏览器窗口 × 关闭 → 卡片立即变「已休眠释放」；打开成功 → 变「浏览器窗口运行中」。
-  useEffect(() => {
-    if (!isWindows) return;
-    const timer = window.setInterval(() => fp.reload(), 2000);
-    const onFocus = () => fp.reload();
-    window.addEventListener("focus", onFocus);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener("focus", onFocus);
-    };
-  }, [isWindows, fp.reload]);
+  // v36.2 流畅度：原 2 秒无条件轮询改为「仅窗口可见且聚焦时 8 秒一次 + 切回前台/聚焦立即补一次」。
+  useActivePoll(() => fp.reload(), 8000, isWindows);
 
   // 「启动中」最多显示 6 秒，或等运行表确实返回 running。
   useEffect(() => {
@@ -530,11 +523,8 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
   const isWindows = snapshot.platform === "windows";
   const running = Boolean(fp.state?.running);
 
-  useEffect(() => {
-    if (!isWindows) return;
-    const timer = window.setInterval(() => fp.reload(), 2000);
-    return () => window.clearInterval(timer);
-  }, [isWindows, fp.reload]);
+  // v36.2 流畅度：等待授权窗口状态同样改为仅活跃时 8 秒轮询 + 切回前台立即补一次。
+  useActivePoll(() => fp.reload(), 8000, isWindows);
 
   // v35.3：「我已登录，同步 Cookie / 切协议」——不重开 / 不重启浏览器窗口，
   // 后台只读同步 Moltskin 资料目录里的最新 Cookie 并立即探测登录态。

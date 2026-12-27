@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DirectUploadAttachment, GroupChatMessage, GroupChatRecord, ManagerSnapshot } from "../types";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, clearStage, confirmAction, notifyInlineError, setModal, toggleDetailDrawer } from "../lib/store";
+import { acceptSnapshot, clearStage, confirmAction, notifyInlineError, setModal, setSidebarCollapsed, toggleDetailDrawer } from "../lib/store";
+import { useIosEdgeSwipe } from "../lib/ios";
 import { formatChatDividerTime } from "../lib/format";
 import { localizeAccountAlias } from "../lib/quota";
 import { MessageList } from "./MessageList";
@@ -19,6 +20,8 @@ type GroupOptimisticBatch = {
 };
 
 export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; snapshot: ManagerSnapshot }) {
+  // v36.2：iOS 群聊详情页左边缘右滑返回列表抽屉（桌面端不绑定，零开销）。
+  useIosEdgeSwipe(() => setSidebarCollapsed(false), snapshot.platform === "ios");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   // v36.1：群聊乐观秒上屏（对齐单聊）：点击发送瞬间立即渲染自己的蓝气泡 + 各回复成员的「思考中…」占位。

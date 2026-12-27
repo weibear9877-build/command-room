@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import * as api from "../lib/ipc";
 import { acceptSnapshot, confirmAction, useStore } from "../lib/store";
 import type {
   AppSettings,
+  CfRoomMeta,
+  CfSyncEstimate,
   CloudSyncRequestConfig,
   ImportSyncBundleResponse,
   LanSyncShareInfo,
@@ -52,7 +54,25 @@ function fmtTime(ms?: number | null): string {
   }
 }
 
-// ============ v35：Cloudflare Worker 实时同步卡片 ============
+// ============ v35/v36.2：Cloudflare Worker 实时同步卡片 ============
+const DEFAULT_CF_CONTENT = {
+  accountsAndCookies: true,
+  proxies: true,
+  settings: true,
+  groupDefs: true,
+  chatText: true,
+  chatMedia: true,
+};
+
+function fmtMB(bytes?: number | null): string {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0 MB";
+  const mb = n / (1024 * 1024);
+  if (mb < 0.01) return "<0.01 MB";
+  if (mb < 10) return `${mb.toFixed(2)} MB`;
+  return `${mb.toFixed(1)} MB`;
+}
+
 function CloudflareSyncCard() {
   const snapshot = useStore((s) => s.snapshot);
   const settings = snapshot?.settings;
@@ -63,11 +83,80 @@ function CloudflareSyncCard() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [showHelp, setShowHelp] = useState(false);
+  const [meta, setMeta] = useState<CfRoomMeta | null>(null);
+  const [metaBusy, setMetaBusy] = useState(false);
+  const [metaErr, setMetaErr] = useState("");
+  const [estimate, setEstimate] = useState<CfSyncEstimate | null>(null);
+  const [estimateBusy, setEstimateBusy] = useState(false);
+  const [estimateErr, setEstimateErr] = useState("");
+  const [toggling, setToggling] = useState("");
 
   useEffect(() => {
     setUrl(settings?.cfSync?.url ?? "");
     setPass(settings?.cfSync?.passphrase ?? "");
   }, [settings?.cfSync?.url, settings?.cfSync?.passphrase]);
+
+  const savedUrl = (settings?.cfSync?.url ?? "").trim();
+  const savedPass = (settings?.cfSync?.passphrase ?? "").trim();
+  const canQuery = savedUrl.length > 0 && savedPass.length >= 4;
+
+  const refreshMeta = async (silent = false) => {
+    if (!canQuery || metaBusy) return;
+    setMetaBusy(true);
+    if (!silent) setMetaErr("");
+    try {
+      const m = await api.cfSyncRoomMeta();
+      setMeta(m);
+      setMetaErr("");
+    } catch (err) {
+      if (!silent) setMetaErr(String(err));
+    } finally {
+      setMetaBusy(false);
+    }
+  };
+
+  // 打开卡片（或保存地址/口令后）自动刷新一次云端占用（只读 /meta，很轻量）。
+  useEffect(() => {
+    if (!canQuery) {
+      setMeta(null);
+      return;
+    }
+    void refreshMeta(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canQuery]);
+
+  const content = { ...DEFAULT_CF_CONTENT, ...(settings?.cfSync?.content ?? {}) };
+  const toggleContent = async (key: keyof typeof DEFAULT_CF_CONTENT, label: string) => {
+    if (toggling) return;
+    const next = { ...content, [key]: !content[key] };
+    setToggling(key);
+    setError("");
+    try {
+      acceptSnapshot(await api.cfSyncSetContent(next));
+      setNotice(
+        next[key]
+          ? t("已勾选「{0}」：下次推送会包含它，拉取也会合并它", label)
+          : t("已取消「{0}」：下次推送不带它，拉取也不合并它（本机已有数据绝不删除）", label)
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setToggling("");
+    }
+  };
+
+  const estimateSizes = async () => {
+    if (estimateBusy) return;
+    setEstimateBusy(true);
+    setEstimateErr("");
+    try {
+      setEstimate(await api.cfSyncEstimateSizes());
+    } catch (err) {
+      setEstimateErr(String(err));
+    } finally {
+      setEstimateBusy(false);
+    }
+  };
 
   const run = async (tag: string, fn: () => Promise<void>) => {
     if (busy) return;
@@ -93,6 +182,32 @@ function CloudflareSyncCard() {
         : t("未开启");
   const stateClass = status?.connected ? "on" : status?.connecting ? "wait" : enabled ? "idle" : "off";
 
+  const contentItems: Array<{ key: keyof typeof DEFAULT_CF_CONTENT; label: string; hint: string }> = [
+    { key: "accountsAndCookies", label: t("账号与登录态（Cookie）"), hint: t("账号列表、登录 Cookie、OAuth 凭据、指纹种子、Pickle 短票") },
+    { key: "proxies", label: t("代理与代理池配置"), hint: t("账号绑定的代理、代理池与订阅节点") },
+    { key: "settings", label: t("软件设置与界面偏好"), hint: t("应用配置、Google Drive 授权、提示词模板与笔记") },
+    { key: "groupDefs", label: t("群聊名单与配置"), hint: t("群成员、角色、工作流与自动化设置") },
+    { key: "chatText", label: t("协议聊天记录（纯文字）"), hint: t("单聊与群聊的纯文字消息") },
+    { key: "chatMedia", label: t("聊天里的图片与附件"), hint: t("消息内联图片/附件与随包附件（不影响文字消息）") },
+  ];
+  const estimateValue = (key: keyof typeof DEFAULT_CF_CONTENT): number => {
+    if (!estimate) return 0;
+    switch (key) {
+      case "accountsAndCookies":
+        return estimate.accountsAndCookies;
+      case "proxies":
+        return estimate.proxies;
+      case "settings":
+        return estimate.settings;
+      case "groupDefs":
+        return estimate.groupDefs;
+      case "chatText":
+        return estimate.chatText;
+      case "chatMedia":
+        return estimate.chatMedia;
+    }
+  };
+
   return (
     <div className="card sync-card cf-sync-card">
       <div className="card-title">
@@ -101,8 +216,105 @@ function CloudflareSyncCard() {
         <span className="sync-state-text">{stateText}</span>
       </div>
       <div className="card-sub">
-        {t("填 Worker 地址 + 房间加密口令后开启：账号配置、代理、Cookie、内核版本号与本地协议聊天记录全部在本机 AES-256-GCM 加密后实时互通；Worker 只转发密文，看不到任何明文。Windows 与 iOS 通用，两端填同一个口令即可。")}
+        {t("填 Worker 地址 + 房间加密口令后开启：账号配置、代理、Cookie、内核版本号与本地协议聊天记录全部在本机 AES-256-GCM 加密后按 2MB 分段实时互通；Worker 只转发密文，看不到任何明文。Windows 与 iOS 通用，两端填同一个口令即可。")}
       </div>
+
+      {/* v36.2：云端占用面板（GET /meta） */}
+      <div className="cf-usage-panel">
+        <div className="cf-usage-head">
+          <span className="cf-usage-title">{t("云端占用")}</span>
+          <span className="cf-usage-actions">
+            <button
+              type="button"
+              className="btn sm"
+              disabled={!canQuery || metaBusy}
+              onClick={() => void refreshMeta(false)}
+            >
+              {metaBusy ? t("刷新中…") : t("刷新占用")}
+            </button>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={estimateBusy}
+              onClick={() => void estimateSizes()}
+            >
+              {estimateBusy ? t("估算中…") : t("预估各类体积")}
+            </button>
+          </span>
+        </div>
+        {meta ? (
+          <div className="cf-usage-grid">
+            <div className="cf-usage-item">
+              <span>{t("云端总占用")}</span>
+              <strong>{meta.hasSnapshot ? fmtMB(meta.totalBytes || meta.ciphertextLength) : t("暂无快照")}</strong>
+            </div>
+            <div className="cf-usage-item">
+              <span>{t("分块数")}</span>
+              <strong>{meta.hasSnapshot ? t("{0} 块", meta.chunkCount) : "0"}</strong>
+            </div>
+            <div className="cf-usage-item">
+              <span>{t("代号")}</span>
+              <strong>{meta.hasSnapshot ? `#${meta.generation}` : "-"}</strong>
+            </div>
+            <div className="cf-usage-item wide">
+              <span>{t("上次推送设备 / 时间")}</span>
+              <strong>
+                {meta.hasSnapshot
+                  ? `${meta.deviceName || meta.deviceId || t("未知设备")}${meta.platform ? ` · ${meta.platform}` : ""} · ${fmtTime(meta.updatedAt)}`
+                  : "-"}
+              </strong>
+            </div>
+          </div>
+        ) : (
+          <div className="card-sub cf-usage-empty">
+            {canQuery
+              ? t("点「刷新占用」查看云端当前占用与上次推送设备")
+              : t("填好并保存 Worker 地址与房间加密口令后，这里会显示云端当前总占用、分块数与上次推送设备")}
+          </div>
+        )}
+        {metaErr ? <div className="inline-error">{tBackend(metaErr)}</div> : null}
+        {estimate ? (
+          <div className="cf-estimate-grid">
+            {contentItems.map((item) => (
+              <div key={item.key} className={`cf-estimate-item ${content[item.key] ? "" : "off"}`}>
+                <span>{item.label}</span>
+                <strong>{fmtMB(estimateValue(item.key))}</strong>
+              </div>
+            ))}
+            <div className="cf-estimate-item total">
+              <span>{t("合计")}</span>
+              <strong>
+                {fmtMB(estimate.totalBytes)} · {t("{0} 块", estimate.chunkCount)}
+              </strong>
+            </div>
+          </div>
+        ) : null}
+        {estimateErr ? <div className="inline-error">{tBackend(estimateErr)}</div> : null}
+      </div>
+
+      {/* v36.2：6 项独立同步内容勾选项（推送与拉取共用；取消勾选绝不删除本机数据） */}
+      <div className="cf-content-panel">
+        <div className="cf-content-title">{t("同步内容（推送 / 拉取共用）")}</div>
+        <div className="cf-content-grid">
+          {contentItems.map((item) => (
+            <label key={item.key} className="switch-row cf-content-row" title={item.hint}>
+              <span>
+                {item.label}
+                <span className="switch-sub">{item.hint}</span>
+              </span>
+              <Switch
+                checked={content[item.key]}
+                disabled={Boolean(busy) || Boolean(toggling)}
+                onChange={() => void toggleContent(item.key, item.label)}
+              />
+            </label>
+          ))}
+        </div>
+        <div className="field-hint">
+          {t("取消勾选只影响本次推送上云的内容和拉取合并的字段，绝不删除本机已有的任何数据。")}
+        </div>
+      </div>
+
       <div className="kv-row">
         <span className="kv-label">{t("Worker 地址")}</span>
         <input
@@ -133,6 +345,7 @@ function CloudflareSyncCard() {
             void run("start", async () => {
               acceptSnapshot(await api.cfSyncStart(url.trim(), pass));
               setNotice(t("已开启 Cloudflare Worker 实时同步"));
+              void refreshMeta(true);
             })
           }
         >
@@ -159,6 +372,7 @@ function CloudflareSyncCard() {
             void run("now", async () => {
               acceptSnapshot(await api.cfSyncSyncNow());
               setNotice(t("已立即同步一次"));
+              void refreshMeta(true);
             })
           }
         >
@@ -178,6 +392,7 @@ function CloudflareSyncCard() {
                 void run("clear", async () => {
                   acceptSnapshot(await api.cfSyncClearRoom());
                   setNotice(t("已清空云端房间数据（本机数据未受影响）"));
+                  void refreshMeta(true);
                 });
               }
             );
@@ -201,7 +416,7 @@ function CloudflareSyncCard() {
       {showHelp ? (
         <ol className="sync-help-list">
           <li>{t("登录 Cloudflare 控制台 → Workers & Pages → Create → Create Worker，名字随意（如 helm-sync），点 Deploy。")}</li>
-          <li>{t("点 Edit code，把仓库 scripts/cloudflare-sync-worker.js 的全部内容粘贴进去覆盖默认代码，点 Deploy。")}</li>
+          <li>{t("点 Edit code，把仓库 scripts/cloudflare-sync-worker.js 的全部内容粘贴进去覆盖默认代码，点 Deploy（v36.2 起支持 2MB 分段上传/拉取与云端占用查询）。")}</li>
           <li>{t("进入该 Worker → Settings → Bindings → 添加 Durable Object：变量名 HELM_SYNC_ROOM、类名 HelmSyncRoom（免费套餐选 SQLite 存储）。")}</li>
           <li>{t("Settings → Runtime（或 Migrations）→ 加一条迁移：tag 填 v1，new_sqlite_classes 填 HelmSyncRoom，保存并 Deploy。")}</li>
           <li>{t("回到 Worker 概览复制 https://helm-sync.xxx.workers.dev 地址，填到上面的「Worker 地址」，再在电脑端与 iPhone 端填同一个「房间加密口令」并开启即可。")}</li>
@@ -660,6 +875,9 @@ function BackupFileCard() {
   const [includeProxy, setIncludeProxy] = useState(true);
   const [includeFull, setIncludeFull] = useState(true);
   const [bundleDraft, setBundleDraft] = useState("");
+  const [pickedFile, setPickedFile] = useState<{ name: string; size: number } | null>(null);
+  const pickedContentRef = useRef<string>("");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -678,11 +896,53 @@ function BackupFileCard() {
     }
   };
 
+  const importBundleText = async (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      throw new Error(t("备份内容为空，请重新选择 .maam 文件"));
+    }
+    const res = await api.importSyncBundle({
+      bundleJson: trimmed,
+      passphrase: pass.trim(),
+      includeProxy,
+      includeFullConfig: includeFull,
+    });
+    acceptSnapshot(res.snapshot);
+    setNotice(t("已导入并合并：{0}", summaryText(res.summary)));
+  };
+
+  // v36.2：直接选择 .maam 文件读取内容导入（避免手动粘贴几十 MB 密文导致手机卡死）。
+  const onPickFile = (ev: ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!file) return;
+    void run("pick", async () => {
+      const text = await file.text();
+      pickedContentRef.current = text;
+      setBundleDraft("");
+      setPickedFile({ name: file.name, size: file.size });
+      const trimmed = text.trim();
+      if (!trimmed) {
+        throw new Error(t("文件内容为空：{0}", file.name));
+      }
+      if (pass.trim().length < 4) {
+        setNotice(
+          t("已读取文件 {0}（{1}）。请先填写上面的「备份口令」，再点「导入已选文件并合并」。", file.name, fmtMB(file.size))
+        );
+        return;
+      }
+      setNotice(t("已读取文件 {0}（{1}），正在导入并合并…", file.name, fmtMB(file.size)));
+      await importBundleText(trimmed);
+    });
+  };
+
+  const hasContent = Boolean(bundleDraft.trim() || pickedContentRef.current.trim());
+
   return (
     <div className="card sync-card">
       <div className="card-title">{t("加密备份文件（导入 / 导出）")}</div>
       <div className="card-sub">
-        {t("导出一份 .maam 加密备份文件（AES-256-GCM），可自行通过隔空投送 / 文件 / 微信传到另一台设备，在本页粘贴导入合并。")}
+        {t("导出一份 .maam 加密备份文件（AES-256-GCM），可自行通过隔空投送 / 文件 / 微信传到另一台设备；可以直接选择 .maam 文件导入，也可以把内容粘贴到下面导入合并。")}
       </div>
       <div className="kv-row">
         <span className="kv-label">{t("备份口令")}</span>
@@ -717,6 +977,8 @@ function BackupFileCard() {
                 includeProxy,
                 includeFullConfig: includeFull,
               });
+              pickedContentRef.current = "";
+              setPickedFile(null);
               setBundleDraft(res.bundleJson);
               setNotice(
                 res.savedPath
@@ -728,33 +990,53 @@ function BackupFileCard() {
         >
           {busy === "export" ? t("导出中…") : t("导出加密备份")}
         </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".maam,.json,.txt"
+          className="sync-file-input"
+          onChange={onPickFile}
+        />
+        <button
+          type="button"
+          className="btn"
+          disabled={Boolean(busy)}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          {busy === "pick" ? t("读取中…") : t("选择 .maam 文件")}
+        </button>
         <button
           type="button"
           className="btn primary"
-          disabled={Boolean(busy) || pass.trim().length < 4 || !bundleDraft.trim()}
+          disabled={Boolean(busy) || pass.trim().length < 4 || !hasContent}
           onClick={() =>
             void run("import", async () => {
-              const res = await api.importSyncBundle({
-                bundleJson: bundleDraft.trim(),
-                passphrase: pass.trim(),
-                includeProxy,
-                includeFullConfig: includeFull,
-              });
-              acceptSnapshot(res.snapshot);
-              setNotice(t("已导入并合并：{0}", summaryText(res.summary)));
+              const raw = bundleDraft.trim() || pickedContentRef.current.trim();
+              await importBundleText(raw);
             })
           }
         >
-          {busy === "import" ? t("导入中…") : t("导入上面的加密备份并合并")}
+          {busy === "import" ? t("导入中…") : pickedFile && !bundleDraft.trim() ? t("导入已选文件并合并") : t("导入上面的加密备份并合并")}
         </button>
       </div>
+      {pickedFile ? (
+        <div className="card-sub cf-picked-file">
+          {t("已选文件：{0}（{1}）", pickedFile.name, fmtMB(pickedFile.size))}
+        </div>
+      ) : null}
       <textarea
         className="textarea mono sync-bundle-text"
         rows={4}
-        placeholder={t("把 .maam 备份文件的全部内容粘贴到这里，再点「导入上面的加密备份并合并」")}
+        placeholder={t("或把 .maam 备份文件的全部内容粘贴到这里，再点「导入上面的加密备份并合并」")}
         value={bundleDraft}
         disabled={Boolean(busy)}
-        onChange={(ev) => setBundleDraft(ev.target.value)}
+        onChange={(ev) => {
+          setBundleDraft(ev.target.value);
+          if (ev.target.value.trim()) {
+            pickedContentRef.current = "";
+            setPickedFile(null);
+          }
+        }}
       />
       {notice ? <div className="result-box">{notice}</div> : null}
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}

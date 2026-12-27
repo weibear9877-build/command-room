@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useActivePoll } from "../lib/activePoll";
 import type { AccountRecord, ManagerSnapshot } from "../types";
 import * as api from "../lib/ipc";
 import {
@@ -71,11 +72,8 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
   const suppressClickRef = useRef(0);
 
   // Web accounts in a split slot: keep the live running status fresh while visible.
-  useEffect(() => {
-    if (!acc || native || snapshot.platform !== "windows") return;
-    const timer = window.setInterval(() => fp.reload(), 2000);
-    return () => window.clearInterval(timer);
-  }, [acc, native, snapshot.platform, fp.reload]);
+  // v36.2 流畅度：原 2 秒无条件轮询改为「仅窗口可见且聚焦时 8 秒一次 + 切回前台/聚焦立即补一次」。
+  useActivePoll(() => fp.reload(), 8000, Boolean(acc && !native && snapshot.platform === "windows"));
 
   useEffect(() => {
     if (!launching) return;

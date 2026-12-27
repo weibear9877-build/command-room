@@ -609,6 +609,60 @@ export function Sidebar() {
   const [quotaHover, setQuotaHover] = useState<QuotaHoverState | null>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
   const sidebarRef = useRef<HTMLElement | null>(null);
+  // v36.2：iOS 移动端列表下拉 / 顶部按钮手动刷新（状态 + 代理延迟）。
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const [iosRefreshing, setIosRefreshing] = useState(false);
+  const [iosPull, setIosPull] = useState(0);
+  const iosPullStartRef = useRef<number | null>(null);
+  const iosPullDistRef = useRef(0);
+  const isIosPlatform = snapshot?.platform === "ios";
+  const refreshIosList = useCallback(async () => {
+    if (iosRefreshing) return;
+    setIosRefreshing(true);
+    try {
+      acceptSnapshot(await api.getManagerState());
+      await retestProxyLatencies();
+    } catch (err) {
+      notifyInlineError(err);
+    } finally {
+      window.setTimeout(() => setIosRefreshing(false), 260);
+    }
+  }, [iosRefreshing]);
+  const onIosListTouchStart = useCallback((ev: React.TouchEvent<HTMLDivElement>) => {
+    if (!isIosPlatform || ev.touches.length !== 1) return;
+    const el = listRef.current;
+    if (el && el.scrollTop > 0) return;
+    iosPullStartRef.current = ev.touches[0].clientY;
+    iosPullDistRef.current = 0;
+  }, [isIosPlatform]);
+  const onIosListTouchMove = useCallback((ev: React.TouchEvent<HTMLDivElement>) => {
+    if (!isIosPlatform || iosPullStartRef.current === null || ev.touches.length !== 1) return;
+    const el = listRef.current;
+    if (el && el.scrollTop > 0) {
+      iosPullStartRef.current = null;
+      iosPullDistRef.current = 0;
+      setIosPull(0);
+      return;
+    }
+    const dy = ev.touches[0].clientY - iosPullStartRef.current;
+    if (dy <= 0) {
+      iosPullDistRef.current = 0;
+      setIosPull(0);
+      return;
+    }
+    // 阻尼：拉 2px 只走约 1px，最高 84px。
+    const dist = Math.min(84, Math.round(dy * 0.5));
+    iosPullDistRef.current = dist;
+    setIosPull(dist);
+  }, [isIosPlatform]);
+  const onIosListTouchEnd = useCallback(() => {
+    if (!isIosPlatform) return;
+    const dist = iosPullDistRef.current;
+    iosPullStartRef.current = null;
+    iosPullDistRef.current = 0;
+    setIosPull(0);
+    if (dist >= 52) void refreshIosList();
+  }, [isIosPlatform, refreshIosList]);
   // v35.2：卸载时清理额度悬停定时器，避免组件已卸载后回调 setState / 泄漏。
   useEffect(() => {
     return () => {
@@ -1043,6 +1097,18 @@ export function Sidebar() {
         >
           <Icon name="refresh" size={15} strokeWidth={2.1} />
         </button>
+        {isIosPlatform ? (
+          <button
+            type="button"
+            className={`sb-tool-btn sb-ios-refresh-btn ${iosRefreshing ? "testing active" : ""}`}
+            title={t("刷新状态与代理延迟")}
+            aria-label={t("刷新状态与代理延迟")}
+            aria-busy={iosRefreshing}
+            onClick={() => void refreshIosList()}
+          >
+            <Icon name="refresh" size={15} strokeWidth={2.1} />
+          </button>
+        ) : null}
         <button
           type="button"
           className={`sb-tool-btn ${quickAdd ? "active" : ""}`}
@@ -1058,7 +1124,27 @@ export function Sidebar() {
         </button>
       </div>
 
-      <div className="sb-list">
+      <div
+        className="sb-list"
+        ref={listRef}
+        onTouchStart={onIosListTouchStart}
+        onTouchMove={onIosListTouchMove}
+        onTouchEnd={onIosListTouchEnd}
+        onTouchCancel={onIosListTouchEnd}
+      >
+        {isIosPlatform && (iosPull > 0 || iosRefreshing) ? (
+          <div
+            className="ios-pull-indicator"
+            style={{ height: iosRefreshing ? 34 : iosPull }}
+            aria-live="polite"
+          >
+            {iosRefreshing
+              ? t("刷新中…")
+              : iosPull >= 52
+                ? t("松开刷新")
+                : t("下拉刷新")}
+          </div>
+        ) : null}
         {hasPinned ? (
           <div className="sb-section">
             <button type="button" className="sb-section-head" onClick={() => toggleCollapsed("__pinned__")}>
