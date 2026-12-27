@@ -4927,7 +4927,30 @@ mod imp {
     "Default/GPUCache",
   ];
 
+  /// v38（H3）：`fp_path_size_bytes` 的 30 秒内存缓存（按目录 → (时间, 字节数)），
+  /// 避免每次打开内核面板都递归遍历几千个文件。
   fn fp_path_size_bytes(path: &Path) -> u64 {
+    use std::sync::OnceLock;
+    static SIZE_CACHE: OnceLock<
+      std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (std::time::Instant, u64)>>,
+    > = OnceLock::new();
+    const SIZE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+    let cache = SIZE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = cache.lock() {
+      if let Some((at, size)) = map.get(path) {
+        if at.elapsed() < SIZE_CACHE_TTL {
+          return *size;
+        }
+      }
+    }
+    let size = fp_path_size_bytes_uncached(path);
+    if let Ok(mut map) = cache.lock() {
+      map.insert(path.to_path_buf(), (std::time::Instant::now(), size));
+    }
+    size
+  }
+
+  fn fp_path_size_bytes_uncached(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
       return 0;
     };
@@ -4940,7 +4963,7 @@ mod imp {
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
       for entry in entries.flatten() {
-        total = total.saturating_add(fp_path_size_bytes(&entry.path()));
+        total = total.saturating_add(fp_path_size_bytes_uncached(&entry.path()));
       }
     }
     total

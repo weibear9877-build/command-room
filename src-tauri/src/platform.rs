@@ -5511,6 +5511,37 @@ pub fn windows_manager_sw_flag_path(base_dir: &std::path::Path) -> std::path::Pa
 }
 
 #[cfg(windows)]
+fn read_windows_manager_sw_flag_count(flag_path: &std::path::Path) -> u32 {
+  match std::fs::read_to_string(flag_path) {
+    Ok(raw) => {
+      let trimmed = raw.trim();
+      if let Ok(n) = trimmed.parse::<u32>() {
+        n.max(1)
+      } else {
+        1
+      }
+    }
+    Err(_) => 0,
+  }
+}
+
+/// v38（H6）：记录一次 WebView2 GPU / 渲染进程崩溃（连续计数自增，上限 9）。
+/// 只有计数达到 2（连续两次崩溃）下一次启动才用软件渲染兜底 1 次。
+#[cfg(windows)]
+pub fn bump_windows_manager_sw_flag(flag_path: &std::path::Path) {
+  if let Some(parent) = flag_path.parent() {
+    let _ = std::fs::create_dir_all(parent);
+  }
+  let next = read_windows_manager_sw_flag_count(flag_path)
+    .saturating_add(1)
+    .min(9);
+  let _ = std::fs::write(flag_path, next.to_string());
+}
+
+/// v38（H6）：不再像以前那样一次 GPU 抖动就锁死 7 天 `--disable-gpu`。
+/// 默认每次启动都用 GPU；只有连续两次崩溃（标志计数 ≥ 2）才在本次启动降级为软件渲染，
+/// 并且用完立刻清掉标志（自动降级仅持续 1 次启动），重启 Helm 即恢复 GPU 加速。
+#[cfg(windows)]
 pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool {
   let flag_path = windows_manager_sw_flag_path(base_dir);
   if let Ok(v) = std::env::var("MAAM_WEBVIEW2_SW") {
@@ -5523,17 +5554,13 @@ pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool 
       _ => {}
     }
   }
-  if let Ok(meta) = std::fs::metadata(&flag_path) {
-    if let Ok(modified) = meta.modified() {
-      if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
-        if age > std::time::Duration::from_secs(7 * 24 * 3600) {
-          let _ = std::fs::remove_file(&flag_path);
-          return false;
-        }
-      }
-    }
+  let count = read_windows_manager_sw_flag_count(&flag_path);
+  if count >= 2 {
+    // 连续两次崩溃 → 本次启动用软件渲染兜底；用完即清，下次启动重新尝试 GPU。
+    let _ = std::fs::remove_file(&flag_path);
     return true;
   }
+  // 未标记或只崩过一次 → 默认 GPU（旧版遗留的 7 天锁死标志也会在这里直接失效）。
   false
 }
 
@@ -5577,10 +5604,8 @@ pub fn attach_windows_manager_recovery(webview: &tauri::Webview, sw_flag_path: s
           || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
           || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED;
         if is_fatal_render_or_gpu {
-          if let Some(parent) = flag_cb.parent() {
-            let _ = std::fs::create_dir_all(parent);
-          }
-          let _ = std::fs::write(&flag_cb, b"1");
+          // v38（H6）：不再一次抖动就锁 7 天；记录崩溃次数（连续 2 次才在下一次启动刚软件渲染兜底 1 次）。
+          bump_windows_manager_sw_flag(&flag_cb);
           if kind != COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
             && reload_count_cb.fetch_add(1, Ordering::SeqCst) < 3
           {

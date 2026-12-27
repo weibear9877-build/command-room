@@ -3286,6 +3286,78 @@ pub fn filter_sync_payload_by_selection(payload: &mut SyncBundlePayload, sel: &S
   }
 }
 
+/// v38（H4）：估算同步包 6 类内容的明文字节数（不加密、不重复打包）——供 `cf_sync_estimate_sizes`
+/// 展示每类占用，不再为了估算而全量打包 + 加密 7 次。
+/// 返回顺序：`[accounts_and_cookies, proxies, settings, group_defs, chat_text, chat_media]`。
+/// 口径与「全开密文长度 − 去掉该类后密文长度」一致：各类别按同一份 payload 的对应字段序列化字节数统计；
+/// `chat_text` 含消息正文（与之前一样包含其中的媒体），`chat_media` 仅消息里的媒体与内嵌附件，两者不互斥。
+pub fn estimate_sync_payload_categories(payload: &SyncBundlePayload) -> [u64; 6] {
+  fn json_bytes<T: serde::Serialize>(value: &T) -> u64 {
+    serde_json::to_vec(value)
+      .map(|buf| buf.len() as u64)
+      .unwrap_or(0)
+  }
+
+  let accounts = json_bytes(&payload.accounts)
+    .saturating_add(json_bytes(&payload.account_cookies))
+    .saturating_add(json_bytes(&payload.dot_oauth_credentials))
+    .saturating_add(json_bytes(&payload.fp_seeds))
+    .saturating_add(json_bytes(&payload.pickle_short_tickets))
+    .saturating_add(json_bytes(&payload.external_agents));
+
+  let mut proxies = json_bytes(&payload.proxy_pools);
+  for acc in &payload.accounts {
+    proxies = proxies.saturating_add(json_bytes(&(
+      &acc.proxy_url,
+      acc.proxy_via_relay,
+      &acc.proxy_pool_id,
+      &acc.proxy_pool_node_id,
+      &acc.proxy_session_nonce,
+    )));
+  }
+
+  let settings = json_bytes(&payload.app_config)
+    .saturating_add(json_bytes(&payload.synced_google_drive))
+    .saturating_add(json_bytes(&payload.prompt_templates))
+    .saturating_add(json_bytes(&payload.notes))
+    .saturating_add(json_bytes(&payload.custom_providers))
+    .saturating_add(json_bytes(&payload.provider_order));
+
+  let mut group_defs = 0u64;
+  let mut chat_text = 0u64;
+  let mut chat_media = 0u64;
+  for grp in &payload.group_chats {
+    group_defs = group_defs.saturating_add(json_bytes(&(
+      &grp.members,
+      &grp.member_roles,
+      &grp.thread_bindings,
+      &grp.commander,
+      &grp.shared_context,
+      &grp.shared_skills,
+      &grp.task_cards,
+      &grp.relay_templates,
+    )));
+    chat_text = chat_text.saturating_add(json_bytes(&grp.messages));
+    for msg in &grp.messages {
+      chat_media = chat_media.saturating_add(json_bytes(&msg.media));
+    }
+  }
+  chat_text = chat_text.saturating_add(json_bytes(&payload.direct_chats));
+  for dc in &payload.direct_chats {
+    for msg in &dc.messages {
+      chat_media = chat_media.saturating_add(json_bytes(&msg.media));
+    }
+    for topic in &dc.archived_topics {
+      for msg in &topic.messages {
+        chat_media = chat_media.saturating_add(json_bytes(&msg.media));
+      }
+    }
+  }
+  chat_media = chat_media.saturating_add(json_bytes(&payload.sync_media_blobs));
+
+  [accounts, proxies, settings, group_defs, chat_text, chat_media]
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

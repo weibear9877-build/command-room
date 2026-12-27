@@ -1530,7 +1530,7 @@ async fn set_modal_active(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   active: bool,
-) -> Result<ManagerSnapshot, String> {
+) -> Result<Option<ManagerSnapshot>, String> {
   mgr.set_modal_active(&app, active).await
 }
 
@@ -4451,7 +4451,10 @@ async fn scan_old_fp_kernels(
     return Err("仅账号管理页可以扫描旧内核".to_string());
   }
   let app_data_dir = mgr.app_data_dir().await;
-  Ok(fp_browser::scan_old_fp_kernels(&app_data_dir))
+  // v38（H3）：递归统计旧内核目录大小很重，放到 spawn_blocking，不堵 tokio 工作线程。
+  tokio::task::spawn_blocking(move || fp_browser::scan_old_fp_kernels(&app_data_dir))
+    .await
+    .map_err(|e| format!("扫描旧内核失败: {e}"))
 }
 
 /// v30（问题 #8）：一键清理旧内核（动态白名单；硬红线保护当前内核与当前数据目录）。
@@ -4473,7 +4476,10 @@ async fn list_fp_kernels(webview: tauri::Webview) -> Result<fp_browser::Installe
   if webview.label() != "manager" {
     return Err("仅账号管理页可以查看已安装内核".to_string());
   }
-  Ok(fp_browser::list_installed_fp_kernels())
+  // v38（H3）：枚举 %LOCALAPPDATA% 并对每个内核目录递归统计体积很重，放到 spawn_blocking。
+  tokio::task::spawn_blocking(fp_browser::list_installed_fp_kernels)
+    .await
+    .map_err(|e| format!("读取已安装内核失败: {e}"))
 }
 
 /// v31.17：一键切换当前使用的指纹内核（只持久化选择，绝不动账号资料/Cookie/代理/时区/FP # 种子）。
@@ -4767,7 +4773,7 @@ async fn get_media_cache_overview(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以读取协议缓存".to_string());
   }
-  Ok(mgr.media_cache_overview().await)
+  mgr.media_cache_overview().await
 }
 
 /// v33.2：「协议缓存」文件明细（filter: all / image / document / other）。
@@ -5244,10 +5250,8 @@ pub fn run() {
         ) {
           Ok(wv) => (win_use_sw, wv),
           Err(_) if !win_use_sw => {
-            if let Some(parent) = win_sw_flag_path.parent() {
-              let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&win_sw_flag_path, b"1");
+            // v38（H6）：只记录一次崩溃计数（连续 2 次才在下一次启动降级软件渲染）。
+            platform::bump_windows_manager_sw_flag(&win_sw_flag_path);
             (
               true,
               main_window.add_child(
@@ -5286,10 +5290,7 @@ pub fn run() {
             if MANAGER_UI_MOUNTED.load(Ordering::SeqCst) || win_in_sw {
               return;
             }
-            if let Some(parent) = sw_flag_wd.parent() {
-              let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&sw_flag_wd, b"1");
+            platform::bump_windows_manager_sw_flag(&sw_flag_wd);
             if let Some(old_wv) = app_wd.get_webview("manager") {
               let _ = old_wv.close();
             }
