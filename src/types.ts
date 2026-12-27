@@ -37,11 +37,52 @@ export interface SelfHostedSyncStatus {
   lastError: string | null;
 }
 
+/** v36.2：Cloudflare 同步 6 项独立内容勾选（推送与拉取共用同一套持久化选择）。 */
+export interface SyncContentSelection {
+  accountsAndCookies: boolean;
+  proxies: boolean;
+  settings: boolean;
+  groupDefs: boolean;
+  chatText: boolean;
+  chatMedia: boolean;
+}
+
+/** v36.2：云端占用面板数据（GET /meta，不含密文）。 */
+export interface CfRoomMeta {
+  hasSnapshot: boolean;
+  totalBytes: number;
+  ciphertextLength: number;
+  totalChars: number;
+  chunkCount: number;
+  chunkChars: number;
+  generation: number;
+  updatedAt: number;
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  uploadInProgress?: boolean;
+}
+
+/** v36.2：推送前每类内容预估体积（字节）。 */
+export interface CfSyncEstimate {
+  accountsAndCookies: number;
+  proxies: number;
+  settings: number;
+  groupDefs: number;
+  chatText: number;
+  chatMedia: number;
+  totalBytes: number;
+  chunkCount: number;
+  chunkChars: number;
+}
+
 /** v35：Cloudflare Worker 实时同步（Windows / iOS 通用）持久化配置。 */
 export interface CfSyncConfig {
   enabled: boolean;
   url: string;
   passphrase: string;
+  /** v36.2：6 项独立内容勾选（缺省 = 全开，与旧版行为一致）。 */
+  content?: SyncContentSelection;
 }
 
 /** v35：Cloudflare Worker 实时同步运行状态。 */
@@ -383,6 +424,8 @@ export interface AppSettings {
   replySoundCustomName?: string | null;
   replySoundCustomDataUrl?: string | null;
   notifyOnlyWhenBackground?: boolean;
+  /** v36.2：本地消息提醒总开关（新回复提示 / 本地通知 / 轻量震动）。 */
+  localReplyNotifyEnabled?: boolean;
   aiNoteAccessEnabled?: boolean;
   relayProxy?: RelayProxyConfig;
   webdav?: WebDavConfig;

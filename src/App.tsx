@@ -13,6 +13,7 @@ import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import { Stage } from "./components/Stage";
 import { Dock } from "./components/Dock";
+import { IosTabBar } from "./components/IosTabBar";
 import { AccountModal } from "./components/AccountModal";
 import { GroupModal, ConfirmModal } from "./components/GroupModal";
 import { SettingsModal } from "./components/SettingsModal";
@@ -162,9 +163,16 @@ export function App() {
     };
     syncObserved();
     // v32.2: no document.body MutationObserver any more (it fired on every streamed message token
-    // and kept the renderer busy). A lightweight 800ms re-attach check is enough when React swaps
-    // stage containers; ctx changes and explicit resync events re-attach immediately too.
-    const reattachTimer = window.setInterval(syncObserved, 800);
+    // and kept the renderer busy).
+    // v36.2 流畅度：原 800ms 无条件重新扫描 DOM 改为 4s 且仅在窗口可见时执行（切回前台立即补一次），
+    // 避免后台/空闲时白吃 CPU。
+    const reattachTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") syncObserved();
+    }, 4000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") syncObserved();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     // v32.2: DPI / display scale changes (125% ↔ 150% ↔ 100%, moving between monitors).
     let dprQuery: MediaQueryList | null = null;
     const onDprChange = () => {
@@ -182,6 +190,7 @@ export function App() {
       window.removeEventListener("commandroom:fp-force-resync", onForce);
       window.removeEventListener("resize", onResync);
       window.clearInterval(reattachTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (dprQuery) dprQuery.removeEventListener("change", onDprChange);
       ro?.disconnect();
     };
@@ -193,13 +202,15 @@ export function App() {
   }, [ctx.stageKind, ctx.splitMode, ctx.activeAccount?.uuid]);
 
   const platform = snapshot?.platform ?? "";
+  const isIosPlatform = platform === "ios";
+  const dockVisible = isIosPlatform ? Boolean(snapshot) : showDock;
   const modal = useStore((s) => s.modal);
   const confirm = useStore((s) => s.confirm);
   const clearNotice = () => setState({ authNotice: null });
 
   return (
     <div
-      className={`app platform-${platform || "unknown"} ${showDock ? "with-dock" : "no-dock"} ${sidebarCollapsed ? "sb-collapsed" : ""}`}
+      className={`app platform-${platform || "unknown"} ${dockVisible ? "with-dock" : "no-dock"} ${sidebarCollapsed ? "sb-collapsed" : ""}`}
       data-sb-custom={sidebarWidthCustom ? "1" : "0"}
       style={{ "--sb-width": `${sidebarWidth}px` } as CSSProperties}
     >
@@ -209,7 +220,7 @@ export function App() {
         <SidebarEdge />
         <Stage />
       </div>
-      <Dock />
+      {isIosPlatform ? <IosTabBar /> : <Dock />}
       {modal.kind === "account" ? <AccountModal mode={modal.mode} providerId={modal.providerId} account={modal.account} /> : null}
       {modal.kind === "group" ? <GroupModal group={modal.group} /> : null}
       {modal.kind === "settings" ? <SettingsModal /> : null}

@@ -5726,7 +5726,7 @@ body.helm-media-dragging * {
   -webkit-user-select: none !important;
 }
 
-/* v33.2：左栏右边缘悬停浮出「收起账号栏」胶囊按钮 — Apple / macOS 极简毛玻璃把手（平时隐形不挡内容） */
+/* v33.2：左栏右边缘悬停浮出「收起账号栏」胶囊按钮（v36.2：去掉毛玻璃模糊，改干净纯实底，零桌面端开销） */
 .sb-edge-btn {
   position: absolute;
   top: 50%;
@@ -5736,9 +5736,7 @@ body.helm-media-dragging * {
   padding: 0;
   border-radius: 999px;
   border: 0.5px solid rgba(0, 0, 0, 0.12);
-  background: rgba(255, 255, 255, 0.72);
-  -webkit-backdrop-filter: saturate(180%) blur(14px);
-  backdrop-filter: saturate(180%) blur(14px);
+  background: #f4f4f6;
   color: #3a3a3c;
   display: inline-flex;
   align-items: center;
@@ -5760,7 +5758,7 @@ body.helm-media-dragging * {
   transform: translateY(-50%) scale(1);
 }
 .sb-edge-btn:hover {
-  background: rgba(255, 255, 255, 0.94);
+  background: #ffffff;
   color: var(--accent);
   border-color: rgba(0, 122, 255, 0.28);
 }
@@ -5769,12 +5767,12 @@ body.helm-media-dragging * {
 }
 :root[data-theme="dark"] .sb-edge-btn {
   border-color: rgba(255, 255, 255, 0.16);
-  background: rgba(58, 58, 60, 0.72);
+  background: #3a3a3c;
   color: #f5f5f7;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.14) inset;
 }
 :root[data-theme="dark"] .sb-edge-btn:hover {
-  background: rgba(78, 78, 82, 0.92);
+  background: #4e4e52;
   color: #64a8ff;
   border-color: rgba(100, 168, 255, 0.4);
 }
@@ -7284,4 +7282,211 @@ body.helm-media-dragging * {
   justify-content: center;
   overflow: hidden;
   box-shadow: 0 0 0 1px var(--divider);
+}
+
+/* ==========================================================================
+   v36.2：Cloudflare 云端占用面板 / 6 项同步内容勾选 / .maam 文件选择
+   ========================================================================== */
+.cf-usage-panel,
+.cf-content-panel {
+  margin: 8px 0 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--divider);
+  border-radius: 12px;
+  background: var(--bg-hover);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cf-usage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cf-usage-title,
+.cf-content-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.cf-usage-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cf-usage-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px 10px;
+}
+.cf-usage-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.cf-usage-item.wide {
+  grid-column: 1 / -1;
+}
+.cf-usage-item > span {
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.cf-usage-item > strong {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.cf-usage-empty {
+  margin: 0;
+}
+.cf-estimate-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 10px;
+  border-top: 1px dashed var(--divider);
+  padding-top: 8px;
+}
+.cf-estimate-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.cf-estimate-item strong {
+  color: var(--text);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cf-estimate-item.off {
+  opacity: 0.45;
+}
+.cf-estimate-item.total {
+  grid-column: 1 / -1;
+  border-top: 0.5px solid var(--divider);
+  padding-top: 5px;
+  color: var(--text);
+  font-weight: 650;
+}
+.cf-content-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 14px;
+}
+.cf-content-row {
+  align-items: flex-start;
+}
+.cf-content-row .switch-sub {
+  display: block;
+  line-height: 1.4;
+}
+.sync-file-input {
+  display: none;
+}
+.cf-picked-file {
+  margin: 0;
+  color: var(--accent);
+}
+.local-reply-notify-hint {
+  color: var(--accent);
+}
+
+/* ==========================================================================
+   v36.2：iOS 移动原生手感（底部苹果极简快捷栏 / 下拉刷新 / 紧凑延迟徽标）
+   ========================================================================== */
+.ios-tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 48;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-around;
+  padding: 4px 8px calc(4px + env(safe-area-inset-bottom));
+  background: var(--bg-elevated); /* 纯实底：不用重度毛玻璃模糊 */
+  border-top: 0.5px solid var(--divider);
+  box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.05);
+  -webkit-tap-highlight-color: transparent;
+}
+.ios-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 50px;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.1px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+.ios-tab:active {
+  background: var(--bg-hover);
+}
+.ios-tab.active {
+  color: var(--accent);
+}
+.ios-tab-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 26px;
+}
+.ios-tab-badge {
+  position: absolute;
+  top: -3px;
+  left: 16px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #ff3b30;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1.5px var(--bg-elevated);
+}
+.platform-ios .app.with-dock .workspace,
+.platform-ios.with-dock .workspace {
+  padding-bottom: calc(60px + env(safe-area-inset-bottom)) !important;
+}
+.platform-ios .app-toast {
+  bottom: calc(72px + env(safe-area-inset-bottom));
+}
+.platform-ios .sb-lat {
+  min-width: 34px;
+  font-size: 9px;
+  padding: 2px 3px;
+}
+.ios-pull-indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--text-3);
+  transition: height 0.12s ease;
+  flex: 0 0 auto;
 }
