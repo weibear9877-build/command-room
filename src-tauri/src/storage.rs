@@ -882,6 +882,97 @@ impl Default for AppSettings {
   }
 }
 
+/// v38：聊天图片与附件的细分类型勾选（在 `chat_media` 总开关之下再按类型筛选）。
+/// 缺省 / 旧版配置 / 旧同步包缺字段时一律视为全开（与旧 `chat_media: true` 行为完全一致，向后兼容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMediaKinds {
+  /// 图片：jpg / jpeg / png / gif / webp / bmp / svg / avif / heic 等。
+  #[serde(default = "default_true")]
+  pub image: bool,
+  /// 视频：mp4 / mov / avi / mkv / webm 等。
+  #[serde(default = "default_true")]
+  pub video: bool,
+  /// 音频：mp3 / wav / m4a / ogg / flac 等。
+  #[serde(default = "default_true")]
+  pub audio: bool,
+  /// Word 文档：doc / docx。
+  #[serde(default = "default_true")]
+  pub word: bool,
+  /// PPT 演示文稿：ppt / pptx。
+  #[serde(default = "default_true")]
+  pub ppt: bool,
+  /// Excel 表格：xls / xlsx / csv。
+  #[serde(default = "default_true")]
+  pub excel: bool,
+  /// PDF 文档：pdf。
+  #[serde(default = "default_true")]
+  pub pdf: bool,
+  /// 压缩包：zip / rar / 7z / tar / gz 等。
+  #[serde(default = "default_true")]
+  pub archive: bool,
+  /// 其他附件（其余文件类型）。
+  #[serde(default = "default_true")]
+  pub other: bool,
+}
+
+impl Default for ChatMediaKinds {
+  fn default() -> Self {
+    Self {
+      image: true,
+      video: true,
+      audio: true,
+      word: true,
+      ppt: true,
+      excel: true,
+      pdf: true,
+      archive: true,
+      other: true,
+    }
+  }
+}
+
+impl ChatMediaKinds {
+  /// 九类全开（不需要按类型裁剪）。
+  pub fn all_enabled(&self) -> bool {
+    self.image
+      && self.video
+      && self.audio
+      && self.word
+      && self.ppt
+      && self.excel
+      && self.pdf
+      && self.archive
+      && self.other
+  }
+  /// 至少开一类。
+  pub fn any_enabled(&self) -> bool {
+    self.image
+      || self.video
+      || self.audio
+      || self.word
+      || self.ppt
+      || self.excel
+      || self.pdf
+      || self.archive
+      || self.other
+  }
+  /// 两端勾选取交集（发送端 ∩ 接收端）。
+  pub fn and(&self, other: &Self) -> Self {
+    Self {
+      image: self.image && other.image,
+      video: self.video && other.video,
+      audio: self.audio && other.audio,
+      word: self.word && other.word,
+      ppt: self.ppt && other.ppt,
+      excel: self.excel && other.excel,
+      pdf: self.pdf && other.pdf,
+      archive: self.archive && other.archive,
+      other: self.other && other.other,
+    }
+  }
+}
+
 /// v36.2：Cloudflare 实时同步的 6 项独立内容勾选项（推送与拉取共用同一套持久化选择）。
 /// 铁律：取消勾选只影响本次推送上云的内容与拉取合并的字段，绝不删除本机已有的任何数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -905,6 +996,16 @@ pub struct SyncContentSelection {
   /// 聊天里的图片与附件（内联媒体 / 随包附件）。
   #[serde(default = "default_true")]
   pub chat_media: bool,
+  /// v38：图片与附件的细分类型勾选（None = 全部启用，兼容旧配置 / 旧同步包）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub chat_media_kinds: Option<ChatMediaKinds>,
+}
+
+impl SyncContentSelection {
+  /// v38：生效的图片/附件细分勾选（未设置时视为全开）。
+  pub fn effective_media_kinds(&self) -> ChatMediaKinds {
+    self.chat_media_kinds.unwrap_or_else(ChatMediaKinds::default)
+  }
 }
 
 impl Default for SyncContentSelection {
@@ -916,6 +1017,7 @@ impl Default for SyncContentSelection {
       group_defs: true,
       chat_text: true,
       chat_media: true,
+      chat_media_kinds: None,
     }
   }
 }

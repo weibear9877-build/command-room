@@ -3258,6 +3258,7 @@ async fn cf_sync_clear_room(
 }
 
 /// v36.2：保存 6 项独立同步内容勾选（推送与拉取共用）。
+/// v38：新增 `chat_media_kinds`（图片 / 视频音频 / Word / PDF / Excel / 其他附件 的细分勾选）。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn cf_sync_set_content(
@@ -3270,6 +3271,7 @@ async fn cf_sync_set_content(
   group_defs: bool,
   chat_text: bool,
   chat_media: bool,
+  chat_media_kinds: Option<crate::storage::ChatMediaKinds>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改同步内容勾选".to_string());
@@ -3283,6 +3285,7 @@ async fn cf_sync_set_content(
       group_defs,
       chat_text,
       chat_media,
+      chat_media_kinds,
     )
     .await
 }

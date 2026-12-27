@@ -1,6 +1,6 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
-  now_ms, AccountRecord, BrowserBridgeConfig, CloudSyncProvider, ComputerUseSettings,
+  now_ms, AccountRecord, BrowserBridgeConfig, ChatMediaKinds, CloudSyncProvider, ComputerUseSettings,
   CueDirectChatRecord, CustomProviderRecord, ExternalAgentRecord, GroupChatRecord,
   ImChannelConfig, LocalGatewayConfig, LocalMcpServerConfig, McpServerConfig, NoteRecord,
   PromptTemplate, ProxyPool, RelayProxyConfig, SyncContentSelection, WebDavConfig,
@@ -3209,7 +3209,232 @@ pub fn strip_inline_base64_data(content: &str) -> String {
   out
 }
 
-/// v36.2：去掉一条聊天消息里的图片/附件（media 字段 + 正文内联 base64），不影响文字内容。
+/// v38：图片/附件细分类型（与 `ChatMediaKinds` 的 9 个布尔字段一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatMediaKind {
+  Image,
+  Video,
+  Audio,
+  Word,
+  Ppt,
+  Excel,
+  Pdf,
+  Archive,
+  Other,
+}
+
+/// v38：按 MIME / data: URL 头 / 文件名或 URL 扩展名判断一条图片或附件的细分类型。
+pub fn classify_chat_media_kind(
+  mime_type: Option<&str>,
+  name_or_path: Option<&str>,
+  url: Option<&str>,
+) -> ChatMediaKind {
+  fn from_mime(raw: &str) -> Option<ChatMediaKind> {
+    let m = raw.trim().to_ascii_lowercase();
+    if m.is_empty() {
+      return None;
+    }
+    if m.starts_with("image/") {
+      return Some(ChatMediaKind::Image);
+    }
+    if m.starts_with("video/") {
+      return Some(ChatMediaKind::Video);
+    }
+    if m.starts_with("audio/") {
+      return Some(ChatMediaKind::Audio);
+    }
+    if m == "application/pdf" {
+      return Some(ChatMediaKind::Pdf);
+    }
+    if m.contains("msword") || m.contains("wordprocessingml") {
+      return Some(ChatMediaKind::Word);
+    }
+    if m.contains("presentationml") || m.contains("ms-powerpoint") {
+      return Some(ChatMediaKind::Ppt);
+    }
+    if m.contains("ms-excel") || m.contains("spreadsheetml") || m == "text/csv" {
+      return Some(ChatMediaKind::Excel);
+    }
+    if m.contains("zip")
+      || m.contains("rar")
+      || m.contains("7z")
+      || m.contains("x-tar")
+      || m.contains("gzip")
+      || m.contains("bzip")
+      || m.contains("x-xz")
+    {
+      return Some(ChatMediaKind::Archive);
+    }
+    None
+  }
+  fn ext_of(raw: &str) -> Option<String> {
+    let clean = raw.split('?').next().unwrap_or(raw);
+    let clean = clean.split('#').next().unwrap_or(clean);
+    let base = clean.rsplit('/').next().unwrap_or(clean);
+    let (_, ext) = base.rsplit_once('.')?;
+    let e = ext.trim().to_ascii_lowercase();
+    if e.is_empty() || e.len() > 8 || !e.chars().all(|c| c.is_ascii_alphanumeric()) {
+      return None;
+    }
+    Some(e)
+  }
+  fn from_ext(ext: &str) -> Option<ChatMediaKind> {
+    match ext {
+      "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "avif" | "heic" | "heif" | "ico"
+      | "tif" | "tiff" => Some(ChatMediaKind::Image),
+      "mp4" | "mov" | "avi" | "mkv" | "webm" | "m4v" | "mpg" | "mpeg" | "wmv" | "flv" | "3gp" => {
+        Some(ChatMediaKind::Video)
+      }
+      "mp3" | "wav" | "ogg" | "opus" | "m4a" | "flac" | "aac" | "wma" | "amr" => {
+        Some(ChatMediaKind::Audio)
+      }
+      "doc" | "docx" => Some(ChatMediaKind::Word),
+      "ppt" | "pptx" => Some(ChatMediaKind::Ppt),
+      "xls" | "xlsx" | "csv" => Some(ChatMediaKind::Excel),
+      "pdf" => Some(ChatMediaKind::Pdf),
+      "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" => Some(ChatMediaKind::Archive),
+      _ => None,
+    }
+  }
+  // 1) data: URL 头里的 MIME（如 data:image/png;base64,...）
+  if let Some(u) = url {
+    if let Some(rest) = u.strip_prefix("data:") {
+      if let Some(semi) = rest.find(';') {
+        if let Some(k) = from_mime(&rest[..semi]) {
+          return k;
+        }
+      }
+    }
+  }
+  // 2) 显式 MIME（声明了能识别的类型就直接用）
+  if let Some(m) = mime_type {
+    if let Some(k) = from_mime(m) {
+      return k;
+    }
+  }
+  // 3) 扩展名：先看名字 / 本地路径，再看 URL
+  for cand in [name_or_path, url] {
+    if let Some(c) = cand {
+      if let Some(ext) = ext_of(c) {
+        if let Some(k) = from_ext(&ext) {
+          return k;
+        }
+      }
+    }
+  }
+  ChatMediaKind::Other
+}
+
+/// v38：该细分类型是否被勾选允许同步。
+pub fn media_kind_allowed(kinds: &ChatMediaKinds, kind: ChatMediaKind) -> bool {
+  match kind {
+    ChatMediaKind::Image => kinds.image,
+    ChatMediaKind::Video => kinds.video,
+    ChatMediaKind::Audio => kinds.audio,
+    ChatMediaKind::Word => kinds.word,
+    ChatMediaKind::Ppt => kinds.ppt,
+    ChatMediaKind::Excel => kinds.excel,
+    ChatMediaKind::Pdf => kinds.pdf,
+    ChatMediaKind::Archive => kinds.archive,
+    ChatMediaKind::Other => kinds.other,
+  }
+}
+
+/// v38：剥掉正文里被禁用的 data:<mime>;base64 内联附件（保留允许的类型）。允许全部时直接返回原文。
+pub fn strip_inline_base64_by_kinds(content: &str, kinds: &ChatMediaKinds) -> String {
+  if kinds.all_enabled() || !content.contains("data:") || !content.contains(";base64,") {
+    return content.to_string();
+  }
+  let mut out = String::with_capacity(content.len());
+  let mut rest = content;
+  while let Some(pos) = rest.find("data:") {
+    out.push_str(&rest[..pos]);
+    let after = &rest[pos..];
+    let mut handled = false;
+    if let Some(b64_pos) = after.find(";base64,") {
+      let header = &after[..b64_pos];
+      let header_clean = b64_pos <= 80
+        && !header.chars().any(|c| {
+          c.is_whitespace() || matches!(c, ')' | '(' | '"' | '\'' | ']' | '[' | '>' | '<')
+        });
+      if header_clean {
+        let mime = header.strip_prefix("data:").unwrap_or(header);
+        let payload_start = pos + b64_pos + ";base64,".len();
+        let tail = &rest[payload_start..];
+        let end_rel = tail
+          .char_indices()
+          .find(|(_, c)| {
+            c.is_whitespace() || matches!(c, ')' | '(' | '"' | '\'' | ']' | '[' | '>' | '<')
+          })
+          .map(|(i, _)| i)
+          .unwrap_or(tail.len());
+        let chunk_end = payload_start + end_rel;
+        let kind = classify_chat_media_kind(Some(mime), None, None);
+        if media_kind_allowed(kinds, kind) {
+          out.push_str(&rest[..chunk_end]);
+        }
+        rest = &rest[chunk_end..];
+        handled = true;
+      }
+    }
+    if !handled {
+      out.push_str("data:");
+      rest = &rest[pos + "data:".len()..];
+    }
+  }
+  out.push_str(rest);
+  out
+}
+
+/// v38：去掉一条消息里被禁用的细分类型媒体（media 字段 + 正文内联 base64），保留允许的类型。
+pub fn filter_message_media_by_kinds(msg: &mut crate::storage::GroupChatMessage, kinds: &ChatMediaKinds) {
+  if kinds.all_enabled() {
+    return;
+  }
+  msg.media.retain(|m| {
+    let kind = classify_chat_media_kind(
+      m.mime_type.as_deref(),
+      m.name.as_deref().or(m.local_path.as_deref()),
+      Some(m.url.as_str()),
+    );
+    media_kind_allowed(kinds, kind)
+  });
+  if msg.content.contains("data:") && msg.content.contains(";base64,") {
+    msg.content = strip_inline_base64_by_kinds(&msg.content, kinds);
+  }
+}
+
+/// v38：按细分类型裁剪整份同步包里的图片/附件（消息 media + 内联 data URL + 随包附件 blobs）。
+pub fn filter_payload_media_by_kinds(payload: &mut SyncBundlePayload, kinds: &ChatMediaKinds) {
+  if kinds.all_enabled() {
+    return;
+  }
+  for grp in &mut payload.group_chats {
+    for msg in &mut grp.messages {
+      filter_message_media_by_kinds(msg, kinds);
+    }
+  }
+  for dc in &mut payload.direct_chats {
+    for msg in &mut dc.messages {
+      filter_message_media_by_kinds(msg, kinds);
+    }
+    for topic in &mut dc.archived_topics {
+      for msg in &mut topic.messages {
+        filter_message_media_by_kinds(msg, kinds);
+      }
+    }
+  }
+  payload.sync_media_blobs.retain(|fname, blob| {
+    let kind = classify_chat_media_kind(
+      blob.mime_type.as_deref(),
+      blob.name.as_deref().or(Some(fname.as_str())),
+      Some(fname.as_str()),
+    );
+    media_kind_allowed(kinds, kind)
+  });
+}
+
+/// v38：去掉一条聊天消息里的图片/附件（media 字段 + 正文内联 base64），不影响文字内容。
 pub fn strip_message_media(msg: &mut crate::storage::GroupChatMessage) {
   if !msg.media.is_empty() {
     msg.media.clear();
@@ -3222,44 +3447,16 @@ pub fn strip_message_media(msg: &mut crate::storage::GroupChatMessage) {
 /// v36.2：按 6 项内容勾选裁剪待上传的同步包。
 /// 取消勾选的类别在加密上传前就被剔除（云端永远收不到这些内容）；不改变本机任何数据。
 pub fn filter_sync_payload_by_selection(payload: &mut SyncBundlePayload, sel: &SyncContentSelection) {
-  if !sel.accounts_and_cookies {
-    payload.accounts.clear();
-    payload.account_cookies.clear();
-    payload.dot_oauth_credentials.clear();
-    payload.fp_seeds.clear();
-    payload.pickle_short_tickets.clear();
-    payload.external_agents.clear();
-  }
-  if !sel.proxies {
-    payload.proxy_pools.clear();
-    for acc in &mut payload.accounts {
-      acc.proxy_url = None;
-      acc.proxy_via_relay = false;
-      acc.proxy_pool_id = None;
-      acc.proxy_pool_node_id = None;
-      acc.proxy_session_nonce = None;
-    }
-  }
-  if !sel.settings {
-    payload.app_config = None;
-    payload.synced_google_drive = None;
-    payload.prompt_templates.clear();
-    payload.notes.clear();
-    payload.custom_providers.clear();
-    payload.provider_order.clear();
-  }
-  if !sel.group_defs {
-    for grp in &mut payload.group_chats {
-      grp.members.clear();
-      grp.member_roles.clear();
-      grp.thread_bindings.clear();
-      grp.commander = None;
-      grp.shared_context.clear();
-      grp.shared_skills.clear();
-      grp.task_cards.clear();
-      grp.relay_templates.clear();
-    }
-  }
+  // v38：核心同步（账号与登录态 / 代理与代理池 / 群聊名单与配置）默认开启且锁定不可关闭，不再按这三项裁剪；
+  // 软件设置与界面偏好（app_config / Google Drive 授权 / 提示词 / 笔记 / 自定义平台 / 平台顺序）恒不同步，
+  // 保证电脑端与手机端各自的设置、界面偏好互不覆盖；只保留「文字」+ 6 个图片/附件细分开关按勾选裁剪。
+  let _ = (sel.accounts_and_cookies, sel.proxies, sel.group_defs);
+  payload.app_config = None;
+  payload.synced_google_drive = None;
+  payload.prompt_templates.clear();
+  payload.notes.clear();
+  payload.custom_providers.clear();
+  payload.provider_order.clear();
   if !sel.chat_text {
     for grp in &mut payload.group_chats {
       grp.messages.clear();
@@ -3283,6 +3480,12 @@ pub fn filter_sync_payload_by_selection(payload: &mut SyncBundlePayload, sel: &S
       }
     }
     payload.sync_media_blobs.clear();
+  } else {
+    // v38：总开关开启时，再按「图片 / 视频音频 / Word / PDF / Excel / 其他附件」细分勾选裁剪（未设置 = 全开，行为与旧版一致）。
+    let kinds = sel.effective_media_kinds();
+    if !kinds.all_enabled() {
+      filter_payload_media_by_kinds(payload, &kinds);
+    }
   }
 }
 
@@ -3356,6 +3559,67 @@ pub fn estimate_sync_payload_categories(payload: &SyncBundlePayload) -> [u64; 6]
   chat_media = chat_media.saturating_add(json_bytes(&payload.sync_media_blobs));
 
   [accounts, proxies, settings, group_defs, chat_text, chat_media]
+}
+
+/// v38：估算图片/附件 9 个细分类型的字节数（明文 JSON 近似值）。
+/// 返回顺序：`[image, video, audio, word, ppt, excel, pdf, archive, other]`。
+pub fn estimate_chat_media_kind_bytes(payload: &SyncBundlePayload) -> [u64; 9] {
+  fn json_bytes<T: serde::Serialize>(value: &T) -> u64 {
+    serde_json::to_vec(value)
+      .map(|buf| buf.len() as u64)
+      .unwrap_or(0)
+  }
+  fn slot(kind: ChatMediaKind) -> usize {
+    match kind {
+      ChatMediaKind::Image => 0,
+      ChatMediaKind::Video => 1,
+      ChatMediaKind::Audio => 2,
+      ChatMediaKind::Word => 3,
+      ChatMediaKind::Ppt => 4,
+      ChatMediaKind::Excel => 5,
+      ChatMediaKind::Pdf => 6,
+      ChatMediaKind::Archive => 7,
+      ChatMediaKind::Other => 8,
+    }
+  }
+  let mut out = [0u64; 9];
+  let mut add_media = |msg: &crate::storage::GroupChatMessage| {
+    for m in &msg.media {
+      let kind = classify_chat_media_kind(
+        m.mime_type.as_deref(),
+        m.name.as_deref().or(m.local_path.as_deref()),
+        Some(m.url.as_str()),
+      );
+      let i = slot(kind);
+      out[i] = out[i].saturating_add(json_bytes(m));
+    }
+  };
+  for grp in &payload.group_chats {
+    for msg in &grp.messages {
+      add_media(msg);
+    }
+  }
+  for dc in &payload.direct_chats {
+    for msg in &dc.messages {
+      add_media(msg);
+    }
+    for topic in &dc.archived_topics {
+      for msg in &topic.messages {
+        add_media(msg);
+      }
+    }
+  }
+  drop(add_media);
+  for (fname, blob) in &payload.sync_media_blobs {
+    let kind = classify_chat_media_kind(
+      blob.mime_type.as_deref(),
+      blob.name.as_deref().or(Some(fname.as_str())),
+      Some(fname.as_str()),
+    );
+    let i = slot(kind);
+    out[i] = out[i].saturating_add(json_bytes(blob));
+  }
+  out
 }
 
 #[cfg(test)]
