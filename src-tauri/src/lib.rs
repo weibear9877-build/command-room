@@ -4448,6 +4448,51 @@ async fn set_fp_window_layout_pref(
   fp_browser::write_fp_window_layout_pref(pref)
 }
 
+/// v36.1：读取「设置 → 手机指纹内核」集中配置（fp_mobile_kernel.json；未保存过时返回内置 5 套预设）。
+#[tauri::command]
+async fn get_mobile_kernel_config(
+  webview: tauri::Webview,
+) -> Result<fp_browser::MobileKernelConfig, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取手机指纹内核设置".to_string());
+  }
+  Ok(fp_browser::read_mobile_kernel_config())
+}
+
+/// v36.1：保存「设置 → 手机指纹内核」集中配置（严格校验后写入 fp_mobile_kernel.json，不碰任何账号资料 / 桌面指纹）。
+#[tauri::command]
+async fn save_mobile_kernel_config(
+  webview: tauri::Webview,
+  config: fp_browser::MobileKernelConfig,
+) -> Result<fp_browser::MobileKernelConfig, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改手机指纹内核设置".to_string());
+  }
+  fp_browser::write_mobile_kernel_config(config)
+}
+
+/// v36.1：恢复内置 5 套默认手机预设（4 套官方 + 1 套常用）。
+#[tauri::command]
+async fn reset_mobile_kernel_config(
+  webview: tauri::Webview,
+) -> Result<fp_browser::MobileKernelConfig, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以恢复手机指纹内核默认预设".to_string());
+  }
+  fp_browser::reset_mobile_kernel_config()
+}
+
+/// v36.1：纯手动「获取官方推荐」——只在用户点击时联网读取一次 yushui2022/Moltskin-Browser 官方仓库。
+#[tauri::command]
+async fn fetch_moltskin_official_presets(
+  webview: tauri::Webview,
+) -> Result<fp_browser::OfficialPresetFetchResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以获取官方推荐手机预设".to_string());
+  }
+  fp_browser::fetch_moltskin_official_presets().await
+}
+
 /// v33.1：读取「统一浏览器界面样式」（已保存的点路径配置 + 可读取模板的账号列表）。
 #[tauri::command]
 async fn get_fp_browser_ui_prefs(
@@ -5612,6 +5657,10 @@ pub fn run() {
       switch_fp_kernel,
       get_fp_window_layout_pref,
       set_fp_window_layout_pref,
+      get_mobile_kernel_config,
+      save_mobile_kernel_config,
+      reset_mobile_kernel_config,
+      fetch_moltskin_official_presets,
       get_fp_browser_ui_prefs,
       save_fp_browser_ui_prefs,
       extract_fp_browser_ui_template,

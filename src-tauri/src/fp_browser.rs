@@ -1907,11 +1907,20 @@ pub fn effective_provider_launch_lang(provider_id: &str) -> String {
 }
 
 // ---------- v36：全平台 & 全账号「独立手机指纹环境」切换 ----------
+// ---------- v36.1：手机指纹内核集中管理（设置 → 手机指纹内核）并修复 v36 手机参数名 ----------
 // 铁律：环境解析结果为「桌面」时，本模块传给 Moltskin 159 的启动参数与 v35.5 逐字节一致（不追加任何新参数）。
 
 pub const BROWSER_ENV_DESKTOP: &str = "desktop";
 pub const BROWSER_ENV_MOBILE: &str = "mobile";
 pub const BROWSER_ENV_FOLLOW: &str = "follow";
+
+/// v36.1：手机指纹内核集中配置（当前默认手机预设 + 预设列表）持久化文件名。
+pub const MOBILE_KERNEL_PREF_FILE: &str = "fp_mobile_kernel.json";
+/// v36.1：Moltskin-Browser 官方仓库 raw 文件地址（仅在用户点「获取官方推荐」时联网读取一次，平时绝不后台联网）。
+pub const MOLTSKIN_OFFICIAL_PRESETS_URL: &str =
+  "https://raw.githubusercontent.com/yushui2022/Moltskin-Browser/main/moltskin/services/core/chromium_presets.py";
+pub const MOLTSKIN_OFFICIAL_CONFIG_URL: &str =
+  "https://raw.githubusercontent.com/yushui2022/Moltskin-Browser/main/moltskin/services/core/config.py";
 
 /// 规范化浏览器环境取值：`follow`（跟随平台默认）/ `desktop` / `mobile`。
 pub fn normalize_browser_env_mode(raw: &str) -> String {
@@ -1923,54 +1932,488 @@ pub fn normalize_browser_env_mode(raw: &str) -> String {
   }
 }
 
-pub struct MobileEnvPreset {
-  pub id: &'static str,
-  pub label: &'static str,
-  pub platform: &'static str,
-  pub webgl: &'static str,
-  pub screen: &'static str,
-  pub window_size: &'static str,
-  pub concurrency: u32,
-  pub memory: u32,
-  pub default_ua: &'static str,
+/// v36.1：手机屏幕规格变体（来自 Moltskin 官方 chromium_presets 的 `screen_window_pairs`）。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileScreenVariant {
+  /// `--moltskin-screen-metrics` 完整取值：`412x915x24@2.625|412x915`（`|` 后为屏幕可用工作区）。
+  pub screen_metrics: String,
+  /// `--window-size` 取值：`412,915`。
+  pub window_size: String,
 }
 
-/// 基于 yushui2022/Moltskin-Browser 官方 chromium_presets 的手机预设（三套）。
-pub const MOBILE_ENV_PRESETS: &[MobileEnvPreset] = &[
-  MobileEnvPreset {
-    id: "pixel9",
-    label: "Android 15 · Google Pixel 9（默认推荐）",
-    platform: "android:15.0.0:arm64:Pixel 9",
-    webgl: "ARM Mali-G715|ARM|Mali-G715",
-    screen: "412x915x24@2.625",
-    window_size: "412,915",
-    concurrency: 8,
-    memory: 8,
-    default_ua: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
-  },
-  MobileEnvPreset {
-    id: "galaxy_s24",
-    label: "Android 14 · Galaxy S24",
-    platform: "android:14.0.0:arm64:SM-S921B",
-    webgl: "Qualcomm Adreno 740|Qualcomm|Adreno (TM) 740",
-    screen: "360x780x24@3",
-    window_size: "360,780",
-    concurrency: 8,
-    memory: 8,
-    default_ua: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
-  },
-  MobileEnvPreset {
-    id: "iphone16pro",
-    label: "iOS 18 · iPhone 16 Pro",
-    platform: "ios:18.2:arm64",
-    webgl: "Apple GPU (iOS)|Apple Inc.|Apple GPU",
-    screen: "393x852x24@3",
-    window_size: "393,852",
-    concurrency: 6,
-    memory: 8,
-    default_ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
-  },
-];
+/// v36.1：一套手机指纹预设（全软件统一在「设置 → 手机指纹内核」里管理）。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MobileKernelPreset {
+  pub id: String,
+  pub label: String,
+  /// 来自 Moltskin-Browser 官方 `chromium_presets.py` 的预设（界面显示「官方」徽标）。
+  #[serde(default)]
+  pub official: bool,
+  /// 内置预设（点「恢复内置默认预设」可找回；官方联网拉取的 / 手动新建的不算内置）。
+  #[serde(default)]
+  pub builtin: bool,
+  /// 来源：`builtin` / `official` / `manual`。
+  #[serde(default)]
+  pub source: String,
+  /// `--moltskin-platform=`：如 `android:15.0.0:arm64:Pixel 9` / `ios:18.2:arm64`。
+  pub platform: String,
+  /// `--moltskin-webgl-vendor=`：如 `ARM` / `Qualcomm` / `Apple Inc.`。
+  pub webgl_vendor: String,
+  /// `--moltskin-webgl-renderer=`：如 `Mali-G715` / `Adreno (TM) 740` / `Apple GPU`。
+  pub webgl_renderer: String,
+  /// `--moltskin-webgpu-vendor=`：如 `arm` / `qualcomm` / `apple`。
+  pub webgpu_vendor: String,
+  /// `--moltskin-webgpu-architecture=`：如 `valhall` / `adreno-7xx` / `metal-3`。
+  pub webgpu_architecture: String,
+  /// `--moltskin-screen-metrics=`：如 `412x915x24@2.625|412x915`。
+  pub screen_metrics: String,
+  /// `--window-size=`：如 `412,915`。
+  pub window_size: String,
+  /// `--moltskin-hardware-concurrency=`。
+  pub concurrency: u32,
+  /// `--moltskin-device-memory=`。
+  pub memory: u32,
+  /// `--user-agent=`（留空 = 自动按 platform 与内核主版本生成 Moltskin 官方缩减 UA）。
+  #[serde(default)]
+  pub user_agent: String,
+  /// 官方屏幕尺寸变体（内置预设各 2 个；手动编辑可为空）。
+  #[serde(default)]
+  pub variants: Vec<MobileScreenVariant>,
+}
+
+impl Default for MobileKernelPreset {
+  fn default() -> Self {
+    Self {
+      id: String::new(),
+      label: String::new(),
+      official: false,
+      builtin: false,
+      source: "manual".to_string(),
+      platform: String::new(),
+      webgl_vendor: String::new(),
+      webgl_renderer: String::new(),
+      webgpu_vendor: String::new(),
+      webgpu_architecture: String::new(),
+      screen_metrics: String::new(),
+      window_size: String::new(),
+      concurrency: 8,
+      memory: 8,
+      user_agent: String::new(),
+      variants: Vec::new(),
+    }
+  }
+}
+
+/// v36.1：手机指纹内核集中配置（`%APPDATA%\com.commandroom.app\fp_mobile_kernel.json`）。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MobileKernelConfig {
+  /// 当前默认手机预设 id（所有设为「手机」的账号/平台都套用它）。
+  pub default_preset_id: String,
+  pub presets: Vec<MobileKernelPreset>,
+}
+
+impl Default for MobileKernelConfig {
+  fn default() -> Self {
+    let presets = builtin_mobile_kernel_presets();
+    let default_preset_id = presets
+      .first()
+      .map(|p| p.id.clone())
+      .unwrap_or_else(|| "pixel9".to_string());
+    Self {
+      default_preset_id,
+      presets,
+    }
+  }
+}
+
+/// 构造一个屏幕变体（`screen_metrics` 会自动补齐 `|WxH` 可用工作区，`window_size` 统一为逗号形式）。
+fn mobile_screen_variant(screen_metrics: &str, window_size: &str) -> MobileScreenVariant {
+  MobileScreenVariant {
+    screen_metrics: normalize_screen_metrics_value(screen_metrics).unwrap_or_else(|| screen_metrics.to_string()),
+    window_size: normalize_window_size_value(window_size).unwrap_or_else(|| window_size.to_string()),
+  }
+}
+
+fn mobile_preset_from_parts(
+  id: &str,
+  label: &str,
+  official: bool,
+  builtin: bool,
+  source: &str,
+  platform: &str,
+  webgl_vendor: &str,
+  webgl_renderer: &str,
+  webgpu_vendor: &str,
+  webgpu_architecture: &str,
+  concurrency: u32,
+  memory: u32,
+  variants: Vec<MobileScreenVariant>,
+) -> MobileKernelPreset {
+  let first = variants.first().cloned();
+  MobileKernelPreset {
+    id: id.to_string(),
+    label: label.to_string(),
+    official,
+    builtin,
+    source: source.to_string(),
+    platform: platform.to_string(),
+    webgl_vendor: webgl_vendor.to_string(),
+    webgl_renderer: webgl_renderer.to_string(),
+    webgpu_vendor: webgpu_vendor.to_string(),
+    webgpu_architecture: webgpu_architecture.to_string(),
+    screen_metrics: first.as_ref().map(|v| v.screen_metrics.clone()).unwrap_or_default(),
+    window_size: first.as_ref().map(|v| v.window_size.clone()).unwrap_or_default(),
+    concurrency,
+    memory,
+    user_agent: String::new(),
+    variants,
+  }
+}
+
+/// v36.1：内置 5 套手机预设。
+/// - 前 4 套逐字段对齐 Moltskin-Browser 官方 `chromium_presets.py`（Android 15 · Pixel 9 / Android 14 · Galaxy S24 /
+///   iOS 18 · iPhone 16 Pro / iOS 17 · iPhone 15），界面标「官方」徽标；
+/// - 第 5 套「Android 14 · Galaxy S24 Ultra」是最常用的安卓机型补充（按官方参数格式与白名单屏幕尺寸编写，
+///   不标「官方」，界面标「常用」）。
+pub fn builtin_mobile_kernel_presets() -> Vec<MobileKernelPreset> {
+  vec![
+    mobile_preset_from_parts(
+      "pixel9",
+      "Android 15 · Google Pixel 9",
+      true,
+      true,
+      "builtin",
+      "android:15.0.0:arm64:Pixel 9",
+      "ARM",
+      "Mali-G715",
+      "arm",
+      "valhall",
+      8,
+      8,
+      vec![
+        mobile_screen_variant("412x915x24@2.625", "412,915"),
+        mobile_screen_variant("360x780x24@3", "360,780"),
+      ],
+    ),
+    mobile_preset_from_parts(
+      "galaxy_s24",
+      "Android 14 · Galaxy S24",
+      true,
+      true,
+      "builtin",
+      "android:14.0.0:arm64:SM-S921B",
+      "Qualcomm",
+      "Adreno (TM) 740",
+      "qualcomm",
+      "adreno-7xx",
+      8,
+      8,
+      vec![
+        mobile_screen_variant("360x780x24@3", "360,780"),
+        mobile_screen_variant("412x915x24@2.625", "412,915"),
+      ],
+    ),
+    mobile_preset_from_parts(
+      "iphone16pro",
+      "iOS 18 · iPhone 16 Pro",
+      true,
+      true,
+      "builtin",
+      "ios:18.2:arm64",
+      "Apple Inc.",
+      "Apple GPU",
+      "apple",
+      "metal-3",
+      6,
+      8,
+      vec![
+        mobile_screen_variant("393x852x24@3", "393,852"),
+        mobile_screen_variant("430x932x24@3", "430,932"),
+      ],
+    ),
+    mobile_preset_from_parts(
+      "iphone15",
+      "iOS 17 · iPhone 15",
+      true,
+      true,
+      "builtin",
+      "ios:17.6:arm64",
+      "Apple Inc.",
+      "Apple GPU",
+      "apple",
+      "metal-3",
+      6,
+      8,
+      vec![
+        mobile_screen_variant("390x844x24@3", "390,844"),
+        mobile_screen_variant("393x852x24@3", "393,852"),
+      ],
+    ),
+    mobile_preset_from_parts(
+      "galaxy_s24_ultra",
+      "Android 14 · Galaxy S24 Ultra",
+      false,
+      true,
+      "builtin",
+      "android:14.0.0:arm64:SM-S928B",
+      "Qualcomm",
+      "Adreno (TM) 750",
+      "qualcomm",
+      "adreno-7xx",
+      8,
+      8,
+      vec![
+        mobile_screen_variant("412x915x24@2.625", "412,915"),
+        mobile_screen_variant("360x780x24@3", "360,780"),
+      ],
+    ),
+  ]
+}
+
+fn clean_mobile_token(raw: &str) -> String {
+  raw
+    .chars()
+    .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+    .map(|c| if c == '\t' { ' ' } else { c })
+    .collect::<String>()
+    .trim()
+    .to_string()
+}
+
+/// 解析并规范化 `--moltskin-screen-metrics`：接受 `412x915x24@2.625` 或 `412x915x24@2.625|412x915`，
+/// 返回带屏幕可用工作区的标准形式 `WxHxD@DPR|WxH`；值非法时返回 None。
+fn normalize_screen_metrics_value(raw: &str) -> Option<String> {
+  let v = clean_mobile_token(raw);
+  if v.is_empty() {
+    return None;
+  }
+  let at = v.find('@')?;
+  let (dims, rest) = v.split_at(at);
+  let rest = &rest[1..];
+  let dim_parts: Vec<&str> = dims.split('x').collect();
+  if dim_parts.len() != 3 {
+    return None;
+  }
+  let width: i32 = dim_parts[0].trim().parse().ok()?;
+  let height: i32 = dim_parts[1].trim().parse().ok()?;
+  let depth: i32 = dim_parts[2].trim().parse().ok()?;
+  let (dpr_text, avail_raw) = match rest.find('|') {
+    Some(idx) => (&rest[..idx], Some(rest[idx + 1..].trim().to_string())),
+    None => (rest, None),
+  };
+  let dpr_text = dpr_text.trim();
+  let dpr: f64 = dpr_text.parse().ok()?;
+  if !(320..=10000).contains(&width)
+    || !(240..=10000).contains(&height)
+    || !(16..=32).contains(&depth)
+    || !(0.5..=4.0).contains(&dpr)
+  {
+    return None;
+  }
+  let avail = match avail_raw {
+    Some(a) if !a.is_empty() => {
+      let parts: Vec<&str> = a.split('x').collect();
+      if parts.len() != 2 {
+        return None;
+      }
+      let aw: i32 = parts[0].trim().parse().ok()?;
+      let ah: i32 = parts[1].trim().parse().ok()?;
+      if aw < 320 || aw > width || ah < 240 || ah > height {
+        return None;
+      }
+      format!("{aw}x{ah}")
+    }
+    _ => format!("{width}x{height}"),
+  };
+  Some(format!("{width}x{height}x{depth}@{dpr_text}|{avail}"))
+}
+
+/// 解析 `--window-size`：接受 `412,915` 或 `412x915`，统一返回逗号形式 `412,915`。
+fn normalize_window_size_value(raw: &str) -> Option<String> {
+  let v = clean_mobile_token(raw);
+  if v.is_empty() {
+    return None;
+  }
+  let parts: Vec<&str> = if v.contains(',') {
+    v.split(',').collect()
+  } else if v.contains('x') {
+    v.split('x').collect()
+  } else {
+    return None;
+  };
+  if parts.len() != 2 {
+    return None;
+  }
+  let w: i32 = parts[0].trim().parse().ok()?;
+  let h: i32 = parts[1].trim().parse().ok()?;
+  if !(240..=10000).contains(&w) || !(240..=10000).contains(&h) {
+    return None;
+  }
+  Some(format!("{w},{h}"))
+}
+
+/// 宽松净化单套手机预设：参数不完整 / 格式非法时返回 None（读取旧配置时丢弃该条）。
+fn sanitize_mobile_preset(mut p: MobileKernelPreset) -> Option<MobileKernelPreset> {
+  let platform = clean_mobile_token(&p.platform);
+  let vendor = clean_mobile_token(&p.webgl_vendor);
+  let renderer = clean_mobile_token(&p.webgl_renderer);
+  if platform.is_empty() || vendor.is_empty() || renderer.is_empty() {
+    return None;
+  }
+  if [platform.as_str(), vendor.as_str(), renderer.as_str()]
+    .iter()
+    .any(|s| s.to_ascii_lowercase().contains("moltskin"))
+  {
+    return None;
+  }
+  let screen_metrics = normalize_screen_metrics_value(&p.screen_metrics)?;
+  let window_size = normalize_window_size_value(&p.window_size)?;
+  let mut variants: Vec<MobileScreenVariant> = Vec::new();
+  for v in p.variants.drain(..) {
+    if let (Some(sm), Some(ws)) = (
+      normalize_screen_metrics_value(&v.screen_metrics),
+      normalize_window_size_value(&v.window_size),
+    ) {
+      let item = MobileScreenVariant {
+        screen_metrics: sm,
+        window_size: ws,
+      };
+      if !variants.contains(&item) {
+        variants.push(item);
+      }
+    }
+  }
+  let mut webgpu_vendor = clean_mobile_token(&p.webgpu_vendor);
+  let mut webgpu_architecture = clean_mobile_token(&p.webgpu_architecture);
+  if [webgpu_vendor.as_str(), webgpu_architecture.as_str()]
+    .iter()
+    .any(|s| s.to_ascii_lowercase().contains("moltskin"))
+  {
+    webgpu_vendor.clear();
+    webgpu_architecture.clear();
+  }
+  let mut user_agent = clean_mobile_token(&p.user_agent);
+  if user_agent.to_ascii_lowercase().contains("moltskin") {
+    user_agent.clear();
+  }
+  let id = clean_mobile_token(&p.id);
+  let mut label = clean_mobile_token(&p.label);
+  if label.is_empty() {
+    label = platform.clone();
+  }
+  let source = match p.source.trim() {
+    "builtin" | "official" | "manual" => p.source.trim().to_string(),
+    _ => "manual".to_string(),
+  };
+  let concurrency = if (1..=64).contains(&p.concurrency) { p.concurrency } else { 8 };
+  let memory = if (1..=64).contains(&p.memory) { p.memory } else { 8 };
+  Some(MobileKernelPreset {
+    id,
+    label,
+    official: p.official,
+    builtin: p.builtin,
+    source,
+    platform,
+    webgl_vendor: vendor,
+    webgl_renderer: renderer,
+    webgpu_vendor,
+    webgpu_architecture,
+    screen_metrics,
+    window_size,
+    concurrency,
+    memory,
+    user_agent,
+    variants,
+  })
+}
+
+/// 读取手机指纹内核集中配置（`fp_mobile_kernel.json`）；文件缺失 / 损坏时回退内置 5 套。
+pub fn read_mobile_kernel_config() -> MobileKernelConfig {
+  let raw: MobileKernelConfig = read_fp_json_pref::<MobileKernelConfig>(MOBILE_KERNEL_PREF_FILE);
+  let mut presets: Vec<MobileKernelPreset> = Vec::new();
+  let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+  for p in raw.presets {
+    let Some(mut clean) = sanitize_mobile_preset(p) else {
+      continue;
+    };
+    if clean.id.is_empty() || seen.contains(&clean.id) {
+      let mut n = presets.len() + 1;
+      let mut candidate = format!("mobile-{n}");
+      while seen.contains(&candidate) {
+        n += 1;
+        candidate = format!("mobile-{n}");
+      }
+      clean.id = candidate;
+    }
+    seen.insert(clean.id.clone());
+    presets.push(clean);
+  }
+  if presets.is_empty() {
+    return MobileKernelConfig::default();
+  }
+  let mut default_preset_id = clean_mobile_token(&raw.default_preset_id);
+  if !seen.contains(&default_preset_id) {
+    default_preset_id = presets[0].id.clone();
+  }
+  MobileKernelConfig {
+    default_preset_id,
+    presets,
+  }
+}
+
+/// 严格校验并保存手机指纹内核集中配置（参数非法时返回中文错误，不写盘）。
+pub fn write_mobile_kernel_config(cfg: MobileKernelConfig) -> Result<MobileKernelConfig, String> {
+  let mut presets: Vec<MobileKernelPreset> = Vec::new();
+  for p in cfg.presets {
+    let label = if p.label.trim().is_empty() {
+      p.platform.trim().to_string()
+    } else {
+      p.label.trim().to_string()
+    };
+    let Some(clean) = sanitize_mobile_preset(p) else {
+      return Err(format!(
+        "手机预设「{label}」参数不完整或格式无效：请检查 platform、webglVendor、webglRenderer、screenMetrics（如 412x915x24@2.625|412x915）与 windowSize（如 412,915）"
+      ));
+    };
+    presets.push(clean);
+  }
+  if presets.is_empty() {
+    return Err("至少需要保留一套手机预设".to_string());
+  }
+  let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+  for idx in 0..presets.len() {
+    if presets[idx].id.is_empty() || seen.contains(&presets[idx].id) {
+      let mut n = idx + 1;
+      let mut candidate = format!("mobile-{n}");
+      while seen.contains(&candidate) {
+        n += 1;
+        candidate = format!("mobile-{n}");
+      }
+      presets[idx].id = candidate;
+    }
+    seen.insert(presets[idx].id.clone());
+  }
+  let mut default_preset_id = clean_mobile_token(&cfg.default_preset_id);
+  if !seen.contains(&default_preset_id) {
+    default_preset_id = presets[0].id.clone();
+  }
+  let out = MobileKernelConfig {
+    default_preset_id,
+    presets,
+  };
+  write_fp_json_pref(MOBILE_KERNEL_PREF_FILE, &out)?;
+  Ok(out)
+}
+
+/// v36.1：恢复内置 5 套默认手机预设（4 套官方 + 1 套常用）并写盘。
+pub fn reset_mobile_kernel_config() -> Result<MobileKernelConfig, String> {
+  let cfg = MobileKernelConfig::default();
+  write_fp_json_pref(MOBILE_KERNEL_PREF_FILE, &cfg)?;
+  Ok(cfg)
+}
 
 static PROVIDER_BROWSER_ENV_OVERRIDES: std::sync::OnceLock<
   std::sync::RwLock<std::collections::BTreeMap<String, crate::storage::BrowserEnvConfig>>,
@@ -2047,84 +2490,238 @@ pub fn resolve_browser_env_mode(uuid: &str, provider_id: &str) -> String {
   BROWSER_ENV_DESKTOP.to_string()
 }
 
-fn mobile_env_config_for(provider_id: &str) -> crate::storage::BrowserEnvConfig {
-  if let Ok(g) = provider_browser_env_store().read() {
-    let trimmed = provider_id.trim();
-    if let Some(cfg) = g.get(trimmed).or_else(|| g.get(&trimmed.to_ascii_lowercase())) {
-      return cfg.clone();
-    }
-  }
-  crate::storage::BrowserEnvConfig {
-    mode: BROWSER_ENV_MOBILE.to_string(),
-    preset: Some("pixel9".to_string()),
-    ..Default::default()
-  }
-}
-
+/// 手机环境解析结果（v36.1：全部来自「设置 → 手机指纹内核」当前默认预设）。
 pub struct ResolvedMobileEnv {
   pub platform: String,
-  pub webgl: String,
-  pub screen: String,
+  pub webgl_vendor: String,
+  pub webgl_renderer: String,
+  pub webgpu_vendor: String,
+  pub webgpu_architecture: String,
+  pub screen_metrics: String,
   pub window_size: String,
   pub concurrency: u32,
   pub memory: u32,
   pub user_agent: String,
+  pub preset_id: String,
+  pub preset_label: String,
+}
+
+fn mobile_kernel_major_version() -> String {
+  let ver = current_fp_kernel_version();
+  ver
+    .split('.')
+    .next()
+    .map(str::trim)
+    .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+    .unwrap_or("159")
+    .to_string()
+}
+
+/// 与 Moltskin 官方 `chromium_presets._reduced_user_agent()` 同款缩减 UA（Android Chrome / iOS CriOS）。
+fn default_mobile_user_agent(platform: &str, major: &str) -> String {
+  let lower = platform.trim().to_ascii_lowercase();
+  if lower.starts_with("ios") || lower.starts_with("iphone") {
+    let raw_ver = platform
+      .split(':')
+      .nth(1)
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or("18.2");
+    let ios_token = raw_ver.replace('.', "_");
+    format!(
+      "Mozilla/5.0 (iPhone; CPU iPhone OS {ios_token} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/{major}.0.0.0 Mobile/15E148 Safari/604.1"
+    )
+  } else {
+    format!(
+      "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile Safari/537.36"
+    )
+  }
+}
+
+/// 与 Moltskin 官方 `chromium_webgl_profile_family()` 同款：推导 `--moltskin-webgl-profile`。
+fn mobile_webgl_profile(platform: &str, webgl_renderer: &str) -> Option<&'static str> {
+  let family = platform
+    .trim()
+    .split(':')
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+  let r = webgl_renderer.trim().to_ascii_lowercase();
+  if family == "ios" || r.contains("apple gpu") {
+    return Some("ios-apple");
+  }
+  if r.contains("adreno") {
+    return Some("android-adreno");
+  }
+  if r.contains("mali") {
+    return Some("android-mali");
+  }
+  if family == "android" {
+    return Some("android-adreno");
+  }
+  None
+}
+
+static MOLTSKIN_CAPS_CACHE: std::sync::OnceLock<
+  std::sync::Mutex<std::collections::HashMap<String, (u64, Option<std::collections::HashSet<String>>)>>,
+> = std::sync::OnceLock::new();
+
+/// v36.1：按「exe 路径 + 修改时间」读取 Moltskin 内核 `--version --moltskin-capabilities` 能力清单（带缓存）。
+fn moltskin_kernel_capabilities(exe: &std::path::Path) -> Option<std::collections::HashSet<String>> {
+  let key = exe.to_string_lossy().to_string();
+  let mtime = std::fs::metadata(exe)
+    .ok()
+    .and_then(|m| m.modified().ok())
+    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+    .map(|d| d.as_secs())
+    .unwrap_or(0);
+  let cache = MOLTSKIN_CAPS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+  if let Ok(g) = cache.lock() {
+    if let Some((ts, val)) = g.get(&key) {
+      if *ts == mtime {
+        return val.clone();
+      }
+    }
+  }
+  let probed = probe_moltskin_kernel_capabilities(exe);
+  if let Ok(mut g) = cache.lock() {
+    g.insert(key, (mtime, probed.clone()));
+  }
+  probed
+}
+
+fn probe_moltskin_kernel_capabilities(exe: &std::path::Path) -> Option<std::collections::HashSet<String>> {
+  #[cfg(windows)]
+  {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--version").arg("--moltskin-capabilities");
+    cmd
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::null());
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    let mut exited = false;
+    while std::time::Instant::now() < deadline {
+      match child.try_wait() {
+        Ok(Some(_)) => {
+          exited = true;
+          break;
+        }
+        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+        Err(_) => break,
+      }
+    }
+    if !exited {
+      let _ = child.kill();
+      let _ = child.wait();
+      return None;
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+      let _ = stdout.read_to_string(&mut out);
+    }
+    let caps: std::collections::HashSet<String> = out
+      .lines()
+      .map(str::trim)
+      .filter(|l| l.starts_with("moltskin-"))
+      .map(|s| s.to_string())
+      .collect();
+    if caps.is_empty() {
+      None
+    } else {
+      Some(caps)
+    }
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = exe;
+    None
+  }
 }
 
 /// 只有环境解析结果为「手机」时才返回手机预设参数；桌面一律 None（零改动）。
+/// v36.1：统一套用「设置 → 手机指纹内核」当前默认预设（全软件唯一集中管理）。
 pub fn resolve_mobile_env_args(uuid: &str, provider_id: &str) -> Option<ResolvedMobileEnv> {
   if resolve_browser_env_mode(uuid, provider_id) != BROWSER_ENV_MOBILE {
     return None;
   }
-  let cfg = mobile_env_config_for(provider_id);
-  let preset = MOBILE_ENV_PRESETS
+  let cfg = read_mobile_kernel_config();
+  let preset = cfg
+    .presets
     .iter()
-    .find(|p| Some(p.id) == cfg.preset.as_deref().map(str::trim))
-    .unwrap_or(&MOBILE_ENV_PRESETS[0]);
-  let pick = |o: &Option<String>, d: &str| -> String {
-    o.as_deref()
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .map(str::to_string)
-      .unwrap_or_else(|| d.to_string())
+    .find(|p| p.id == cfg.default_preset_id)
+    .or_else(|| cfg.presets.first())?;
+  let major = mobile_kernel_major_version();
+  let user_agent = if preset.user_agent.trim().is_empty() {
+    default_mobile_user_agent(&preset.platform, &major)
+  } else {
+    preset.user_agent.trim().to_string()
   };
-  let platform = pick(&cfg.platform, preset.platform);
-  let webgl = pick(&cfg.webgl, preset.webgl);
-  let screen = pick(&cfg.screen, preset.screen);
-  let concurrency = cfg.concurrency.filter(|n| (1..=64).contains(n)).unwrap_or(preset.concurrency);
-  let memory = cfg.memory.filter(|n| (1..=64).contains(n)).unwrap_or(preset.memory);
-  let user_agent = cfg
-    .user_agent
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map(str::to_string)
-    .unwrap_or_else(|| {
-      // UA 留空：自动按所选机型生成（避免与 platform 冲突）。
-      let is_apple = platform.trim().to_ascii_lowercase().starts_with("ios")
-        || webgl.to_ascii_lowercase().contains("apple gpu");
-      if is_apple {
-        MOBILE_ENV_PRESETS[2].default_ua.to_string()
-      } else {
-        preset.default_ua.to_string()
-      }
-    });
   Some(ResolvedMobileEnv {
-    platform,
-    webgl,
-    screen,
-    window_size: preset.window_size.to_string(),
-    concurrency,
-    memory,
+    platform: preset.platform.clone(),
+    webgl_vendor: preset.webgl_vendor.clone(),
+    webgl_renderer: preset.webgl_renderer.clone(),
+    webgpu_vendor: preset.webgpu_vendor.clone(),
+    webgpu_architecture: preset.webgpu_architecture.clone(),
+    screen_metrics: preset.screen_metrics.clone(),
+    window_size: preset.window_size.clone(),
+    concurrency: preset.concurrency,
+    memory: preset.memory,
     user_agent,
+    preset_id: preset.id.clone(),
+    preset_label: preset.label.clone(),
   })
 }
 
 /// 追加手机环境专用的 `--moltskin-*` 参数（只在解析结果为手机时调用；桌面绝不调用）。
+/// v36.1 修复：v36 错传了内核不认识的 `--moltskin-webgl=` / `--moltskin-screen=`，改为对照 Moltskin 官方
+/// `chromium.py` 拼装：`--moltskin-webgl-vendor/-renderer`、`--moltskin-webgpu-vendor/-architecture`、
+/// `--moltskin-screen-metrics=<WxHxD@DPR|WxH>`；并在能力探测确认内核支持时追加 `--moltskin-webgl-profile`
+/// 与（仅 v118+ 含 `moltskin-speech-factory-only`）`--force-device-scale-factor=<dpr>`。
 fn append_mobile_env_args(cmd: &mut std::process::Command, env: &ResolvedMobileEnv) {
+  let caps = moltskin_kernel_capabilities(std::path::Path::new(cmd.get_program()));
+  let has_cap = |name: &str| caps.as_ref().is_some_and(|c| c.contains(name));
   cmd.arg(format!("--moltskin-platform={}", env.platform));
-  cmd.arg(format!("--moltskin-webgl={}", env.webgl));
-  cmd.arg(format!("--moltskin-screen={}", env.screen));
+  cmd.arg(format!("--moltskin-webgl-vendor={}", env.webgl_vendor));
+  cmd.arg(format!("--moltskin-webgl-renderer={}", env.webgl_renderer));
+  if !env.webgpu_vendor.trim().is_empty() {
+    cmd.arg(format!("--moltskin-webgpu-vendor={}", env.webgpu_vendor));
+  }
+  if !env.webgpu_architecture.trim().is_empty() {
+    cmd.arg(format!(
+      "--moltskin-webgpu-architecture={}",
+      env.webgpu_architecture
+    ));
+  }
+  let screen_metrics = normalize_screen_metrics_value(&env.screen_metrics)
+    .unwrap_or_else(|| env.screen_metrics.clone());
+  cmd.arg(format!("--moltskin-screen-metrics={screen_metrics}"));
+  if has_cap("moltskin-webgl-params") {
+    if let Some(profile) = mobile_webgl_profile(&env.platform, &env.webgl_renderer) {
+      cmd.arg(format!("--moltskin-webgl-profile={profile}"));
+    }
+  }
+  // 仅 v118+ 内核（含 moltskin-speech-factory-only）才对齐合成器缩放；v117 及更早绝不加，避免 DPR 双重叠加。
+  if has_cap("moltskin-speech-factory-only") {
+    let dpr = screen_metrics
+      .split('@')
+      .nth(1)
+      .and_then(|rest| rest.split('|').next())
+      .map(str::trim)
+      .unwrap_or("");
+    if let Ok(num) = dpr.parse::<f64>() {
+      if (0.5..=4.0).contains(&num) {
+        cmd.arg(format!("--force-device-scale-factor={dpr}"));
+      }
+    }
+  }
   cmd.arg(format!(
     "--moltskin-hardware-concurrency={}",
     env.concurrency
@@ -2134,6 +2731,390 @@ fn append_mobile_env_args(cmd: &mut std::process::Command, env: &ResolvedMobileE
   if !ua.is_empty() && !ua.to_ascii_lowercase().contains("moltskin") {
     cmd.arg(format!("--user-agent={ua}"));
   }
+}
+
+fn mobile_now_ms() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+/// v36.1：「获取官方推荐」结果（仅在用户手动点击时联网读取一次 Moltskin-Browser 官方仓库）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialPresetFetchResult {
+  pub presets: Vec<MobileKernelPreset>,
+  pub fetched_at_ms: u64,
+  pub source_url: String,
+  pub note: String,
+}
+
+fn official_quote_value(line: &str, key: &str) -> Option<String> {
+  let needle = format!("\"{key}\"");
+  let idx = line.find(&needle)?;
+  let rest = &line[idx + needle.len()..];
+  let colon = rest.find(':')?;
+  let rest = &rest[colon + 1..];
+  let q1 = rest.find('"')?;
+  let rest = &rest[q1 + 1..];
+  let mut out = String::new();
+  let mut escape = false;
+  for ch in rest.chars() {
+    if escape {
+      out.push(ch);
+      escape = false;
+      continue;
+    }
+    if ch == '\\' {
+      escape = true;
+      continue;
+    }
+    if ch == '"' {
+      return Some(out);
+    }
+    out.push(ch);
+  }
+  None
+}
+
+/// 从 `(` ... `)` 片段里提取所有整数（用于 `concurrency_choices: (8,)` 与 `memory_choices: (4, 8)`）。
+fn official_paren_ints(segment: &str) -> Vec<u32> {
+  let open = match segment.find('(') {
+    Some(i) => i,
+    None => return Vec::new(),
+  };
+  let close = match segment[open..].find(')') {
+    Some(i) => open + i,
+    None => return Vec::new(),
+  };
+  segment[open + 1..close]
+    .split(',')
+    .filter_map(|part| part.trim().parse::<u32>().ok())
+    .collect()
+}
+
+/// 从 `screen_window_pairs` 片段里按出现顺序提取所有字符串字面量（每两个 = 一个 (screen, window) 对）。
+fn official_quoted_strings(segment: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut chars = segment.chars().peekable();
+  while let Some(ch) = chars.next() {
+    if ch != '"' {
+      continue;
+    }
+    let mut buf = String::new();
+    while let Some(c) = chars.next() {
+      if c == '\\' {
+        if let Some(n) = chars.next() {
+          buf.push(n);
+        }
+        continue;
+      }
+      if c == '"' {
+        break;
+      }
+      buf.push(c);
+    }
+    out.push(buf);
+  }
+  out
+}
+
+/// 与 Moltskin 官方 `chromium.py::_webgpu_profile()` 同款映射（WebGL 预设串 → WebGPU vendor / architecture）。
+fn official_webgpu_profile(webgl_preset: &str) -> (String, String) {
+  let lower = webgl_preset.to_ascii_lowercase();
+  if lower.contains("nvidia") {
+    let arch = if lower.contains("rtx 50") || lower.contains("rtx50") {
+      "blackwell"
+    } else if lower.contains("rtx 40") || lower.contains("rtx40") {
+      "ada-lovelace"
+    } else if lower.contains("rtx 20") || lower.contains("gtx 16") {
+      "turing"
+    } else {
+      "ampere"
+    };
+    return ("nvidia".to_string(), arch.to_string());
+  }
+  if lower.contains("amd") || lower.contains("radeon") {
+    let arch = if lower.contains("rx 7") || lower.contains("780m") {
+      "rdna-3"
+    } else {
+      "rdna-2"
+    };
+    return ("amd".to_string(), arch.to_string());
+  }
+  if lower.contains("qualcomm") || lower.contains("adreno") {
+    return ("qualcomm".to_string(), "adreno-7xx".to_string());
+  }
+  if lower.contains("mali") || lower.contains("arm") {
+    return ("arm".to_string(), "valhall".to_string());
+  }
+  if lower.contains("intel") {
+    let arch = if lower.contains("arc") {
+      "xe-lpg"
+    } else if lower.contains("uhd 6") {
+      "gen-9"
+    } else {
+      "gen-12lp"
+    };
+    return ("intel".to_string(), arch.to_string());
+  }
+  if lower.contains("apple") {
+    return ("apple".to_string(), "metal-3".to_string());
+  }
+  ("google".to_string(), "swiftshader".to_string())
+}
+
+fn official_slug(raw: &str) -> String {
+  let mut out = String::new();
+  let mut prev_dash = false;
+  for ch in raw.chars() {
+    if ch.is_ascii_alphanumeric() {
+      out.push(ch.to_ascii_lowercase());
+      prev_dash = false;
+    } else if !prev_dash && !out.is_empty() {
+      out.push('-');
+      prev_dash = true;
+    }
+  }
+  out.trim_matches('-').to_string()
+}
+
+/// 解析官方 `config.py` 的 `_CHROMIUM_SCREEN_AVAIL_MOBILE`（`"412x915x24@2.625": "412x915"`）。
+fn parse_official_mobile_screen_avail(cfg_py: &str) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  let marker = "_CHROMIUM_SCREEN_AVAIL_MOBILE";
+  let Some(start) = cfg_py.find(marker) else {
+    return out;
+  };
+  let rest = &cfg_py[start..];
+  let Some(open) = rest.find('{') else {
+    return out;
+  };
+  let body = &rest[open + 1..];
+  let body = match body.find('}') {
+    Some(i) => &body[..i],
+    None => body,
+  };
+  for line in body.lines() {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('"') {
+      continue;
+    }
+    let Some(q1) = trimmed.find('"') else { continue };
+    let after1 = &trimmed[q1 + 1..];
+    let Some(q2) = after1.find('"') else { continue };
+    let key = after1[..q2].to_string();
+    let after2 = &after1[q2 + 1..];
+    let Some(q3) = after2.find('"') else { continue };
+    let after3 = &after2[q3 + 1..];
+    let Some(q4) = after3.find('"') else { continue };
+    let val = after3[..q4].to_string();
+    if key.contains('x') && val.contains('x') {
+      out.push((key, val));
+    }
+  }
+  out
+}
+
+/// 解析官方 `chromium_presets.py` 里的 `_ANDROID_TEMPLATES` / `_IOS_TEMPLATES` 模板。
+fn parse_official_mobile_presets(py: &str, avail_map: &[(String, String)]) -> Vec<MobileKernelPreset> {
+  let mut out: Vec<MobileKernelPreset> = Vec::new();
+  let lines: Vec<&str> = py.lines().collect();
+  for (family, marker) in [("android", "_ANDROID_TEMPLATES"), ("ios", "_IOS_TEMPLATES")] {
+    let Some(start_idx) = lines.iter().position(|l| {
+      let t = l.trim_start();
+      t.starts_with(marker) && t.contains('=') && !t.starts_with('#')
+    }) else {
+      continue;
+    };
+    let mut obj_lines: Vec<String> = Vec::new();
+    let mut in_obj = false;
+    let mut brace_depth = 0i32;
+    for line in lines.iter().skip(start_idx + 1) {
+      let trimmed = line.trim();
+      if !in_obj {
+        if trimmed == ")" || trimmed == ")," || trimmed.starts_with("def ") || trimmed.starts_with("TEMPLATES") {
+          break;
+        }
+        if trimmed.starts_with('{') {
+          in_obj = true;
+          brace_depth = 0;
+        } else {
+          continue;
+        }
+      }
+      brace_depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+      obj_lines.push((*line).to_string());
+      if brace_depth <= 0 {
+        in_obj = false;
+        let body = obj_lines.join("\n");
+        obj_lines.clear();
+        if let Some(preset) = parse_official_template_body(family, &body, avail_map) {
+          out.push(preset);
+        }
+      }
+    }
+  }
+  out
+}
+
+fn parse_official_template_body(
+  family: &str,
+  body: &str,
+  avail_map: &[(String, String)],
+) -> Option<MobileKernelPreset> {
+  let label = official_quote_value(body, "label")?;
+  let platform = official_quote_value(body, "chromium_platform")?;
+  let webgl = official_quote_value(body, "chromium_webgl").unwrap_or_default();
+  let parts: Vec<&str> = webgl.splitn(3, '|').collect();
+  if parts.len() != 3 {
+    return None;
+  }
+  let webgl_renderer = parts[2].trim().to_string();
+  let webgl_vendor = parts[1].trim().to_string();
+  let (webgpu_vendor, webgpu_architecture) = official_webgpu_profile(&webgl);
+  // concurrency_choices / memory_choices
+  let mut concurrency = 8u32;
+  let mut memory = 8u32;
+  for line in body.lines() {
+    if line.contains("\"concurrency_choices\"") {
+      if let Some(first) = official_paren_ints(line).first() {
+        concurrency = *first;
+      }
+    }
+    if line.contains("\"memory_choices\"") {
+      let nums = official_paren_ints(line);
+      if !nums.is_empty() {
+        memory = if nums.contains(&8) { 8 } else { nums[0] };
+      }
+    }
+  }
+  // screen_window_pairs（跨多行）：从该键开始按括号配对截取完整片段
+  let mut variants: Vec<MobileScreenVariant> = Vec::new();
+  if let Some(idx) = body.find("\"screen_window_pairs\"") {
+    let rest = &body[idx..];
+    if let Some(colon) = rest.find(':') {
+      let after = &rest[colon + 1..];
+      let mut depth = 0i32;
+      let mut started = false;
+      let mut end = after.len();
+      for (i, ch) in after.char_indices() {
+        match ch {
+          '(' => {
+            depth += 1;
+            started = true;
+          }
+          ')' => {
+            depth -= 1;
+            if started && depth <= 0 {
+              end = i + 1;
+              break;
+            }
+          }
+          _ => {}
+        }
+      }
+      let segment = &after[..end];
+      let strings = official_quoted_strings(segment);
+      for pair in strings.chunks(2) {
+        if pair.len() < 2 {
+          break;
+        }
+        let screen = pair[0].trim();
+        let window = pair[1].trim();
+        let avail = avail_map
+          .iter()
+          .find(|(k, _)| k == screen)
+          .map(|(_, v)| v.clone());
+        let screen_metrics = match avail {
+          Some(a) => format!("{screen}|{a}"),
+          None => screen.to_string(),
+        };
+        if let (Some(sm), Some(ws)) = (
+          normalize_screen_metrics_value(&screen_metrics),
+          normalize_window_size_value(window),
+        ) {
+          variants.push(MobileScreenVariant {
+            screen_metrics: sm,
+            window_size: ws,
+          });
+        }
+      }
+    }
+  }
+  let first = variants.first().cloned()?;
+  let tail = platform
+    .rsplit(':')
+    .next()
+    .unwrap_or(platform.as_str())
+    .trim()
+    .to_string();
+  let mut id = format!("official-{family}-{}", official_slug(&tail));
+  if id.ends_with('-') {
+    id = format!("official-{family}-{}", official_slug(&label));
+  }
+  Some(MobileKernelPreset {
+    id,
+    label,
+    official: true,
+    builtin: false,
+    source: "official".to_string(),
+    platform,
+    webgl_vendor,
+    webgl_renderer,
+    webgpu_vendor,
+    webgpu_architecture,
+    screen_metrics: first.screen_metrics,
+    window_size: first.window_size,
+    concurrency,
+    memory,
+    user_agent: String::new(),
+    variants,
+  })
+}
+
+/// v36.1：手动「获取官方推荐」——仅在被调用时联网读取一次 Moltskin-Browser 官方仓库的
+/// `chromium_presets.py`（及 `config.py` 的移动端屏幕工作区表），解析出最新 Android / iOS 预设。
+pub async fn fetch_moltskin_official_presets() -> Result<OfficialPresetFetchResult, String> {
+  let client = reqwest::Client::builder()
+    .timeout(std::time::Duration::from_secs(20))
+    .user_agent("Helm/36.1 (Moltskin official presets)")
+    .build()
+    .map_err(|e| format!("创建网络请求失败：{e}"))?;
+  let presets_resp = client
+    .get(MOLTSKIN_OFFICIAL_PRESETS_URL)
+    .send()
+    .await
+    .map_err(|e| format!("读取官方 chromium_presets.py 失败：{e}"))?;
+  if !presets_resp.status().is_success() {
+    return Err(format!(
+      "官方 chromium_presets.py 返回 HTTP {}",
+      presets_resp.status()
+    ));
+  }
+  let presets_py = presets_resp
+    .text()
+    .await
+    .map_err(|e| format!("读取官方 chromium_presets.py 失败：{e}"))?;
+  let mut avail_map: Vec<(String, String)> = Vec::new();
+  if let Ok(cfg_resp) = client.get(MOLTSKIN_OFFICIAL_CONFIG_URL).send().await {
+    if cfg_resp.status().is_success() {
+      if let Ok(cfg_py) = cfg_resp.text().await {
+        avail_map = parse_official_mobile_screen_avail(&cfg_py);
+      }
+    }
+  }
+  let presets = parse_official_mobile_presets(&presets_py, &avail_map);
+  if presets.is_empty() {
+    return Err("未能从官方 chromium_presets.py 解析出 Android / iOS 预设".to_string());
+  }
+  Ok(OfficialPresetFetchResult {
+    presets,
+    fetched_at_ms: mobile_now_ms(),
+    source_url: MOLTSKIN_OFFICIAL_PRESETS_URL.to_string(),
+    note: "来自 yushui2022/Moltskin-Browser 官方仓库 main 分支".to_string(),
+  })
 }
 
 #[cfg(not(windows))]
