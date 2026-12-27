@@ -5,6 +5,7 @@ import type {
   AppSettings,
   CfRoomMeta,
   CfSyncEstimate,
+  ChatMediaKinds,
   CloudSyncRequestConfig,
   SyncImportSummary,
 } from "../types";
@@ -63,6 +64,55 @@ const DEFAULT_CF_CONTENT = {
   chatMedia: true,
 };
 
+/** v38：图片与附件 9 个细分类型（默认全开，兼容旧 `chatMedia: true`）。 */
+const DEFAULT_MEDIA_KINDS: ChatMediaKinds = {
+  image: true,
+  video: true,
+  audio: true,
+  word: true,
+  ppt: true,
+  excel: true,
+  pdf: true,
+  archive: true,
+  other: true,
+};
+
+/** v38：用户可切换的 10 项 = 文字 + 图片 / 视频 / 音频 / Word / PPT / Excel / PDF / 压缩包 / 其他附件；核心同步（账号 / 代理 / 群聊）锁定开启、不可关闭，软件设置不同步。 */
+const USER_TOGGLE_COUNT = 10;
+const MEDIA_KIND_ITEMS: Array<{ key: keyof ChatMediaKinds; label: string }> = [
+  { key: "image", label: "图片" },
+  { key: "video", label: "视频" },
+  { key: "audio", label: "音频" },
+  { key: "word", label: "Word" },
+  { key: "ppt", label: "PPT" },
+  { key: "excel", label: "Excel" },
+  { key: "pdf", label: "PDF" },
+  { key: "archive", label: "压缩包" },
+  { key: "other", label: "其他附件" },
+];
+const ESTIMATE_MEDIA_FIELD: Record<
+  keyof ChatMediaKinds,
+  | "mediaImage"
+  | "mediaVideo"
+  | "mediaAudio"
+  | "mediaWord"
+  | "mediaPpt"
+  | "mediaExcel"
+  | "mediaPdf"
+  | "mediaArchive"
+  | "mediaOther"
+> = {
+  image: "mediaImage",
+  video: "mediaVideo",
+  audio: "mediaAudio",
+  word: "mediaWord",
+  ppt: "mediaPpt",
+  excel: "mediaExcel",
+  pdf: "mediaPdf",
+  archive: "mediaArchive",
+  other: "mediaOther",
+};
+
 function fmtMB(bytes?: number | null): string {
   const n = Number(bytes || 0);
   if (!Number.isFinite(n) || n <= 0) return "0 MB";
@@ -89,7 +139,7 @@ function CloudflareSyncCard() {
   const [estimateBusy, setEstimateBusy] = useState(false);
   const [estimateErr, setEstimateErr] = useState("");
   const [toggling, setToggling] = useState("");
-  // v38：6 项同步内容收进可折叠摘要行（默认收起，标题上直接显示「已选 X/6 项」）。
+  // v38：同步内容收进可折叠摘要行（默认收起，标题直接显示「已选 X/7 项」）。
   const [contentOpen, setContentOpen] = useState(false);
 
   useEffect(() => {
@@ -126,25 +176,63 @@ function CloudflareSyncCard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canQuery]);
 
-  const content = { ...DEFAULT_CF_CONTENT, ...(settings?.cfSync?.content ?? {}) };
-  const contentSelectedCount = Object.values(content).filter(Boolean).length;
-  const toggleContent = async (key: keyof typeof DEFAULT_CF_CONTENT, label: string) => {
-    if (toggling) return;
-    const next = { ...content, [key]: !content[key] };
-    setToggling(key);
+  const rawContent = { ...DEFAULT_CF_CONTENT, ...(settings?.cfSync?.content ?? {}) };
+  const chatTextOn = Boolean(rawContent.chatText);
+  const rawKinds: ChatMediaKinds = {
+    ...DEFAULT_MEDIA_KINDS,
+    ...(settings?.cfSync?.content?.chatMediaKinds ?? {}),
+  };
+  // 旧版总开关 chatMedia 关闭时视为六类全关；任一类型开启即代表 chatMedia 开启。
+  const mediaKinds: ChatMediaKinds = rawContent.chatMedia
+    ? rawKinds
+    : { image: false, video: false, audio: false, word: false, ppt: false, excel: false, pdf: false, archive: false, other: false };
+  const mediaSelectedCount = MEDIA_KIND_ITEMS.filter((k) => mediaKinds[k.key]).length;
+  const contentSelectedCount = (chatTextOn ? 1 : 0) + mediaSelectedCount;
+
+  const pushContent = async (nextTop: typeof DEFAULT_CF_CONTENT, nextKinds: ChatMediaKinds) => {
     setError("");
     try {
-      acceptSnapshot(await api.cfSyncSetContent(next));
-      setNotice(
-        next[key]
-          ? t("已勾选「{0}」：下次推送会包含它，拉取也会合并它", label)
-          : t("已取消「{0}」：下次推送不带它，拉取也不合并它（本机已有数据绝不删除）", label)
+      acceptSnapshot(
+        await api.cfSyncSetContent({
+          ...nextTop,
+          // v38：核心同步（账号 / 代理 / 群聊）锁定开启；软件设置与界面偏好恒不同步；chatMedia 由 6 个类型推导。
+          accountsAndCookies: true,
+          proxies: true,
+          settings: false,
+          groupDefs: true,
+          chatMedia: MEDIA_KIND_ITEMS.some((k) => nextKinds[k.key]),
+          chatMediaKinds: nextKinds,
+        })
       );
     } catch (err) {
       setError(String(err));
     } finally {
       setToggling("");
     }
+  };
+
+  const toggleChatText = async (label: string) => {
+    if (toggling) return;
+    const nextOn = !chatTextOn;
+    setToggling("chatText");
+    setNotice(
+      nextOn
+        ? t("已勾选「{0}」：下次推送会包含它，拉取也会合并它", label)
+        : t("已取消「{0}」：下次推送不带它，拉取也不合并它（本机已有数据绝不删除）", label)
+    );
+    await pushContent({ ...rawContent, chatText: nextOn }, mediaKinds);
+  };
+
+  const toggleMediaKind = async (key: keyof ChatMediaKinds, label: string) => {
+    if (toggling) return;
+    const nextKinds = { ...mediaKinds, [key]: !mediaKinds[key] };
+    setToggling(key);
+    setNotice(
+      nextKinds[key]
+        ? t("已勾选「{0}」：下次推送会包含它，拉取也会合并它", label)
+        : t("已取消「{0}」：下次推送不带它，拉取也不合并它（本机已有数据绝不删除）", label)
+    );
+    await pushContent(rawContent, nextKinds);
   };
 
   const estimateSizes = async () => {
@@ -183,32 +271,6 @@ function CloudflareSyncCard() {
         ? t("已开启（等待连接）")
         : t("未开启");
   const stateClass = status?.connected ? "on" : status?.connecting ? "wait" : enabled ? "idle" : "off";
-
-  const contentItems: Array<{ key: keyof typeof DEFAULT_CF_CONTENT; label: string; hint: string }> = [
-    { key: "accountsAndCookies", label: t("账号与登录态（Cookie）"), hint: t("账号列表、登录 Cookie、OAuth 凭据、指纹种子、Pickle 短票") },
-    { key: "proxies", label: t("代理与代理池配置"), hint: t("账号绑定的代理、代理池与订阅节点") },
-    { key: "settings", label: t("软件设置与界面偏好"), hint: t("应用配置、Google Drive 授权、提示词模板与笔记") },
-    { key: "groupDefs", label: t("群聊名单与配置"), hint: t("群成员、角色、工作流与自动化设置") },
-    { key: "chatText", label: t("协议聊天记录（纯文字）"), hint: t("单聊与群聊的纯文字消息") },
-    { key: "chatMedia", label: t("聊天里的图片与附件"), hint: t("消息内联图片/附件与随包附件（不影响文字消息）") },
-  ];
-  const estimateValue = (key: keyof typeof DEFAULT_CF_CONTENT): number => {
-    if (!estimate) return 0;
-    switch (key) {
-      case "accountsAndCookies":
-        return estimate.accountsAndCookies;
-      case "proxies":
-        return estimate.proxies;
-      case "settings":
-        return estimate.settings;
-      case "groupDefs":
-        return estimate.groupDefs;
-      case "chatText":
-        return estimate.chatText;
-      case "chatMedia":
-        return estimate.chatMedia;
-    }
-  };
 
   return (
     <div className="card sync-card cf-sync-card">
@@ -277,10 +339,20 @@ function CloudflareSyncCard() {
         {metaErr ? <div className="inline-error">{tBackend(metaErr)}</div> : null}
         {estimate ? (
           <div className="cf-estimate-grid">
-            {contentItems.map((item) => (
-              <div key={item.key} className={`cf-estimate-item ${content[item.key] ? "" : "off"}`}>
-                <span>{item.label}</span>
-                <strong>{fmtMB(estimateValue(item.key))}</strong>
+            <div className="cf-estimate-item">
+              <span>{t("核心同步")}</span>
+              <strong>
+                {fmtMB(estimate.accountsAndCookies + estimate.proxies + estimate.groupDefs)}
+              </strong>
+            </div>
+            <div className={`cf-estimate-item ${chatTextOn ? "" : "off"}`}>
+              <span>{t("文字")}</span>
+              <strong>{fmtMB(estimate.chatText)}</strong>
+            </div>
+            {MEDIA_KIND_ITEMS.map((k) => (
+              <div key={k.key} className={`cf-estimate-item ${mediaKinds[k.key] ? "" : "off"}`}>
+                <span>{t(k.label)}</span>
+                <strong>{fmtMB(estimate[ESTIMATE_MEDIA_FIELD[k.key]])}</strong>
               </div>
             ))}
             <div className="cf-estimate-item total">
@@ -294,8 +366,9 @@ function CloudflareSyncCard() {
         {estimateErr ? <div className="inline-error">{tBackend(estimateErr)}</div> : null}
       </div>
 
-      {/* v36.2：6 项独立同步内容勾选项（推送与拉取共用；取消勾选绝不删除本机数据）
-          v38：收进可折叠摘要行（默认收起），标题直接显示已选数量，点击展开 / 收起。 */}
+      {/* v36.2：同步内容勾选项（推送与拉取共用；取消勾选绝不删除本机数据）
+          v38：收进可折叠摘要行（默认收起）——核心同步（账号 · 代理 · 群聊）锁定开启，只留 7 项用户开关：
+          文字 + 图片 / 视频 / Word / PDF / Excel / 其他附件；软件设置与界面偏好不同步。 */}
       <div className={`cf-content-panel ${contentOpen ? "open" : ""}`}>
         <button
           type="button"
@@ -303,7 +376,7 @@ function CloudflareSyncCard() {
           aria-expanded={contentOpen}
           onClick={() => setContentOpen((v) => !v)}
         >
-          <span className="cf-content-title">{t("同步内容（已选 {0}/{1} 项）", contentSelectedCount, contentItems.length)}</span>
+          <span className="cf-content-title">{t("同步内容（已选 {0}/{1} 项）", contentSelectedCount, USER_TOGGLE_COUNT)}</span>
           <span className="cf-content-head-right">
             <span className="field-hint">{t("推送 / 拉取共用")}</span>
             <span className="collapse-chevron" aria-hidden="true">
@@ -313,23 +386,39 @@ function CloudflareSyncCard() {
         </button>
         {contentOpen ? (
           <div className="collapse-inset">
-            <div className="cf-content-grid">
-              {contentItems.map((item) => (
-                <label key={item.key} className="switch-row cf-content-row" title={item.hint}>
-                  <span>
-                    {item.label}
-                    <span className="switch-sub">{item.hint}</span>
-                  </span>
-                  <Switch
-                    checked={content[item.key]}
+            <div className="cf-core-locked">
+              <div className="cf-core-locked-info">
+                <span className="cf-core-locked-title">{t("核心同步（账号 · 代理 · 群聊）")}</span>
+                <span className="cf-core-locked-sub">
+                  {t("账号与登录态（Cookie）· 代理与代理池配置 · 群聊名单与配置 —— 默认开启，不可关闭")}
+                </span>
+              </div>
+              <span className="cf-core-lock">{t("已开启")}</span>
+            </div>
+            <div className="cf-check-grid">
+              <label className={`cf-check-pill ${chatTextOn ? "on" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={chatTextOn}
+                  disabled={Boolean(busy) || Boolean(toggling)}
+                  onChange={() => void toggleChatText(t("文字"))}
+                />
+                <span>{t("文字")}</span>
+              </label>
+              {MEDIA_KIND_ITEMS.map((k) => (
+                <label key={k.key} className={`cf-check-pill ${mediaKinds[k.key] ? "on" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={mediaKinds[k.key]}
                     disabled={Boolean(busy) || Boolean(toggling)}
-                    onChange={() => void toggleContent(item.key, item.label)}
+                    onChange={() => void toggleMediaKind(k.key, t(k.label))}
                   />
+                  <span>{t(k.label)}</span>
                 </label>
               ))}
             </div>
             <div className="field-hint">
-              {t("取消勾选只影响本次推送上云的内容和拉取合并的字段，绝不删除本机已有的任何数据。")}
+              {t("文字 = 协议聊天记录的纯文字消息（单聊 / 群聊）；其余为图片与附件明细。取消勾选只影响本次推送上云的内容和拉取合并的字段，绝不删除本机已有的任何数据。")}
             </div>
           </div>
         ) : null}

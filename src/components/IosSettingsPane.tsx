@@ -130,7 +130,7 @@ function IosGeneralSub() {
           />
         </div>
       </div>
-      <ProtoFontCard />
+      <ProtoFontCard collapsible />
     </div>
   );
 }
@@ -166,7 +166,7 @@ function IosAboutSub() {
     <div className="ios-settings-about">
       <img src="/logos/app-logo.png" alt="" draggable={false} />
       <div className="ios-settings-about-name">Helm</div>
-      <div className="ios-settings-about-ver">v38 · 0.9.5</div>
+      <div className="ios-settings-about-ver">v39 · 0.9.5</div>
       <div>{t("iOS 纯协议版 · 消息 / 通讯录 / 同步 / 设置")}</div>
     </div>
   );
@@ -174,7 +174,7 @@ function IosAboutSub() {
 
 /**
  * v37：iOS 设置页（微信风分段白卡 + › 右箭头）。
- * 主页面：云同步（绿点 已连接 / 灰点 未连接）› / 常规 › / 外观 › / 本地消息提醒 开关 / 关于 Helm v38 ›。
+ * 主页面：云同步（绿点 已连接 / 灰点 未连接）› / 常规 › / 外观 › / 本地消息提醒 开关 / 关于 Helm v39 ›。
  * 彻底移除：电脑指纹内核、手机指纹内核、关闭最小化到系统托盘、全局呼出/隐藏快捷键、文件下载位置、防止电脑休眠。
  */
 export function IosSettingsPane({
@@ -221,7 +221,7 @@ export function IosSettingsPane({
       <div className="ios-settings-card">
         <button type="button" className="ios-cell" onClick={() => onSub("about")}>
           <span className="ios-cell-label">{t("关于 Helm")}</span>
-          <span className="ios-cell-value">v38</span>
+          <span className="ios-cell-value">v39</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
       </div>

@@ -59,7 +59,7 @@ const NAV_ITEMS: Array<{
   { id: "mediaCache", label: t("协议缓存"), icon: "download" },
 ];
 
-export function ProtoFontCard() {
+export function ProtoFontCard({ collapsible = false }: { collapsible?: boolean } = {}) {
   const [font, setFont] = useState<ProtoChatFontSettings>(() => {
     try {
       return JSON.parse(localStorage.getItem("commandroom.protoChatFont.v1") || "null") ?? { ...PROTO_FONT_DEFAULT };
@@ -75,9 +75,10 @@ export function ProtoFontCard() {
   };
   const famCss = protoFontFamilyCss(font.family, font.customName);
   const sizeIdx = PROTO_FONT_SIZES.indexOf(font.size);
-  return (
-    <div className="card proto-font-card">
-      <div className="card-title">{t("协议聊天字体格式与字号")}</div>
+  // v38：iOS「常规」子页把协议聊天字体卡片默认折叠为一行（摘要直接显示当前字体与字号），桌面端保持展开。
+  const [open, setOpen] = useState(false);
+  const body = (
+    <>
       <div className="card-sub">{t("全局作用于 Cue / Muse / Hark / Dot 等所有协议聊天正文，即时生效并自动记忆")}</div>
       <div className="kv-row">
         <span className="kv-label">{t("字体格式")}</span>
@@ -166,6 +167,25 @@ export function ProtoFontCard() {
           {t("恢复默认")}
         </button>
       </div>
+    </>
+  );
+  if (collapsible) {
+    return (
+      <CollapseCard
+        className="proto-font-card"
+        title={t("协议聊天字体格式与字号")}
+        summary={[protoFontFamilyLabel(font.family, font.customName), `${font.size}px`].join(" · ")}
+        open={open}
+        onToggle={() => setOpen((v) => !v)}
+      >
+        {body}
+      </CollapseCard>
+    );
+  }
+  return (
+    <div className="card proto-font-card">
+      <div className="card-title">{t("协议聊天字体格式与字号")}</div>
+      {body}
     </div>
   );
 }
@@ -1178,7 +1198,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v38</div>
+          <div className="settings-nav-footer">Helm v39</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

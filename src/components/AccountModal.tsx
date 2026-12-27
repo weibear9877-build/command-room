@@ -540,7 +540,11 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
         {/* v38（需求 15）：iOS 账号设置里 FP #xxxx 只读展示，绝不提供「换新指纹」按钮（回避误触轮换指纹同步回电脑端）；桌面端不变。 */}
         {!creating && account && (snapshot.platform === "windows" || isIosPage) ? (
           <div className="field fp-seed-field">
-            <span className="field-label">{t("指纹种子")}</span>
+            <span className="field-label fp-seed-label">
+              {/* v38：桌面端用 fingerprint-desktop、iOS 用 fingerprint-mobile（与设置左栏指纹内核图标一致）。 */}
+              <Icon name={isIosPage ? "fingerprint-mobile" : "fingerprint-desktop"} size={14} strokeWidth={1.8} />
+              {t("指纹种子")}
+            </span>
             <div className="fp-seed-row">
               {isIosPage ? (
                 <span className="fp-seed-value fp-seed-readonly">
