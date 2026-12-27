@@ -13,7 +13,7 @@ import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import { Stage } from "./components/Stage";
 import { Dock } from "./components/Dock";
-import { IosTabBar } from "./components/IosTabBar";
+import { IosShell } from "./components/IosShell";
 import { AccountModal } from "./components/AccountModal";
 import { GroupModal, ConfirmModal } from "./components/GroupModal";
 import { SettingsModal } from "./components/SettingsModal";
@@ -203,7 +203,8 @@ export function App() {
 
   const platform = snapshot?.platform ?? "";
   const isIosPlatform = platform === "ios";
-  const dockVisible = isIosPlatform ? Boolean(snapshot) : showDock;
+  // v37：iOS 端改为全屏四 Tab 外壳（IosShell），不再渲染 TitleBar / Sidebar / Dock。
+  const dockVisible = isIosPlatform ? false : showDock;
   const modal = useStore((s) => s.modal);
   const confirm = useStore((s) => s.confirm);
   const clearNotice = () => setState({ authNotice: null });
@@ -214,16 +215,22 @@ export function App() {
       data-sb-custom={sidebarWidthCustom ? "1" : "0"}
       style={{ "--sb-width": `${sidebarWidth}px` } as CSSProperties}
     >
-      <TitleBar />
-      <div className="workspace">
-        <Sidebar />
-        <SidebarEdge />
-        <Stage />
-      </div>
-      {isIosPlatform ? <IosTabBar /> : <Dock />}
+      {isIosPlatform ? (
+        <IosShell />
+      ) : (
+        <>
+          <TitleBar />
+          <div className="workspace">
+            <Sidebar />
+            <SidebarEdge />
+            <Stage />
+          </div>
+          <Dock />
+        </>
+      )}
       {modal.kind === "account" ? <AccountModal mode={modal.mode} providerId={modal.providerId} account={modal.account} /> : null}
       {modal.kind === "group" ? <GroupModal group={modal.group} /> : null}
-      {modal.kind === "settings" ? <SettingsModal /> : null}
+      {modal.kind === "settings" && !isIosPlatform ? <SettingsModal /> : null}
       {modal.kind === "auth" ? <AuthModal /> : null}
       {modal.kind === "manage" ? <ManageModal /> : null}
       {modal.kind === "customProvider" ? <CustomProviderModal /> : null}

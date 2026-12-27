@@ -7490,3 +7490,594 @@ body.helm-media-dragging * {
   transition: height 0.12s ease;
   flex: 0 0 auto;
 }
+
+/* ==========================================================================
+   v37：iOS 微信风全屏四 Tab（消息 / 通讯录 / 同步 / 设置）+ 左滑快捷操作 + 全宽设置
+   ========================================================================== */
+.app.platform-ios {
+  height: var(--ios-vv-height, 100dvh);
+  padding-top: env(safe-area-inset-top);
+  transform: translate3d(0, var(--ios-vv-top, 0px), 0);
+  background: var(--bg-grouped);
+}
+.platform-ios .ios-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--bg-grouped);
+  overflow: hidden;
+}
+
+/* ---------- 顶栏（极简：居中标题；消息页右上角仅 ↻ 测延迟 与 ＋ 新建/建群） ---------- */
+.ios-topbar {
+  flex: 0 0 46px;
+  height: 46px;
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) 92px;
+  align-items: center;
+  padding: 0 6px;
+  background: var(--bg-chrome);
+  border-bottom: 0.5px solid var(--divider);
+  position: relative;
+  z-index: 20;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.ios-topbar-title {
+  text-align: center;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.ios-topbar-left,
+.ios-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  height: 100%;
+}
+.ios-topbar-right { justify-content: flex-end; }
+.ios-topbar-btn {
+  width: 40px;
+  height: 38px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ios-topbar-btn:active { background: var(--bg-hover); }
+.ios-topbar-btn.spinning .icon { animation: ios-spin 0.9s linear infinite; }
+@keyframes ios-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.ios-topbar-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  height: 38px;
+  padding: 0 8px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ios-topbar-back:active { opacity: 0.55; }
+
+/* ---------- 主 Tab 内容区（独立滚动） ---------- */
+.ios-tab-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg-grouped);
+  padding-bottom: calc(58px + env(safe-area-inset-bottom));
+  overscroll-behavior-y: contain;
+}
+html[data-ios-kb="1"] .ios-tab-content { padding-bottom: 58px; }
+
+/* ---------- 底部全宽微信风 Tab 栏 ---------- */
+.ios-tabbar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-around;
+  padding: 4px 0 calc(2px + env(safe-area-inset-bottom));
+  background: var(--bg-elevated);
+  border-top: 0.5px solid var(--divider);
+  box-shadow: none;
+  -webkit-tap-highlight-color: transparent;
+}
+html[data-ios-kb="1"] .ios-tabbar { padding-bottom: 2px; }
+.ios-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 48px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-3);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.1px;
+  cursor: pointer;
+}
+.ios-tab:active { background: var(--bg-hover); }
+.ios-tab.active { color: var(--accent); }
+.ios-tab-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 26px;
+}
+.ios-tab-badge {
+  position: absolute;
+  top: -3px;
+  left: 18px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #ff3b30;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1.5px var(--bg-elevated);
+}
+.ios-tab-label { line-height: 1.1; }
+
+/* ---------- 消息 / 通讯录列表 + 左滑快捷操作 ---------- */
+.ios-msg-list,
+.ios-contact-list { background: var(--bg-elevated); }
+.ios-msg-empty {
+  padding: 56px 28px;
+  text-align: center;
+  color: var(--text-2);
+  font-size: 15px;
+  line-height: 1.6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.ios-msg-empty-sub { font-size: 12.5px; color: var(--text-3); max-width: 280px; }
+.ios-swipe-row { position: relative; overflow: hidden; background: var(--bg-elevated); }
+.ios-contact-list .ios-swipe-row + .ios-swipe-row { border-top: 0.5px solid var(--divider); }
+.ios-swipe-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: stretch;
+  z-index: 1;
+}
+.ios-swipe-action {
+  width: 76px;
+  flex: 0 0 76px;
+  border: 0;
+  padding: 0;
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.ios-swipe-action.pin { background: #c1c1c6; }
+.ios-swipe-action.pin.active { background: #ff9500; }
+.ios-swipe-action.settings { background: #007aff; }
+.ios-swipe-action:active { filter: brightness(0.92); }
+.ios-swipe-fg {
+  position: relative;
+  z-index: 2;
+  background: var(--bg-elevated);
+  transition: transform 0.22s cubic-bezier(0.32, 0.72, 0, 1);
+  will-change: transform;
+  touch-action: pan-y;
+}
+.ios-swipe-fg.dragging { transition: none; }
+.ios-swipe-row.pinned .ios-swipe-fg { background: #f0f0f3; }
+:root[data-theme="dark"] .ios-swipe-row.pinned .ios-swipe-fg { background: #26262a; }
+.ios-msg-list .ios-swipe-fg::after {
+  content: "";
+  position: absolute;
+  left: 72px;
+  right: 0;
+  bottom: 0;
+  height: 0.5px;
+  background: var(--divider);
+  pointer-events: none;
+}
+.ios-conv-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  min-height: 68px;
+}
+.ios-contact-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  min-height: 60px;
+}
+.ios-msg-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ios-msg-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.ios-msg-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ios-msg-tag {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-hover);
+  color: var(--text-3);
+}
+.ios-msg-time { flex: 0 0 auto; font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.ios-msg-bottom { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.ios-msg-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ios-msg-badge {
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #ff3b30;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.ios-contact-section { padding-bottom: 8px; }
+.ios-contact-section-head {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 16px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-3);
+  background: var(--bg-grouped);
+}
+.ios-contact-section-count { font-size: 11px; font-weight: 500; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+/* ---------- 消息页右上角 ＋ 菜单 ---------- */
+.ios-add-menu-scrim { position: absolute; inset: 0; z-index: 55; background: transparent; }
+.ios-add-menu {
+  position: absolute;
+  top: 48px;
+  right: 8px;
+  z-index: 60;
+  min-width: 204px;
+  max-width: 82vw;
+  max-height: 70dvh;
+  overflow-y: auto;
+  background: var(--bg-elevated);
+  border: 0.5px solid var(--divider);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ios-add-menu .ctx-item { height: auto; min-height: 40px; padding: 9px 10px; font-size: 14px; border-radius: 9px; }
+.ios-add-menu .ctx-item:active { background: var(--bg-hover); }
+
+/* ---------- 全屏聊天页顶栏（‹ 返回 + 居中账号名 + 「协议 · xxx ms」） ---------- */
+.platform-ios .pane-header.ios-chat-header {
+  height: 48px;
+  flex: 0 0 48px;
+  padding: 0 8px;
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr) 78px;
+  align-items: center;
+  gap: 0;
+  background: var(--bg-chrome);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border-bottom: 0.5px solid var(--divider);
+}
+.ios-chat-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  height: 40px;
+  padding: 0 10px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ios-chat-back:active { opacity: 0.55; }
+.ios-chat-back:disabled { opacity: 0.4; }
+.ios-chat-title {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.18;
+}
+.ios-chat-name {
+  max-width: 100%;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ios-chat-sub {
+  max-width: 100%;
+  margin-top: 1px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.ios-chat-spacer { width: 100%; height: 1px; }
+.platform-ios .ios-chat-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: var(--bg-canvas); }
+.platform-ios .ios-chat-view .stage { background: var(--bg-canvas); }
+.platform-ios .ios-chat-view .msg-list { background: var(--bg-canvas); }
+.platform-ios .ios-proto-page { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: var(--bg-grouped); }
+.platform-ios .ios-proto-page .ios-proto-stage { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 20px 16px; }
+.ios-proto-hint { width: 100%; font-size: 12px; color: var(--text-2); text-align: center; line-height: 1.5; }
+.platform-ios .composer { padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
+html[data-ios-kb="1"] .platform-ios .composer { padding-bottom: 8px; }
+.platform-ios .composer-input { font-size: 16px; }
+.platform-ios .composer-send { height: 36px; }
+
+/* ---------- 设置页（微信风分段白卡 + › 右箭头） ---------- */
+.ios-settings { display: flex; flex-direction: column; gap: 14px; padding: 14px 12px 28px; min-height: 100%; }
+.ios-settings-card { background: var(--bg-elevated); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; }
+.ios-cell,
+.ios-cell-switch {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 11px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 15.5px;
+  text-align: left;
+}
+.ios-cell:active { background: var(--bg-hover); }
+.ios-cell + .ios-cell::before,
+.ios-cell + .ios-cell-switch::before,
+.ios-cell-switch + .ios-cell::before {
+  content: "";
+  position: absolute;
+  left: 14px;
+  right: 0;
+  top: 0;
+  height: 0.5px;
+  background: var(--divider);
+}
+.ios-cell-label { flex: 1 1 auto; min-width: 0; }
+.ios-cell-value { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; color: var(--text-3); }
+.ios-cell-arrow { flex: 0 0 auto; color: var(--text-3); }
+.ios-cell-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); display: inline-block; }
+.ios-cell-dot.on { background: #34c759; }
+.ios-cell-switch { justify-content: space-between; }
+.ios-cell-switch-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ios-cell-hint { font-size: 11.5px; color: var(--text-3); line-height: 1.4; }
+.ios-settings-about {
+  padding: 40px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+.ios-settings-about img { width: 58px; height: 58px; border-radius: 15px; }
+.ios-settings-about-name { font-size: 19px; font-weight: 700; color: var(--text); }
+.ios-settings-about-ver { font-size: 13px; color: var(--text-2); }
+
+/* ---------- iOS 同步 / 常规 / 外观页：纯白卡片 + 100% 宽度自适应绝不右裁边 ---------- */
+.platform-ios .ios-sync-page { padding: 12px 12px 28px; width: 100%; max-width: 100%; }
+.platform-ios .ios-tab-content .settings-pane { width: 100%; max-width: 100%; min-width: 0; padding: 0; gap: 12px; }
+.platform-ios .ios-sync-page .settings-pane { padding: 0; }
+.platform-ios .ios-tab-content .settings-pane .card {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 0;
+  box-shadow: none;
+  background: var(--bg-elevated);
+}
+.platform-ios .ios-tab-content .settings-pane .card-row { flex-wrap: wrap; align-items: flex-start; gap: 8px; }
+.platform-ios .ios-tab-content .settings-pane .kv-row { flex-wrap: wrap; align-items: stretch; gap: 6px; width: 100%; min-width: 0; }
+.platform-ios .ios-tab-content .settings-pane .kv-label { width: 100%; flex: 0 0 auto; font-size: 12px; color: var(--text-2); }
+.platform-ios .ios-tab-content .settings-pane .kv-row > .input,
+.platform-ios .ios-tab-content .settings-pane .kv-row > .select,
+.platform-ios .ios-tab-content .settings-pane .kv-row > .textarea,
+.platform-ios .ios-tab-content .settings-pane .kv-row > .row-input,
+.platform-ios .ios-tab-content .settings-pane .kv-row > .mac-seg {
+  max-width: 100% !important;
+  width: 100%;
+  min-width: 0;
+  flex: 1 1 100%;
+}
+.platform-ios .ios-tab-content .settings-pane .input,
+.platform-ios .ios-tab-content .settings-pane .select,
+.platform-ios .ios-tab-content .settings-pane .textarea {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.platform-ios .ios-tab-content .settings-pane .mac-seg { width: 100%; max-width: 100%; display: flex; flex: 1 1 auto; }
+.platform-ios .ios-tab-content .settings-pane .mac-seg-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 30px;
+  font-size: 12.5px;
+  padding: 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.platform-ios .ios-tab-content .settings-pane .sync-actions { width: 100%; }
+.platform-ios .ios-tab-content .settings-pane .sync-actions .btn {
+  flex: 1 1 100%;
+  width: 100%;
+  height: 40px;
+  font-size: 14.5px;
+  border-radius: 12px;
+}
+.platform-ios .ios-tab-content .settings-pane .sync-actions.sync-backup-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.platform-ios .ios-tab-content .settings-pane .sync-actions.sync-backup-actions .btn { width: 100%; height: 42px; }
+.platform-ios .ios-tab-content .settings-pane .sync-switch-row { flex-direction: column; gap: 4px; }
+.platform-ios .ios-tab-content .settings-pane .sync-switch-row .switch-row { flex: 1 1 auto; width: 100%; }
+.platform-ios .ios-tab-content .settings-pane .sync-actions .input.grow { flex: 1 1 100%; width: 100%; }
+.platform-ios .ios-tab-content .settings-pane .sync-pass-input { width: 100%; flex: 1 1 100%; }
+.platform-ios .ios-tab-content .settings-pane .row-input { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
+.platform-ios .ios-tab-content .settings-pane .row-input .btn { flex: 1 1 100%; }
+.platform-ios .ios-tab-content .settings-pane .cf-usage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.platform-ios .ios-tab-content .settings-pane .cf-content-grid { grid-template-columns: 1fr; }
+.platform-ios .ios-tab-content .settings-pane .switch-row { gap: 8px; }
+.platform-ios .ios-tab-content .settings-pane .sync-subcard { width: 100%; min-width: 0; }
+.platform-ios .ios-tab-content .settings-pane .sync-qr-wrap { flex-direction: column; align-items: center; }
+.platform-ios .ios-tab-content .settings-pane .sync-uri-text { width: 100%; max-width: 100%; }
+.platform-ios .ios-tab-content .settings-pane .font-size-row { width: 100%; flex-wrap: wrap; }
+.platform-ios .ios-tab-content .settings-pane .pane-foot { flex-wrap: wrap; gap: 8px; }
+.platform-ios .ios-tab-content .settings-pane .pane-foot .btn { flex: 1 1 100%; }
+
+/* ---------- iOS 全宽账号设置页（page 式弹窗：贴顶全屏、不裁边） ---------- */
+.platform-ios .modal-scrim.modal-page-scrim {
+  padding: 0;
+  align-items: stretch;
+  justify-content: stretch;
+  background: var(--bg-grouped);
+}
+.platform-ios .modal-card.modal-page-card {
+  width: 100% !important;
+  max-width: 100% !important;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  padding-top: env(safe-area-inset-top);
+  border-radius: 0;
+  border: 0;
+  box-shadow: none;
+  background: var(--bg-grouped);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.platform-ios .modal-card.modal-page-card .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 14px 14px 20px;
+  width: 100%;
+  max-width: 100%;
+}
+.platform-ios .modal-card.modal-page-card .form-stack { gap: 14px; }
+.platform-ios .modal-card.modal-page-card .field { width: 100%; max-width: 100%; min-width: 0; }
+.platform-ios .modal-card.modal-page-card .field-label { font-size: 12px; color: var(--text-2); }
+.platform-ios .modal-card.modal-page-card .input,
+.platform-ios .modal-card.modal-page-card .select,
+.platform-ios .modal-card.modal-page-card .textarea {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.platform-ios .modal-card.modal-page-card .field-row { flex-direction: column; align-items: stretch; gap: 10px; }
+.platform-ios .modal-card.modal-page-card .mac-seg { width: 100%; max-width: 100%; display: flex; }
+.platform-ios .modal-card.modal-page-card .mac-seg-btn { flex: 1 1 0; min-width: 0; height: 32px; font-size: 12.5px; }
+.platform-ios .modal-card.modal-page-card .row-input { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
+.platform-ios .modal-card.modal-page-card .tz-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.platform-ios .modal-card.modal-page-card .modal-foot {
+  padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+  display: flex;
+  gap: 10px;
+  border-top: 0.5px solid var(--divider);
+  background: var(--bg-elevated);
+}
+html[data-ios-kb="1"] .platform-ios .modal-card.modal-page-card .modal-foot { padding-bottom: 10px; }
+.platform-ios .modal-card.modal-page-card .modal-foot .btn { flex: 1 1 0; height: 42px; font-size: 15px; border-radius: 12px; }
+.platform-ios .modal-card.modal-page-card .account-cookie-tools { display: flex; flex-wrap: wrap; gap: 8px; }
+.platform-ios .modal-card.modal-page-card .account-cookie-tools .btn { flex: 1 1 100%; }
+.platform-ios .modal-card.modal-page-card .proxy-test-row { flex-wrap: wrap; gap: 8px; }
+
+/* v37：iOS（no-dock 类名）下 toast 仍浮在底部 Tab 栏之上 */
+.platform-ios.no-dock .app-toast { bottom: calc(72px + env(safe-area-inset-bottom)); }
+html[data-ios-kb="1"] .platform-ios.no-dock .app-toast { bottom: 14px; }
