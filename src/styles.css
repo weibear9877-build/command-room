@@ -4940,6 +4940,22 @@ body.sb-resizing * {
   flex-wrap: wrap;
   gap: 7px;
 }
+/* v38（需求 8）：Pickle 状态卡两个并排主按钮（短信登录 / 谷歌授权登录）。 */
+.wsc-pickle-primary {
+  display: flex;
+  gap: 9px;
+}
+.wsc-pickle-primary > .wsc-open {
+  flex: 1 1 0;
+  min-width: 0;
+}
+/* v38（需求 9）：等待授权登录页内嵌的回调 URL / Token 粘贴框。 */
+.pickle-wait-callback {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
 .wsc-note {
   font-size: 11.5px;
   line-height: 1.55;
@@ -7696,6 +7712,67 @@ html[data-ios-kb="1"] .ios-tabbar { padding-bottom: 2px; }
 .ios-swipe-action.pin { background: #c1c1c6; }
 .ios-swipe-action.pin.active { background: #ff9500; }
 .ios-swipe-action.settings { background: #007aff; }
+/* v38（需求 14）：删除会话的红色按钮 + 两选项确认弹窗（iOS 风格行动表）。 */
+.ios-swipe-action.delete { background: #ff3b30; }
+.ios-sheet-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 4200;
+  background: rgba(0, 0, 0, 0.42);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0 10px calc(10px + env(safe-area-inset-bottom, 0px));
+}
+.ios-sheet {
+  width: 100%;
+  max-width: 480px;
+  background: var(--bg-elevated);
+  border-radius: 16px;
+  padding: 14px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.28);
+}
+.ios-sheet-title {
+  text-align: center;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-1);
+  padding: 2px 0 4px;
+}
+.ios-sheet-desc {
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-3);
+  padding: 0 6px 4px;
+}
+.ios-sheet-btn {
+  width: 100%;
+  border: 0;
+  border-radius: 12px;
+  padding: 13px 12px;
+  font-size: 15px;
+  font-weight: 600;
+  background: #f0f0f3;
+  color: #007aff;
+  cursor: pointer;
+}
+.ios-sheet-btn:active { filter: brightness(0.94); }
+.ios-sheet-btn:disabled { opacity: 0.55; }
+.ios-sheet-btn.danger { color: #ff3b30; }
+.ios-sheet-btn.cancel { background: #e8e8ed; color: var(--text-1); }
+.ios-sheet-sub {
+  text-align: center;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-3);
+  padding: 0 6px 4px;
+}
+:root[data-theme="dark"] .ios-sheet-btn { background: #2c2c31; }
+:root[data-theme="dark"] .ios-sheet-btn.cancel { background: #3a3a40; }
 .ios-swipe-action:active { filter: brightness(0.92); }
 .ios-swipe-fg {
   position: relative;
