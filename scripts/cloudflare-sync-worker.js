@@ -1,5 +1,5 @@
 /**
- * Helm Cloudflare 实时同步 Worker（v35，单文件，可直接粘贴到 Cloudflare Dashboard → Workers 部署）
+ * Helm Cloudflare 实时同步 Worker（v36.2，单文件，可直接粘贴到 Cloudflare Dashboard → Workers 部署）
  * -------------------------------------------------------------------------------------------
  * 设计原则（零知识）：
  *   1. 同步包（账号配置 / 代理 / Cookie / 内核版本号 / 本地协议聊天记录）全部在客户端本机用
@@ -12,8 +12,15 @@
  *          由第一台设备登记，即 TOFU），之后任何口令不一致的请求一律 403。
  *   3. 接口：
  *        GET  /v1/health                     健康检查
- *        GET  /v1/room/<roomId>              HTTP 拉取最新密文（无快照时 ciphertext = null）
- *        POST /v1/room/<roomId>              HTTP 推送最新密文（body: { ciphertext, updatedAt, deviceId, deviceName, platform }）
+ *        GET  /v1/room/<roomId>/meta         云端占用元信息（hasSnapshot, totalBytes/ciphertextLength,
+ *                                            chunkCount, chunkChars, generation, updatedAt, deviceId,
+ *                                            deviceName, platform —— 不返回任何密文）
+ *        GET  /v1/room/<roomId>/chunk/<gen>/<i>  按 2MB 字符切片返回单块密文
+ *        POST /v1/room/<roomId>/upload/init  开始一次分段上传（返回新代号 generation 与总块数）
+ *        PUT  /v1/room/<roomId>/upload/<gen>/<i>  上传第 i 块（body 为纯文本块，或 JSON {chunk}）
+ *        POST /v1/room/<roomId>/upload/<gen>/commit  写完所有新代号块后原子切换 manifest 并清理旧代号
+ *        GET  /v1/room/<roomId>              HTTP 拉取最新整包密文（兼容旧版客户端；无快照时 ciphertext = null）
+ *        POST /v1/room/<roomId>              HTTP 推送最新整包密文（兼容旧版客户端；body: { ciphertext, updatedAt, deviceId, deviceName, platform }）
  *        DELETE /v1/room/<roomId>            v35.2 清空房间数据（需房间 token 校验；保留 proof 防止他人抢占房间）
  *
  *   v35.2 分块存储：Durable Object SQLite 存储单值上限约 8MB，超过 CHUNK_CHARS（2MB 字符）的密文
@@ -21,9 +28,12 @@
  *   v35.4（H2）代号分块：每次推送使用单调递增的 generation（代号），新块写到 chunk:<gen>:<i>，
  *   全部新块写完后再原子切换 manifest，最后清理旧代号块。中断/并发拉取时 manifest 始终指向
  *   一份完整快照，彻底避免新旧块混包。仍兼容读取 v35.2 的 chunk:i 与旧版单值 ciphertext。
- *   另对 403 口令校验失败做滑动窗口限流（60 秒内 8 次）。
+ *   v36.2 分段上传：客户端按 2MB 逐块 PUT → commit，Worker 端不再限制整包 64MB（总容量上限
+ *   MAX_CHUNKS × CHUNK_CHARS = 512MB），只做单块校验（每块 ≤ 2MB、非末块必须正好 2MB、末块长度
+ *   必须等于剩余长度）；commit 时校验全部块齐全才原子切换 manifest。
+ *   另对 403 口令校验失败做滑动窗口限流（60 秒内 8 次），连续失败返回 429。
  *        GET  /v1/ws?room=<roomId>&token=... WebSocket 长连接：欢迎/有新快照时推送 { type: "updated", updatedAt, deviceId }，
- *                                            客户端收到后再走 HTTP 拉取密文（避免 WebSocket 单帧 1MiB 限制）
+ *                                            客户端收到后再走 HTTP 拉取密文/分块（避免 WebSocket 单帧 1MiB 限制）
  *        WebSocket 客户端→服务端：{ type: "hello", deviceId }、{ type: "ping" }
  *        WebSocket 服务端→客户端：{ type: "welcome", updatedAt, deviceId, deviceName, platform, hasSnapshot }
  *                                 { type: "updated", updatedAt, deviceId, deviceName, platform }
@@ -34,12 +44,15 @@
 
 const ROOM_ID_RE = /^[a-f0-9]{24}$/;
 const ROOM_TOKEN_RE = /^[a-f0-9]{64}$/;
-const MAX_BODY_BYTES = 66 * 1024 * 1024;
-const MAX_CIPHERTEXT_CHARS = 64 * 1024 * 1024;
+// 兼容旧版整包 POST 的请求体保护（Cloudflare 请求体上限 100MB）。新版分段上传每块只有 2MB。
+const MAX_BODY_BYTES = 96 * 1024 * 1024;
 // v35.2：单块 2MB 字符（UTF-8 约 2MB），远低于 Durable Object SQLite 约 8MB 的 key+value 上限。
 const CHUNK_CHARS = 2 * 1024 * 1024;
-const MAX_CHUNKS = Math.ceil(MAX_CIPHERTEXT_CHARS / CHUNK_CHARS);
+// v36.2：去掉 64MB 整包硬上限 —— 总容量上限 = 256 块 × 2MB = 512MB；只对单块做严格校验。
+const MAX_CHUNKS = 256;
+const MAX_TOTAL_CHARS = MAX_CHUNKS * CHUNK_CHARS;
 const MANIFEST_KEY = "manifest";
+const UPLOAD_PREFIX = "upload:";
 // v35.2：口令校验失败限流（每个房间 60 秒内最多 8 次失败，超过返回 429）。
 const FAIL_LIMIT = 8;
 const FAIL_WINDOW_MS = 60 * 1000;
@@ -52,7 +65,7 @@ const JSON_HEADERS = {
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, X-Helm-Room-Token",
 };
 
@@ -71,12 +84,50 @@ async function sha256Hex(text) {
 
 function extractRoomAndToken(request, url) {
   let room = "";
-  const m = url.pathname.match(/^\/v1\/room\/([a-f0-9]{24})$/);
+  const m = url.pathname.match(/^\/v1\/room\/([a-f0-9]{24})(?:\/|$)/);
   if (m) room = m[1];
   if (!room) room = (url.searchParams.get("room") || "").trim().toLowerCase();
   const headerToken = (request.headers.get("x-helm-room-token") || "").trim().toLowerCase();
   const queryToken = (url.searchParams.get("token") || "").trim().toLowerCase();
   return { room, token: headerToken || queryToken };
+}
+
+/** v36.2：解析 `/v1/room/<roomId>` 之后的子路由（"" = 旧版整包接口）。 */
+function parseRoomSubPath(pathname, room) {
+  const base = `/v1/room/${room}`;
+  if (!pathname.startsWith(base)) return "";
+  let rest = pathname.slice(base.length);
+  if (rest === "/") rest = "";
+  return rest;
+}
+
+function parseUploadMeta(body) {
+  const rawTotal =
+    body && (body.totalChars ?? body.totalBytes ?? body.ciphertextLength ?? body.totalLength);
+  const totalChars = Number(rawTotal);
+  if (!Number.isFinite(totalChars) || totalChars <= 0) return { error: "total_chars_missing" };
+  const total = Math.floor(totalChars);
+  if (total > MAX_TOTAL_CHARS) return { error: "ciphertext_too_large" };
+  const chunkCount = Math.max(1, Math.ceil(total / CHUNK_CHARS));
+  if (body && body.chunkCount !== undefined && body.chunkCount !== null) {
+    const declared = Number(body.chunkCount);
+    if (!Number.isFinite(declared) || Math.floor(declared) !== chunkCount) {
+      return { error: "chunk_count_mismatch", chunkCount };
+    }
+  }
+  return {
+    totalChars: total,
+    chunkCount,
+    updatedAt: Number.isFinite(body?.updatedAt) ? Math.floor(body.updatedAt) : 0,
+    deviceId: typeof body?.deviceId === "string" ? body.deviceId.slice(0, 80) : "",
+    deviceName: typeof body?.deviceName === "string" ? body.deviceName.slice(0, 120) : "",
+    platform: typeof body?.platform === "string" ? body.platform.slice(0, 32) : "",
+  };
+}
+
+function expectedChunkLength(totalChars, chunkCount, index) {
+  if (index < chunkCount - 1) return CHUNK_CHARS;
+  return totalChars - index * CHUNK_CHARS;
 }
 
 export default {
@@ -89,9 +140,12 @@ export default {
       return json(200, {
         ok: true,
         service: "helm-cf-sync",
-        version: 3,
+        version: 4,
         chunkChars: CHUNK_CHARS,
-        hint: "Helm Cloudflare 实时同步 Worker 运行中；请在 Helm 同步设置里填写本 Worker 地址与房间加密口令。",
+        chunkedUpload: true,
+        meta: true,
+        maxChunks: MAX_CHUNKS,
+        hint: "Helm Cloudflare 实时同步 Worker 运行中（v36.2 分段上传/拉取）；请在 Helm 同步设置里填写本 Worker 地址与房间加密口令。",
         time: Date.now(),
       });
     }
@@ -106,7 +160,13 @@ export default {
     if (!env || !env.HELM_SYNC_ROOM || typeof env.HELM_SYNC_ROOM.idFromName !== "function") {
       return json(500, { ok: false, error: "durable_object_binding_missing" });
     }
-    if (!isWs && request.method !== "GET" && request.method !== "POST" && request.method !== "DELETE") {
+    if (
+      !isWs &&
+      request.method !== "GET" &&
+      request.method !== "POST" &&
+      request.method !== "PUT" &&
+      request.method !== "DELETE"
+    ) {
       return json(405, { ok: false, error: "method_not_allowed" });
     }
     const id = env.HELM_SYNC_ROOM.idFromName(room);
@@ -153,7 +213,7 @@ export class HelmSyncRoom {
           return { ciphertext: "", ...meta, broken: true };
         }
         total += part.length;
-        if (total > MAX_CIPHERTEXT_CHARS) return { ciphertext: "", ...meta, broken: true };
+        if (total > MAX_TOTAL_CHARS) return { ciphertext: "", ...meta, broken: true };
         parts.push(part);
       }
       return { ciphertext: parts.join(""), ...meta };
@@ -173,6 +233,50 @@ export class HelmSyncRoom {
       deviceId: get("deviceId") || "",
       deviceName: get("deviceName") || "",
       platform: get("platform") || "",
+    };
+  }
+
+  /** v36.2：读取当前 manifest 的描述信息（不拼接密文，绝不加载分块内容）。 */
+  async readManifestInfo() {
+    const manifest = await this.ctx.storage.get(MANIFEST_KEY);
+    if (manifest && typeof manifest === "object") {
+      const chunkCount = Math.max(0, Math.min(MAX_CHUNKS + 4, Math.floor(Number(manifest.chunkCount) || 0)));
+      const totalChars = Math.max(0, Math.floor(Number(manifest.totalChars) || 0));
+      const hasGeneration = manifest.generation !== undefined && manifest.generation !== null;
+      return {
+        kind: "manifest",
+        hasGeneration,
+        generation: hasGeneration ? Number(manifest.generation) || 0 : 0,
+        chunkCount,
+        totalChars,
+        hasSnapshot: chunkCount > 0,
+        updatedAt: Number.isFinite(manifest.updatedAt) ? Math.floor(manifest.updatedAt) : 0,
+        deviceId: typeof manifest.deviceId === "string" ? manifest.deviceId : "",
+        deviceName: typeof manifest.deviceName === "string" ? manifest.deviceName : "",
+        platform: typeof manifest.platform === "string" ? manifest.platform : "",
+      };
+    }
+    // 旧版单值快照（ciphertext 单键）：generation = 0，分块请求按 0 号代号切片返回。
+    const stored = await this.ctx.storage.get([
+      "ciphertext",
+      "updatedAt",
+      "deviceId",
+      "deviceName",
+      "platform",
+    ]);
+    const get = (k) => (stored && stored.get ? stored.get(k) : undefined);
+    const ciphertext = typeof get("ciphertext") === "string" ? get("ciphertext") : "";
+    return {
+      kind: "single",
+      hasGeneration: false,
+      generation: 0,
+      chunkCount: ciphertext ? Math.max(1, Math.ceil(ciphertext.length / CHUNK_CHARS)) : 0,
+      totalChars: ciphertext.length,
+      hasSnapshot: Boolean(ciphertext),
+      updatedAt: Number(get("updatedAt") || 0),
+      deviceId: typeof get("deviceId") === "string" ? get("deviceId") : "",
+      deviceName: typeof get("deviceName") === "string" ? get("deviceName") : "",
+      platform: typeof get("platform") === "string" ? get("platform") : "",
     };
   }
 
@@ -219,6 +323,55 @@ export class HelmSyncRoom {
     return proof === tokenHash;
   }
 
+  /** v36.2：分配单调递增的新代号（至少比上一代大 1，也至少是当前毫秒时间戳）。 */
+  async allocateGeneration() {
+    const prevManifest = await this.ctx.storage.get(MANIFEST_KEY);
+    const prevHasGen =
+      prevManifest &&
+      typeof prevManifest === "object" &&
+      prevManifest.generation !== undefined &&
+      prevManifest.generation !== null;
+    const prevGenNum = prevHasGen ? Number(prevManifest.generation) : 0;
+    let generation = Math.max(Date.now(), Number.isFinite(prevGenNum) ? prevGenNum + 1 : 0);
+    if (!Number.isSafeInteger(generation) || generation <= 0) generation = Date.now();
+    return generation;
+  }
+
+  /** v35.4/v36.2：写完全部新代号块后原子切换 manifest，最后清理旧代号与孤儿分块（释放存储）。 */
+  async switchManifestAndCleanup({ generation, chunkCount, totalChars, updatedAt, deviceId, deviceName, platform }) {
+    const genPrefix = `chunk:${generation}:`;
+    await this.ctx.storage.put(MANIFEST_KEY, {
+      version: 4,
+      generation,
+      chunkCount,
+      totalChars,
+      totalBytes: totalChars,
+      updatedAt,
+      deviceId,
+      deviceName,
+      platform,
+    });
+    const staleKeys = ["ciphertext", "updatedAt", "deviceId", "deviceName", "platform"];
+    try {
+      if (typeof this.ctx.storage.list === "function") {
+        const listedChunks = await this.ctx.storage.list({ prefix: "chunk:" });
+        for (const key of listedChunks.keys()) {
+          if (!key.startsWith(genPrefix)) staleKeys.push(key);
+        }
+        const listedUploads = await this.ctx.storage.list({ prefix: UPLOAD_PREFIX });
+        for (const key of listedUploads.keys()) staleKeys.push(key);
+      }
+    } catch {
+      // 列目录失败时仍按上面已知的旧键清理
+    }
+    try {
+      const uniqueStale = [...new Set(staleKeys)];
+      if (uniqueStale.length) await this.ctx.storage.delete(uniqueStale);
+    } catch {
+      // 清理失败不影响本次写入结果
+    }
+  }
+
   broadcast(payload, exceptDeviceId) {
     const text = JSON.stringify(payload);
     const sockets =
@@ -238,6 +391,223 @@ export class HelmSyncRoom {
         // 忽略已断开的连接
       }
     }
+  }
+
+  async handleMeta(room) {
+    const info = await this.readManifestInfo();
+    let uploadInProgress = false;
+    try {
+      if (typeof this.ctx.storage.list === "function") {
+        const pending = await this.ctx.storage.list({ prefix: UPLOAD_PREFIX });
+        uploadInProgress = pending.size > 0;
+      }
+    } catch {
+      uploadInProgress = false;
+    }
+    return json(200, {
+      ok: true,
+      room,
+      hasSnapshot: Boolean(info.hasSnapshot),
+      totalBytes: info.totalChars,
+      ciphertextLength: info.totalChars,
+      totalChars: info.totalChars,
+      chunkCount: info.chunkCount,
+      chunkChars: CHUNK_CHARS,
+      generation: info.generation,
+      updatedAt: info.updatedAt,
+      deviceId: info.deviceId,
+      deviceName: info.deviceName,
+      platform: info.platform,
+      uploadInProgress,
+    });
+  }
+
+  async handleChunk(room, gen, index) {
+    if (!Number.isSafeInteger(gen) || gen < 0) return json(400, { ok: false, error: "invalid_generation" });
+    if (!Number.isSafeInteger(index) || index < 0) return json(400, { ok: false, error: "invalid_chunk_index" });
+    const info = await this.readManifestInfo();
+    if (!info.hasSnapshot) return json(404, { ok: false, error: "snapshot_missing" });
+    if (gen !== info.generation) {
+      return json(409, {
+        ok: false,
+        error: "generation_mismatch",
+        generation: info.generation,
+        chunkCount: info.chunkCount,
+      });
+    }
+    if (index >= info.chunkCount) return json(404, { ok: false, error: "chunk_out_of_range" });
+    let part;
+    if (info.kind === "manifest") {
+      const key = info.hasGeneration ? `chunk:${gen}:${index}` : `chunk:${index}`;
+      part = await this.ctx.storage.get(key);
+    } else {
+      const whole = await this.ctx.storage.get("ciphertext");
+      const text = typeof whole === "string" ? whole : "";
+      part = text.slice(index * CHUNK_CHARS, (index + 1) * CHUNK_CHARS);
+    }
+    if (typeof part !== "string") return json(404, { ok: false, error: "chunk_missing" });
+    return json(200, {
+      ok: true,
+      room,
+      generation: gen,
+      index,
+      chunkCount: info.chunkCount,
+      chunkChars: CHUNK_CHARS,
+      totalChars: info.totalChars,
+      chunk: part,
+    });
+  }
+
+  async handleUploadInit(room, request) {
+    let body = null;
+    try {
+      body = await request.json();
+    } catch {
+      return json(400, { ok: false, error: "invalid_json" });
+    }
+    const parsed = parseUploadMeta(body);
+    if (parsed.error) {
+      const status = parsed.error === "ciphertext_too_large" ? 413 : 400;
+      return json(status, { ok: false, ...parsed });
+    }
+    const generation = await this.allocateGeneration();
+    await this.ctx.storage.put(`${UPLOAD_PREFIX}${generation}`, {
+      generation,
+      chunkCount: parsed.chunkCount,
+      totalChars: parsed.totalChars,
+      updatedAt: parsed.updatedAt,
+      deviceId: parsed.deviceId,
+      deviceName: parsed.deviceName,
+      platform: parsed.platform,
+      createdAt: Date.now(),
+    });
+    return json(200, {
+      ok: true,
+      room,
+      generation,
+      chunkCount: parsed.chunkCount,
+      chunkChars: CHUNK_CHARS,
+      totalChars: parsed.totalChars,
+    });
+  }
+
+  async handleUploadChunk(room, gen, index, request) {
+    if (!Number.isSafeInteger(gen) || gen <= 0) return json(400, { ok: false, error: "invalid_generation" });
+    if (!Number.isSafeInteger(index) || index < 0) return json(400, { ok: false, error: "invalid_chunk_index" });
+    const upload = await this.ctx.storage.get(`${UPLOAD_PREFIX}${gen}`);
+    if (!upload || typeof upload !== "object") {
+      return json(404, { ok: false, error: "upload_not_found", generation: gen });
+    }
+    if (index >= upload.chunkCount) {
+      return json(400, { ok: false, error: "chunk_out_of_range", chunkCount: upload.chunkCount });
+    }
+    let chunk = "";
+    const contentType = (request.headers.get("content-type") || "").toLowerCase();
+    let rawText = "";
+    try {
+      rawText = typeof request.text === "function" ? await request.text() : "";
+    } catch {
+      rawText = "";
+    }
+    if (contentType.includes("application/json")) {
+      try {
+        const parsed = JSON.parse(rawText);
+        chunk = parsed && typeof parsed.chunk === "string" ? parsed.chunk : "";
+      } catch {
+        return json(400, { ok: false, error: "invalid_json" });
+      }
+    } else {
+      chunk = typeof rawText === "string" ? rawText : "";
+    }
+    if (typeof chunk !== "string" || chunk.length === 0) {
+      return json(400, { ok: false, error: "chunk_missing" });
+    }
+    if (chunk.length > CHUNK_CHARS) {
+      return json(413, { ok: false, error: "chunk_too_large", chunkChars: CHUNK_CHARS });
+    }
+    const expected = expectedChunkLength(upload.totalChars, upload.chunkCount, index);
+    if (chunk.length !== expected) {
+      return json(400, {
+        ok: false,
+        error: "chunk_length_mismatch",
+        index,
+        expected,
+        actual: chunk.length,
+      });
+    }
+    await this.ctx.storage.put(`chunk:${gen}:${index}`, chunk);
+    return json(200, {
+      ok: true,
+      room,
+      generation: gen,
+      index,
+      chunkCount: upload.chunkCount,
+      length: chunk.length,
+    });
+  }
+
+  async handleUploadCommit(room, gen) {
+    if (!Number.isSafeInteger(gen) || gen <= 0) return json(400, { ok: false, error: "invalid_generation" });
+    const upload = await this.ctx.storage.get(`${UPLOAD_PREFIX}${gen}`);
+    if (!upload || typeof upload !== "object") {
+      return json(404, { ok: false, error: "upload_not_found", generation: gen });
+    }
+    const chunkCount = Math.max(0, Math.floor(Number(upload.chunkCount) || 0));
+    const totalChars = Math.max(0, Math.floor(Number(upload.totalChars) || 0));
+    if (chunkCount <= 0 || chunkCount > MAX_CHUNKS || totalChars <= 0 || totalChars > MAX_TOTAL_CHARS) {
+      return json(400, { ok: false, error: "invalid_upload_meta" });
+    }
+    const keys = [];
+    for (let i = 0; i < chunkCount; i++) keys.push(`chunk:${gen}:${i}`);
+    const stored = await this.ctx.storage.get(keys);
+    const get = (k) => (stored && stored.get ? stored.get(k) : undefined);
+    const missing = [];
+    let total = 0;
+    for (let i = 0; i < chunkCount; i++) {
+      const part = get(`chunk:${gen}:${i}`);
+      const expected = expectedChunkLength(totalChars, chunkCount, i);
+      if (typeof part !== "string" || part.length !== expected) {
+        missing.push(i);
+        continue;
+      }
+      total += part.length;
+    }
+    if (missing.length > 0 || total !== totalChars) {
+      return json(409, {
+        ok: false,
+        error: "upload_incomplete",
+        missing,
+        expectedTotal: totalChars,
+        actualTotal: total,
+      });
+    }
+    const updatedAt = Number.isFinite(upload.updatedAt) ? Math.floor(upload.updatedAt) : 0;
+    const deviceId = typeof upload.deviceId === "string" ? upload.deviceId.slice(0, 80) : "";
+    const deviceName = typeof upload.deviceName === "string" ? upload.deviceName.slice(0, 120) : "";
+    const platform = typeof upload.platform === "string" ? upload.platform.slice(0, 32) : "";
+    await this.switchManifestAndCleanup({
+      generation: gen,
+      chunkCount,
+      totalChars,
+      updatedAt,
+      deviceId,
+      deviceName,
+      platform,
+    });
+    this.broadcast(
+      { type: "updated", updatedAt, deviceId, deviceName, platform, size: totalChars },
+      deviceId
+    );
+    return json(200, {
+      ok: true,
+      room,
+      updatedAt,
+      size: totalChars,
+      totalChars,
+      chunks: chunkCount,
+      chunkCount,
+      generation: gen,
+    });
   }
 
   async fetch(request) {
@@ -297,21 +667,55 @@ export class HelmSyncRoom {
       const deviceId = (url.searchParams.get("deviceId") || "").trim().slice(0, 80);
       server.serializeAttachment({ deviceId });
       this.ctx.acceptWebSocket(server);
-      const state = await this.loadState();
+      const info = await this.readManifestInfo();
       server.send(
         JSON.stringify({
           type: "welcome",
           room,
-          updatedAt: state.updatedAt,
-          deviceId: state.deviceId,
-          deviceName: state.deviceName,
-          platform: state.platform,
-          hasSnapshot: Boolean(state.ciphertext),
+          updatedAt: info.updatedAt,
+          deviceId: info.deviceId,
+          deviceName: info.deviceName,
+          platform: info.platform,
+          hasSnapshot: Boolean(info.hasSnapshot),
         })
       );
       return new Response(null, { status: 101, webSocket: client });
     }
 
+    // ---------- v36.2：分段接口（meta / chunk / upload） ----------
+    const sub = parseRoomSubPath(url.pathname, room);
+    if (sub === "/meta") {
+      if (request.method !== "GET") return json(405, { ok: false, error: "method_not_allowed" });
+      return this.handleMeta(room);
+    }
+    if (sub.startsWith("/chunk/")) {
+      if (request.method !== "GET") return json(405, { ok: false, error: "method_not_allowed" });
+      const m = sub.match(/^\/chunk\/(\d+)\/(\d+)$/);
+      if (!m) return json(400, { ok: false, error: "invalid_chunk_route" });
+      return this.handleChunk(room, Number(m[1]), Number(m[2]));
+    }
+    if (sub === "/upload/init") {
+      if (request.method !== "POST") return json(405, { ok: false, error: "method_not_allowed" });
+      return this.handleUploadInit(room, request);
+    }
+    if (sub.startsWith("/upload/")) {
+      const commitMatch = sub.match(/^\/upload\/(\d+)\/commit$/);
+      if (commitMatch) {
+        if (request.method !== "POST") return json(405, { ok: false, error: "method_not_allowed" });
+        return this.handleUploadCommit(room, Number(commitMatch[1]));
+      }
+      const chunkMatch = sub.match(/^\/upload\/(\d+)\/(\d+)$/);
+      if (chunkMatch) {
+        if (request.method !== "PUT") return json(405, { ok: false, error: "method_not_allowed" });
+        return this.handleUploadChunk(room, Number(chunkMatch[1]), Number(chunkMatch[2]), request);
+      }
+      return json(404, { ok: false, error: "not_found" });
+    }
+    if (sub !== "" && sub !== "/") {
+      return json(404, { ok: false, error: "not_found" });
+    }
+
+    // ---------- 旧版整包兼容接口 GET/POST/DELETE /v1/room/<roomId> ----------
     if (request.method === "GET") {
       const state = await this.loadState();
       return json(200, {
@@ -339,29 +743,15 @@ export class HelmSyncRoom {
       }
       const ciphertext = body && typeof body.ciphertext === "string" ? body.ciphertext : "";
       if (!ciphertext) return json(400, { ok: false, error: "ciphertext_missing" });
-      if (ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+      const chunkCount = Math.max(1, Math.ceil(ciphertext.length / CHUNK_CHARS));
+      if (chunkCount > MAX_CHUNKS) {
         return json(413, { ok: false, error: "ciphertext_too_large" });
       }
       const updatedAt = Number.isFinite(body.updatedAt) ? Math.floor(body.updatedAt) : 0;
       const deviceId = typeof body.deviceId === "string" ? body.deviceId.slice(0, 80) : "";
       const deviceName = typeof body.deviceName === "string" ? body.deviceName.slice(0, 120) : "";
       const platform = typeof body.platform === "string" ? body.platform.slice(0, 32) : "";
-      const prevManifest = await this.ctx.storage.get(MANIFEST_KEY);
-      const prevHasManifest = prevManifest && typeof prevManifest === "object";
-      const prevChunks = prevHasManifest
-        ? Math.max(0, Math.floor(Number(prevManifest.chunkCount) || 0))
-        : 0;
-      const prevHasGen =
-        prevHasManifest && prevManifest.generation !== undefined && prevManifest.generation !== null;
-      const prevGenPrefix = prevHasGen ? `chunk:${String(prevManifest.generation)}:` : "chunk:";
-      const chunkCount = Math.max(1, Math.ceil(ciphertext.length / CHUNK_CHARS));
-      if (chunkCount > MAX_CHUNKS) {
-        return json(413, { ok: false, error: "ciphertext_too_large" });
-      }
-      // v35.4（H2）：单调递增代号（至少比上一代大 1，也至少是当前毫秒时间戳）。
-      const prevGenNum = prevHasGen ? Number(prevManifest.generation) : 0;
-      let generation = Math.max(Date.now(), Number.isFinite(prevGenNum) ? prevGenNum + 1 : 0);
-      if (!Number.isSafeInteger(generation) || generation <= 0) generation = Date.now();
+      const generation = await this.allocateGeneration();
       const genPrefix = `chunk:${generation}:`;
       // 1) 先把新代号的全部块写完（此阶段 manifest 仍指向旧快照，GET 永远读到完整旧快照）。
       for (let i = 0; i < chunkCount; i++) {
@@ -369,8 +759,8 @@ export class HelmSyncRoom {
         await this.ctx.storage.put(`${genPrefix}${i}`, part);
       }
       // 2) 全部新块写完后，再原子切换 manifest（单次 put）指向新代号。
-      await this.ctx.storage.put(MANIFEST_KEY, {
-        version: 3,
+      // 3) 最后清理旧代号块、中断残留的其它代号块与旧版单值快照，释放 Durable Object 存储。
+      await this.switchManifestAndCleanup({
         generation,
         chunkCount,
         totalChars: ciphertext.length,
@@ -379,26 +769,6 @@ export class HelmSyncRoom {
         deviceName,
         platform,
       });
-      // 3) 最后清理旧代号块、中断残留的其它代号块与旧版单值快照，释放 Durable Object 存储。
-      const staleKeys = [];
-      for (let i = 0; i < prevChunks; i++) staleKeys.push(`${prevGenPrefix}${i}`);
-      staleKeys.push("ciphertext", "updatedAt", "deviceId", "deviceName", "platform");
-      try {
-        if (typeof this.ctx.storage.list === "function") {
-          const listed = await this.ctx.storage.list({ prefix: "chunk:" });
-          for (const key of listed.keys()) {
-            if (!key.startsWith(genPrefix)) staleKeys.push(key);
-          }
-        }
-      } catch {
-        // 列目录失败时仍按旧 manifest 清理
-      }
-      try {
-        const uniqueStale = [...new Set(staleKeys)];
-        if (uniqueStale.length) await this.ctx.storage.delete(uniqueStale);
-      } catch {
-        // 清理失败不影响本次写入结果
-      }
       this.broadcast(
         { type: "updated", updatedAt, deviceId, deviceName, platform, size: ciphertext.length },
         deviceId
@@ -435,6 +805,8 @@ export class HelmSyncRoom {
         if (typeof this.ctx.storage.list === "function") {
           const listed = await this.ctx.storage.list({ prefix: "chunk:" });
           for (const key of listed.keys()) keys.push(key);
+          const listedUploads = await this.ctx.storage.list({ prefix: UPLOAD_PREFIX });
+          for (const key of listedUploads.keys()) keys.push(key);
         }
       } catch {
         // 列目录失败时仍按 manifest 清理

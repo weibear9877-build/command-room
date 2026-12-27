@@ -57,15 +57,18 @@ class FakeWebSocketPair {
 }
 globalThis.WebSocketPair = FakeWebSocketPair;
 
-function makeRequest(method, url, { token, body } = {}) {
+function makeRequest(method, url, { token, body, contentType } = {}) {
   const headers = new Headers();
   if (token) headers.set("x-helm-room-token", token);
+  if (contentType) headers.set("content-type", contentType);
   if (url.includes("/v1/ws")) headers.set("upgrade", "websocket");
+  const rawBody = body === undefined || body === null ? "" : String(body);
   return {
     method,
     url,
     headers,
-    json: async () => JSON.parse(body),
+    json: async () => JSON.parse(rawBody),
+    text: async () => rawBody,
   };
 }
 
@@ -656,4 +659,312 @@ test("v35.2 read-only ?check=1 probe never claims a new room", async () => {
     env
   );
   assert.equal(probeBad.status, 403);
+});
+
+// ---------------- v36.2：双向真·分段同步（meta / chunk / upload init-put-commit） ----------------
+
+async function chunkedUpload(env, token, ciphertext, meta = {}) {
+  const chunkChars = 2 * 1024 * 1024;
+  const total = ciphertext.length;
+  const chunkCount = Math.max(1, Math.ceil(total / chunkChars));
+  const init = await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}/upload/init`, {
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({
+        totalChars: total,
+        chunkCount,
+        updatedAt: meta.updatedAt ?? 1000,
+        deviceId: meta.deviceId ?? "dev-a",
+        deviceName: meta.deviceName ?? "PC-A",
+        platform: meta.platform ?? "windows",
+      }),
+    }),
+    env
+  );
+  const initBody = await init.json();
+  assert.equal(init.status, 200, JSON.stringify(initBody));
+  assert.equal(initBody.ok, true);
+  assert.equal(initBody.chunkCount, chunkCount);
+  const gen = initBody.generation;
+  for (let i = 0; i < chunkCount; i++) {
+    const part = ciphertext.slice(i * chunkChars, (i + 1) * chunkChars);
+    const put = await worker.fetch(
+      makeRequest("PUT", `${BASE}/v1/room/${ROOM}/upload/${gen}/${i}`, {
+        token,
+        contentType: "text/plain",
+        body: part,
+      }),
+      env
+    );
+    const putBody = await put.json();
+    assert.equal(put.status, 200, JSON.stringify(putBody));
+    assert.equal(putBody.length, part.length);
+  }
+  const commit = await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}/upload/${gen}/commit`, { token, contentType: "application/json", body: "{}" }),
+    env
+  );
+  const commitBody = await commit.json();
+  assert.equal(commit.status, 200, JSON.stringify(commitBody));
+  assert.equal(commitBody.ok, true);
+  return { generation: gen, chunkCount, commitBody };
+}
+
+test("v36.2 meta returns usage info without ciphertext and chunked download reassembles verbatim", async () => {
+  const env = makeRoomEnv();
+  const big = bigCiphertext(5 * 1024 * 1024 + 321); // 3 块
+  const up = await chunkedUpload(env, TOKEN_A, big, { updatedAt: 2222, deviceId: "dev-a", deviceName: "PC-A", platform: "windows" });
+  assert.equal(up.chunkCount, 3);
+
+  const metaRes = await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}/meta`, { token: TOKEN_A }), env);
+  assert.equal(metaRes.status, 200);
+  const meta = await metaRes.json();
+  assert.equal(meta.ok, true);
+  assert.equal(meta.hasSnapshot, true);
+  assert.equal(meta.totalBytes, big.length);
+  assert.equal(meta.ciphertextLength, big.length);
+  assert.equal(meta.chunkCount, 3);
+  assert.equal(meta.chunkChars, 2 * 1024 * 1024);
+  assert.equal(meta.generation, up.generation);
+  assert.equal(meta.updatedAt, 2222);
+  assert.equal(meta.deviceId, "dev-a");
+  assert.equal(meta.deviceName, "PC-A");
+  assert.equal(meta.platform, "windows");
+  assert.equal("ciphertext" in meta, false, "meta must never return ciphertext");
+  assert.equal("chunk" in meta, false);
+
+  // 逐块下载拼装，逐字一致
+  const parts = [];
+  for (let i = 0; i < meta.chunkCount; i++) {
+    const res = await worker.fetch(
+      makeRequest("GET", `${BASE}/v1/room/${ROOM}/chunk/${meta.generation}/${i}`, { token: TOKEN_A }),
+      env
+    );
+    assert.equal(res.status, 200);
+    const b = await res.json();
+    assert.equal(b.ok, true);
+    assert.equal(b.index, i);
+    assert.equal(b.generation, meta.generation);
+    assert.ok(b.chunk.length <= 2 * 1024 * 1024);
+    parts.push(b.chunk);
+  }
+  const assembled = parts.join("");
+  assert.equal(assembled.length, big.length);
+  assert.equal(assembled, big);
+
+  // 旧版整包 GET 仍能读到同一份快照（兼容旧客户端）
+  const legacy = await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }), env);
+  assert.equal((await legacy.json()).ciphertext, big);
+
+  // 错误的代号 → 409 generation_mismatch
+  const wrongGen = await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}/chunk/${meta.generation - 1}/0`, { token: TOKEN_A }),
+    env
+  );
+  assert.equal(wrongGen.status, 409);
+  const wrongGenBody = await wrongGen.json();
+  assert.equal(wrongGenBody.error, "generation_mismatch");
+  assert.equal(wrongGenBody.generation, meta.generation);
+
+  // 越界索引 → 404
+  const outOfRange = await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}/chunk/${meta.generation}/${meta.chunkCount}`, { token: TOKEN_A }),
+    env
+  );
+  assert.equal(outOfRange.status, 404);
+
+  // 口令错误 → 403
+  const forbidden = await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}/meta`, { token: TOKEN_B }), env);
+  assert.equal(forbidden.status, 403);
+  const forbiddenChunk = await worker.fetch(
+    makeRequest("GET", `${BASE}/v1/room/${ROOM}/chunk/${meta.generation}/0`, { token: TOKEN_B }),
+    env
+  );
+  assert.equal(forbiddenChunk.status, 403);
+});
+
+test("v36.2 empty room meta reports no snapshot", async () => {
+  const env = makeRoomEnv();
+  const metaRes = await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}/meta`, { token: TOKEN_A }), env);
+  assert.equal(metaRes.status, 200);
+  const meta = await metaRes.json();
+  assert.equal(meta.hasSnapshot, false);
+  assert.equal(meta.totalBytes, 0);
+  assert.equal(meta.chunkCount, 0);
+  assert.equal(meta.generation, 0);
+});
+
+test("v36.2 chunked upload atomically switches manifest and cleans old generation + upload records", async () => {
+  const env = makeRoomEnv();
+  const first = bigCiphertext(3 * 1024 * 1024); // gen1: 2 块
+  const up1 = await chunkedUpload(env, TOKEN_A, first, { updatedAt: 100 });
+  const store = env.HELM_SYNC_ROOM._rooms.get(ROOM).store;
+  assert.equal(store.get("manifest").generation, up1.generation);
+  assert.equal(store.get("manifest").version, 4);
+
+  const second = bigCiphertext(1024 * 100 + 7); // gen2: 1 块
+  const up2 = await chunkedUpload(env, TOKEN_A, second, { updatedAt: 200 });
+  assert.ok(up2.generation > up1.generation, "generation must be monotonic");
+  assert.equal(store.get("manifest").generation, up2.generation);
+  for (let i = 0; i < 2; i++) {
+    assert.equal(store.has(`chunk:${up1.generation}:${i}`), false, "old generation chunks must be cleaned");
+  }
+  assert.equal(store.has(`chunk:${up2.generation}:0`), true);
+  assert.equal([...store.keys()].some((k) => k.startsWith("upload:")), false, "upload records cleaned after commit");
+
+  const meta = await (await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}/meta`, { token: TOKEN_A }), env)).json();
+  assert.equal(meta.generation, up2.generation);
+  assert.equal(meta.totalChars, second.length);
+  assert.equal(meta.updatedAt, 200);
+  const chunk = await (await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}/chunk/${up2.generation}/0`, { token: TOKEN_A }), env)).json();
+  assert.equal(chunk.chunk, second);
+});
+
+test("v36.2 commit rejects incomplete / mismatched-chunk uploads and keeps the last complete snapshot", async () => {
+  const env = makeRoomEnv();
+  const intact = bigCiphertext(2 * 1024 * 1024 + 50); // 2 块
+  const upFirst = await chunkedUpload(env, TOKEN_A, intact, { updatedAt: 10 });
+  const store = env.HELM_SYNC_ROOM._rooms.get(ROOM).store;
+
+  // 开始新上传但只写第 0 块（缺第 1 块）→ commit 失败，manifest 仍指向旧快照
+  const next = bigCiphertext(3 * 1024 * 1024 + 10);
+  const init = await (
+    await worker.fetch(
+      makeRequest("POST", `${BASE}/v1/room/${ROOM}/upload/init`, {
+        token: TOKEN_A,
+        contentType: "application/json",
+        body: JSON.stringify({ totalChars: next.length, chunkCount: 2, updatedAt: 20, deviceId: "dev-b" }),
+      }),
+      env
+    )
+  ).json();
+  // chunkCount mismatch (3 MB needs 2 chunks; 2 chunks of 2MB cover 4MB ok) → still expect chunks for 3MB+10
+  const part0 = next.slice(0, 2 * 1024 * 1024);
+  const put0 = await worker.fetch(
+    makeRequest("PUT", `${BASE}/v1/room/${ROOM}/upload/${init.generation}/0`, { token: TOKEN_A, contentType: "text/plain", body: part0 }),
+    env
+  );
+  assert.equal(put0.status, 200);
+  const commit = await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}/upload/${init.generation}/commit`, { token: TOKEN_A }),
+    env
+  );
+  assert.equal(commit.status, 409);
+  const commitBody = await commit.json();
+  assert.equal(commitBody.error, "upload_incomplete");
+  assert.deepEqual(commitBody.missing, [1]);
+  assert.equal(store.get("manifest").generation, upFirst.generation, "manifest must still point at the complete snapshot");
+
+  // 读到的仍是完整旧快照
+  const whole = await (await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }), env)).json();
+  assert.equal(whole.ciphertext, intact);
+
+  // 单块长度校验：非末块必须正好 2MB
+  const badLen = await worker.fetch(
+    makeRequest("PUT", `${BASE}/v1/room/${ROOM}/upload/${init.generation}/0`, { token: TOKEN_A, contentType: "text/plain", body: "short" }),
+    env
+  );
+  assert.equal(badLen.status, 400);
+  assert.equal((await badLen.json()).error, "chunk_length_mismatch");
+
+  // 超长块 → 413
+  const tooBig = await worker.fetch(
+    makeRequest("PUT", `${BASE}/v1/room/${ROOM}/upload/${init.generation}/0`, {
+      token: TOKEN_A,
+      contentType: "text/plain",
+      body: "A".repeat(2 * 1024 * 1024 + 1),
+    }),
+    env
+  );
+  assert.equal(tooBig.status, 413);
+
+  // 未知代号上传 → 404
+  const unknown = await worker.fetch(
+    makeRequest("PUT", `${BASE}/v1/room/${ROOM}/upload/12345/0`, { token: TOKEN_A, contentType: "text/plain", body: "x" }),
+    env
+  );
+  assert.equal(unknown.status, 404);
+
+  // 之后一次成功分段上传会清理残缺代号与孤儿块
+  const upNext = await chunkedUpload(env, TOKEN_A, next, { updatedAt: 30 });
+  assert.ok(upNext.generation > upFirst.generation);
+  assert.equal(store.has(`chunk:${init.generation}:0`), false, "orphan partial upload chunks must be cleaned");
+  for (let i = 0; i < 2; i++) assert.equal(store.has(`chunk:${upFirst.generation}:${i}`), false);
+  const meta = await (await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}/meta`, { token: TOKEN_A }), env)).json();
+  assert.equal(meta.generation, upNext.generation);
+  assert.equal(meta.totalChars, next.length);
+});
+
+test("v36.2 upload init no longer enforces the old 64MB whole-package cap (only sane single-chunk limits)", async () => {
+  const env = makeRoomEnv();
+  const total = 100 * 1024 * 1024 + 123; // 100MB+ → 51 块
+  const init = await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}/upload/init`, {
+      token: TOKEN_A,
+      contentType: "application/json",
+      body: JSON.stringify({ totalChars: total, updatedAt: 1, deviceId: "dev-a" }),
+    }),
+    env
+  );
+  assert.equal(init.status, 200);
+  const initBody = await init.json();
+  assert.equal(initBody.ok, true);
+  assert.equal(initBody.chunkCount, Math.ceil(total / (2 * 1024 * 1024)));
+  assert.ok(initBody.generation > 0);
+
+  // 超过 512MB 总上限 → 413
+  const tooBig = await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}/upload/init`, {
+      token: TOKEN_A,
+      contentType: "application/json",
+      body: JSON.stringify({ totalChars: 600 * 1024 * 1024, updatedAt: 1 }),
+    }),
+    env
+  );
+  assert.equal(tooBig.status, 413);
+
+  // 缺 totalChars → 400
+  const missing = await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}/upload/init`, {
+      token: TOKEN_A,
+      contentType: "application/json",
+      body: JSON.stringify({ updatedAt: 1 }),
+    }),
+    env
+  );
+  assert.equal(missing.status, 400);
+});
+
+test("v36.2 chunk downloads work for legacy single-key snapshots (generation 0) and DELETE clears upload records", async () => {
+  const env = makeRoomEnv();
+  await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }), env);
+  const store = env.HELM_SYNC_ROOM._rooms.get(ROOM).store;
+  store.set("ciphertext", "LEGACY_SINGLE_KEY_BLOB");
+  store.set("updatedAt", 42);
+  store.set("deviceId", "old-dev");
+  store.set("deviceName", "OLD-PC");
+  store.set("platform", "windows");
+
+  const meta = await (await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}/meta`, { token: TOKEN_A }), env)).json();
+  assert.equal(meta.hasSnapshot, true);
+  assert.equal(meta.generation, 0);
+  assert.equal(meta.totalChars, "LEGACY_SINGLE_KEY_BLOB".length);
+  assert.equal(meta.chunkCount, 1);
+  const chunk = await (await worker.fetch(makeRequest("GET", `${BASE}/v1/room/${ROOM}/chunk/0/0`, { token: TOKEN_A }), env)).json();
+  assert.equal(chunk.chunk, "LEGACY_SINGLE_KEY_BLOB");
+
+  // 开始一次上传留下 upload 记录后 DELETE 房间 → upload 记录也一并清理
+  await worker.fetch(
+    makeRequest("POST", `${BASE}/v1/room/${ROOM}/upload/init`, {
+      token: TOKEN_A,
+      contentType: "application/json",
+      body: JSON.stringify({ totalChars: 100, updatedAt: 1 }),
+    }),
+    env
+  );
+  await worker.fetch(makeRequest("DELETE", `${BASE}/v1/room/${ROOM}`, { token: TOKEN_A }), env);
+  assert.equal(store.has("manifest"), false);
+  assert.equal(store.has("ciphertext"), false);
+  assert.equal([...store.keys()].some((k) => k.startsWith("upload:") || k.startsWith("chunk:")), false);
 });
