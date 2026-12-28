@@ -8393,3 +8393,56 @@ html[data-ios-kb="1"] .platform-ios.no-dock .app-toast { bottom: 14px; }
   0%, 100% { transform: scale(1); }
   50% { transform: scale(1.1); }
 }
+
+/* ---------- v39.1：窗口拖动只允许顶栏；正文区域恢复长按左键划选复制文字 ---------- */
+/* 右屏聊天正文 / 消息气泡 / 输入框周边、设置页、弹窗正文、侧栏列表正文、空状态文案均可划选。
+   仅窗口顶栏（.titlebar）、分屏格头、按钮与账号行保持不参与文字选择。 */
+.direct-pane .msg-list,
+.direct-pane .msg-row,
+.direct-pane .bubble,
+.direct-pane .msg-text,
+.direct-pane .composer,
+.direct-pane .chat-empty,
+.group-pane .msg-list,
+.group-pane .msg-row,
+.group-pane .bubble,
+.group-pane .msg-text,
+.group-pane .composer,
+.chat-empty,
+.settings-body,
+.settings-pane,
+.modal-card,
+.drawer-body,
+.sb-list,
+.stage-empty {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: auto;
+}
+.direct-pane .msg-list input,
+.direct-pane .msg-list textarea,
+.direct-pane .composer input,
+.direct-pane .composer textarea,
+.settings-body input,
+.settings-body textarea,
+.modal-card input,
+.modal-card textarea {
+  cursor: text;
+}
+
+/* ---------- v39.1：「内核安装与更新」「内核清理与维护」折叠卡片内的旧内核残留子区 ---------- */
+.kernel-old-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--divider);
+  padding-top: 10px;
+  margin-top: 2px;
+}
+.kernel-old-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+}
