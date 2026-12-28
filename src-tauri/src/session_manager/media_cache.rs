@@ -983,12 +983,51 @@ impl SessionManager {
     if !crate::protocol_client::is_text_previewable(mime, name, url) {
       return None;
     }
+    // v39.3：字节嗅探兜底——即使后缀/MIME 伪装成文本，只要含 NUL、非法 UTF-8 或高比例控制字符，
+    // 一律不做文本预览（避免把 docx/xlsx/pptx/pdf/zip 等二进制读成乱码塞进附件卡片）。
+    if bytes.is_empty() {
+      return None;
+    }
+    let sniff_len = bytes.len().min(4096);
+    let scan_start = if sniff_len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+      3
+    } else {
+      0
+    };
+    let mut ctrl_bytes = 0usize;
+    for &b in &bytes[scan_start..sniff_len] {
+      if b == 0 {
+        return None;
+      }
+      if (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F {
+        ctrl_bytes += 1;
+      }
+    }
+    let scanned = sniff_len - scan_start;
+    if scanned > 0 && ctrl_bytes > 0 && (ctrl_bytes >= 8 || ctrl_bytes * 50 > scanned) {
+      return None;
+    }
     let slice = if bytes.len() > 32 * 1024 {
       &bytes[..32 * 1024]
     } else {
       bytes
     };
-    let text = String::from_utf8_lossy(slice);
+    let max_trim = if bytes.len() > slice.len() {
+      3usize.min(slice.len())
+    } else {
+      0
+    };
+    let mut decoded: Option<&str> = None;
+    for trim in 0..=max_trim {
+      if let Ok(s) = std::str::from_utf8(&slice[..slice.len() - trim]) {
+        decoded = Some(s);
+        break;
+      }
+    }
+    let text = decoded?;
+    if text.contains('\u{FFFD}') {
+      return None;
+    }
     let ctrl_count = text
       .chars()
       .take(512)
