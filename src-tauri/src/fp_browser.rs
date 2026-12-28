@@ -2675,7 +2675,7 @@ static MOLTSKIN_CAPS_CACHE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 /// v36.1：按「exe 路径 + 修改时间」读取 Moltskin 内核 `--version --moltskin-capabilities` 能力清单（带缓存）。
-fn moltskin_kernel_capabilities(exe: &std::path::Path) -> Option<std::collections::HashSet<String>> {
+pub(crate) fn moltskin_kernel_capabilities(exe: &std::path::Path) -> Option<std::collections::HashSet<String>> {
   let key = exe.to_string_lossy().to_string();
   let mtime = std::fs::metadata(exe)
     .ok()
@@ -4276,9 +4276,77 @@ mod imp {
     cmd.arg("--disable-component-update");
   }
 
+  /// v39.6：为 `--lang=` 找到 Chromium `locales/` 目录里真实存在的 UI 语言包名。
+  /// Chromium 只有少数语言包保留地区后缀（en-US / en-GB / zh-CN / zh-TW / pt-BR / pt-PT / es-419），
+  /// 其余如 ja.pak / ko.pak / de.pak / fr.pak 只有基础语言名；传 `--lang=ja-JP` 会找不到 `ja-JP.pak`
+  /// 而静默回退到系统语言。优先按 `<exe_dir>/locales/*.pak` 实际文件（大小写不敏感）判定；
+  /// 找不到 locales 目录时按 Chromium 命名规则兜底：保留上述 7 个地区包，其余 `xx-YY` 取 `xx`。
+  fn chromium_ui_lang_flag(exe: &std::path::Path, lang: &str) -> String {
+    let lang = lang.trim();
+    if lang.is_empty() {
+      return String::new();
+    }
+    if let Some(dir) = exe
+      .parent()
+      .map(|parent| parent.join("locales"))
+      .filter(|dir| dir.is_dir())
+    {
+      let mut pak_stems: Vec<String> = Vec::new();
+      if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+          let path = entry.path();
+          let is_pak = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("pak"))
+            .unwrap_or(false);
+          if !is_pak {
+            continue;
+          }
+          if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            pak_stems.push(stem.to_string());
+          }
+        }
+      }
+      if let Some(stem) = pak_stems
+        .iter()
+        .find(|stem| stem.eq_ignore_ascii_case(lang))
+      {
+        return stem.clone();
+      }
+      if let Some((base, _)) = lang.split_once('-') {
+        let base = base.trim();
+        if !base.is_empty() {
+          if let Some(stem) = pak_stems
+            .iter()
+            .find(|stem| stem.eq_ignore_ascii_case(base))
+          {
+            return stem.clone();
+          }
+        }
+      }
+    }
+    const REGION_PAK_LANGS: [&str; 7] = [
+      "en-US", "en-GB", "zh-CN", "zh-TW", "pt-BR", "pt-PT", "es-419",
+    ];
+    if let Some(canonical) = REGION_PAK_LANGS
+      .iter()
+      .find(|code| code.eq_ignore_ascii_case(lang))
+    {
+      return (*canonical).to_string();
+    }
+    match lang.split_once('-') {
+      Some((base, _)) if !base.trim().is_empty() => base.trim().to_string(),
+      _ => lang.to_string(),
+    }
+  }
+
   /// v35.5：统一五档「语言」设置（跟随系统 / 跟随代理 / 英文 / 日文 / 手填 BCP-47 语言码）——
   /// 账号级设置优先于平台级设置；`跟随代理` 依据账号已探测的代理出口时区反推语言；
-  /// 跟随系统 / 直连 / 代理地区未识别 → 不追加 `--lang`。
+  /// 跟随系统 / 直连 / 代理地区未识别 → 不追加 `--lang` / `--accept-lang` / `--moltskin-locale`。
+  /// v39.6：`--lang=` 改用 `chromium_ui_lang_flag`（真实 .pak 名，如 ja-JP→ja）；
+  /// `--accept-lang=` 仍为完整 BCP-47 优先并补基础语言（如 ja-JP,ja）；内核具备
+  /// `moltskin-locale` 能力时再追加 `--moltskin-locale=<完整 BCP-47>`。
   /// 普通打开、重启窗口与授权窗口（open_auth_window）全部走同一份判定；绝不改动任何 `--moltskin-*` 指纹参数。
   fn append_launch_lang_arg(
     cmd: &mut Command,
@@ -4289,7 +4357,23 @@ mod imp {
     if let Some(lang) =
       crate::fp_browser::resolve_launch_lang_flag(account_launch_lang, provider_id, timezone)
     {
-      cmd.arg(format!("--lang={lang}"));
+      let exe = std::path::Path::new(cmd.get_program());
+      let ui_lang = chromium_ui_lang_flag(exe, &lang);
+      if !ui_lang.is_empty() {
+        cmd.arg(format!("--lang={ui_lang}"));
+      }
+      let accept_lang = match lang.split_once('-') {
+        Some((base, _)) if !base.is_empty() && base != lang.as_str() => {
+          format!("{lang},{base}")
+        }
+        _ => lang.clone(),
+      };
+      cmd.arg(format!("--accept-lang={accept_lang}"));
+      if let Some(caps) = crate::fp_browser::moltskin_kernel_capabilities(exe) {
+        if caps.contains("moltskin-locale") {
+          cmd.arg(format!("--moltskin-locale={lang}"));
+        }
+      }
     }
   }
 
