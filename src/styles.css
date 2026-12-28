@@ -8679,3 +8679,36 @@ html[data-ios-kb="1"] .platform-ios.no-dock .app-toast { bottom: 14px; }
   background: var(--accent);
   color: #fff;
 }
+
+/* ---------- v39.2：双端「已读」回执常显（我方消息气泡右下角 / 对方 AI 消息气泡左下角） ----------
+   极简淡灰小字，不占高度、不遮文字、不是悬停才显示；iOS 气泡左下角只有这一个「已读」，
+   不放任何复制 / 引用操作按钮（都在长按菜单里）。 */
+.msg-read-status,
+.msg-user-status {
+  display: inline-block;
+  font-size: 10.5px;
+  line-height: 1.15;
+  color: var(--text-3);
+  opacity: 0.9;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.msg-actions {
+  min-height: 14px;
+}
+/* 我方气泡：状态行在 .msg-user-col 里，列方向 align-items: flex-end → 右下角右对齐常显 */
+.msg-row.user .msg-actions.user {
+  justify-content: flex-end;
+  padding-right: 4px;
+}
+/* 对方气泡：状态行在 .msg-main 里，默认左对齐 → 左下角常显 */
+.msg-row.assistant .msg-actions.assistant {
+  justify-content: flex-start;
+  padding-left: 4px;
+}
+.platform-ios .msg-user-status,
+.platform-ios .msg-read-status {
+  font-size: 11px;
+}
