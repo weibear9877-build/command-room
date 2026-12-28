@@ -588,37 +588,103 @@ pub fn classify_media_kind(url: &str, mime: Option<&str>, name: Option<&str>) ->
   "file"
 }
 
-pub fn is_text_previewable(mime: Option<&str>, name: Option<&str>, url: &str) -> bool {
-  if let Some(m) = mime.map(str::trim).filter(|s| !s.is_empty()) {
-    let low = m.to_ascii_lowercase();
-    if low.starts_with("text/")
-      || low.contains("json")
-      || low.contains("xml")
-      || low.contains("yaml")
-      || low.contains("csv")
-      || low.contains("javascript")
-      || low.contains("typescript")
-      || low.contains("markdown")
-    {
-      return true;
-    }
-    if low.starts_with("image/")
-      || low.starts_with("video/")
-      || low.starts_with("audio/")
-      || low.contains("pdf")
-      || low.contains("zip")
-    {
-      return false;
-    }
+/// v39.3：明确的二进制后缀黑名单——即使 MIME 声称是文本（或被误判）也绝不做 UTF-8 文本预览。
+const BINARY_PREVIEW_EXTS: &[&str] = &[
+  ".pdf", ".doc", ".docx", ".docm", ".dot", ".dotx", ".xls", ".xlsx", ".xlsm", ".xlsb", ".ppt", ".pptx",
+  ".pptm", ".pps", ".ppsx", ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".png",
+  ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".heic", ".heif", ".avif", ".tif", ".tiff", ".svgz",
+  ".psd", ".ai", ".sketch", ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".wma", ".opus", ".mp4",
+  ".mov", ".mkv", ".avi", ".webm", ".flv", ".wmv", ".m4v", ".exe", ".dll", ".msi", ".dmg", ".ipa",
+  ".apk", ".deb", ".rpm", ".bin", ".dat", ".db", ".sqlite", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+  ".wasm", ".class", ".jar", ".iso", ".epub",
+];
+
+/// v39.3：精确的文本 MIME 白名单（绝不再用裸 "xml" 子串——`.docx` / `.xlsx` / `.pptx` 的官方 MIME
+/// `application/vnd.openxmlformats-officedocument.*` 正好包含 "xml"，旧逻辑会把二进制 ZIP 当纯文本读成乱码）。
+fn is_textual_mime(low: &str) -> bool {
+  if low.starts_with("text/") {
+    return true;
   }
+  if matches!(
+    low,
+    "application/json"
+      | "application/x-json"
+      | "application/ld+json"
+      | "application/jsonl"
+      | "application/x-ndjson"
+      | "application/xml"
+      | "application/xhtml+xml"
+      | "application/atom+xml"
+      | "application/rss+xml"
+      | "application/soap+xml"
+      | "application/javascript"
+      | "application/x-javascript"
+      | "application/ecmascript"
+      | "application/typescript"
+      | "application/x-typescript"
+      | "application/x-yaml"
+      | "application/yaml"
+      | "application/x-sh"
+      | "application/x-shellscript"
+      | "application/x-toml"
+      | "application/toml"
+      | "application/x-ini"
+      | "application/sql"
+      | "application/csv"
+      | "application/tab-separated-values"
+      | "application/x-markdown"
+      | "application/markdown"
+  ) {
+    return true;
+  }
+  if let Some(prefix) = low.strip_suffix("+json") {
+    return prefix.starts_with("application/");
+  }
+  if let Some(prefix) = low.strip_suffix("+xml") {
+    return prefix.starts_with("application/");
+  }
+  false
+}
+
+pub fn is_text_previewable(mime: Option<&str>, name: Option<&str>, url: &str) -> bool {
   let name_low = name
     .map(|s| s.trim().to_ascii_lowercase())
     .unwrap_or_default();
   let path_low = extract_url_path_lower(url);
+  if has_any_ext(&name_low, BINARY_PREVIEW_EXTS) || has_any_ext(&path_low, BINARY_PREVIEW_EXTS) {
+    return false;
+  }
+  let mime_low = mime
+    .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+    .unwrap_or_default();
+  let strong_binary_mime = mime_low.starts_with("image/")
+    || mime_low.starts_with("video/")
+    || mime_low.starts_with("audio/")
+    || mime_low.starts_with("font/")
+    || matches!(
+      mime_low.as_str(),
+      "application/pdf"
+        | "application/zip"
+        | "application/x-zip-compressed"
+        | "application/gzip"
+        | "application/x-rar-compressed"
+        | "application/x-7z-compressed"
+        | "application/x-tar"
+        | "application/wasm"
+        | "application/x-msdownload"
+        | "application/x-msi"
+        | "application/vnd.android.package-archive"
+        | "application/x-apple-diskimage"
+    );
+  if strong_binary_mime {
+    return false;
+  }
+  if !mime_low.is_empty() && is_textual_mime(&mime_low) {
+    return true;
+  }
   const TEXT_EXTS: &[&str] = &[
-    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml", ".log", ".html",
-    ".htm", ".py", ".rs", ".ts", ".js", ".tsx", ".jsx", ".css", ".sql", ".sh", ".toml", ".ini",
-    ".conf",
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml", ".log", ".html",
+    ".htm", ".py", ".rs", ".ts", ".js", ".tsx", ".jsx", ".css", ".sql", ".sh", ".toml", ".ini", ".conf",
   ];
   TEXT_EXTS
     .iter()
