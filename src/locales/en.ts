@@ -2344,6 +2344,14 @@ export const english = {
   "PPT": "PPT",
   "压缩包": "Archive",
   "文字 = 协议聊天记录的纯文字消息（单聊 / 群聊）；其余为图片与附件明细。取消勾选只影响本次推送上云的内容和拉取合并的字段，绝不删除本机已有的任何数据。": "Text = plain-text protocol chat messages (direct / group); the rest are attachment types. Unchecking only affects what is pushed to the cloud and merged on pull — nothing already on this device is ever deleted.",
+  // v39.1 top-bar-only drag, collapsible kernel groups, refined desktop/mobile icons
+  "手机预设（共 {0} 套）": "Phone presets ({0} total)",
+  "当前默认：{0}": "Default: {0}",
+  "内核安装与更新": "Kernel install & update",
+  "下载 · 导入 · 检查更新": "Download · Import · Check updates",
+  "内核清理与维护": "Kernel cleanup & maintenance",
+  "缓存清理 · 旧内核残留": "Cache cleanup · old kernel leftovers",
+  "展开时自动扫描": "Scans when opened",
   // v39 iOS voice dictation
   "语音输入": "Voice input",
   "停止语音输入": "Stop voice input",
