@@ -42,6 +42,26 @@ const LONG_PRESS_MOVE_TOLERANCE = 9;
 // v39.2：悬浮菜单的兜底尺寸（真实尺寸由 layout effect 量出来后再夹紧）
 const MENU_FALLBACK_WIDTH = 132;
 const MENU_FALLBACK_HEIGHT = 120;
+// v39.2：对方（AI）消息的「已读」记录——会话打开查看即记为已读，持久化到本机 localStorage（最多保留 3000 条）
+const READ_MSGS_STORAGE_KEY = "helm_read_msgs_v2";
+const READ_MSGS_MAX = 3000;
+function loadReadMsgKeys(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(READ_MSGS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+function saveReadMsgKeys(keys: Set<string>): void {
+  try {
+    window.localStorage.setItem(READ_MSGS_STORAGE_KEY, JSON.stringify(Array.from(keys).slice(-READ_MSGS_MAX)));
+  } catch {
+    // ignore
+  }
+}
 
 /** v39.2：气泡 选择 · 复制 · 引用 菜单的悬浮锚点。 */
 export interface BubbleMenuPayload {
@@ -370,6 +390,8 @@ interface BubbleProps {
   onToast?: (message: string) => void;
   /** v39.2：退出 iOS 选字态 */
   onExitSelect?: () => void;
+  /** v39.2：对方（AI）消息是否已读（会话打开查看后记为已读，气泡左下角常显「已读」） */
+  read?: boolean;
 }
 
 const MessageBubble = React.memo(function MessageBubble({
@@ -395,6 +417,7 @@ const MessageBubble = React.memo(function MessageBubble({
   onQuickQuote,
   onToast,
   onExitSelect,
+  read,
 }: BubbleProps) {
   const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
   const [approvalText, setApprovalText] = useState("");
@@ -537,8 +560,10 @@ const MessageBubble = React.memo(function MessageBubble({
   if (isUser) {
     bubbleSenderRef.current = t("我");
     const media = msg.media ?? [];
+    // v39.2：我方消息状态常显在气泡右下角——发送中…（含乐观气泡）/ 已读（确认送达后）/ 失败时不显已读
+    const isOptimisticUser = msg.id.startsWith("optimistic-");
     const statusHtml =
-      msg.status === "sending" || msg.status === "queued" ? (
+      msg.status === "sending" || msg.status === "queued" || (isOptimisticUser && msg.status === "done") ? (
         <span className="msg-user-status sending">{t("发送中…")}</span>
       ) : msg.status === "done" ? (
         <span className="msg-user-status done">{t("已读")}</span>
@@ -732,6 +757,11 @@ const MessageBubble = React.memo(function MessageBubble({
   };
 
   const approval = msg.status === "waiting_approval" && msg.pendingApproval ? msg.pendingApproval : null;
+  // v39.2：对方（AI）气泡左下角常显「已读」——只在消息已完成、有正文、且已被会话打开查看（已读集合）时显示
+  const assistantStatusHtml =
+    read && msg.status === "done" && bubbleText ? (
+      <span className="msg-read-status done">{t("已读")}</span>
+    ) : null;
 
   return (
     <div className={`msg-row assistant ${compact ? "compact" : ""}`} data-msg-id={msg.id}>
@@ -833,16 +863,19 @@ const MessageBubble = React.memo(function MessageBubble({
             </button>
           </div>
         ) : null}
-        {!ios && bubbleText ? (
+        {(!ios && bubbleText) || assistantStatusHtml ? (
           <div className="msg-actions assistant">
-            <span className="msg-hover-btns">
-              <button type="button" className="mini-link" onClick={quoteThis}>
-                {t("引用")}
-              </button>
-              <button type="button" className="mini-link" onClick={copy}>
-                {copied ? t("已复制") : t("复制")}
-              </button>
-            </span>
+            {!ios && bubbleText ? (
+              <span className="msg-hover-btns">
+                <button type="button" className="mini-link" onClick={quoteThis}>
+                  {t("引用")}
+                </button>
+                <button type="button" className="mini-link" onClick={copy}>
+                  {copied ? t("已复制") : t("复制")}
+                </button>
+              </span>
+            ) : null}
+            {assistantStatusHtml}
           </div>
         ) : null}
       </div>
@@ -877,6 +910,7 @@ interface MessageRowProps {
   onQuickQuote?: (quote: QuotedMessage) => void;
   onToast?: (message: string) => void;
   onExitSelect?: () => void;
+  read?: boolean;
 }
 
 function sameMessage(a: GroupChatMessage, b: GroupChatMessage): boolean {
@@ -941,6 +975,7 @@ const MessageRow = React.memo(
     onQuickQuote,
     onToast,
     onExitSelect,
+    read,
   }: MessageRowProps) {
     return (
       <React.Fragment>
@@ -972,6 +1007,7 @@ const MessageRow = React.memo(
           onQuickQuote={onQuickQuote}
           onToast={onToast}
           onExitSelect={onExitSelect}
+          read={read}
         />
       </React.Fragment>
     );
@@ -999,6 +1035,7 @@ const MessageRow = React.memo(
     prev.onQuickQuote === next.onQuickQuote &&
     prev.onToast === next.onToast &&
     prev.onExitSelect === next.onExitSelect &&
+    prev.read === next.read &&
     sameMessage(prev.msg, next.msg)
 );
 
@@ -1071,6 +1108,26 @@ export function MessageList({
   const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   const [selectingId, setSelectingId] = useState<string | null>(null);
   const [toast, setToast] = useState("");
+  // v39.2：双方「已读」回执——对方消息在当前会话打开查看后记为已读（持久化）
+  const [readKeys, setReadKeys] = useState<Set<string>>(() => loadReadMsgKeys());
+  useEffect(() => {
+    const next = new Set(readKeys);
+    let added = false;
+    for (const m of messages) {
+      if (m.role === "user") continue;
+      if (m.status !== "done") continue;
+      if (!(m.content ?? "").trim()) continue;
+      const key = `${owner}|${m.id}`;
+      if (!next.has(key)) {
+        next.add(key);
+        added = true;
+      }
+    }
+    if (added) {
+      setReadKeys(next);
+      saveReadMsgKeys(next);
+    }
+  }, [messages, owner, readKeys]);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -1397,6 +1454,7 @@ export function MessageList({
             onQuickQuote={onQuote}
             onToast={showToast}
             onExitSelect={exitSelect}
+            read={readKeys.has(`${owner}|${msg.id}`)}
           />
         );
       })}
