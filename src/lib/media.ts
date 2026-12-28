@@ -1,4 +1,5 @@
 import { cacheMediaUrlToCache, loadCachedMedia } from "./ipc";
+import { isTextFile, textLooksBinary } from "./attachments";
 
 // ================= v33.2：协议聊天媒体卡片拖拽（软件内附件 / Windows 原生拖出） =================
 
@@ -25,15 +26,10 @@ export function lookupCachedMediaUrl(url: string): string {
   return cachedByUrl.get(url.trim()) ?? "";
 }
 
-const TEXT_EXT_RE = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|xml|yaml|yml|js|jsx|ts|tsx|css|html|htm|py|sh|ini|conf|toml)$/i;
-
-/** v33.2：判断附件是否应按「文本文件」内联发送（与 Composer 选文件时的规则一致）。 */
+/** v39.3：判断附件是否应按「文本文件」内联发送（与 Composer 选文件共用同一套严格类型判定，不再用裸 xml 子串）。 */
 export function isTextLikeAttachment(name: string, mimeType: string, providerId: string): boolean {
   if (providerId === "muse") return false;
-  const m = (mimeType || "").toLowerCase();
-  if (m.startsWith("text/")) return true;
-  if (/json|xml|javascript|typescript|x-yaml|yml/.test(m)) return true;
-  return TEXT_EXT_RE.test(name || "");
+  return isTextFile({ name, type: mimeType });
 }
 
 export interface ResolvedDragAttachment {
@@ -72,7 +68,8 @@ export async function resolveDragAttachment(
   const name = (payload.name ?? "").trim() || res.filename || "附件";
   const mimeType = res.mimeType || payload.mimeType || "application/octet-stream";
   const textLike = isTextLikeAttachment(name, mimeType, targetProviderId);
-  if (textLike && res.textContent != null) {
+  // v39.3：即使类型像文本，若后端预览文本本身是乱码（含 U+FFFD/控制字符/二进制汤），一律改走二进制附件上传。
+  if (textLike && res.textContent != null && !textLooksBinary(res.textContent)) {
     return {
       name,
       mimeType: mimeType || "text/plain",
