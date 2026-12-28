@@ -2152,13 +2152,28 @@ body.sb-resizing * {
   gap: 8px;
   font-size: 11px;
   min-height: 15px;
-  opacity: 0;
-  transition: opacity 0.12s ease;
   padding: 0 3px;
 }
 
-.msg-row:hover .msg-actions {
+/* v39.2：气泡下方快捷按钮（引用 / 复制 / 重发）平时隐藏，鼠标移入该条消息才出现，不挤版面、不遮文字；
+   发送中… / 已读 这类状态文字放在 .msg-hover-btns 外，始终可见。iOS 端不渲染这些按钮。 */
+.msg-hover-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.msg-row:hover .msg-hover-btns,
+.msg-row:focus-within .msg-hover-btns {
   opacity: 1;
+  pointer-events: auto;
+}
+
+.platform-ios .msg-hover-btns {
+  display: none !important;
 }
 
 .msg-user-status {
@@ -8445,4 +8460,222 @@ html[data-ios-kb="1"] .platform-ios.no-dock .app-toast { bottom: 14px; }
   justify-content: space-between;
   gap: 8px;
   min-height: 22px;
+}
+
+/* ======================================================================
+ * v39.2：气泡三项菜单（选择 · 复制 · 引用）+ 引用回复 + iOS 选字态
+ * ==================================================================== */
+
+/* 浮动三项菜单（电脑右击气泡 / iOS 长按气泡）：苹果/微信极简风，实底 + 柔和阴影，自动防出屏 */
+.msg-menu {
+  position: fixed;
+  z-index: 260;
+  min-width: 116px;
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.msg-menu.ios {
+  min-width: 140px;
+  padding: 0;
+  border-radius: 14px;
+  overflow: hidden;
+  border-color: var(--divider);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.22), 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+.msg-menu-item {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 9px 12px;
+  border-radius: 8px;
+  text-align: left;
+  white-space: nowrap;
+  display: block;
+  width: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+.msg-menu-item:hover,
+.msg-menu-item:active {
+  background: var(--bg-hover);
+}
+.msg-menu.ios .msg-menu-item {
+  font-size: 16px;
+  font-weight: 500;
+  padding: 13px 18px;
+  border-radius: 0;
+  text-align: center;
+}
+.msg-menu.ios .msg-menu-item + .msg-menu-item {
+  border-top: 0.5px solid var(--divider);
+}
+
+/* 轻提示：已复制 */
+.msg-copy-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 96px;
+  transform: translateX(-50%);
+  z-index: 270;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(28, 28, 30, 0.88);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  white-space: nowrap;
+}
+:root[data-theme="dark"] .msg-copy-toast {
+  background: rgba(238, 238, 240, 0.92);
+  color: #111;
+}
+
+/* 发出的消息气泡里的引用卡片（内部保存的是被引用气泡全文，显示最多 3 行、不撑高） */
+.msg-quote-card {
+  margin: 0 0 6px;
+  padding: 4px 8px;
+  border-left: 3px solid rgba(255, 255, 255, 0.6);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.16);
+  font-size: 12px;
+  line-height: 1.4;
+  max-width: 100%;
+  min-width: 0;
+}
+.msg-quote-sender {
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.94;
+  margin-bottom: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.msg-quote-text {
+  opacity: 0.9;
+  white-space: pre-wrap;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+/* 输入框上方的引用预览条：发送者名 + 单行省略摘要 + 右侧 × 取消 */
+.composer-quote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px 5px 0;
+  border-radius: 10px;
+  background: var(--bg-hover);
+}
+.composer-quote-accent {
+  width: 3px;
+  align-self: stretch;
+  border-radius: 99px;
+  background: var(--accent);
+  flex: 0 0 auto;
+  margin-left: 6px;
+}
+.composer-quote-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.composer-quote-sender {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-quote-text {
+  display: block;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-quote-x {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+.composer-quote-x:hover {
+  background: var(--divider);
+  color: var(--text);
+}
+
+/* iOS：默认气泡不允许长按系统选字（长按走自定义 选择 · 复制 · 引用 菜单），
+   点「选择」进入选字态后才放行可拖拽水滴选字 + 系统原生选词/「拷贝」菜单。 */
+.platform-ios .bubble,
+.platform-ios .bubble .msg-text,
+.platform-ios .bubble .msg-quote-card {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.platform-ios .bubble.selecting,
+.platform-ios .bubble.selecting .msg-text,
+.platform-ios .bubble.selecting .msg-quote-card,
+.platform-ios .bubble.selecting .msg-quote-text {
+  -webkit-touch-callout: default;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.platform-ios .bubble.selecting {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.msg-select-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.msg-select-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  -webkit-tap-highlight-color: transparent;
+}
+.msg-select-btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
 }
