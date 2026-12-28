@@ -6,6 +6,8 @@
 //   "ja-JP"   日文
 //   其他合法 BCP-47 语言码（如 "zh-CN" / "ko-KR" / "fr-FR"）= 手填
 
+import { t } from "../i18n";
+
 export type LaunchLangKind = "system" | "proxy" | "en" | "ja" | "custom";
 
 /** 手填快捷选项（不超过 10 个全球主要国家语言）。 */
@@ -75,4 +77,31 @@ export function effectiveProviderLaunchLang(
   const raw = map?.[providerId];
   if (raw && raw.trim()) return normalizeLaunchLangSetting(raw);
   return defaultLaunchLang(providerId, isCustom);
+}
+
+/** 把规范存储值格式化为详情卡展示文案（v39.6）：跟随系统 / 跟随代理 / 英文 en-US / 日文 ja-JP / 其他 BCP-47 原样代码。 */
+export function formatLaunchLangLabel(setting: string | null | undefined): string {
+  const v = normalizeLaunchLangSetting(setting);
+  if (v === "system") return t("跟随系统");
+  if (v === "proxy") return t("跟随代理");
+  if (v === "en-US") return t("英文 en-US");
+  if (v === "ja-JP") return t("日文 ja-JP");
+  return v;
+}
+
+/**
+ * v39.6：账号详情卡「语言」显示文案。
+ * 生效值 = 账号级 launchLang（非空优先）覆盖平台级设置；未设置时取平台当前生效值。
+ */
+export function formatAccountLaunchLangLabel(
+  accountLaunchLang: string | null | undefined,
+  providerId: string,
+  providerMap: Record<string, string> | undefined,
+  isCustom = false
+): string {
+  const override = (accountLaunchLang ?? "").trim();
+  const setting = override
+    ? normalizeLaunchLangSetting(override)
+    : effectiveProviderLaunchLang(providerId, isCustom, providerMap);
+  return formatLaunchLangLabel(setting);
 }
