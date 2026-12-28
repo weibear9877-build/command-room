@@ -30,6 +30,7 @@ import { shortRoutePillLabel as shortRoute } from "../lib/format";
 import { formatChatDividerTime } from "../lib/format";
 import { forceResyncCurrentFp } from "../lib/fp";
 import { useIosEdgeSwipe } from "../lib/ios";
+import { buildQuotedContent, type QuotedMessage } from "../lib/replyQuote";
 import { CueAgentAvatar, CueHeaderBar } from "./CueHeaderBar";
 import { MessageList } from "./MessageList";
 import { Composer, clearDraft } from "./Composer";
@@ -132,6 +133,12 @@ export function DirectChatPane({
   // v35.5：发送瞬间秒出的 AI「思考中…」占位气泡（id 以 optimistic-thinking- 开头）；
   // 后端真实快照（正式用户气泡 + AI 思考/回复气泡）到达时无缝接管，发送失败一起回滚。
   const [thinkingPlaceholder, setThinkingPlaceholder] = useState<{ id: string; userText: string } | null>(null);
+  // v39.2：引用回复状态（独立于 ManagerSnapshot；引用的是气泡全文，不截断）
+  const [quote, setQuote] = useState<QuotedMessage | null>(null);
+  const quoteRef = useRef<QuotedMessage | null>(null);
+  quoteRef.current = quote;
+  const onQuote = useCallback((q: QuotedMessage) => setQuote(q), []);
+  const cancelQuote = useCallback(() => setQuote(null), []);
   const topicsRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -183,11 +190,15 @@ export function DirectChatPane({
   useEffect(() => {
     setOptimistic([]);
     setThinkingPlaceholder(null);
+    setQuote(null);
   }, [acc.uuid, acc.providerId, chat?.activeTopicId]);
 
-  const doSend = async (text: string, attachments: DirectUploadAttachment[]) => {
+  const doSend = async (text: string, attachments: DirectUploadAttachment[], opts?: { raw?: boolean }) => {
     setSending(true);
     setStageError("");
+    // v39.2：仅当用户主动点了「引用」才把被引用全文拼进发送内容；普通直聊依然原文发送，零干扰。
+    const activeQuote = opts?.raw ? null : quoteRef.current;
+    const outgoing = activeQuote ? buildQuotedContent(activeQuote, text) : text;
     const tempId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     // v35.2 乐观上屏：用户气泡立即出现（含附件缩略信息），输入框由 Composer 在提交前清空。
     const optimisticMessage: GroupChatMessage = {
@@ -195,7 +206,7 @@ export function DirectChatPane({
       role: "user",
       sender: null,
       senderName: "",
-      content: text,
+      content: outgoing,
       createdAtMs: Date.now(),
       status: "done",
       targets: [],
@@ -215,17 +226,19 @@ export function DirectChatPane({
     setOptimistic((prev) => [...prev, optimisticMessage]);
     // v35.5：紧跟一条乐观 AI「思考中…」占位气泡，发送瞬间就能看到 AI 在思考。
     const thinkingId = `optimistic-thinking-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    setThinkingPlaceholder({ id: thinkingId, userText: text });
+    setThinkingPlaceholder({ id: thinkingId, userText: outgoing });
     try {
       const snap = await api.sendDirectMessage({
         providerId: acc.providerId,
         uuid: acc.uuid,
-        content: text,
+        content: outgoing,
         attachments: attachments.length > 0 ? attachments : undefined,
       });
       // 后端已接受并写入正式消息：先移除本次乐观用户气泡，再用正式快照对齐正式 ID。
       setOptimistic((prev) => prev.filter((m) => m.id !== tempId));
       acceptSnapshot(snap);
+      // v39.2：发送完成后自动清空引用条（若期间用户又换了引用目标则不动）
+      if (activeQuote) setQuote((cur) => (cur && cur.id === activeQuote.id ? null : cur));
       // 若正式快照里已经出现 AI 思考/回复气泡，占位立即退场；否则保留占位直到下一份真实快照接管。
       const pidForChat = acc.providerId;
       const chatNow = (snap.cueDirectChats ?? []).find(
@@ -284,7 +297,8 @@ export function DirectChatPane({
   );
   const resend = useCallback(
     (msg: GroupChatMessage) => {
-      void doSend(msg.content, []).catch(() => {});
+      // v39.2：重发按原始内容直发，不再叠加当前引用
+      void doSend(msg.content, [], { raw: true }).catch(() => {});
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [acc.providerId, acc.uuid]
@@ -532,6 +546,7 @@ export function DirectChatPane({
         onApproval={(id, decision) => void approve(id, decision)}
         onResend={resend}
         approvalBusy={approvalBusy}
+        onQuote={onQuote}
       />
       <Composer
         draftKey={`${acc.providerId}:${acc.uuid}`}
@@ -540,6 +555,8 @@ export function DirectChatPane({
         sending={sending}
         compact={compact}
         isIos={platform === "ios"}
+        quote={quote}
+        onCancelQuote={cancelQuote}
         onSend={doSend}
         onError={(m) => setStageError(m)}
       />

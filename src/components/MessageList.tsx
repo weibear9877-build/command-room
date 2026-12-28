@@ -23,9 +23,34 @@ import { resolveCueAgentAvatar } from "../lib/cue";
 import { localizeAccountAlias, resolveAccountAvatarUrl } from "../lib/quota";
 import { renderMarkdown, stripInternalWidgetTags } from "../lib/markdown";
 import { ProviderLogo, Spinner } from "./common";
+import {
+  clampMenuPosition,
+  copyTextToClipboard,
+  parseQuotedContent,
+  readSelectedTextIn,
+  selectElementText,
+  type QuotedMessage,
+} from "../lib/replyQuote";
 import { t, tBackend } from "../i18n";
 
+export type { QuotedMessage };
+
 const CHAT_PAGE_SIZE = 100;
+// v39.2：iOS 长按气泡判定（460ms；手指移动超过 9px 立即取消，不干扰正常上下滚动）
+const LONG_PRESS_MS = 460;
+const LONG_PRESS_MOVE_TOLERANCE = 9;
+// v39.2：悬浮菜单的兜底尺寸（真实尺寸由 layout effect 量出来后再夹紧）
+const MENU_FALLBACK_WIDTH = 132;
+const MENU_FALLBACK_HEIGHT = 120;
+
+/** v39.2：气泡 选择 · 复制 · 引用 菜单的悬浮锚点。 */
+export interface BubbleMenuPayload {
+  id: string;
+  sender: string;
+  text: string;
+  x: number;
+  y: number;
+}
 
 // v33.2：拖出 Helm 窗口到 Windows 外部（桌面 / 资源管理器 / 微信 / 钉钉 / 网页上传框）——原生 OLE CF_HDROP 拖放。
 // 纯远程外链（localPath 为空）不死等下载：先轻量提示「正在准备本地文件…」，后台拉进缓存，下好后即可秒拖。
@@ -333,6 +358,18 @@ interface BubbleProps {
   onSyncGroupReply?: (msgId: string) => void;
   onResend?: (msg: GroupChatMessage) => void;
   approvalBusy?: boolean;
+  /** v39.2：iOS 端（无悬停、禁用常显按钮，长按气泡出菜单） */
+  ios?: boolean;
+  /** v39.2：iOS 点「选择」后该气泡进入选字态（可拖拽水滴 + 轻量「复制选中」） */
+  selecting?: boolean;
+  /** v39.2：电脑右击气泡 / iOS 长按气泡 → 弹出 选择 · 复制 · 引用 */
+  onOpenMenu?: (payload: BubbleMenuPayload) => void;
+  /** v39.2：悬停快捷「引用」 / 引用回复 */
+  onQuickQuote?: (quote: QuotedMessage) => void;
+  /** v39.2：轻提示（已复制） */
+  onToast?: (message: string) => void;
+  /** v39.2：退出 iOS 选字态 */
+  onExitSelect?: () => void;
 }
 
 const MessageBubble = React.memo(function MessageBubble({
@@ -352,10 +389,40 @@ const MessageBubble = React.memo(function MessageBubble({
   onSyncGroupReply,
   onResend,
   approvalBusy,
+  ios,
+  selecting,
+  onOpenMenu,
+  onQuickQuote,
+  onToast,
+  onExitSelect,
 }: BubbleProps) {
   const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
   const [approvalText, setApprovalText] = useState("");
   const [copied, setCopied] = useState(false);
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
+  // v39.2：iOS 长按气泡判定状态（460ms 计时；移动 > 9px 取消；松手后短时间内吞掉误触 click）
+  const pressRef = useRef<{ timer: number | null; x: number; y: number; fired: boolean; suppressUntil: number }>({
+    timer: null,
+    x: 0,
+    y: 0,
+    fired: false,
+    suppressUntil: 0,
+  });
+  const clearPressTimer = () => {
+    if (pressRef.current.timer != null) {
+      window.clearTimeout(pressRef.current.timer);
+      pressRef.current.timer = null;
+    }
+  };
+  useEffect(() => () => clearPressTimer(), []);
+
+  const isUser = msg.role === "user";
+  const rawContent = msg.content ?? "";
+  const displayContent = providerId === "muse" ? stripInternalWidgetTags(rawContent) : rawContent;
+  // v39.2：气泡完整纯文本（复制 / 引用全文都用它，绝不截断）
+  const fullText = (isUser ? rawContent : displayContent).trim();
+  // v39.2：自己发出的带引用消息（`> [引用 发送者：全文]\n\n回复`）在气泡内显示紧凑引用卡片 + 回复正文
+  const parsedQuote = isUser ? parseQuotedContent(rawContent) : null;
 
   const isCue = providerId === "cue";
   const isManualStop = msg.status === "error" && ["已手动停止生成", "已停止生成"].includes((msg.error ?? "").trim());
@@ -363,7 +430,112 @@ const MessageBubble = React.memo(function MessageBubble({
   const isError = msg.status === "error" && !isManualStop && !isCueDeliveredNoReply;
   const isCueGroupChat = isCue && Boolean(cueActiveAgent?.isChannel);
 
-  if (msg.role === "user") {
+  // v39.2：气泡发送者 / 全文（user 分支与 assistant 分支各自在 return 前写入 sender）
+  const bubbleSenderRef = useRef("");
+  const bubbleText = isUser ? fullText : displayContent.trim();
+  const bubbleTextRef = useRef(bubbleText);
+  bubbleTextRef.current = bubbleText;
+
+  const openBubbleMenu = (x: number, y: number) => {
+    const text = bubbleTextRef.current;
+    if (!text) return;
+    clearPressTimer();
+    onOpenMenu?.({
+      id: msg.id,
+      sender: bubbleSenderRef.current || displayName || "AI",
+      text,
+      x,
+      y,
+    });
+  };
+
+  // v39.2：电脑右击气泡 → 同款 3 项菜单；iOS 选字态下放行系统原生选词/「拷贝」菜单
+  const handleContextMenu = (ev: React.MouseEvent) => {
+    if (!bubbleTextRef.current) return;
+    if (ios) {
+      if (selecting) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    openBubbleMenu(ev.clientX, ev.clientY);
+  };
+
+  // v39.2：iOS 长按气泡 460ms 弹菜单；手指移动超过 9px 立即取消，不干扰正常上下滑动
+  const handleTouchStart = (ev: React.TouchEvent) => {
+    if (!ios || selecting || !bubbleTextRef.current) return;
+    const t0 = ev.touches?.[0];
+    if (!t0) return;
+    clearPressTimer();
+    const st = pressRef.current;
+    st.x = t0.clientX;
+    st.y = t0.clientY;
+    st.fired = false;
+    st.timer = window.setTimeout(() => {
+      st.timer = null;
+      st.fired = true;
+      st.suppressUntil = Date.now() + 600;
+      openBubbleMenu(st.x, st.y);
+    }, LONG_PRESS_MS);
+  };
+  const handleTouchMove = (ev: React.TouchEvent) => {
+    if (!ios) return;
+    const st = pressRef.current;
+    if (st.timer == null) return;
+    const t0 = ev.touches?.[0];
+    if (!t0) return;
+    if (Math.hypot(t0.clientX - st.x, t0.clientY - st.y) > LONG_PRESS_MOVE_TOLERANCE) clearPressTimer();
+  };
+  const handleTouchEnd = (ev: React.TouchEvent) => {
+    if (!ios) return;
+    const st = pressRef.current;
+    const fired = st.fired;
+    clearPressTimer();
+    st.fired = false;
+    if (fired) {
+      // 长按已弹出菜单：吞掉松手后的误触 click / 系统菜单
+      try {
+        ev.preventDefault();
+      } catch {
+        // passive listener
+      }
+      ev.stopPropagation();
+    }
+  };
+  const handleTouchCancel = () => {
+    clearPressTimer();
+    pressRef.current.fired = false;
+  };
+  const handleClickCapture = (ev: React.MouseEvent) => {
+    const st = pressRef.current;
+    if (st.suppressUntil && Date.now() < st.suppressUntil) {
+      ev.stopPropagation();
+      ev.preventDefault();
+    }
+  };
+
+  // v39.2：悬停快捷「引用」（引用全文，不截断）
+  const quoteThis = () => {
+    const text = bubbleTextRef.current;
+    if (!text) return;
+    onQuickQuote?.({
+      id: msg.id,
+      sender: bubbleSenderRef.current || displayName || "AI",
+      text,
+    });
+  };
+  // v39.2：iOS 选字态轻量「复制选中」——有选区就复制选中的那段，没有就复制气泡全文
+  const copySelection = () => {
+    const selected = readSelectedTextIn(bubbleRef.current);
+    void copyTextToClipboard(selected || bubbleTextRef.current).then((ok) => {
+      if (ok) onToast?.(t("已复制"));
+    });
+  };
+
+  if (isUser) {
+    bubbleSenderRef.current = t("我");
     const media = msg.media ?? [];
     const statusHtml =
       msg.status === "sending" || msg.status === "queued" ? (
@@ -372,15 +544,29 @@ const MessageBubble = React.memo(function MessageBubble({
         <span className="msg-user-status done">{t("已读")}</span>
       ) : null;
     const copy = () => {
-      void navigator.clipboard.writeText(msg.content).catch(() => {});
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
+      void copyTextToClipboard(fullText).then((ok) => {
+        if (!ok) return;
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1200);
+        onToast?.(t("已复制"));
+      });
     };
+    const hasBubble = Boolean(fullText) || media.length > 0;
+    const showHoverBtns = !ios && (Boolean(fullText) || Boolean(onResend && (fullText || media.length > 0)));
     return (
       <div className={`msg-row user ${compact ? "compact" : ""}`} data-msg-id={msg.id}>
         <div className="msg-user-col">
-          {msg.content.trim() || media.length > 0 ? (
-            <div className="bubble user">
+          {hasBubble ? (
+            <div
+              ref={bubbleRef}
+              className={`bubble user${ios && selecting ? " selecting" : ""}`}
+              onContextMenu={handleContextMenu}
+              onTouchStart={handleTouchStart}
+              onTouchMove={handleTouchMove}
+              onTouchEnd={handleTouchEnd}
+              onTouchCancel={handleTouchCancel}
+              onClickCapture={handleClickCapture}
+            >
               {media.length > 0 ? (
                 <div className="msg-media">
                   {media.map((m, i) => (
@@ -388,22 +574,53 @@ const MessageBubble = React.memo(function MessageBubble({
                   ))}
                 </div>
               ) : null}
-              {msg.content.trim() ? <div className="msg-text">{renderMarkdown(msg.content)}</div> : null}
+              {parsedQuote ? (
+                <div className="msg-quote-card" title={t("引用回复")}>
+                  <div className="msg-quote-sender">{parsedQuote.sender}</div>
+                  <div className="msg-quote-text">{parsedQuote.text}</div>
+                </div>
+              ) : null}
+              {parsedQuote ? (
+                parsedQuote.rest.trim() ? <div className="msg-text">{renderMarkdown(parsedQuote.rest)}</div> : null
+              ) : fullText ? (
+                <div className="msg-text">{renderMarkdown(rawContent)}</div>
+              ) : null}
             </div>
           ) : null}
-          <div className="msg-actions user">
-            {msg.content.trim() ? (
-              <button type="button" className="mini-link" onClick={copy}>
-                {copied ? t("已复制") : t("复制")}
+          {ios && selecting ? (
+            <div className="msg-select-bar" role="toolbar">
+              <button type="button" className="msg-select-btn primary" onClick={copySelection}>
+                {t("复制选中")}
               </button>
-            ) : null}
-            {onResend && (msg.content.trim() || media.length > 0) ? (
-              <button type="button" className="mini-link" onClick={() => onResend(msg)}>
-                {t("重发")}
+              <button type="button" className="msg-select-btn" onClick={() => onExitSelect?.()}>
+                {t("完成")}
               </button>
-            ) : null}
-            {statusHtml}
-          </div>
+            </div>
+          ) : null}
+          {showHoverBtns || statusHtml ? (
+            <div className="msg-actions user">
+              {showHoverBtns ? (
+                <span className="msg-hover-btns">
+                  {fullText ? (
+                    <button type="button" className="mini-link" onClick={quoteThis}>
+                      {t("引用")}
+                    </button>
+                  ) : null}
+                  {fullText ? (
+                    <button type="button" className="mini-link" onClick={copy}>
+                      {copied ? t("已复制") : t("复制")}
+                    </button>
+                  ) : null}
+                  {onResend && (fullText || media.length > 0) ? (
+                    <button type="button" className="mini-link" onClick={() => onResend(msg)}>
+                      {t("重发")}
+                    </button>
+                  ) : null}
+                </span>
+              ) : null}
+              {statusHtml}
+            </div>
+          ) : null}
         </div>
         <span className="user-avatar">{t("我")}</span>
       </div>
@@ -468,6 +685,7 @@ const MessageBubble = React.memo(function MessageBubble({
     }
   }
 
+  bubbleSenderRef.current = senderLabel;
   if (
     isCue &&
     msg.role !== "user" &&
@@ -487,8 +705,6 @@ const MessageBubble = React.memo(function MessageBubble({
   }
 
   const isGroup = variant === "group";
-  const rawContent = msg.content;
-  const displayContent = providerId === "muse" ? stripInternalWidgetTags(rawContent) : rawContent;
   const media = msg.media ?? [];
   const isSending = msg.status === "sending" || msg.status === "streaming" || msg.status === "queued";
   const statusPill =
@@ -507,9 +723,12 @@ const MessageBubble = React.memo(function MessageBubble({
     ) : null;
 
   const copy = () => {
-    void navigator.clipboard.writeText(displayContent).catch(() => {});
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1200);
+    void copyTextToClipboard(fullText).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1200);
+      onToast?.(t("已复制"));
+    });
   };
 
   const approval = msg.status === "waiting_approval" && msg.pendingApproval ? msg.pendingApproval : null;
@@ -532,7 +751,16 @@ const MessageBubble = React.memo(function MessageBubble({
             </button>
           ) : null}
         </div>
-        <div className={`bubble assistant ${isError || msg.status === "needs_auth" ? "has-error" : ""}`}>
+        <div
+          ref={bubbleRef}
+          className={`bubble assistant ${isError || msg.status === "needs_auth" ? "has-error" : ""}${ios && selecting ? " selecting" : ""}`}
+          onContextMenu={handleContextMenu}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchCancel}
+          onClickCapture={handleClickCapture}
+        >
           {displayContent.trim() ? <div className="msg-text">{renderMarkdown(displayContent)}</div> : null}
           {media.length > 0 ? (
             <div className="msg-media">
@@ -595,11 +823,26 @@ const MessageBubble = React.memo(function MessageBubble({
             </div>
           ) : null}
         </div>
-        {displayContent.trim() ? (
-          <div className="msg-actions assistant">
-            <button type="button" className="mini-link" onClick={copy}>
-              {copied ? t("已复制") : t("复制")}
+        {ios && selecting ? (
+          <div className="msg-select-bar" role="toolbar">
+            <button type="button" className="msg-select-btn primary" onClick={copySelection}>
+              {t("复制选中")}
             </button>
+            <button type="button" className="msg-select-btn" onClick={() => onExitSelect?.()}>
+              {t("完成")}
+            </button>
+          </div>
+        ) : null}
+        {!ios && bubbleText ? (
+          <div className="msg-actions assistant">
+            <span className="msg-hover-btns">
+              <button type="button" className="mini-link" onClick={quoteThis}>
+                {t("引用")}
+              </button>
+              <button type="button" className="mini-link" onClick={copy}>
+                {copied ? t("已复制") : t("复制")}
+              </button>
+            </span>
           </div>
         ) : null}
       </div>
@@ -628,6 +871,12 @@ interface MessageRowProps {
   onSyncGroupReply?: (msgId: string) => void;
   onResend?: (msg: GroupChatMessage) => void;
   approvalBusy?: boolean;
+  ios?: boolean;
+  selecting?: boolean;
+  onOpenMenu?: (payload: BubbleMenuPayload) => void;
+  onQuickQuote?: (quote: QuotedMessage) => void;
+  onToast?: (message: string) => void;
+  onExitSelect?: () => void;
 }
 
 function sameMessage(a: GroupChatMessage, b: GroupChatMessage): boolean {
@@ -686,6 +935,12 @@ const MessageRow = React.memo(
     onSyncGroupReply,
     onResend,
     approvalBusy,
+    ios,
+    selecting,
+    onOpenMenu,
+    onQuickQuote,
+    onToast,
+    onExitSelect,
   }: MessageRowProps) {
     return (
       <React.Fragment>
@@ -711,6 +966,12 @@ const MessageRow = React.memo(
           onSyncGroupReply={onSyncGroupReply}
           onResend={onResend}
           approvalBusy={approvalBusy}
+          ios={ios}
+          selecting={selecting}
+          onOpenMenu={onOpenMenu}
+          onQuickQuote={onQuickQuote}
+          onToast={onToast}
+          onExitSelect={onExitSelect}
         />
       </React.Fragment>
     );
@@ -732,6 +993,12 @@ const MessageRow = React.memo(
     prev.onSyncGroupReply === next.onSyncGroupReply &&
     prev.onResend === next.onResend &&
     prev.approvalBusy === next.approvalBusy &&
+    prev.ios === next.ios &&
+    prev.selecting === next.selecting &&
+    prev.onOpenMenu === next.onOpenMenu &&
+    prev.onQuickQuote === next.onQuickQuote &&
+    prev.onToast === next.onToast &&
+    prev.onExitSelect === next.onExitSelect &&
     sameMessage(prev.msg, next.msg)
 );
 
@@ -759,6 +1026,8 @@ export interface MessageListProps {
   onSyncGroupReply?: (msgId: string) => void;
   onResend?: (msg: GroupChatMessage) => void;
   approvalBusy?: boolean;
+  /** v39.2：选中某条气泡「引用回复」（引用全文，不截断） */
+  onQuote?: (quote: QuotedMessage) => void;
 }
 
 export function MessageList({
@@ -784,6 +1053,7 @@ export function MessageList({
   onSyncGroupReply,
   onResend,
   approvalBusy,
+  onQuote,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(CHAT_PAGE_SIZE);
@@ -795,6 +1065,95 @@ export function MessageList({
   const prevCountRef = useRef(0);
   const prevTailRef = useRef("");
 
+  const isIos = snapshot.platform === "ios";
+  // v39.2：气泡菜单（选择 · 复制 · 引用）与 iOS 选字态——全部是 MessageList 本地状态，绝不重建 ManagerSnapshot。
+  const [menu, setMenu] = useState<BubbleMenuPayload | null>(null);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+  const [selectingId, setSelectingId] = useState<string | null>(null);
+  const [toast, setToast] = useState("");
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast("");
+    }, 1400);
+  }, []);
+  useEffect(
+    () => () => {
+      if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
+    },
+    []
+  );
+
+  const openMenu = useCallback((payload: BubbleMenuPayload) => {
+    setSelectingId(null);
+    const vw = typeof window !== "undefined" ? window.innerWidth : 0;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 0;
+    setMenuPos(clampMenuPosition(payload.x, payload.y, MENU_FALLBACK_WIDTH, MENU_FALLBACK_HEIGHT, vw, vh));
+    setMenu(payload);
+  }, []);
+  const exitSelect = useCallback(() => setSelectingId(null), []);
+
+  // 菜单真实尺寸量出来后再夹紧一次，自动防出屏边界裁切
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const el = menuRef.current;
+    const w = el?.offsetWidth || MENU_FALLBACK_WIDTH;
+    const h = el?.offsetHeight || MENU_FALLBACK_HEIGHT;
+    const pos = clampMenuPosition(menu.x, menu.y, w, h, window.innerWidth, window.innerHeight);
+    setMenuPos((cur) => (cur.left === pos.left && cur.top === pos.top ? cur : pos));
+  }, [menu]);
+
+  // 点外部 / Esc 关闭菜单（绝不触碰当前选区）
+  useEffect(() => {
+    if (!menu) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setMenu(null);
+    };
+    const onDown = (ev: Event) => {
+      const el = menuRef.current;
+      const target = ev.target;
+      if (el && target instanceof Node && el.contains(target)) return;
+      setMenu(null);
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDown, true);
+    document.addEventListener("touchstart", onDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDown, true);
+      document.removeEventListener("touchstart", onDown, true);
+    };
+  }, [menu]);
+
+  // iOS 选字态：点选字气泡以外的地方退出选字态
+  useEffect(() => {
+    if (!selectingId) return;
+    const onDown = (ev: Event) => {
+      const target = ev.target;
+      if (target instanceof Element && target.closest(".msg-select-bar")) return;
+      const root = scrollRef.current;
+      if (!root || !(target instanceof Node)) {
+        setSelectingId(null);
+        return;
+      }
+      const rows = Array.from(root.querySelectorAll<HTMLElement>(".msg-row"));
+      const row = rows.find((r) => r.getAttribute("data-msg-id") === selectingId);
+      if (row && row.contains(target)) return;
+      setSelectingId(null);
+    };
+    document.addEventListener("mousedown", onDown, true);
+    document.addEventListener("touchstart", onDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown, true);
+      document.removeEventListener("touchstart", onDown, true);
+    };
+  }, [selectingId]);
+
   // reset pagination when switching chat / topic
   useEffect(() => {
     if (ownerRef.current !== owner) {
@@ -803,6 +1162,8 @@ export function MessageList({
       setOlder([]);
       setOlderCursor(historyStart);
       atBottomRef.current = true;
+      setMenu(null);
+      setSelectingId(null);
     } else {
       setOlderCursor((cur) => (cur > historyStart ? cur : historyStart));
     }
@@ -938,6 +1299,46 @@ export function MessageList({
     }
   };
 
+  // v39.2：按 msg id 拿到该气泡的 DOM（选字 / 判断选区都只认这一条气泡）
+  const bubbleElFor = (msgId: string): HTMLElement | null => {
+    const root = scrollRef.current;
+    if (!root) return null;
+    const rows = Array.from(root.querySelectorAll<HTMLElement>(".msg-row"));
+    const row = rows.find((r) => r.getAttribute("data-msg-id") === msgId);
+    return row ? row.querySelector<HTMLElement>(".bubble") : null;
+  };
+
+  // 选择：直接用 Range + window.getSelection() 在该气泡内选中全文，不弹窗；关菜单不清选区（Ctrl+C 立即可用）
+  const menuSelect = () => {
+    if (!menu) return;
+    const id = menu.id;
+    const bubbleEl = bubbleElFor(id);
+    const textEl = bubbleEl?.querySelector<HTMLElement>(".msg-text") ?? bubbleEl;
+    selectElementText(textEl);
+    setMenu(null);
+    if (isIos) setSelectingId(id);
+  };
+
+  // 复制：有选区（选中的那段）就复制选区，无选区就复制该气泡全文
+  const menuCopy = () => {
+    if (!menu) return;
+    const bubbleEl = bubbleElFor(menu.id);
+    const selected = readSelectedTextIn(bubbleEl);
+    const text = selected || menu.text;
+    setMenu(null);
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) showToast(t("已复制"));
+    });
+  };
+
+  // 引用：引用该气泡全文（不截断）
+  const menuQuote = () => {
+    if (!menu) return;
+    const target: QuotedMessage = { id: menu.id, sender: menu.sender, text: menu.text };
+    setMenu(null);
+    onQuote?.(target);
+  };
+
   const visible = windowed.visible;
   let prevMs: number | null = null;
 
@@ -990,10 +1391,42 @@ export function MessageList({
             onSyncGroupReply={onSyncGroupReply}
             onResend={onResend}
             approvalBusy={approvalBusy}
+            ios={isIos}
+            selecting={selectingId === msg.id}
+            onOpenMenu={openMenu}
+            onQuickQuote={onQuote}
+            onToast={showToast}
+            onExitSelect={exitSelect}
           />
         );
       })}
       {typingRow}
+      {toast ? (
+        <div className="msg-copy-toast" role="status">
+          {toast}
+        </div>
+      ) : null}
+      {menu ? (
+        <div
+          ref={menuRef}
+          className={`msg-menu${isIos ? " ios" : " desktop"}`}
+          role="menu"
+          style={{ left: `${menuPos.left}px`, top: `${menuPos.top}px` }}
+          onMouseDown={(ev) => ev.preventDefault()}
+          onContextMenu={(ev) => ev.preventDefault()}
+          onTouchStart={(ev) => ev.stopPropagation()}
+        >
+          <button type="button" role="menuitem" className="msg-menu-item" onClick={menuSelect}>
+            {t("选择")}
+          </button>
+          <button type="button" role="menuitem" className="msg-menu-item" onClick={menuCopy}>
+            {t("复制")}
+          </button>
+          <button type="button" role="menuitem" className="msg-menu-item" onClick={menuQuote}>
+            {t("引用")}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

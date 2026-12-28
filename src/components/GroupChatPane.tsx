@@ -5,6 +5,7 @@ import { acceptSnapshot, applyStreamOverrides, clearStage, closeIosChat, confirm
 import { useIosEdgeSwipe } from "../lib/ios";
 import { formatChatDividerTime } from "../lib/format";
 import { localizeAccountAlias } from "../lib/quota";
+import { buildQuotedContent, type QuotedMessage } from "../lib/replyQuote";
 import { MessageList } from "./MessageList";
 import { Composer } from "./Composer";
 import { AccountAvatar, GroupAvatar, IconButton, ProviderLogo, Segmented } from "./common";
@@ -33,6 +34,12 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [approvalBusy, setApprovalBusy] = useState(false);
+  // v39.2：群聊引用回复（独立于 ManagerSnapshot；引用气泡全文不截断）
+  const [quote, setQuote] = useState<QuotedMessage | null>(null);
+  const quoteRef = useRef<QuotedMessage | null>(null);
+  quoteRef.current = quote;
+  const onQuote = useCallback((q: QuotedMessage) => setQuote(q), []);
+  const cancelQuote = useCallback(() => setQuote(null), []);
   const owner = `group:${group.id}`;
   const historyStart = snapshot.historyStarts?.[owner] ?? 0;
   // v38（H7）：流式文本覆盖（60fps 只更新这个独立槽位，不再重建整份 snapshot）。
@@ -59,6 +66,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   }, [visibleBatches, optimisticBatches]);
   useEffect(() => {
     setOptimisticBatches([]);
+    setQuote(null);
   }, [group.id]);
   const optimisticMessages = useMemo(
     () => visibleBatches.flatMap((b) => [b.userMsg, ...b.placeholders]),
@@ -83,9 +91,12 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   // v35.5：回调引用稳定，配合 MessageList 的 React.memo 历史消息行（流式刷新不重绘已定稿行）。
   const groupId = group.id;
   const doSend = useCallback(
-    async (text: string, attachments: DirectUploadAttachment[]) => {
+    async (text: string, attachments: DirectUploadAttachment[], opts?: { raw?: boolean }) => {
       setSending(true);
       setError("");
+      // v39.2：仅当用户主动点了「引用」才拼引用全文；普通群聊保持原文发送。
+      const activeQuote = opts?.raw ? null : quoteRef.current;
+      const outgoing = activeQuote ? buildQuotedContent(activeQuote, text) : text;
       const tempId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const now = Date.now();
       // v36.1 乐观上屏：用户蓝气泡 + 每个预期回复成员的「思考中…」占位（带 sender，气泡显示成员头像与备注名）。
@@ -94,7 +105,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
         role: "user",
         sender: null,
         senderName: "",
-        content: text,
+        content: outgoing,
         createdAtMs: now,
         status: "done",
         targets: [],
@@ -137,21 +148,23 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
         media: [],
       }));
       const prevMatchCount = (grpNow?.messages ?? []).filter(
-        (m) => m.role === "user" && (m.content ?? "").trim() === text.trim()
+        (m) => m.role === "user" && (m.content ?? "").trim() === outgoing.trim()
       ).length;
       setOptimisticBatches((prev) => [...prev, { tempId, userMsg: optimisticUser, placeholders, prevMatchCount }]);
       try {
         const snap = await api.sendGroupMessage({
           groupId,
-          content: text,
+          content: outgoing,
           targetMembers: null,
           autoChannels: null,
           attachments: attachments.length > 0 ? attachments : undefined,
-          replyToId: null,
+          replyToId: activeQuote && !activeQuote.id.startsWith("optimistic-") ? activeQuote.id : null,
         });
         // 正式快照已包含用户气泡与各成员的 queued 占位 → 撤下乐观批次，无缝交给正式消息。
         setOptimisticBatches((prev) => prev.filter((b) => b.tempId !== tempId));
         acceptSnapshot(snap);
+        // v39.2：发送完成后自动清空引用条（若期间用户又换了引用目标则不动）
+        if (activeQuote) setQuote((cur) => (cur && cur.id === activeQuote.id ? null : cur));
       } catch (err) {
         setOptimisticBatches((prev) => prev.filter((b) => b.tempId !== tempId));
         setError(String(err));
@@ -211,7 +224,8 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
 
   const resend = useCallback(
     (msg: GroupChatMessage) => {
-      void doSend(msg.content, []).catch(() => {});
+      // v39.2：重发按原始内容直发，不再叠加当前引用
+      void doSend(msg.content, [], { raw: true }).catch(() => {});
     },
     [doSend]
   );
@@ -395,6 +409,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
         onSyncGroupReply={onSyncReplyMsg}
         onResend={resend}
         approvalBusy={approvalBusy}
+        onQuote={onQuote}
       />
       <Composer
         draftKey={`group:${group.id}`}
@@ -402,6 +417,8 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
         placeholder={t("给 {0} 发消息", group.name)}
         sending={sending}
         isIos={snapshot.platform === "ios"}
+        quote={quote}
+        onCancelQuote={cancelQuote}
         onSend={doSend}
         onError={(m) => setError(m)}
       />

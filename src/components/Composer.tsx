@@ -37,6 +37,10 @@ export interface ComposerProps {
   disabled?: boolean;
   /** v39：iOS 端在发送按钮旁显示语音听写麦克风按钮（点一下开始连续识别，再点一下停止）。 */
   isIos?: boolean;
+  /** v39.2：当前引用目标（引用全文，不截断；预览条只做 CSS 单行省略显示） */
+  quote?: { sender: string; text: string } | null;
+  /** v39.2：点预览条右侧 × 取消引用 */
+  onCancelQuote?: () => void;
   onSend: (text: string, attachments: DirectUploadAttachment[]) => void | Promise<void>;
   onError?: (message: string) => void;
 }
@@ -52,7 +56,7 @@ function joinDictationText(base: string, recognized: string): string {
   return base + recognized;
 }
 
-export function Composer({ draftKey, providerId, placeholder, sending, compact, disabled, isIos, onSend, onError }: ComposerProps) {
+export function Composer({ draftKey, providerId, placeholder, sending, compact, disabled, isIos, quote, onCancelQuote, onSend, onError }: ComposerProps) {
   const [text, setText] = useState(() => draftTexts[draftKey] ?? "");
   const [files, setFiles] = useState<DraftFile[]>(() => draftFiles[draftKey] ?? []);
   const [listening, setListening] = useState(false);
@@ -373,6 +377,27 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
           void addFiles(list);
         }}
       />
+      {/* v39.2：引用预览条——发送者名 + 单行截断摘要（内部保存的是气泡全文）+ 右侧 × 取消 */}
+      {quote ? (
+        <div className="composer-quote" data-composer-quote="1">
+          <span className="composer-quote-accent" aria-hidden="true" />
+          <div className="composer-quote-body">
+            <span className="composer-quote-sender">
+              {t("引用")} · {quote.sender}
+            </span>
+            <span className="composer-quote-text">{quote.text.replace(/\s+/g, " ").trim()}</span>
+          </div>
+          <button
+            type="button"
+            className="composer-quote-x"
+            title={t("取消引用")}
+            aria-label={t("取消引用")}
+            onClick={() => onCancelQuote?.()}
+          >
+            <Icon name="close" size={11} strokeWidth={2.4} />
+          </button>
+        </div>
+      ) : null}
       {files.length > 0 ? (
         <div className="composer-tray">
           {files.map((f) => (
