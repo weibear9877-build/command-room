@@ -240,6 +240,8 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
         proxyPoolNodeId: proxyMode === "pool" ? poolNodeId || undefined : undefined,
       };
       if (creating) {
+        // v39.4：新建时直接把「浏览器环境」带到 add_account（后端落库 + 同步内存表后再拉起），
+        // 保证选「手机」的新号第一次打开就是 412×915 竖屏手机窗，不再先按桌面宽窗打开。
         const snap = await api.addAccount({
           providerId,
           alias: common.alias,
@@ -249,20 +251,9 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           rawCookies: rawCookies.trim() || undefined,
           proxyPoolId: common.proxyPoolId,
           proxyPoolNodeId: common.proxyPoolNodeId,
+          browserEnv: browserEnv !== "follow" ? browserEnv : undefined,
         });
         acceptSnapshot(snap);
-        if (browserEnv !== "follow") {
-          const created =
-            (snap.activeAccount && snap.activeAccount.providerId === providerId
-              ? snap.accounts.find((a) => a.providerId === providerId && a.uuid === snap.activeAccount!.uuid)
-              : undefined) ??
-            snap.accounts
-              .filter((a) => a.providerId === providerId)
-              .sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0))[0];
-          if (created) {
-            acceptSnapshot(await api.setAccountBrowserEnv(providerId, created.uuid, browserEnv));
-          }
-        }
       } else if (account) {
         const prevEnv = account.browserEnv === "mobile" ? "mobile" : account.browserEnv === "desktop" ? "desktop" : "follow";
         const snap = await api.renameAccount({
