@@ -29,6 +29,7 @@ import {
   usesNativeDirectStage,
 } from "../lib/quota";
 import { shortRoutePillLabel as shortRouteLabel } from "../lib/format";
+import { formatAccountLaunchLangLabel } from "../lib/launchLang";
 import { DirectChatPane, useFpAccountState } from "./DirectChatPane";
 import { GroupChatPane } from "./GroupChatPane";
 import { SplitLayout } from "./SplitLayout";
@@ -92,6 +93,12 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
   const quotaState = resolveQuotaState(acc);
   const route = singleRouteShort(snapshot, acc);
   const pill = quotaPillText(acc);
+  const langLabel = formatAccountLaunchLangLabel(
+    acc.launchLang,
+    acc.providerId,
+    snapshot.settings.providerLaunchLang,
+    isCustomProviderId(acc.providerId, snapshot)
+  );
   const supportsMode = supportsLightweightMode(acc, platform);
   const running = Boolean(fp.state?.running);
   // v35.5：Cue / Dot / Gemini 只有协议登录、没有可打开的网页窗口——状态卡主按钮改为直接拉起/置顶
@@ -330,6 +337,10 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
             <div className="wsc-meta-item">
               <span>{t("时区")}</span>
               <strong>{acc.timezone?.trim() || t("跟随系统 / 代理")}</strong>
+            </div>
+            <div className="wsc-meta-item">
+              <span>{t("语言")}</span>
+              <strong>{langLabel}</strong>
             </div>
             {pill ? (
               <div className="wsc-meta-item">

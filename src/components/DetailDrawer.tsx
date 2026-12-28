@@ -18,6 +18,7 @@ import {
   usesNativeDirectStage,
 } from "../lib/quota";
 import { formatLocalDateTime } from "../lib/format";
+import { formatAccountLaunchLangLabel } from "../lib/launchLang";
 import { forceResyncCurrentFp } from "../lib/fp";
 import { QuotaCard, PresenceDot } from "./common";
 import { Icon } from "./Icons";
@@ -173,6 +174,12 @@ export function DetailDrawer({
   const routeText = fpAccountRouteLabel(snapshot, account);
   const pool = account.proxyPoolId ? (snapshot.proxyPools ?? []).find((p) => p.id === account.proxyPoolId) : undefined;
   const timezone = account.timezone || (pool?.timezone ?? "") || t("跟随系统");
+  const langLabel = formatAccountLaunchLangLabel(
+    account.launchLang,
+    account.providerId,
+    snapshot.settings.providerLaunchLang,
+    Boolean(provider?.isCustom) || account.providerId.startsWith("custom-")
+  );
   const isWindows = snapshot.platform === "windows";
 
   return (
@@ -246,6 +253,10 @@ export function DetailDrawer({
           <div className="drawer-kv">
             <span>{t("时区")}</span>
             <strong>{timezone}</strong>
+          </div>
+          <div className="drawer-kv">
+            <span>{t("语言")}</span>
+            <strong>{langLabel}</strong>
           </div>
           {isWindows ? (
             <div className="drawer-kv">
