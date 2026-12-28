@@ -390,8 +390,12 @@ interface BubbleProps {
   onToast?: (message: string) => void;
   /** v39.2：退出 iOS 选字态 */
   onExitSelect?: () => void;
-  /** v39.2：对方（AI）消息是否已读（会话打开查看后记为已读，气泡左下角常显「已读」） */
+  /** v39.2：对方（AI）消息是否已读（会话打开查看后记为已读，气泡左下角淡入「已读」） */
   read?: boolean;
+  /** v39.2：iOS 点击气泡 / 长按出菜单时，该条消息的「已读」临时淡入显示 */
+  readRevealed?: boolean;
+  /** v39.2：iOS 点击气泡切换「已读」显示 */
+  onRevealRead?: (msgId: string) => void;
 }
 
 const MessageBubble = React.memo(function MessageBubble({
@@ -418,6 +422,8 @@ const MessageBubble = React.memo(function MessageBubble({
   onToast,
   onExitSelect,
   read,
+  readRevealed,
+  onRevealRead,
 }: BubbleProps) {
   const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
   const [approvalText, setApprovalText] = useState("");
@@ -538,6 +544,11 @@ const MessageBubble = React.memo(function MessageBubble({
       ev.preventDefault();
     }
   };
+  // v39.2：iOS 点击气泡 → 切换该条消息的「已读」淡入显示（再点一次 / 点空白隐藏）
+  const handleBubbleClick = () => {
+    if (!ios || selecting) return;
+    onRevealRead?.(msg.id);
+  };
 
   // v39.2：悬停快捷「引用」（引用全文，不截断）
   const quoteThis = () => {
@@ -566,7 +577,7 @@ const MessageBubble = React.memo(function MessageBubble({
       msg.status === "sending" || msg.status === "queued" || (isOptimisticUser && msg.status === "done") ? (
         <span className="msg-user-status sending">{t("发送中…")}</span>
       ) : msg.status === "done" ? (
-        <span className="msg-user-status done">{t("已读")}</span>
+        <span className={`msg-user-status done${readRevealed ? " revealed" : ""}`}>{t("已读")}</span>
       ) : null;
     const copy = () => {
       void copyTextToClipboard(fullText).then((ok) => {
@@ -591,6 +602,7 @@ const MessageBubble = React.memo(function MessageBubble({
               onTouchEnd={handleTouchEnd}
               onTouchCancel={handleTouchCancel}
               onClickCapture={handleClickCapture}
+              onClick={handleBubbleClick}
             >
               {media.length > 0 ? (
                 <div className="msg-media">
@@ -757,10 +769,11 @@ const MessageBubble = React.memo(function MessageBubble({
   };
 
   const approval = msg.status === "waiting_approval" && msg.pendingApproval ? msg.pendingApproval : null;
-  // v39.2：对方（AI）气泡左下角常显「已读」——只在消息已完成、有正文、且已被会话打开查看（已读集合）时显示
+  // v39.2：对方（AI）气泡左下角「已读」——消息已完成、有正文、且已被会话打开查看（已读集合）；
+  // 电脑悬停该条消息才淡入，iOS 点击气泡 / 长按菜单时才淡入（.revealed）。
   const assistantStatusHtml =
     read && msg.status === "done" && bubbleText ? (
-      <span className="msg-read-status done">{t("已读")}</span>
+      <span className={`msg-read-status done${readRevealed ? " revealed" : ""}`}>{t("已读")}</span>
     ) : null;
 
   return (
@@ -790,6 +803,7 @@ const MessageBubble = React.memo(function MessageBubble({
           onTouchEnd={handleTouchEnd}
           onTouchCancel={handleTouchCancel}
           onClickCapture={handleClickCapture}
+          onClick={handleBubbleClick}
         >
           {displayContent.trim() ? <div className="msg-text">{renderMarkdown(displayContent)}</div> : null}
           {media.length > 0 ? (
@@ -911,6 +925,8 @@ interface MessageRowProps {
   onToast?: (message: string) => void;
   onExitSelect?: () => void;
   read?: boolean;
+  readRevealed?: boolean;
+  onRevealRead?: (msgId: string) => void;
 }
 
 function sameMessage(a: GroupChatMessage, b: GroupChatMessage): boolean {
@@ -976,6 +992,8 @@ const MessageRow = React.memo(
     onToast,
     onExitSelect,
     read,
+    readRevealed,
+    onRevealRead,
   }: MessageRowProps) {
     return (
       <React.Fragment>
@@ -1008,6 +1026,8 @@ const MessageRow = React.memo(
           onToast={onToast}
           onExitSelect={onExitSelect}
           read={read}
+          readRevealed={readRevealed}
+          onRevealRead={onRevealRead}
         />
       </React.Fragment>
     );
@@ -1036,6 +1056,8 @@ const MessageRow = React.memo(
     prev.onToast === next.onToast &&
     prev.onExitSelect === next.onExitSelect &&
     prev.read === next.read &&
+    prev.readRevealed === next.readRevealed &&
+    prev.onRevealRead === next.onRevealRead &&
     sameMessage(prev.msg, next.msg)
 );
 
@@ -1108,6 +1130,11 @@ export function MessageList({
   const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   const [selectingId, setSelectingId] = useState<string | null>(null);
   const [toast, setToast] = useState("");
+  // v39.2：iOS 端「已读」默认不显示，点击气泡或长按出菜单时才淡入该条消息的已读（点空白 / 再点自动隐藏）
+  const [readRevealId, setReadRevealId] = useState<string | null>(null);
+  const toggleReadReveal = useCallback((msgId: string) => {
+    setReadRevealId((cur) => (cur === msgId ? null : msgId));
+  }, []);
   // v39.2：双方「已读」回执——对方消息在当前会话打开查看后记为已读（持久化）
   const [readKeys, setReadKeys] = useState<Set<string>>(() => loadReadMsgKeys());
   useEffect(() => {
@@ -1146,13 +1173,18 @@ export function MessageList({
     []
   );
 
-  const openMenu = useCallback((payload: BubbleMenuPayload) => {
-    setSelectingId(null);
-    const vw = typeof window !== "undefined" ? window.innerWidth : 0;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 0;
-    setMenuPos(clampMenuPosition(payload.x, payload.y, MENU_FALLBACK_WIDTH, MENU_FALLBACK_HEIGHT, vw, vh));
-    setMenu(payload);
-  }, []);
+  const openMenu = useCallback(
+    (payload: BubbleMenuPayload) => {
+      setSelectingId(null);
+      // v39.2：iOS 长按弹出菜单的同时，淡入显示该条消息的「已读」
+      if (isIos) setReadRevealId(payload.id);
+      const vw = typeof window !== "undefined" ? window.innerWidth : 0;
+      const vh = typeof window !== "undefined" ? window.innerHeight : 0;
+      setMenuPos(clampMenuPosition(payload.x, payload.y, MENU_FALLBACK_WIDTH, MENU_FALLBACK_HEIGHT, vw, vh));
+      setMenu(payload);
+    },
+    [isIos]
+  );
   const exitSelect = useCallback(() => setSelectingId(null), []);
 
   // 菜单真实尺寸量出来后再夹紧一次，自动防出屏边界裁切
@@ -1211,6 +1243,32 @@ export function MessageList({
     };
   }, [selectingId]);
 
+  // v39.2：iOS「已读」临时淡入——点空白（或除该条气泡/菜单/选字条以外的地方）自动隐藏；点同一条气泡由气泡 onClick 切换
+  useEffect(() => {
+    if (!isIos || !readRevealId) return;
+    const onDown = (ev: Event) => {
+      const target = ev.target;
+      if (!(target instanceof Element)) {
+        setReadRevealId(null);
+        return;
+      }
+      if (target.closest(".msg-menu, .msg-select-bar")) return;
+      const root = scrollRef.current;
+      if (root) {
+        const rows = Array.from(root.querySelectorAll<HTMLElement>(".msg-row"));
+        const row = rows.find((r) => r.getAttribute("data-msg-id") === readRevealId);
+        if (row && row.contains(target)) return;
+      }
+      setReadRevealId(null);
+    };
+    document.addEventListener("mousedown", onDown, true);
+    document.addEventListener("touchstart", onDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown, true);
+      document.removeEventListener("touchstart", onDown, true);
+    };
+  }, [isIos, readRevealId]);
+
   // reset pagination when switching chat / topic
   useEffect(() => {
     if (ownerRef.current !== owner) {
@@ -1221,6 +1279,7 @@ export function MessageList({
       atBottomRef.current = true;
       setMenu(null);
       setSelectingId(null);
+      setReadRevealId(null);
     } else {
       setOlderCursor((cur) => (cur > historyStart ? cur : historyStart));
     }
@@ -1455,6 +1514,8 @@ export function MessageList({
             onToast={showToast}
             onExitSelect={exitSelect}
             read={readKeys.has(`${owner}|${msg.id}`)}
+            readRevealed={isIos && readRevealId === msg.id}
+            onRevealRead={toggleReadReveal}
           />
         );
       })}
