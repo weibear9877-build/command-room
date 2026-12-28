@@ -2088,6 +2088,8 @@ export const english = {
   "单池运行时最多同时启用前 64 个节点": "At runtime a pool enables at most the first 64 nodes",
   "语言": "Language",
   "日文": "Japanese",
+  "英文 en-US": "English en-US",
+  "日文 ja-JP": "Japanese ja-JP",
   "标准语言码格式如 zh-CN、ko-KR（当前输入无效，将保留上一个有效值）": "Use a standard language code like zh-CN or ko-KR (current input is invalid; the last valid value is kept)",
   "标准语言码（BCP-47，如 zh-CN、pt-BR、zh-Hans-CN）": "Standard language code (BCP-47, e.g. zh-CN, pt-BR, zh-Hans-CN)",
   "跟随系统：不传 --lang；跟随代理：按代理出口国家/时区自动选择语言（直连或未识别时跟随系统）；英文/日文：固定 --lang=en-US / --lang=ja-JP。下次打开或重启浏览器窗口生效。": "Follow system: no --lang; Follow proxy: pick language from the proxy exit country/timezone (falls back to system when direct or unrecognized); English/Japanese: fixed --lang=en-US / --lang=ja-JP. Applies next time the browser window opens or restarts.",
