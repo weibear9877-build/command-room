@@ -22,6 +22,7 @@ import { formatChatDividerTime, formatFileBytes, shouldShowChatTimeDivider } fro
 import { resolveCueAgentAvatar } from "../lib/cue";
 import { localizeAccountAlias, resolveAccountAvatarUrl } from "../lib/quota";
 import { renderMarkdown, stripInternalWidgetTags } from "../lib/markdown";
+import { sanitizeDocSnippet } from "../lib/attachments";
 import { ProviderLogo, Spinner } from "./common";
 import {
   clampMenuPosition,
@@ -324,7 +325,9 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
     );
   }
   const sizeStr = formatFileBytes(item.sizeBytes);
-  const snippet = item.textPreview?.trim().slice(0, 140) ?? "";
+  // v39.3：清洗二进制乱码摘要——PDF/DOCX/XLSX/PPTX/ZIP 等二进制文件或含 U+FFFD/控制字符的预览直接返回 ""，
+  // 不渲染 .media-doc-snippet（单聊 + 群聊 + 历史消息 + 实时消息，Windows + iOS 双端共用）。
+  const snippet = sanitizeDocSnippet(item, item.textPreview);
   return (
     <div
       className="media-doc-card media-drag-source"

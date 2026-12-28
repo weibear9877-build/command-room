@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DirectUploadAttachment } from "../types";
 import { readFileAsBase64 } from "../lib/format";
+import {
+  isTextFile,
+  pickClipboardFiles,
+  readFileHeadBytes,
+  sniffBytesLookBinary,
+  textLooksBinary,
+  type ClipboardDataLike,
+} from "../lib/attachments";
 import { resolveDragAttachment, type HelmMediaDragPayload } from "../lib/media";
 import { onEvent, startVoiceDictation, stopVoiceDictation } from "../lib/ipc";
 import { Icon } from "./Icons";
@@ -20,12 +28,45 @@ const draftTexts: Record<string, string> = {};
 const draftFiles: Record<string, DraftFile[]> = {};
 let fileSeq = 0;
 
-const TEXT_EXT = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|xml|yaml|yml|js|jsx|ts|tsx|css|html|htm|py|sh|ini|conf|toml)$/i;
-
-function isTextFile(file: File): boolean {
-  if (file.type.startsWith("text/")) return true;
-  if (/json|xml|javascript|typescript|x-yaml|yml/.test(file.type)) return true;
-  return TEXT_EXT.test(file.name);
+/**
+ * v39.3：把选中的文件转成待发附件——文本只用于真正的纯文本（且通过 4KB 字节嗅探 + 全文兜底），
+ * 二进制 / 未知伪装文件一律走 `isBinary: true` + `dataBase64` 上传。
+ * Muse 沿用原逻辑：全部按二进制附件上传。
+ */
+async function buildDraftFile(file: File, providerId: string): Promise<DraftFile> {
+  const name = file.name || "附件";
+  const declaredMime = file.type || "";
+  const binaryMime = declaredMime || "application/octet-stream";
+  const toBinary = async (): Promise<DraftFile> => {
+    const b64 = await readFileAsBase64(file);
+    return { id: `f${++fileSeq}`, name, mimeType: binaryMime, size: file.size, isBinary: true, dataBase64: b64.base64 };
+  };
+  if (providerId === "muse" || !isTextFile({ name, type: declaredMime })) {
+    return toBinary();
+  }
+  // 文本候选：先读头部 4KB 嗅探——含 \0、非法 UTF-8 / U+FFFD、高比例控制字符一律强制二进制附件上传。
+  let head: Uint8Array | null = null;
+  try {
+    head = await readFileHeadBytes(file);
+  } catch {
+    head = null;
+  }
+  if (head && sniffBytesLookBinary(head)) {
+    return toBinary();
+  }
+  const content = await file.text();
+  // 全文兜底：即使头部干净，正文若出现乱码也强制二进制上传（绝不把二进制当纯文本发）。
+  if (textLooksBinary(content)) {
+    return toBinary();
+  }
+  return {
+    id: `f${++fileSeq}`,
+    name,
+    mimeType: declaredMime || "text/plain",
+    size: file.size,
+    isBinary: false,
+    textContent: content,
+  };
 }
 
 export interface ComposerProps {
@@ -263,48 +304,29 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
     autoResize();
   }, [text, autoResize]);
 
+  // v39.3：拖入 / + 选择 / 粘贴（Ctrl+V / iOS 长按粘贴）全部走这一套；每个文件独立 await 后再合并到最新草稿，
+  // 避免并发添加时互相覆盖，也避免 files+items 重复或超 6 个上限。
   const addFiles = async (incoming: File[]) => {
     if (!incoming.length) return;
-    const cur = [...(draftFiles[draftKey] ?? [])];
-    const remaining = Math.max(0, 6 - cur.length);
-    if (remaining === 0) {
+    if ((draftFiles[draftKey] ?? []).length >= 6) {
       onError?.(t("最多附加 6 个文件"));
       return;
     }
-    const picked = incoming.slice(0, remaining);
-    for (const file of picked) {
+    for (const file of incoming) {
+      if ((draftFiles[draftKey] ?? []).length >= 6) break;
       try {
         if (file.size > 50 * 1024 * 1024) {
           onError?.(t("「{0}」超过 50MB，已跳过", file.name));
           continue;
         }
-        const textLike = providerId !== "muse" && isTextFile(file);
-        if (textLike) {
-          const content = await file.text();
-          cur.push({
-            id: `f${++fileSeq}`,
-            name: file.name,
-            mimeType: file.type || "text/plain",
-            size: file.size,
-            isBinary: false,
-            textContent: content,
-          });
-        } else {
-          const b64 = await readFileAsBase64(file);
-          cur.push({
-            id: `f${++fileSeq}`,
-            name: file.name,
-            mimeType: file.type || "application/octet-stream",
-            size: file.size,
-            isBinary: true,
-            dataBase64: b64.base64,
-          });
-        }
+        const next = await buildDraftFile(file, providerId);
+        const latest = draftFiles[draftKey] ?? [];
+        if (latest.length >= 6) break;
+        updateFiles([...latest, next]);
       } catch {
         onError?.(t("读取文件「{0}」失败", file.name));
       }
     }
-    updateFiles(cur);
   };
 
   const submit = async () => {
@@ -354,6 +376,14 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
       ref={rootRef}
       className={`composer ${compact ? "compact" : ""}`}
       data-helm-composer="1"
+      onPaste={(ev) => {
+        // v39.3：Ctrl+V / iOS 长按「粘贴」支持任意文件（截图、Word、PDF、Excel、PPT、TXT、压缩包…）。
+        // files + items 去重收集；纯文本剪贴板（没有文件）完全不拦截，照常粘贴文字。
+        const pasted = pickClipboardFiles(ev.clipboardData as unknown as ClipboardDataLike | null);
+        if (pasted.length === 0) return;
+        ev.preventDefault();
+        void addFiles(pasted);
+      }}
       onDragStart={(ev) => ev.preventDefault()}
       onDragOver={(ev) => {
         if (ev.dataTransfer?.types?.includes("Files")) ev.preventDefault();
@@ -443,13 +473,6 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
               if (ev.key === "Enter" && !ev.shiftKey && !composingRef.current && !ev.nativeEvent.isComposing) {
                 ev.preventDefault();
                 void submit().catch(() => {});
-              }
-            }}
-            onPaste={(ev) => {
-              const imgs = Array.from(ev.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/"));
-              if (imgs.length > 0) {
-                ev.preventDefault();
-                void addFiles(imgs);
               }
             }}
           />
