@@ -2795,7 +2795,25 @@ pub fn resolve_mobile_env_args(uuid: &str, provider_id: &str) -> Option<Resolved
 fn append_mobile_env_args(cmd: &mut std::process::Command, env: &ResolvedMobileEnv) {
   let caps = moltskin_kernel_capabilities(std::path::Path::new(cmd.get_program()));
   let has_cap = |name: &str| caps.as_ref().is_some_and(|c| c.contains(name));
+  // v39.5：补齐手机环境触屏 / 指针 / 视口参数（对齐 Moltskin 官方 chromium.py；仅手机环境调用，桌面零影响）。
+  cmd.arg("--touch-events=enabled");
+  cmd.arg("--enable-viewport");
+  cmd.arg("--blink-settings=primaryPointerType=2,availablePointerTypes=2,primaryHoverType=1,availableHoverTypes=1");
   cmd.arg(format!("--moltskin-platform={}", env.platform));
+  // v39.5：手机字体过滤（对齐 Moltskin 官方 chromium.py；仅 android / ios 且内核支持时启用）。
+  let target_family = env
+    .platform
+    .trim()
+    .split(':')
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+  if (target_family == "android" || target_family == "ios")
+    && has_cap("moltskin-font-filter-profiles")
+  {
+    cmd.arg(format!("--moltskin-font-filter={target_family}"));
+  }
   cmd.arg(format!("--moltskin-webgl-vendor={}", env.webgl_vendor));
   cmd.arg(format!("--moltskin-webgl-renderer={}", env.webgl_renderer));
   if !env.webgpu_vendor.trim().is_empty() {
@@ -2823,6 +2841,10 @@ fn append_mobile_env_args(cmd: &mut std::process::Command, env: &ResolvedMobileE
   // `Resolution: 1475.7969… × 3277.5586…`（412×2.625×≈1.365），而 `Available screen size` 仍是 412×915。
   // 现在只保留 `--moltskin-screen-metrics=<WxHxD@DPR|WxH>` 作为手机屏幕/DPR 的唯一来源，由内核自己处理
   // DPR 伪装；桌面端不调用本函数，零影响。
+  // v39.5：手机语音工厂参数（对齐 Moltskin 官方 chromium.py；内核支持时追加，桌面不调用本函数）。
+  if has_cap("moltskin-speech-factory-only") {
+    cmd.arg("--moltskin-speech-factory-only");
+  }
   cmd.arg(format!(
     "--moltskin-hardware-concurrency={}",
     env.concurrency
