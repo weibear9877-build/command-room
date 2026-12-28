@@ -1194,11 +1194,11 @@ export function SettingsModal() {
               className={`settings-nav-item ${section === item.id ? "active" : ""}`}
               onClick={() => go(item.id)}
             >
-              <Icon name={item.icon} size={15} />
+              <Icon name={item.icon} size={15} strokeWidth={item.icon === "fingerprint-desktop" || item.icon === "fingerprint-mobile" ? 1.6 : 1.8} />
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v39</div>
+          <div className="settings-nav-footer">Helm v39.1</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

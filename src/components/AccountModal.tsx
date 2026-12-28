@@ -542,7 +542,7 @@ export function AccountModal({ mode, providerId, account }: { mode: "add" | "ren
           <div className="field fp-seed-field">
             <span className="field-label fp-seed-label">
               {/* v38：桌面端用 fingerprint-desktop、iOS 用 fingerprint-mobile（与设置左栏指纹内核图标一致）。 */}
-              <Icon name={isIosPage ? "fingerprint-mobile" : "fingerprint-desktop"} size={14} strokeWidth={1.8} />
+              <Icon name={isIosPage ? "fingerprint-mobile" : "fingerprint-desktop"} size={14} strokeWidth={1.6} />
               {t("指纹种子")}
             </span>
             <div className="fp-seed-row">

@@ -306,7 +306,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
           <div className="ios-chat-spacer" />
         </header>
       ) : (
-      <header className="pane-header wx-drag-region">
+      <header className="pane-header">
         <div className="pane-head-left">
           <GroupAvatar snapshot={snapshot} group={group} size={26} />
           <span className="pane-title">{group.name}</span>

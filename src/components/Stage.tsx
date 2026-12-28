@@ -214,7 +214,7 @@ function WebStage({ acc, provider, snapshot }: { acc: AccountRecord; provider?: 
 
   return (
     <div className="web-stage">
-      <header className="pane-header wx-drag-region">
+      <header className="pane-header">
         <div className="pane-head-left">
           <PresenceDot state={presence.state} title={presence.label} />
           <span className="pane-title">{localizeAccountAlias(acc.alias)}</span>
@@ -645,7 +645,7 @@ function AuthWaitStage({ acc, provider, snapshot, kind }: { acc: AccountRecord; 
   };
   return (
     <div className="web-stage auth-stage">
-      <header className="pane-header wx-drag-region">
+      <header className="pane-header">
         <div className="pane-head-left">
           <Spinner size={13} />
           <span className="pane-title">{localizeAccountAlias(acc.alias)}</span>
@@ -936,7 +936,7 @@ export function Stage() {
   if (stageCleared) {
     return (
       <main className="stage">
-        <div className="stage-empty helm-rest wx-drag-region">
+        <div className="stage-empty helm-rest">
           <div className="helm-rest-inner">
             <img src="/logos/app-logo.png" alt="" className="helm-rest-logo" draggable={false} />
             <div className="helm-rest-name">Helm</div>
@@ -1009,7 +1009,7 @@ export function Stage() {
     }
   } else {
     content = (
-      <div className="stage-empty wx-drag-region">
+      <div className="stage-empty">
         <EmptyState
           title={t("选择左侧账号开始对话")}
           desc={

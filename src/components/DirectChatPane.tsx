@@ -575,7 +575,7 @@ export function DirectChatPane({
           <div className="ios-chat-spacer" />
         </header>
       ) : (
-      <header className="pane-header wx-drag-region">
+      <header className="pane-header">
         <div className="pane-head-left">
           <PresenceDot state={presence.state} title={presence.label} />
           <span className="pane-title">{displayName}</span>

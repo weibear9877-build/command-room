@@ -222,7 +222,9 @@ export function KernelModal() {
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [uiStyleOpen, setUiStyleOpen] = useState(false);
   const [kernelsOpen, setKernelsOpen] = useState(false);
-  const [oldOpen, setOldOpen] = useState(false);
+  // v39.1：「内核安装与更新」「内核清理与维护」默认折叠；旧内核残留合并进维护卡片，展开时才扫描。
+  const [installOpen, setInstallOpen] = useState(false);
+  const [cleanOpen, setCleanOpen] = useState(false);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -1012,7 +1014,13 @@ export function KernelModal() {
         )}
       </CollapseCard>
 
-      <div className="card">
+      {/* v39.1：「内核安装与更新」默认折叠：自动下载内核 / 手动导入 zip / 检查内核更新 */}
+      <CollapseCard
+        title={t("内核安装与更新")}
+        summary={<span>{t("下载 · 导入 · 检查更新")}</span>}
+        open={installOpen}
+        onToggle={() => setInstallOpen((v) => !v)}
+      >
         <div className="kernel-action">
           <div className="kernel-action-info">
             <div className="card-title">{t("自动下载内核")}</div>
@@ -1059,6 +1067,52 @@ export function KernelModal() {
             {busy === "import" ? t("导入中…") : t("手动导入 zip")}
           </button>
         </div>
+        <div className="kernel-action">
+          <div className="kernel-action-info">
+            <div className="card-title">{t("检查内核更新")}</div>
+            <div className="card-sub">{t("查询 Moltskin-Browser 最新 Release 的 Windows 独立内核资产，只做查询并展示更新内容与版本对比；是否升级完全由你决定")}</div>
+          </div>
+          <button
+            type="button"
+            className="btn"
+            disabled={disabled || updateChecking}
+            onClick={() =>
+              setPendingConfirm({
+                title: t("确认检查内核更新"),
+                message: t(
+                  "将联网查询 Moltskin-Browser 最新 Release 的 Windows 独立内核资产，只做查询并展示更新内容与版本对比；不会自动下载或安装，是否升级完全由你决定。确定继续？"
+                ),
+                confirmLabel: t("确认检查"),
+                run: checkUpdate,
+              })
+            }
+          >
+            {updateChecking ? t("检查中…") : t("检查更新")}
+          </button>
+        </div>
+      </CollapseCard>
+
+      {/* v39.1：「内核清理与维护」默认折叠：一键清内核缓存 / 一键清理旧内核 / 旧内核残留（展开时才触发扫描，保持零卡顿） */}
+      <CollapseCard
+        title={t("内核清理与维护")}
+        summary={
+          <span>
+            {scanLoading
+              ? t("扫描中…")
+              : scan
+                ? hasOld
+                  ? t("可释放 {0}", formatFileBytes(oldFreedBytes) || "0KB")
+                  : t("无残留")
+                : t("缓存清理 · 旧内核残留")}
+          </span>
+        }
+        open={cleanOpen}
+        onToggle={() => {
+          const next = !cleanOpen;
+          setCleanOpen(next);
+          if (next) ensureScan();
+        }}
+      >
         <div className="kernel-action">
           <div className="kernel-action-info">
             <div className="card-title">{t("一键清内核缓存")}</div>
@@ -1111,30 +1165,54 @@ export function KernelModal() {
             {busy === "remove" ? t("清理中…") : t("一键清理旧内核")}
           </button>
         </div>
-        <div className="kernel-action">
-          <div className="kernel-action-info">
-            <div className="card-title">{t("检查内核更新")}</div>
-            <div className="card-sub">{t("查询 Moltskin-Browser 最新 Release 的 Windows 独立内核资产，只做查询并展示更新内容与版本对比；是否升级完全由你决定")}</div>
+        <div className="kernel-old-section">
+          <div className="kernel-old-head">
+            <span className="card-title small">{t("旧内核残留")}</span>
+            <span className="collapse-summary">
+              {scanLoading
+                ? t("扫描中…")
+                : scan
+                  ? hasOld
+                    ? t("可释放 {0}", formatFileBytes(oldFreedBytes) || "0KB")
+                    : t("无残留")
+                  : t("展开时自动扫描")}
+            </span>
           </div>
-          <button
-            type="button"
-            className="btn"
-            disabled={disabled || updateChecking}
-            onClick={() =>
-              setPendingConfirm({
-                title: t("确认检查内核更新"),
-                message: t(
-                  "将联网查询 Moltskin-Browser 最新 Release 的 Windows 独立内核资产，只做查询并展示更新内容与版本对比；不会自动下载或安装，是否升级完全由你决定。确定继续？"
-                ),
-                confirmLabel: t("确认检查"),
-                run: checkUpdate,
-              })
-            }
-          >
-            {updateChecking ? t("检查中…") : t("检查更新")}
-          </button>
+        {scanLoading ? (
+          <div className="card-empty">{t("正在扫描旧内核目录…")}</div>
+        ) : !scan ? (
+          <div className="card-empty">{t("尚未扫描旧内核目录，重新展开本卡片即可扫描")}</div>
+        ) : hasOld ? (
+          <div className="kernel-old-list">
+            {oldDirs.map((d) => (
+              <div key={d.path} className="kernel-old-item">
+                <span className="mono" title={d.path}>
+                  {d.name}
+                </span>
+                <span>{formatFileBytes(d.sizeBytes)}</span>
+              </div>
+            ))}
+            {legacy ? (
+              <div className="kernel-old-item">
+                <span className="mono" title={legacy.path}>
+                  {t("旧版数据目录 {0}", legacy.name)}
+                </span>
+                <span>{formatFileBytes(legacy.sizeBytes)}</span>
+              </div>
+            ) : null}
+            <div className="kernel-old-total">
+              {t("合计可释放：{0}", formatFileBytes((scan?.oldTotalBytes ?? 0) + (scan?.legacyDataBytes ?? 0)))}
+            </div>
+          </div>
+        ) : (
+          <div className="card-empty">{t("无旧内核残留")}</div>
+        )}
+        {scan?.currentName ? (
+          <div className="card-sub">{t("当前保留（不删）：{0} 与 com.commandroom.app 全部指纹 / Cookie / 配置", scan.currentName)}</div>
+        ) : null}
         </div>
-      </div>
+      </CollapseCard>
+
 
       {updateError ? <div className="inline-error">{tBackend(updateError)}</div> : null}
       {update ? (
@@ -1192,60 +1270,6 @@ export function KernelModal() {
           ) : null}
         </div>
       ) : null}
-
-      <CollapseCard
-        title={t("旧内核残留")}
-        summary={
-          <span>
-            {scanLoading
-              ? t("扫描中…")
-              : scan
-                ? hasOld
-                  ? t("可释放 {0}", formatFileBytes(oldFreedBytes) || "0KB")
-                  : t("无残留")
-                : t("点击展开扫描")}
-          </span>
-        }
-        open={oldOpen}
-        onToggle={() => {
-          const next = !oldOpen;
-          setOldOpen(next);
-          if (next) ensureScan();
-        }}
-      >
-        {scanLoading ? (
-          <div className="card-empty">{t("正在扫描旧内核目录…")}</div>
-        ) : !scan ? (
-          <div className="card-empty">{t("尚未扫描旧内核目录，重新展开本卡片即可扫描")}</div>
-        ) : hasOld ? (
-          <div className="kernel-old-list">
-            {oldDirs.map((d) => (
-              <div key={d.path} className="kernel-old-item">
-                <span className="mono" title={d.path}>
-                  {d.name}
-                </span>
-                <span>{formatFileBytes(d.sizeBytes)}</span>
-              </div>
-            ))}
-            {legacy ? (
-              <div className="kernel-old-item">
-                <span className="mono" title={legacy.path}>
-                  {t("旧版数据目录 {0}", legacy.name)}
-                </span>
-                <span>{formatFileBytes(legacy.sizeBytes)}</span>
-              </div>
-            ) : null}
-            <div className="kernel-old-total">
-              {t("合计可释放：{0}", formatFileBytes((scan?.oldTotalBytes ?? 0) + (scan?.legacyDataBytes ?? 0)))}
-            </div>
-          </div>
-        ) : (
-          <div className="card-empty">{t("无旧内核残留")}</div>
-        )}
-        {scan?.currentName ? (
-          <div className="card-sub">{t("当前保留（不删）：{0} 与 com.commandroom.app 全部指纹 / Cookie / 配置", scan.currentName)}</div>
-        ) : null}
-      </CollapseCard>
 
       {removeRes ? (
         <div className="result-box">

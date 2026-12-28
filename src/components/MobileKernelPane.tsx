@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   MobileKernelConfig,
   MobileKernelPreset,
@@ -7,7 +7,7 @@ import type {
 } from "../types";
 import * as api from "../lib/ipc";
 import { t, tBackend } from "../i18n";
-import { Segmented, Spinner } from "./common";
+import { CollapseCard, Segmented, Spinner } from "./common";
 
 /** v36.1：把 `412x915x24@2.625|412x915` 显示成紧凑的 `412×915 @2.625`。 */
 function variantLabel(v: MobileScreenVariant): string {
@@ -65,6 +65,8 @@ export function MobileKernelPane() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // v39.1：具体手机预设列表默认折叠为一行摘要（点整行才展开编辑/切换/详细参数）。
+  const [presetsOpen, setPresetsOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<MobileKernelPreset | null>(null);
   // v37：每张手机预设卡片默认折叠 9 行命令行参数预览，点「详细参数」才展开/收起（与「高级编辑参数」互不干扰）。
@@ -117,8 +119,6 @@ export function MobileKernelPane() {
     },
     []
   );
-
-  const builtinCount = useMemo(() => (config ? config.presets.filter((p) => p.builtin).length : 0), [config]);
 
   if (loading || !config) {
     return (
@@ -274,13 +274,16 @@ export function MobileKernelPane() {
         </div>
       </div>
 
-      <div className="card">
+      {/* v39.1：具体手机预设列表默认折叠为一行摘要，顶部「当前默认手机预设」概览卡保持可见。 */}
+      <CollapseCard
+        title={t("手机预设（共 {0} 套）", config.presets.length)}
+        summary={<span>{t("当前默认：{0}", current?.label ?? "—")}</span>}
+        open={presetsOpen}
+        onToggle={() => setPresetsOpen((v) => !v)}
+      >
         <div className="card-row">
-          <div>
-            <div className="card-title">{t("手机预设（内置 {0} 套 + 自定义）", builtinCount)}</div>
-            <div className="card-sub">
-              {t("内置 4 套来自 Moltskin-Browser 官方 chromium_presets.py（标「官方」），另附 1 套最常用安卓机型（标「常用」）。可切换官方屏幕尺寸变体、折叠编辑高级参数，或设为当前默认手机预设。")}
-            </div>
+          <div className="card-sub">
+            {t("内置 4 套来自 Moltskin-Browser 官方 chromium_presets.py（标「官方」），另附 1 套最常用安卓机型（标「常用」）。可切换官方屏幕尺寸变体、折叠编辑高级参数，或设为当前默认手机预设。")}
           </div>
           <button type="button" className="btn sm" disabled={busy} onClick={() => void resetBuiltin()}>
             {t("恢复内置默认预设")}
@@ -502,7 +505,7 @@ export function MobileKernelPane() {
             );
           })}
         </div>
-      </div>
+      </CollapseCard>
 
       <div className="card">
         <div className="card-row">

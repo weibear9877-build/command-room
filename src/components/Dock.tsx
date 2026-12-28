@@ -61,7 +61,7 @@ export function Dock() {
 
   return (
     <div className="dock-wrap" role="navigation" aria-label={t("底部 Dock")}>
-      <div className="dock wx-drag-region">
+      <div className="dock">
         <div className="dock-group">
           <button
             type="button"

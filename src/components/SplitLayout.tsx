@@ -240,7 +240,7 @@ function SplitPane({ idx, snapshot }: { idx: number; snapshot: ManagerSnapshot }
       onDrop={onCellDrop}
     >
       <div
-        className={`split-cell-bar wx-drag-region ${grabActive ? "grabbing" : ""}`}
+        className={`split-cell-bar ${grabActive ? "grabbing" : ""}`}
         onPointerDown={onHeadPointerDown}
         onPointerMove={onHeadPointerMove}
         onPointerUp={onHeadPointerUp}

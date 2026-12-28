@@ -150,40 +150,21 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
     </>
   ),
-  // v38：设置左栏「电脑指纹内核」= 指纹 + 右下角小显示器角标；「手机指纹内核」= 指纹 + 右下角小手机角标。
-  // 指纹本体缩放 0.625 为角标腾出右下角，并用 non-scaling-stroke 保持与其他设置图标一致的 1.8px 描边。
+  // v39.1：重画「电脑指纹内核 / 手机指纹内核」图标为苹果 SF Symbols 极简细线风。
+  // 旧版把 9 道指纹弧线缩进 0.625 倍再叠右下角角标，15px 下列密集叠加糊成实心圆点，电脑/手机分不清；
+  // 新版直接画清晰的显示器线框（带支架底座）与手机圆角线框（灵动岛 + 底部 Home 条），小尺寸下一眼分清。
   "fingerprint-desktop": (
     <>
-      <g transform="translate(0.75 0.75) scale(0.625)">
-        <path vectorEffect="non-scaling-stroke" d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4" />
-        <path vectorEffect="non-scaling-stroke" d="M14 13.12c0 2.38 0 6.38-1 8.88" />
-        <path vectorEffect="non-scaling-stroke" d="M17.29 21.02c.12-.6.43-2.3.5-3.02" />
-        <path vectorEffect="non-scaling-stroke" d="M2 12a10 10 0 0 1 18-6" />
-        <path vectorEffect="non-scaling-stroke" d="M2 16h.01" />
-        <path vectorEffect="non-scaling-stroke" d="M21.8 16c.2-2 .131-5.354 0-6" />
-        <path vectorEffect="non-scaling-stroke" d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2" />
-        <path vectorEffect="non-scaling-stroke" d="M8.65 22c.21-.66.45-1.32.57-2" />
-        <path vectorEffect="non-scaling-stroke" d="M9 6.8a6 6 0 0 1 9 5.2v2" />
-      </g>
-      <rect x="14.6" y="14.2" width="8" height="5.6" rx="1.3" />
-      <path d="M18.6 19.8v1.6M16.4 22h4.4" />
+      <rect x="2.75" y="3.6" width="18.5" height="12.8" rx="2.4" />
+      <path d="M12 16.4v4.1" />
+      <path d="M8.4 20.5h7.2" />
     </>
   ),
   "fingerprint-mobile": (
     <>
-      <g transform="translate(0.75 0.75) scale(0.625)">
-        <path vectorEffect="non-scaling-stroke" d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4" />
-        <path vectorEffect="non-scaling-stroke" d="M14 13.12c0 2.38 0 6.38-1 8.88" />
-        <path vectorEffect="non-scaling-stroke" d="M17.29 21.02c.12-.6.43-2.3.5-3.02" />
-        <path vectorEffect="non-scaling-stroke" d="M2 12a10 10 0 0 1 18-6" />
-        <path vectorEffect="non-scaling-stroke" d="M2 16h.01" />
-        <path vectorEffect="non-scaling-stroke" d="M21.8 16c.2-2 .131-5.354 0-6" />
-        <path vectorEffect="non-scaling-stroke" d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2" />
-        <path vectorEffect="non-scaling-stroke" d="M8.65 22c.21-.66.45-1.32.57-2" />
-        <path vectorEffect="non-scaling-stroke" d="M9 6.8a6 6 0 0 1 9 5.2v2" />
-      </g>
-      <rect x="16" y="13.4" width="6" height="9.8" rx="1.5" />
-      <path d="M18.2 21.1h1.6" />
+      <rect x="6.4" y="2.4" width="11.2" height="19.2" rx="3.1" />
+      <path d="M10.6 5.2h2.8" />
+      <path d="M10.4 18.6h3.2" />
     </>
   ),
   fingerprint: (
