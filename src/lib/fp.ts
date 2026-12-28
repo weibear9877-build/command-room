@@ -334,8 +334,25 @@ const NO_DRAG_SELECTOR = [
  * 之前 .workspace / .pane-header / .stage-empty 等整片区域都在拖拽区里，导致右屏聊天正文、
  * 侧栏、设置页里一按左键就被 start_dragging 抢走，无法划选复制文字。
  * 现在窗口拖动只认 .titlebar（且避开交互元素与 .titlebar-right）。
+ *
+ * v39.2：双击最大化/还原同样只允许在顶栏空白区域（留白条 / 左侧 Logo 与 Helm 标题）触发，
+ * 右屏聊天正文、弹窗、侧栏正文、设置页、分屏格头等任何其它区域双击（选单词）绝不触发窗口缩放/最大化。
  */
 const DRAG_REGION_SELECTOR = ".titlebar";
+/** v39.2：顶栏内真正属于「空白区域」的节点（不含右侧窗口按钮 / 分段控件 / 任何按钮、输入框）。 */
+const TITLEBAR_BLANK_SELECTOR = ".titlebar-drag-space, .titlebar-left";
+
+/** v39.2：只有顶栏空白区域才算窗口拖动/双击最大化的合法目标（其余一切区域一律拒绝）。 */
+export function isTitlebarBlankTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  const bar = target.closest(DRAG_REGION_SELECTOR);
+  if (!bar) return false;
+  if (target.closest(NO_DRAG_SELECTOR)) return false;
+  // 仅认顶栏空白：留白条 / 左侧 Logo+标题区，或顶栏自身的间隙；.titlebar-right 等控件区一律不算。
+  if (target === bar) return true;
+  const blank = target.closest(TITLEBAR_BLANK_SELECTOR);
+  return Boolean(blank && bar.contains(blank));
+}
 
 export function installWindowRuntime(): void {
   if (windowRuntimeInstalled) return;
@@ -453,6 +470,8 @@ export function installWindowRuntime(): void {
     if (target.closest(NO_DRAG_SELECTOR)) return;
     const region = target.closest(DRAG_REGION_SELECTOR);
     if (!region) return;
+    // v39.2：只有顶栏空白区域才允许拖动 / 双击最大化（按钮、标签页、输入框、右侧控件区一律不触发）
+    if (!isTitlebarBlankTarget(target)) return;
     // Top 6px is the resize strip (natively handled by tao WM_NCHITTEST on Windows).
     if (ev.clientY <= 6) return;
     ev.preventDefault();
