@@ -1101,7 +1101,8 @@ impl SessionManager {
       }
       let open_res = self.open_account_auth_browser(app, &uuid, target, None).await;
       if open_res.is_err() {
-        crate::fp_browser::set_temp_browser_env_override(&uuid, crate::fp_browser::BROWSER_ENV_DESKTOP);
+        // v39.4：拉起失败时清掉临时覆盖（回退到账号/平台设置），不再硬写 desktop。
+        crate::fp_browser::clear_temp_browser_env_override(&uuid);
       }
       open_res?;
       Ok(self.get_snapshot().await)

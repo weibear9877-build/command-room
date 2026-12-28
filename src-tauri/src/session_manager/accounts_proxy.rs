@@ -321,6 +321,7 @@ impl SessionManager {
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
     raw_launch_lang: Option<&str>,
+    raw_browser_env: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let (snap_opt, _, _, _) = self
       .add_account_inner(
@@ -335,6 +336,7 @@ impl SessionManager {
         proxy_via_relay,
         true,
         raw_launch_lang,
+        raw_browser_env,
       )
       .await?;
     crate::observability::record_feature("account.create");
@@ -355,6 +357,7 @@ impl SessionManager {
     proxy_via_relay: Option<bool>,
     switch_and_sync: bool,
     raw_launch_lang: Option<&str>,
+    raw_browser_env: Option<&str>,
   ) -> Result<(Option<ManagerSnapshot>, AccountKey, String, bool), String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let spec = resolve_provider(&provider_id)
@@ -407,6 +410,14 @@ impl SessionManager {
       .map(str::trim)
       .filter(|s| !s.is_empty())
       .map(crate::fp_browser::normalize_provider_launch_lang);
+    // v39.4：新建账号时可直接带上「浏览器环境」（mobile / desktop），在新建即拉起浏览器前先落库 + 同步内存表，
+    // 保证新建账号选「手机」第一次打开就是竖屏手机窗（不会先按桌面宽窗拉起）。
+    let browser_env = raw_browser_env
+      .map(|raw| crate::fp_browser::normalize_browser_env_mode(raw))
+      .filter(|m| {
+        m.as_str() == crate::fp_browser::BROWSER_ENV_MOBILE
+          || m.as_str() == crate::fp_browser::BROWSER_ENV_DESKTOP
+      });
     let mut proxy_raw = proxy_url.clone().unwrap_or_default();
     // v34：新建账号时若自动补了代理时区，记下 (provider, uuid, 兜底时区) 以便稍后后台探测真实出口 IP 时区
     let mut created_tz_probe: Option<(ProviderId, String, Option<String>)> = None;
@@ -498,7 +509,7 @@ impl SessionManager {
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
         launch_lang: launch_lang.clone(),
-        browser_env: None,
+        browser_env: browser_env.clone(),
         pickle_profile: None,
         pickle_headers: None,
         pickle_invite: None,
@@ -530,6 +541,8 @@ impl SessionManager {
         locked.store.accounts.pop();
         return Err(err);
       }
+      // v39.4：账号落库后立即同步「浏览器环境」内存表，随后新建即拉起时 resolve_mobile_env_args 能立刻读到。
+      Self::sync_browser_env_overrides_locked(&locked);
       self.mark_store_dirty();
       locked.selected_provider_id = provider_id.clone();
       let dir = locked.app_data_dir.join("profiles").join(&uuid);
