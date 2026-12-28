@@ -4357,8 +4357,8 @@ mod imp {
     if let Some(lang) =
       crate::fp_browser::resolve_launch_lang_flag(account_launch_lang, provider_id, timezone)
     {
-      let exe = std::path::Path::new(cmd.get_program());
-      let ui_lang = chromium_ui_lang_flag(exe, &lang);
+      let exe_path = std::path::PathBuf::from(cmd.get_program());
+      let ui_lang = chromium_ui_lang_flag(&exe_path, &lang);
       if !ui_lang.is_empty() {
         cmd.arg(format!("--lang={ui_lang}"));
       }
@@ -4369,7 +4369,7 @@ mod imp {
         _ => lang.clone(),
       };
       cmd.arg(format!("--accept-lang={accept_lang}"));
-      if let Some(caps) = crate::fp_browser::moltskin_kernel_capabilities(exe) {
+      if let Some(caps) = crate::fp_browser::moltskin_kernel_capabilities(&exe_path) {
         if caps.contains("moltskin-locale") {
           cmd.arg(format!("--moltskin-locale={lang}"));
         }
