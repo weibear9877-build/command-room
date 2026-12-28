@@ -8555,6 +8555,12 @@ mod imp {
       0x00A2 /* WM_NCLBUTTONUP */ | 0x00A3 /* WM_NCLBUTTONDBLCLK */ if wparam == 9 => {
         return 0;
       }
+      // v39.2：系统原生非客户区双击（DefWindowProc 会按标题栏双击处理 → 最大化 / 还原）一律吞掉。
+      // 双击最大化/还原只由前端在顶栏空白区双击（mousedown detail===2 → toggle_maximize）触发，
+      // 保证右屏聊天正文、弹窗、侧栏正文等区域双击选单词时绝不会缩放/最大化窗口。
+      0x00A3 /* WM_NCLBUTTONDBLCLK */ => {
+        return 0;
+      }
       _ => {}
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
