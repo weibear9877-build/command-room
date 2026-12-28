@@ -323,21 +323,19 @@ const NO_DRAG_SELECTOR = [
   ".split-cell-bar",
   ".chat-scroll",
   ".drawer-body",
+  // v39.1：顶栏右侧（分屏切换 / 主题 / 窗口按钮）不触发窗口拖动，只留顶栏空白区可拖。
+  ".titlebar-right",
+  ".titlebar-split-seg",
+  ".win-controls",
 ].join(", ");
 
-/** v32.1: empty chrome areas that can grab & move the whole window. */
-const DRAG_REGION_SELECTOR = [
-  ".wx-drag-region",
-  "[data-wx-drag]",
-  ".titlebar",
-  ".pane-header",
-  ".cue-bar",
-  ".split-cell-bar",
-  ".sb-header",
-  ".stage-empty",
-  ".dock",
-  ".workspace",
-].join(", ");
+/**
+ * v39.1：只允许顶栏（TitleBar）空白区域拖动窗口。
+ * 之前 .workspace / .pane-header / .stage-empty 等整片区域都在拖拽区里，导致右屏聊天正文、
+ * 侧栏、设置页里一按左键就被 start_dragging 抢走，无法划选复制文字。
+ * 现在窗口拖动只认 .titlebar（且避开交互元素与 .titlebar-right）。
+ */
+const DRAG_REGION_SELECTOR = ".titlebar";
 
 export function installWindowRuntime(): void {
   if (windowRuntimeInstalled) return;
