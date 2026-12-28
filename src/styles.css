@@ -8712,3 +8712,36 @@ html[data-ios-kb="1"] .platform-ios.no-dock .app-toast { bottom: 14px; }
 .platform-ios .msg-read-status {
   font-size: 11px;
 }
+
+/* ---------- v39.2 修订：已读改为「悬停 / 点击才显示」（不再常显） ----------
+   电脑端：已读 / 发送中 仍占原位不跳动布局；平时 opacity:0，鼠标移入该条消息才淡入；
+           发送中… 始终可见。iOS：默认彻底隐藏画面干净，点击气泡或长按弹菜单时才淡入该条消息的已读。 */
+.msg-read-status,
+.msg-user-status.done {
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+.msg-user-status.sending {
+  opacity: 1;
+}
+.msg-row:hover .msg-read-status,
+.msg-row:hover .msg-user-status.done,
+.msg-row:focus-within .msg-read-status,
+.msg-row:focus-within .msg-user-status.done {
+  opacity: 0.9;
+}
+.msg-read-status.revealed,
+.msg-user-status.done.revealed {
+  opacity: 0.9;
+}
+/* iOS：无悬停效果（覆盖移动端 Safari 点击后的粘性 :hover）——只有 .revealed 才显示 */
+.platform-ios .msg-row:hover .msg-read-status,
+.platform-ios .msg-row:hover .msg-user-status.done,
+.platform-ios .msg-row:focus-within .msg-read-status,
+.platform-ios .msg-row:focus-within .msg-user-status.done {
+  opacity: 0;
+}
+.platform-ios .msg-row .msg-read-status.revealed,
+.platform-ios .msg-row .msg-user-status.done.revealed {
+  opacity: 0.9;
+}
