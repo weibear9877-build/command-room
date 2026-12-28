@@ -982,6 +982,97 @@ pub fn apply_window_placement_to_profile(
   write_prefs_json_map_atomic(&prefs_path, &prefs)
 }
 
+/// 解析 `window_size`（`412,915` 或 `412x915`）为 `(w, h)`。
+fn parse_window_size_pair(raw: &str) -> Option<(i64, i64)> {
+  let t = raw.trim();
+  let (a, b) = t
+    .split_once(',')
+    .or_else(|| t.split_once('x'))
+    .or_else(|| t.split_once('X'))?;
+  let w: i64 = a.trim().parse().ok()?;
+  let h: i64 = b.trim().parse().ok()?;
+  if (240..=4000).contains(&w) && (240..=4000).contains(&h) {
+    Some((w, h))
+  } else {
+    None
+  }
+}
+
+/// v39.4：手机环境启动前，把该账号 `Default/Preferences` 里 Chrome 记住的旧桌面宽屏
+/// `browser.window_placement`（以及 `browser.window_placement_is_maximized`）安全改写为本次手机窗口宽高
+/// （来自手机预设 `window_size`，如 `412,915`；优先沿用旧位置与工作区，缺失工作区时直接移除旧记忆键），
+/// 不破坏 Preferences 其他字段；文件不存在 / 格式异常时静默返回，绝不阻断启动。仅手机环境调用，桌面端零影响。
+pub fn apply_mobile_window_placement_to_profile(fp_profile: &std::path::Path, window_size: &str) {
+  if fp_profile.as_os_str().is_empty() {
+    return;
+  }
+  let Some((w, h)) = parse_window_size_pair(window_size) else {
+    return;
+  };
+  let prefs_path = fp_profile.join("Default").join("Preferences");
+  if !prefs_path.is_file() {
+    return;
+  }
+  let mut prefs = read_prefs_json_map(&prefs_path);
+  let Some(browser) = prefs.get_mut("browser").and_then(|v| v.as_object_mut()) else {
+    return;
+  };
+  let mut changed = false;
+  if browser.remove("window_placement_is_maximized").is_some() {
+    changed = true;
+  }
+  let old_wp = browser
+    .get("window_placement")
+    .and_then(|v| v.as_object())
+    .cloned();
+  if let Some(old) = old_wp {
+    let get_f = |k: &str| old.get(k).and_then(|v| v.as_f64());
+    let left = get_f("left").unwrap_or(40.0).max(0.0);
+    let top = get_f("top").unwrap_or(40.0).max(0.0);
+    let work = match (
+      get_f("work_area_left"),
+      get_f("work_area_top"),
+      get_f("work_area_right"),
+      get_f("work_area_bottom"),
+    ) {
+      (Some(wl), Some(wt), Some(wr), Some(wb)) if wr > wl && wb > wt => Some((wl, wt, wr, wb)),
+      _ => None,
+    };
+    match work {
+      Some((wl, wt, wr, wb)) => {
+        // 位置夹回工作区内，宽高固定为手机预设值（例如 412×915）。
+        let max_left = (wr - w as f64).max(wl);
+        let max_top = (wb - h as f64).max(wt);
+        let left = left.clamp(wl, max_left);
+        let top = top.clamp(wt, max_top);
+        browser.insert(
+          "window_placement".to_string(),
+          serde_json::json!({
+            "left": left,
+            "top": top,
+            "right": left + w as f64,
+            "bottom": top + h as f64,
+            "maximized": false,
+            "work_area_left": wl,
+            "work_area_top": wt,
+            "work_area_right": wr,
+            "work_area_bottom": wb,
+            "always_on_top": false
+          }),
+        );
+      }
+      None => {
+        // 旧数据缺工作区信息：直接移除窗口记忆键，让 --window-size 生效。
+        browser.remove("window_placement");
+      }
+    }
+    changed = true;
+  }
+  if changed {
+    let _ = write_prefs_json_map_atomic(&prefs_path, &prefs);
+  }
+}
+
 /// v27（问题 #6/#8）：启动时对存量 Moltskin profile 做一次批量预处理：
 /// `<app_data>/profiles/*/fp-chromium` 与 `%LOCALAPPDATA%\fingerprint-chromium-external\account-*`（以及 default）。
 /// 不触碰运行中的窗口；正在运行的资料在下次重开后生效，新拉起前也会单独调用预处理。
@@ -2460,13 +2551,29 @@ pub fn set_temp_browser_env_override(uuid: &str, mode: &str) {
   }
 }
 
-/// 解析账号实际生效的浏览器环境：临时覆盖 > 账号级覆盖 > 平台级设置 > 桌面（默认）。
-pub fn resolve_browser_env_mode(uuid: &str, provider_id: &str) -> String {
+/// v39.4：清理临时覆盖（不写入任何新值，回退到账号级 / 平台级设置）。
+pub fn clear_temp_browser_env_override(uuid: &str) {
   if let Ok(mut g) = temp_browser_env_store().lock() {
-    if let Some(mode) = g.remove(uuid.trim()) {
-      if mode == BROWSER_ENV_MOBILE || mode == BROWSER_ENV_DESKTOP {
-        return mode;
-      }
+    g.remove(uuid.trim());
+  }
+}
+
+/// v39.4：只在真正拉起浏览器进程成功后消费临时覆盖，保证「只生效一次」。
+pub fn consume_temp_browser_env_override(uuid: &str) {
+  let _ = clear_temp_browser_env_override(uuid);
+}
+
+/// 解析账号实际生效的浏览器环境：临时覆盖 > 账号级覆盖 > 平台级设置 > 桌面（默认）。
+/// v39.4：本函数只读（不消费临时覆盖），避免拉起前后的任意查询把一次性「临时手机环境」提前吃掉；
+/// 临时覆盖由拉起路径在 spawn 成功后调用 `consume_temp_browser_env_override` 清理。
+pub fn resolve_browser_env_mode(uuid: &str, provider_id: &str) -> String {
+  let temp_mode = temp_browser_env_store()
+    .lock()
+    .ok()
+    .and_then(|g| g.get(uuid.trim()).cloned());
+  if let Some(mode) = temp_mode {
+    if mode == BROWSER_ENV_MOBILE || mode == BROWSER_ENV_DESKTOP {
+      return mode;
     }
   }
   if let Ok(g) = account_browser_env_store().read() {
@@ -2683,8 +2790,8 @@ pub fn resolve_mobile_env_args(uuid: &str, provider_id: &str) -> Option<Resolved
 /// 追加手机环境专用的 `--moltskin-*` 参数（只在解析结果为手机时调用；桌面绝不调用）。
 /// v36.1 修复：v36 错传了内核不认识的 `--moltskin-webgl=` / `--moltskin-screen=`，改为对照 Moltskin 官方
 /// `chromium.py` 拼装：`--moltskin-webgl-vendor/-renderer`、`--moltskin-webgpu-vendor/-architecture`、
-/// `--moltskin-screen-metrics=<WxHxD@DPR|WxH>`；并在能力探测确认内核支持时追加 `--moltskin-webgl-profile`
-/// 与（仅 v118+ 含 `moltskin-speech-factory-only`）`--force-device-scale-factor=<dpr>`。
+/// `--moltskin-screen-metrics=<WxHxD@DPR|WxH>`；并在能力探测确认内核支持时追加 `--moltskin-webgl-profile`。
+/// v39.4 修复：不再追加 `--force-device-scale-factor=<dpr>`（详见函数体内注释）。
 fn append_mobile_env_args(cmd: &mut std::process::Command, env: &ResolvedMobileEnv) {
   let caps = moltskin_kernel_capabilities(std::path::Path::new(cmd.get_program()));
   let has_cap = |name: &str| caps.as_ref().is_some_and(|c| c.contains(name));
@@ -2708,20 +2815,14 @@ fn append_mobile_env_args(cmd: &mut std::process::Command, env: &ResolvedMobileE
       cmd.arg(format!("--moltskin-webgl-profile={profile}"));
     }
   }
-  // 仅 v118+ 内核（含 moltskin-speech-factory-only）才对齐合成器缩放；v117 及更早绝不加，避免 DPR 双重叠加。
-  if has_cap("moltskin-speech-factory-only") {
-    let dpr = screen_metrics
-      .split('@')
-      .nth(1)
-      .and_then(|rest| rest.split('|').next())
-      .map(str::trim)
-      .unwrap_or("");
-    if let Ok(num) = dpr.parse::<f64>() {
-      if (0.5..=4.0).contains(&num) {
-        cmd.arg(format!("--force-device-scale-factor={dpr}"));
-      }
-    }
-  }
+  // v39.4 修复（Pixelscan 分辨率爆红真凶）：删除 v118+ 内核上追加的 `--force-device-scale-factor=<dpr>`。
+  // 核实 Moltskin 官方 `moltskin/services/core/chromium.py`（main 分支 585–596 行）确实在 v118+ 能力
+  // （moltskin-speech-factory-only）时会拼这条参数；但在 Windows 桌面版实际运行中，宿主窗口本身已带系统
+  // DPI 缩放，再叠加 `--force-device-scale-factor=2.625` 与 `--moltskin-screen-metrics` 里的 `@2.625`，
+  // devicePixelRatio 被重复放大：实测 Pixel 9（412×915@2.625）在 Pixelscan 上报
+  // `Resolution: 1475.7969… × 3277.5586…`（412×2.625×≈1.365），而 `Available screen size` 仍是 412×915。
+  // 现在只保留 `--moltskin-screen-metrics=<WxHxD@DPR|WxH>` 作为手机屏幕/DPR 的唯一来源，由内核自己处理
+  // DPR 伪装；桌面端不调用本函数，零影响。
   cmd.arg(format!(
     "--moltskin-hardware-concurrency={}",
     env.concurrency
@@ -5775,6 +5876,8 @@ mod imp {
     cmd.arg("--disable-breakpad");
     if let Some(env) = mobile_env.as_ref() {
       cmd.arg(format!("--window-size={}", env.window_size));
+      // v39.4：手机环境启动前把旧的桌面宽屏 browser.window_placement 改写成手机窗口宽高（静默失败不阻断）。
+      crate::fp_browser::apply_mobile_window_placement_to_profile(&external_dir, &env.window_size);
       crate::fp_browser::append_mobile_env_args(&mut cmd, env);
       append_moltskin_proxy_args(&mut cmd, proxy_url);
       wait_local_proxy_port_ready(&cmd, Duration::from_millis(2500));
@@ -5821,6 +5924,8 @@ mod imp {
       spawn_moltskin_chrome(&mut cmd, false, true, true)
         .map_err(|e| format!("启动授权指纹浏览器失败: {e}"))?
     };
+    // v39.4：进程真正拉起后才消费一次性临时环境覆盖（失败时保留，重试仍生效）。
+    crate::fp_browser::consume_temp_browser_env_override(clean_uuid);
     let pid = child.id();
     let main_hwnd = app
       .get_window("main")
@@ -13462,6 +13567,8 @@ mod imp {
     append_launch_lang_arg(&mut cmd, launch_lang, provider_id, timezone);
     // v36：手机环境专用参数（仅环境解析结果为手机时追加；桌面绝不进入这里）。
     if let Some(env) = mobile_env.as_ref() {
+      // v39.4：手机环境启动前把旧的桌面宽屏 browser.window_placement 改写成手机窗口宽高（静默失败不阻断）。
+      crate::fp_browser::apply_mobile_window_placement_to_profile(&fp_profile, &env.window_size);
       crate::fp_browser::append_mobile_env_args(&mut cmd, env);
     }
     // 单屏普通网页绝不带 --remote-debugging-port（只在确实需要 CDP 的分屏/自动审批/Cookie 注入时开启）。
@@ -13522,6 +13629,8 @@ mod imp {
     } else {
       spawn_moltskin_chrome(&mut cmd, hidden_startup, true, true)?
     };
+    // v39.4：进程真正拉起后才消费一次性临时环境覆盖（失败时保留，重试仍生效）。
+    crate::fp_browser::consume_temp_browser_env_override(uuid);
     let pid = child.id();
 
     let main_hwnd = app
