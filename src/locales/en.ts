@@ -1186,7 +1186,7 @@ export const english = {
   "从笔记本引用内容": "Insert from notebook",
   "搜索笔记标题或关键字...": "Search notes...",
   "暂无可引用笔记": "No notes available",
-  "引用": "Insert",
+  "引用": "Quote",
   "Markdown 备忘、AI 回复摘录与云同步": "Synced Markdown notes and AI snippets",
   "存笔记": "Save note",
   " · 指挥官派活（最多 {0} 轮）": " · Commander dispatch (up to {0} rounds)",
@@ -2356,4 +2356,7 @@ export const english = {
   "语音输入": "Voice input",
   "停止语音输入": "Stop voice input",
   "语音输入（点一下开始，再点一下停止）": "Voice input (tap to start, tap again to stop)",
+  // v39.2 bubble menu (Select · Copy · Quote), quote reply and iOS text selection
+  "选择": "Select",
+  "复制选中": "Copy Selection",
 } as const;
