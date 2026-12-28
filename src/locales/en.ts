@@ -2359,4 +2359,5 @@ export const english = {
   // v39.2 bubble menu (Select · Copy · Quote), quote reply and iOS text selection
   "选择": "Select",
   "复制选中": "Copy Selection",
+  // v39.3 binary-safe attachments (all protocols / group chats / paste any file), doc snippet sanitize
 } as const;
