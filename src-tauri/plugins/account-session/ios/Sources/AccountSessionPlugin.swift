@@ -287,13 +287,12 @@ final class VoiceDictationManager {
   }
 
   func stop() {
-    let run = { [weak self] in
-      self?.stopInternal(emitState: true, error: nil)
-    }
     if Thread.isMainThread {
-      run()
+      stopInternal(emitState: true, error: nil)
     } else {
-      DispatchQueue.main.async(execute: run)
+      DispatchQueue.main.async { [weak self] in
+        self?.stopInternal(emitState: true, error: nil)
+      }
     }
   }
 
@@ -314,7 +313,7 @@ final class VoiceDictationManager {
           )
           return
         }
-        AVAudioSession.sharedInstance().requestRecordPermission { granted in
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
           DispatchQueue.main.async {
             guard let self = self else { return }
             guard granted else {
