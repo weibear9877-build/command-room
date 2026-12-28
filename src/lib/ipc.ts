@@ -103,6 +103,8 @@ export const addAccount = (args: {
   proxyViaRelay?: boolean;
   /** v35.5：账号级「语言」五档设置（system / proxy / en-US / ja-JP / BCP-47 语言码）。 */
   launchLang?: string;
+  /** v39.4：新建账号时一并保存「浏览器环境」（mobile / desktop；不传 = 跟随平台默认）。 */
+  browserEnv?: string;
 }) => call<ManagerSnapshot>("add_account", args);
 export const renameAccount = (args: {
   providerId: string;
