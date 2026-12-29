@@ -869,6 +869,23 @@ async fn clear_direct_chat(
 }
 
 #[tauri::command]
+async fn delete_direct_messages(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  message_ids: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除单聊消息".to_string());
+  }
+  mgr
+    .delete_direct_messages(&app, &provider_id, &uuid, message_ids)
+    .await
+}
+
+#[tauri::command]
 async fn cancel_direct_message(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3789,6 +3806,30 @@ async fn clear_group_messages(
 }
 
 #[tauri::command]
+async fn delete_group_messages(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  message_ids: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除群聊消息".to_string());
+  }
+  mgr.delete_group_messages(group_id, message_ids).await
+}
+
+#[tauri::command]
+async fn clear_local_deleted_items(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以清空本机已删记录".to_string());
+  }
+  mgr.clear_local_deleted_items().await
+}
+
+#[tauri::command]
 async fn start_group_new_topic(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -5597,6 +5638,7 @@ pub fn run() {
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,
+      delete_direct_messages,
       cancel_direct_message,
       retry_direct_message,
       export_chat_markdown,
@@ -5669,6 +5711,8 @@ pub fn run() {
       download_media_url_to_downloads,
       sync_group_message_reply,
       clear_group_messages,
+      delete_group_messages,
+      clear_local_deleted_items,
       start_group_new_topic,
       update_group_knowledge,
       append_group_shared_context,
