@@ -1602,8 +1602,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           self.presentDownloadCompletedAlert(
             destination: destination,
             message: AccountSessionLanguage.text(
-              "已保存到相册，并备份至「文件」→「指挥室」→ Downloads：\(filename)",
-              "Saved to Photos and Files → 指挥室 → Downloads: \(filename)"
+              "已保存到相册，并备份至「文件」→「Alan」→ Downloads：\(filename)",
+              "Saved to Photos and Files → Alan → Downloads: \(filename)"
             )
           )
         } else {
@@ -1615,8 +1615,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         self?.presentDownloadCompletedAlert(
           destination: destination,
           message: AccountSessionLanguage.text(
-            "已保存到「文件」→「指挥室」→ Downloads：\(filename)",
-            "Saved in Files → 指挥室 → Downloads: \(filename)"
+            "已保存到「文件」→「Alan」→ Downloads：\(filename)",
+            "Saved in Files → Alan → Downloads: \(filename)"
           )
         )
       }

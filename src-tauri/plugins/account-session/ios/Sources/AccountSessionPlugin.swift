@@ -307,8 +307,8 @@ final class VoiceDictationManager {
           AccountSessionCoordinator.shared.emitVoiceDictationState(
             listening: false,
             error: AccountSessionLanguage.text(
-              "未获得语音识别权限，请在系统设置中允许 Helm 使用语音识别",
-              "Speech recognition permission was denied. Please allow Helm in Settings."
+              "未获得语音识别权限，请在系统设置中允许 Alan 使用语音识别",
+              "Speech recognition permission was denied. Please allow Alan in Settings."
             )
           )
           return
@@ -320,8 +320,8 @@ final class VoiceDictationManager {
               AccountSessionCoordinator.shared.emitVoiceDictationState(
                 listening: false,
                 error: AccountSessionLanguage.text(
-                  "未获得麦克风权限，请在系统设置中允许 Helm 使用麦克风",
-                  "Microphone permission was denied. Please allow Helm in Settings."
+                  "未获得麦克风权限，请在系统设置中允许 Alan 使用麦克风",
+                  "Microphone permission was denied. Please allow Alan in Settings."
                 )
               )
               return
@@ -1602,17 +1602,17 @@ public class AccountSessionPlugin: Plugin {
             IosMediaSaver.saveImageFileToPhotoLibrary(fileUrl: destination) { savedToPhotos in
               if savedToPhotos {
                 invoke.resolve(SaveDownloadResult(
-                  location: AccountSessionLanguage.text("相册 & 文件/指挥室/Downloads/\(finalName)", "Photos & Files/指挥室/Downloads/\(finalName)")
+                  location: AccountSessionLanguage.text("相册 & 文件/Alan/Downloads/\(finalName)", "Photos & Files/Alan/Downloads/\(finalName)")
                 ))
               } else {
                 if let presenter = self?.resolvePresenterViewController() {
                   IosMediaSaver.presentShareSheet(fileUrl: destination, from: presenter)
                 }
-                invoke.resolve(SaveDownloadResult(location: "指挥室/Downloads/\(finalName)"))
+                invoke.resolve(SaveDownloadResult(location: "Alan/Downloads/\(finalName)"))
               }
             }
           } else {
-            invoke.resolve(SaveDownloadResult(location: "指挥室/Downloads/\(finalName)"))
+            invoke.resolve(SaveDownloadResult(location: "Alan/Downloads/\(finalName)"))
           }
         } catch {
           invoke.reject(AccountSessionLanguage.text(
