@@ -1990,6 +1990,14 @@ body.sb-resizing * {
   justify-content: flex-start;
 }
 
+/* v39.6.4：电脑端长聊天列表轻量化——屏外消息行跳过布局/绘制（content-visibility: auto），
+   contain-intrinsic-size 提供占位高度避免滚动条跳动；iOS 保持原生滚动与长按选字体验不变。
+   气泡菜单 .msg-menu 为 position: fixed 且渲染在消息行外层，不受 containment 裁切影响。 */
+.app:not(.platform-ios) .msg-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}
+
 .user-avatar {
   width: 26px;
   height: 26px;
@@ -9146,3 +9154,215 @@ html[data-ios-kb="1"] .platform-ios .composer.compact { padding-bottom: 6px; }
   flex: 0 0 auto;
 }
 .msg-check.checked { background: var(--accent); border-color: var(--accent); }
+
+/* ==========================================================================
+   v39.6.4：电脑端（Windows / macOS 桌面 WebView）轻量化——关闭高半径毛玻璃高斯模糊
+   经逐条核对，现有 backdrop-filter 都只在 .platform-ios 作用域内生效；这里再给电脑端
+   加一道显式围栏（仅保留半透明底色与可读性），与 .platform-ios 选择器互斥，不影响 iOS 毛玻璃观感。
+   ========================================================================== */
+.app:not(.platform-ios) .titlebar,
+.app:not(.platform-ios) .sidebar,
+.app:not(.platform-ios) .pane-header,
+.app:not(.platform-ios) .dock,
+.app:not(.platform-ios) .modal-card,
+.app:not(.platform-ios) .modal-scrim,
+.app:not(.platform-ios) .msg-menu,
+.app:not(.platform-ios) .ctx-menu {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* ==========================================================================
+   v39.6.5：群聊 @ 候选成员弹窗（普通群聊 / Cue 群聊，桌面与 iOS 双端共用）
+   弹窗放在输入框正上方（.composer-box 内绝对定位），z-index 高于气泡与消息菜单；
+   颜色全部走主题变量（--bg-elevated / --divider / --text / --bg-active），亮/暗主题自适应。
+   ========================================================================== */
+.composer-box {
+  position: relative;
+}
+.mention-popup {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 300;
+  max-height: 264px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 4px;
+  border: 1px solid var(--divider);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+.mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.mention-item.active,
+.mention-item:hover {
+  background: var(--bg-active);
+}
+.mention-item-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.mention-item-sub {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.platform-ios .mention-popup {
+  max-height: 44vh;
+}
+.platform-ios .mention-item {
+  min-height: 42px;
+  font-size: 15px;
+  padding: 8px 10px;
+}
+
+/* ==========================================================================
+   v39.6.5：iOS 设置 → 代理池（复用桌面 <ProxyPoolModal />，窄屏自适应不超出屏幕）
+   ========================================================================== */
+.platform-ios .ios-proxy-page {
+  padding: 12px 12px 28px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.platform-ios .ios-proxy-page .pane-top-row {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.platform-ios .ios-proxy-page .pane-top-row > .btn,
+.platform-ios .ios-proxy-page .row-actions > .btn,
+.platform-ios .ios-proxy-page .pool-card-actions > .btn {
+  min-width: 0;
+  flex: 0 1 auto;
+  white-space: normal;
+}
+.platform-ios .ios-proxy-page .pane-top-row > .btn {
+  min-height: 36px;
+}
+.platform-ios .ios-proxy-page .pool-card {
+  flex-direction: column;
+  align-items: stretch;
+}
+.platform-ios .ios-proxy-page .pool-card-main {
+  width: 100%;
+}
+.platform-ios .ios-proxy-page .pool-card-actions > .btn {
+  flex: 1 1 0;
+}
+.platform-ios .ios-proxy-page .row-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.platform-ios .ios-proxy-page .field-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.platform-ios .ios-proxy-page .member-picker {
+  max-height: 260px;
+}
+.platform-ios .ios-proxy-page .sub-node-list,
+.platform-ios .ios-proxy-page .test-list {
+  max-height: 42vh;
+}
+.platform-ios .ios-proxy-page .pane-foot-right {
+  width: 100%;
+}
+
+/* ==========================================================================
+   v39.6.5：回复提示音内嵌进「本地消息提醒」同一张卡片（电脑端 / iOS 端一致）
+   ========================================================================== */
+.local-reply-sound-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--divider);
+}
+.local-reply-sound-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.local-reply-sound-row .kv-row {
+  padding: 0;
+}
+.ios-reply-sound-cell {
+  position: relative;
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ios-reply-sound-cell::before {
+  content: "";
+  position: absolute;
+  left: 14px;
+  right: 0;
+  top: 0;
+  height: 0.5px;
+  background: var(--divider);
+}
+.ios-reply-sound-title {
+  font-size: 15.5px;
+  color: var(--text);
+}
+.ios-reply-sound-cell .kv-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+}
+.ios-reply-sound-cell .kv-label {
+  width: 100%;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.ios-reply-sound-cell .row-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.ios-reply-sound-cell .row-input .select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ios-reply-sound-cell .input,
+.ios-reply-sound-cell .select {
+  font-size: 16px;
+  min-height: 36px;
+  width: 100%;
+}
+.ios-reply-sound-cell .btn {
+  flex: 0 0 auto;
+  min-height: 36px;
+}
