@@ -40,7 +40,7 @@ use tokio::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
 
-pub const APP_TITLE: &str = "Helm";
+pub const APP_TITLE: &str = "Alan";
 const MAX_GROUP_MEMBERS: usize = 30;
 const BROWSER_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
@@ -2633,11 +2633,11 @@ impl SessionManager {
         "Enable system notifications or a notification sound.",
       ).to_string());
     }
-    let title = self.notification_text("Helm · 通知测试", "Helm · Test notification");
+    let title = self.notification_text("Alan · 通知测试", "Alan · Test notification");
     let body = self.notification_text("AI 回复通知已启用", "AI reply notifications are enabled.");
     let permission_error = self.notification_text(
-      "系统通知权限未授予，请在系统设置中允许「Helm」发送通知",
-      "Allow notifications for Helm in your system settings.",
+      "系统通知权限未授予，请在系统设置中允许「Alan」发送通知",
+      "Allow notifications for Alan in your system settings.",
     );
     let send_error = self.notification_text("发送测试通知失败", "Failed to send test notification");
     let task_error = self.notification_text("通知任务异常", "Notification task failed");
@@ -3299,6 +3299,34 @@ impl SessionManager {
       result?;
     }
     Ok(())
+  }
+
+  /// v39.7：本机环回代理端口 Connection refused 自愈（仅针对内置 sing-box 运行时 / 代理池本地路由端口）。
+  /// - 返回 `Some(重新解析后的账号代理 URL)`：已重建/重启本地 sing-box 与失效路由，可立即重试一次发送；
+  /// - 返回 `None`：不是本机内置端口（例如外部 127.0.0.1:7897 未开启）→ 不重试，由调用方给出明确端口提示。
+  pub(crate) async fn recover_local_proxy_for_retry(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    failed_proxy: Option<&Url>,
+  ) -> Option<Option<Url>> {
+    let proxy = failed_proxy?;
+    let port = crate::protocol_client::loopback_proxy_port(proxy)?;
+    if !crate::protocol_client::is_internal_local_proxy_port(port) {
+      return None;
+    }
+    // 1) 清掉端口已不通的代理池本地路由监听记录（iOS 后台挂起后 socket 被回收 / 监听任务退出）
+    crate::proxy_bridge::invalidate_unreachable_pool_listeners();
+    // 2) 重建 / 重启本地 sing-box：移动端 sync_runtime 发现端口不通会重建；桌面端子进程死掉或端口全无监听会重拉
+    let _ = self.sync_singbox_runtime(app).await;
+    let locked = self.inner.lock().await;
+    let acc = locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)?;
+    let next = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+    Some(next)
   }
 
   pub(crate) fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
@@ -4797,7 +4825,7 @@ impl SessionManager {
     let (logs, log_lines) = crate::observability::read_sanitized_logs(256 * 1024);
     let meta_pretty = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string());
     let bundle = format!(
-      "=== Helm Diagnostic Bundle ===\nGeneratedAtMs: {}\nSummary: {}\n\n--- Environment Meta (Sanitized) ---\n{}\n\n--- Logs (Sanitized) ---\n{}\n",
+      "=== Alan Diagnostic Bundle ===\nGeneratedAtMs: {}\nSummary: {}\n\n--- Environment Meta (Sanitized) ---\n{}\n\n--- Logs (Sanitized) ---\n{}\n",
       now_ms(),
       if clean_summary.is_empty() { "(none)" } else { &clean_summary },
       meta_pretty,

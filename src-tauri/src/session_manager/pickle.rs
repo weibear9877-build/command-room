@@ -17,7 +17,7 @@ pub struct PickleSmsSendResponse {
 
 /// v36 硬性铁律：手机端（iOS）绝不允许做任何 Pickle 登录。
 pub const PICKLE_IOS_NO_LOGIN_MESSAGE: &str =
-  "手机端不支持 Pickle 登录，请在电脑端登录后同步（保持电脑端 Helm 在线自动续票）";
+  "手机端不支持 Pickle 登录，请在电脑端登录后同步（保持电脑端 Alan 在线自动续票）";
 
 static PICKLE_USAGE_WATCHERS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
   std::sync::OnceLock::new();
@@ -196,7 +196,7 @@ impl SessionManager {
     })?;
     protocol_pickle::clear_sms_pending(&uuid);
     // 铁律：verify 一通过（issued）立刻把 PickleSession 持久化写入 pickle_sessions.json，
-    // 哪怕随后 /api/session 发现处于 waitlist / 用户中途关掉 Helm 重开，也不用再收第二次短信码。
+    // 哪怕随后 /api/session 发现处于 waitlist / 用户中途关掉 Alan 重开，也不用再收第二次短信码。
     self.pickle_adopt_issued_session(&uuid, &ctx, "sms", &issued).await;
     self
       .apply_pickle_login_session(app, &uuid, Some(phone_e164))

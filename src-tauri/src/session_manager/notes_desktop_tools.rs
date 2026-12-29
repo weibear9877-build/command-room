@@ -32,7 +32,7 @@ fn desktop_webview_request_ids() -> &'static std::sync::Mutex<std::collections::
   IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// v24（安全加固 #1）：原生系统确认弹窗——网页/URL 无法自行确认，只有用户在Helm弹出的
+/// v24（安全加固 #1）：原生系统确认弹窗——网页/URL 无法自行确认，只有用户在Alan弹出的
 /// 系统级对话框点击「允许执行」才视为批准。
 #[cfg(desktop)]
 async fn confirm_desktop_webview_action_native(app: &AppHandle, message: &str) -> bool {
@@ -41,7 +41,7 @@ async fn confirm_desktop_webview_action_native(app: &AppHandle, message: &str) -
   app
     .dialog()
     .message(message.to_string())
-    .title("Helm · 确认电脑操作")
+    .title("Alan · 确认电脑操作")
     .kind(MessageDialogKind::Warning)
     .buttons(MessageDialogButtons::OkCancelCustom(
       "允许执行".to_string(),
@@ -1938,7 +1938,7 @@ impl SessionManager {
         if !need_confirm_labels.is_empty() {
           let confirm_lines = need_confirm_labels.join("；");
           let prompt = format!(
-            "网页「{caller_name}」请求在电脑上执行以下操作：\n\n{confirm_lines}\n\n只有点击「允许执行」才会真正执行；此确认来自Helm原生系统弹窗，网页自身无法自动批准。"
+            "网页「{caller_name}」请求在电脑上执行以下操作：\n\n{confirm_lines}\n\n只有点击「允许执行」才会真正执行；此确认来自Alan原生系统弹窗，网页自身无法自动批准。"
           );
           confirmed_by_user = confirm_desktop_webview_action_native(app, &prompt).await;
           if !confirmed_by_user {

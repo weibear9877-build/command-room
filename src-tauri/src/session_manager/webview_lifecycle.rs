@@ -207,13 +207,10 @@ impl SessionManager {
     if let Some(win) = app.get_window("main") {
       platform::position_macos_traffic_lights(&win, 28.0 * factor, 39.0 * factor);
     }
+    // v39.7：iOS 端停用原生 WKWebView.set_zoom —— 放大后 CSS 视口宽度不会反算收窄，界面会跑出屏幕外。
+    // 改由前端在 .app 根容器按 100%/scale 反算逻辑宽高 + 等比 scale，完整贴合屏幕宽度（110%～150% 不越界）。
     #[cfg(target_os = "ios")]
-    {
-      use tauri::Manager;
-      if let Some(mgr_wv) = app.get_webview_window("manager") {
-        let _ = mgr_wv.set_zoom(factor);
-      }
-    }
+    let _ = (app, factor);
     #[cfg(target_os = "android")]
     let _ = (app, factor);
     #[cfg(desktop)]

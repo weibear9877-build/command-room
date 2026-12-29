@@ -237,7 +237,7 @@ impl SessionManager {
       self
         .send_muse_side_chat_with_tracking(
           target_key,
-          "Helm网关旁聊",
+          "Alan网关旁聊",
           proxy_url.as_ref(),
           &cookie_header,
           prompt,
@@ -1978,10 +1978,10 @@ impl SessionManager {
           }
           let now_check = now_ms();
           let Some(host) = locked.remote_hosts.get(target_id) else {
-            return Err("目标电脑当前离线，请确认电脑端Helm已启动并连接同步".to_string());
+            return Err("目标电脑当前离线，请确认电脑端Alan已启动并连接同步".to_string());
           };
           if now_check.saturating_sub(host.last_seen_ms) > 120_000 {
-            return Err("目标电脑心跳已超时，请确认电脑端Helm保持运行".to_string());
+            return Err("目标电脑心跳已超时，请确认电脑端Alan保持运行".to_string());
           }
           if !host.remote_control_enabled {
             return Err("目标电脑尚未在设置中开启「允许远程控制」".to_string());
@@ -3102,6 +3102,7 @@ impl SessionManager {
                 "protocol",
                 &format!("direct {} FallbackWebView: {msg}", key.provider_id.as_str()),
               );
+              let msg = crate::protocol_client::decorate_local_proxy_refused_message(t_proxy.as_ref(), msg);
               mgr
                 .update_direct_reply(
                   &app_handle,
@@ -3436,6 +3437,7 @@ impl SessionManager {
         None
       };
 
+      let mut proxy_url = proxy_url;
       let mut cue_meta: Option<(
         Option<String>,
         Option<String>,
@@ -3444,7 +3446,12 @@ impl SessionManager {
         Vec<crate::protocol_cue::CueReplyBubble>,
       )> = None;
       let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
-      let outcome_opt = tokio::select! {
+      // v39.7：本机内置 sing-box / 代理池路由端口 Connection refused 自愈——重建后重试一次（仅当发送本身失败时）。
+      let mut send_attempt_no: u8 = 0;
+      let outcome_opt = loop {
+        cue_meta = None;
+        dot_followup_meta = None;
+        let attempt_outcome = tokio::select! {
         _ = &mut cancel_rx => None,
         res = async {
           let _channel_guard = mgr.acquire_account_protocol_channel(&key).await;
@@ -3662,6 +3669,23 @@ impl SessionManager {
           )
           .await
         } => Some(res),
+        };
+        if send_attempt_no == 0 {
+          if let Some(crate::protocol_client::ProtocolOutcome::FallbackWebView(msg)) = attempt_outcome.as_ref() {
+            if crate::protocol_client::looks_like_local_proxy_refused(msg) {
+              if let Some(next_proxy) = mgr
+                .recover_local_proxy_for_retry(&app_handle, &key, proxy_url.as_ref())
+                .await
+              {
+                eprintln!("[direct] local sing-box proxy refused, rebuilt and retrying once: {msg}");
+                proxy_url = next_proxy;
+                send_attempt_no = 1;
+                continue;
+              }
+            }
+          }
+        }
+        break attempt_outcome;
       };
 
       if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
@@ -4039,6 +4063,8 @@ impl SessionManager {
             .await;
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+          // v39.7：若是本机代理端口拒连，明确提示具体端口（内置 sing-box 已尝试唤醒；外部端口如 7897 未开启一目了然）。
+          let msg = crate::protocol_client::decorate_local_proxy_refused_message(proxy_url.as_ref(), msg);
           mgr
             .update_direct_reply(
               &app_handle,
@@ -4313,10 +4339,10 @@ impl SessionManager {
           }
           let now_check = now_ms();
           let Some(host) = locked.remote_hosts.get(target_id) else {
-            return Err("目标电脑当前离线，请确认电脑端Helm已启动并连接同步".to_string());
+            return Err("目标电脑当前离线，请确认电脑端Alan已启动并连接同步".to_string());
           };
           if now_check.saturating_sub(host.last_seen_ms) > 120_000 {
-            return Err("目标电脑心跳已超时，请确认电脑端Helm保持运行".to_string());
+            return Err("目标电脑心跳已超时，请确认电脑端Alan保持运行".to_string());
           }
           if !host.remote_control_enabled {
             return Err("目标电脑尚未在设置中开启「允许远程控制」".to_string());
