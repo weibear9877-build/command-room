@@ -436,6 +436,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+          shared-key: ios-aarch64
       - name: Ensure iOS CLI dependencies
         run: |
           # v35：未签名 IPA 只真正需要 xcodegen（本项目不使用 CocoaPods / libimobiledevice）。
