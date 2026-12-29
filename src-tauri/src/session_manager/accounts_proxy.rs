@@ -1695,7 +1695,7 @@ impl SessionManager {
       tasks.push(tokio::spawn(async move {
         let _permit = permit_sem.acquire_owned().await;
         let probe_res = match tokio::time::timeout(
-          std::time::Duration::from_secs(6),
+          std::time::Duration::from_secs(8),
           platform::test_proxy_node_latency(&resolved),
         )
         .await
@@ -3757,7 +3757,7 @@ impl SessionManager {
         tokio::spawn(async move {
           let permit = node_latency_semaphore().acquire().await.ok();
           let probe_res = tokio::time::timeout(
-            std::time::Duration::from_secs(6),
+            std::time::Duration::from_secs(8),
             platform::test_proxy_node_latency(&url),
           )
           .await;
