@@ -247,7 +247,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1Command Room\2',
+                  r'\1Alan\2',
                   txt,
               )
           en_strings.write_text(txt, encoding="utf-8")
@@ -257,7 +257,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               zh_txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1指挥室\2',
+                  r'\1Alan\2',
                   zh_txt,
               )
           (zh_dir / "strings.xml").write_text(zh_txt, encoding="utf-8")
