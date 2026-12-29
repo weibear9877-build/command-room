@@ -11,6 +11,7 @@ import {
 import { Icon } from "./components/Icons";
 import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
+import { DesktopRail } from "./components/DesktopRail";
 import { Stage } from "./components/Stage";
 import { Dock } from "./components/Dock";
 import { IosShell } from "./components/IosShell";
@@ -221,6 +222,7 @@ export function App() {
         <>
           <TitleBar />
           <div className="workspace">
+            <DesktopRail />
             <Sidebar />
             <SidebarEdge />
             <Stage />
