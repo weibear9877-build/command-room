@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AccountProxyLatency, AccountRecord, CueDirectChatRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo } from "../types";
+import type { AccountProxyLatency, AccountRecord, CueDirectChatRecord, GroupChatMessage, GroupChatRecord, ManagerSnapshot, ProviderInfo } from "../types";
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
@@ -17,6 +17,7 @@ import {
   selectGroup,
   setActiveAccountDrag,
   setModal,
+  setSideMode,
   setSidebarCollapsed,
   splitKeyOf,
   switchToAccount,
@@ -46,6 +47,7 @@ import {
   type GroupAvatarCell,
 } from "./common";
 import { Icon } from "./Icons";
+import { CueAccountAvatarPicker } from "./CueHeaderBar";
 import { t, tBackend } from "../i18n";
 
 const PINNED_KEY = "maam.desktop.pinnedIds";
@@ -68,6 +70,144 @@ function saveStringArray(key: string, values: Iterable<string>): void {
   } catch {
     // ignore
   }
+}
+
+// ===== v39.7（第 12 项）：桌面端「消息」视图（与 iOS 消息 Tab 同一套最近会话逻辑）=====
+const DESKTOP_HIDDEN_CONVS_KEY = "maam.desktop.hiddenConversations.v1";
+
+function loadDesktopHiddenConvs(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(DESKTOP_HIDDEN_CONVS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveDesktopHiddenConvs(next: Record<string, number>): void {
+  try {
+    localStorage.setItem(DESKTOP_HIDDEN_CONVS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+}
+
+/** 按会话 key 计算当前最新消息时间戳（用于「移出消息列表」后有新消息自动重新出现）。 */
+function convTsOf(snapshot: ManagerSnapshot, key: string): number {
+  if (key.startsWith("group:")) {
+    const gid = key.slice("group:".length);
+    const g = snapshot.groupChats.find((x) => x.id === gid);
+    if (!g) return 0;
+    return latestMessageTimestamp(g.messages) || g.createdAtMs || 0;
+  }
+  const rest = key.startsWith("acc:") ? key.slice("acc:".length) : "";
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return 0;
+  const pid = rest.slice(0, sep);
+  const uuid = rest.slice(sep + 1);
+  const dc = (snapshot.cueDirectChats ?? []).find(
+    (c) => (c.providerId ?? "cue") === pid && c.accountUuid === uuid
+  );
+  if (!dc) return 0;
+  const acc = snapshot.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
+  return latestMessageTimestamp(dc.messages) || acc?.createdAtMs || 0;
+}
+
+/** 微信风列表时间：今天 HH:mm / 昨天 / M月D日 / YYYY/M/D（与 iOS 消息列表一致）。 */
+function formatConvListTime(ts: number): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const targetStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((todayStart - targetStart) / 86_400_000);
+  if (diffDays === 0) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (diffDays === 1) return t("昨天");
+  if (d.getFullYear() === now.getFullYear()) return t("{0}月{1}日", d.getMonth() + 1, d.getDate());
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function convPreviewText(messages: GroupChatMessage[], isGroup: boolean): string {
+  const last = messages[messages.length - 1];
+  if (!last) return "";
+  const content = (last.content ?? "").trim().replace(/\s+/g, " ");
+  const text = content || (last.media && last.media.length > 0 ? t("[图片]") : "");
+  const who = last.role === "user" ? t("我") : last.senderName || (isGroup ? "AI" : "");
+  if (!who) return text;
+  return `${who}: ${text}`;
+}
+
+interface SideConversation {
+  key: string;
+  kind: "direct" | "group";
+  ts: number;
+  preview: string;
+  acc?: AccountRecord;
+  provider?: ProviderInfo;
+  group?: GroupChatRecord;
+}
+
+interface ConvMenuState {
+  x: number;
+  y: number;
+  key: string;
+}
+
+/** v39.7：消息会话右键菜单（置顶 / 取消置顶 / 移出消息列表）。 */
+function ConvContextMenu({
+  ctx,
+  pinned,
+  onTogglePin,
+  onHide,
+  onClose,
+}: {
+  ctx: ConvMenuState;
+  pinned: boolean;
+  onTogglePin: (key: string) => void;
+  onHide: () => void;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const close = () => onClose();
+    window.addEventListener("mousedown", close);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("blur", close);
+    };
+  }, [onClose]);
+  return (
+    <div className="ctx-menu" style={{ left: ctx.x, top: ctx.y }} onMouseDown={(ev) => ev.stopPropagation()} role="menu">
+      <button
+        type="button"
+        className="ctx-item"
+        onClick={() => {
+          onClose();
+          onTogglePin(ctx.key);
+        }}
+      >
+        <Icon name="pin" size={13} /> {pinned ? t("取消置顶") : t("置顶")}
+      </button>
+      <button
+        type="button"
+        className="ctx-item"
+        onClick={() => {
+          onClose();
+          onHide();
+        }}
+      >
+        <Icon name="close" size={13} strokeWidth={2.2} /> {t("移出消息列表")}
+      </button>
+    </div>
+  );
 }
 
 // ---------- Quota strip ----------
@@ -132,6 +272,8 @@ interface AccountRowProps {
   onToggleCheck: (key: string) => void;
   onTogglePin: (id: string) => void;
   onRemove: (acc: AccountRecord) => void;
+  /** v39.7：Cue 账号点击头像换头像（桌面侧栏）。 */
+  onPickAvatar: (acc: AccountRecord) => void;
   onHoverQuota: (acc: AccountRecord, el: HTMLElement | null) => void;
   onOpenWindow: (acc: AccountRecord) => void;
   onOpenProtocol: (acc: AccountRecord) => void;
@@ -169,6 +311,7 @@ const AccountRow = React.memo(function AccountRow({
   onToggleCheck,
   onTogglePin,
   onRemove,
+  onPickAvatar,
   onHoverQuota,
   onOpenWindow,
   onOpenProtocol,
@@ -223,7 +366,12 @@ const AccountRow = React.memo(function AccountRow({
           {checked ? <Icon name="check" size={11} strokeWidth={2.6} /> : null}
         </span>
       ) : null}
-      <AccountAvatar acc={acc} provider={provider} presence={presence.state} />
+      <AccountAvatar
+        acc={acc}
+        provider={provider}
+        presence={presence.state}
+        onAvatarClick={acc.providerId === "cue" && !batchMode ? () => onPickAvatar(acc) : undefined}
+      />
       <div className="sb-row-main">
         <div className="sb-row-top">
           <span className="sb-name">{localizeAccountAlias(acc.alias)}</span>
@@ -358,6 +506,7 @@ function accountRowPropsEqual(prev: AccountRowProps, next: AccountRowProps): boo
     prev.onToggleCheck === next.onToggleCheck &&
     prev.onTogglePin === next.onTogglePin &&
     prev.onRemove === next.onRemove &&
+    prev.onPickAvatar === next.onPickAvatar &&
     prev.onHoverQuota === next.onHoverQuota &&
     prev.onOpenWindow === next.onOpenWindow &&
     prev.onOpenProtocol === next.onOpenProtocol &&
@@ -716,6 +865,15 @@ export function Sidebar() {
   const latencyTesting = useStore((s) => s.proxyLatencyTesting);
   const fpRunningUuids = useStore((s) => s.fpRunningUuids);
   const hiddenProviders = useStore((s) => s.hiddenProviders);
+  const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
+  const sideMode = useStore((s) => s.sideMode);
+  // v39.7：Cue 账号头像选择器（点击侧栏 Cue 账号头像打开）。
+  const [cueAvatarAcc, setCueAvatarAcc] = useState<AccountRecord | null>(null);
+  const pickCueAvatar = useCallback((acc: AccountRecord) => setCueAvatarAcc(acc), []);
+  // v39.7（第 12 项）：桌面「消息」视图——移出消息列表的隐藏会话（本地持久化）。
+  const [hiddenConvs, setHiddenConvs] = useState<Record<string, number>>(() => loadDesktopHiddenConvs());
+  const [convMenu, setConvMenu] = useState<ConvMenuState | null>(null);
+  const convOpsDownRef = useRef(false);
   // v33.1：侧栏账号行代理延迟徽标 —— 低频（v33.2 起 5 分钟）+ 后端探测完成事件刷新，只拉轻量缓存快照。
   useProxyLatencyWatcher();
   // v33.2：运行中独立网页窗口（侧栏蓝条）—— 后端事件 + 3 秒低频兜底同步。
@@ -890,6 +1048,51 @@ export function Sidebar() {
       return next;
     });
   }, []);
+
+  // v39.7（第 12 项）：桌面「消息」视图 —— 移出消息列表（隐藏会话，记录隐藏时时间戳）与取消隐藏。
+  const hideConversation = useCallback((key: string, ts: number) => {
+    setHiddenConvs((prev) => {
+      const next = { ...prev, [key]: ts || Date.now() };
+      saveDesktopHiddenConvs(next);
+      return next;
+    });
+  }, []);
+  const unhideConversation = useCallback((key: string) => {
+    setHiddenConvs((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      saveDesktopHiddenConvs(next);
+      return next;
+    });
+  }, []);
+  // 隐藏后有新消息到达 → 自动重新出现（清除隐藏记录）。
+  useEffect(() => {
+    if (!snapshot) return;
+    setHiddenConvs((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const k of keys) {
+        const ts = convTsOf(snapshot, k);
+        if (ts > prev[k]) {
+          delete next[k];
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      saveDesktopHiddenConvs(next);
+      return next;
+    });
+  }, [snapshot]);
+  // 切换「消息 / 通讯录」：清搜索词、收右键菜单、退出批量。
+  useEffect(() => {
+    setQuery("");
+    setConvMenu(null);
+    setBatchMode(false);
+    setChecked(new Set());
+  }, [sideMode]);
 
   const toggleCollapsed = useCallback((key: string) => {
     setCollapsed((prev) => {
@@ -1091,6 +1294,56 @@ export function Sidebar() {
   const visibleAccounts = useMemo(() => sections.flatMap((s) => s.accounts), [sections]);
   const checkedAccountKeys = useMemo(() => Array.from(checked).filter((k) => k.startsWith("acc:")).map((k) => k.slice(4)), [checked]);
 
+  // v39.7（第 12 项）：桌面「消息」视图的最近会话（cueDirectChats + groupChats，按最新消息倒序、置顶优先，微灰底）。
+  const sideConversations = useMemo<SideConversation[]>(() => {
+    if (!snapshot) return [];
+    const out: SideConversation[] = [];
+    for (const dc of snapshot.cueDirectChats ?? []) {
+      const msgs = dc.messages ?? [];
+      if (msgs.length === 0) continue;
+      const pid = dc.providerId ?? "cue";
+      const acc = snapshot.accounts.find((a) => a.providerId === pid && a.uuid === dc.accountUuid);
+      if (!acc) continue;
+      const ts = latestMessageTimestamp(msgs) || acc.createdAtMs || 0;
+      out.push({
+        key: `acc:${acc.providerId}:${acc.uuid}`,
+        kind: "direct",
+        ts,
+        preview: convPreviewText(msgs, false),
+        acc,
+        provider: providerMap.get(acc.providerId),
+      });
+    }
+    for (const g of snapshot.groupChats) {
+      const msgs = g.messages ?? [];
+      if (msgs.length === 0) continue;
+      const ts = latestMessageTimestamp(msgs) || g.createdAtMs || 0;
+      out.push({ key: `group:${g.id}`, kind: "group", ts, preview: convPreviewText(msgs, true), group: g });
+    }
+    return out;
+  }, [snapshot, providerMap]);
+
+  const visibleConversations = useMemo<SideConversation[]>(() => {
+    const list = sideConversations.filter((c) => {
+      const hiddenAt = hiddenConvs[c.key];
+      return hiddenAt === undefined || c.ts > hiddenAt;
+    });
+    const filtered = q
+      ? list.filter((c) => {
+          const name = c.kind === "group" && c.group ? c.group.name : c.acc ? localizeAccountAlias(c.acc.alias) : "";
+          const raw = c.acc ? c.acc.alias : "";
+          const prov = c.provider ? `${c.provider.name} ${c.provider.shortName}` : "";
+          return `${name} ${raw} ${prov} ${c.preview}`.toLowerCase().includes(q);
+        })
+      : list;
+    return filtered.sort((a, b) => {
+      const pa = pins.has(a.key) ? 1 : 0;
+      const pb = pins.has(b.key) ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+      return b.ts - a.ts;
+    });
+  }, [sideConversations, hiddenConvs, q, pins]);
+
   if (!snapshot) return <aside className="sidebar" ref={sidebarRef} />;
 
   const renderAccountRow = (acc: AccountRecord, provider: ProviderInfo) => {
@@ -1150,6 +1403,7 @@ export function Sidebar() {
         onToggleCheck={toggleChecked}
         onTogglePin={togglePin}
         onRemove={handleRemove}
+        onPickAvatar={pickCueAvatar}
         onHoverQuota={handleHoverQuota}
         onOpenWindow={handleOpenWindow}
         onOpenProtocol={handleOpenProtocol}
@@ -1175,7 +1429,7 @@ export function Sidebar() {
     return (
       <GroupRow
         key={g.id}
-        avatarCells={groupAvatarCells(snapshot, g)}
+        avatarCells={groupAvatarCells(snapshot, g, cueAvatarPrefs)}
         group={g}
         active={snapshot.activeGroupId === g.id}
         preview={preview}
@@ -1185,6 +1439,113 @@ export function Sidebar() {
         onClick={handleGroupClick}
         onTogglePin={togglePin}
       />
+    );
+  };
+
+  // v39.7（第 12 项）：桌面「消息」视图的单行会话（单聊 / 群聊混排，最新在上、置顶优先；可拖拽单聊到分屏槽位）。
+  const renderConversationRow = (c: SideConversation) => {
+    const pinned = pins.has(c.key);
+    const unreadCount = unread[c.key] ?? 0;
+    const isGroup = c.kind === "group" && Boolean(c.group);
+    const active = isGroup && c.group ? snapshot.activeGroupId === c.group.id : c.acc ? activeKey === splitKeyOf(c.acc) : false;
+    const displayName = isGroup && c.group ? c.group.name : c.acc ? localizeAccountAlias(c.acc.alias) : "";
+    const dragKey = c.acc ? `${c.acc.providerId}:${c.acc.uuid}` : "";
+    const dragging = Boolean(dragKey) && draggingKey === dragKey;
+    const dragOver = Boolean(dragKey) && dragOverKey === dragKey;
+    const accTarget = c.acc;
+    const openConv = () => {
+      unhideConversation(c.key);
+      if (isGroup && c.group) handleGroupClick(c.group.id);
+      else if (accTarget) void switchToAccount(accTarget.providerId, accTarget.uuid);
+    };
+    return (
+      <div
+        key={c.key}
+        className={`sb-row sb-conv-row ${pinned ? "pinned" : ""} ${active ? "active open" : ""} ${dragging ? "dragging" : ""} ${dragOver ? "drag-over" : ""}`.trim()}
+        data-conv-key={c.key}
+        data-conv-kind={c.kind}
+        role="button"
+        tabIndex={0}
+        draggable={Boolean(accTarget)}
+        onMouseDown={(ev) => {
+          convOpsDownRef.current = Boolean((ev.target as HTMLElement).closest(".sb-row-ops"));
+        }}
+        onDragStart={(ev) => {
+          if (!accTarget) return;
+          if (convOpsDownRef.current) {
+            ev.preventDefault();
+            return;
+          }
+          handleRowDragStart(accTarget, ev);
+        }}
+        onDragOver={(ev) => {
+          if (accTarget) handleRowDragOver(accTarget, ev);
+        }}
+        onDragLeave={() => {
+          if (accTarget) handleRowDragLeave(accTarget);
+        }}
+        onDrop={(ev) => {
+          if (accTarget) handleRowDrop(accTarget, ev);
+        }}
+        onDragEnd={() => {
+          if (accTarget) handleRowDragEnd();
+        }}
+        onClick={openConv}
+        onContextMenu={(ev) => {
+          ev.preventDefault();
+          const sb = sidebarRef.current?.getBoundingClientRect();
+          const minX = sb ? sb.left + 6 : 6;
+          const maxX = sb ? Math.max(minX, sb.right - 206) : window.innerWidth - 206;
+          const x = Math.max(minX, Math.min(ev.clientX, maxX));
+          const y = Math.max(44, Math.min(ev.clientY, window.innerHeight - 220));
+          setConvMenu({ x, y, key: c.key });
+        }}
+        onKeyDown={(ev) => {
+          if (ev.key === "Enter") openConv();
+        }}
+      >
+        {isGroup && c.group ? (
+          <GroupAvatarCells cells={groupAvatarCells(snapshot, c.group, cueAvatarPrefs)} />
+        ) : accTarget ? (
+          <AccountAvatar
+            acc={accTarget}
+            provider={c.provider}
+            size={38}
+            onAvatarClick={accTarget.providerId === "cue" ? () => pickCueAvatar(accTarget) : undefined}
+          />
+        ) : null}
+        <div className="sb-row-main">
+          <div className="sb-row-top">
+            <span className="sb-name">{displayName}</span>
+            <span className="sb-row-meta">
+              <span className="sb-time">{formatConvListTime(c.ts)}</span>
+            </span>
+          </div>
+          <div className="sb-preview">
+            <span className="sb-preview-text">{c.preview}</span>
+            {unreadCount > 0 ? <span className="sb-unread">{unreadCount > 99 ? "99+" : unreadCount}</span> : null}
+          </div>
+        </div>
+        <span className="sb-row-ops" onClick={(ev) => ev.stopPropagation()}>
+          <button
+            type="button"
+            className={`sb-op ${pinned ? "active" : ""}`}
+            title={pinned ? t("取消置顶") : t("置顶")}
+            onClick={() => togglePin(c.key)}
+          >
+            <Icon name="pin" size={13} />
+          </button>
+          <button
+            type="button"
+            className="sb-op danger"
+            title={t("移出消息列表")}
+            aria-label={t("移出消息列表")}
+            onClick={() => hideConversation(c.key, c.ts)}
+          >
+            <Icon name="close" size={12} strokeWidth={2.4} />
+          </button>
+        </span>
+      </div>
     );
   };
 
@@ -1234,6 +1595,7 @@ export function Sidebar() {
           type="button"
           className={`sb-tool-btn sb-batch-btn ${batchMode ? "active" : ""}`}
           title={batchMode ? t("退出批量") : t("批量管理")}
+          style={sideMode === "contacts" ? undefined : { display: "none" }}
           onClick={() => (batchMode ? exitBatch() : setBatchMode(true))}
         >
           <Icon name="check" size={15} strokeWidth={2.2} />
@@ -1244,6 +1606,7 @@ export function Sidebar() {
           title={t("立即检测全部账号代理延迟")}
           aria-label={t("立即检测全部账号代理延迟")}
           aria-busy={latencyTesting}
+          style={sideMode === "contacts" ? undefined : { display: "none" }}
           onClick={() => void retestProxyLatencies()}
         >
           <Icon name="refresh" size={15} strokeWidth={2.1} />
@@ -1283,6 +1646,28 @@ export function Sidebar() {
         onTouchEnd={onIosListTouchEnd}
         onTouchCancel={onIosListTouchEnd}
       >
+        {sideMode === "messages" ? (
+          <>
+            {sideConversations.length === 0 || visibleConversations.length === 0 ? (
+              q && sideConversations.length > 0 ? (
+                <div className="sb-empty">
+                  <div>{t("未找到匹配的会话")}</div>
+                </div>
+              ) : (
+                <div className="sb-empty sb-conv-empty">
+                  <div>{t("暂无聊天会话")}</div>
+                  <div className="sb-conv-empty-sub">{t("还没有任何聊天记录，去「通讯录」看看账号或群聊。")}</div>
+                  <button type="button" className="btn primary sb-go-contacts" onClick={() => setSideMode("contacts")}>
+                    {t("前往通讯录")}
+                  </button>
+                </div>
+              )
+            ) : (
+              <div className="sb-conv-list">{visibleConversations.map(renderConversationRow)}</div>
+            )}
+          </>
+        ) : (
+          <>
         {isIosPlatform && (iosPull > 0 || iosRefreshing) ? (
           <div
             className="ios-pull-indicator"
@@ -1359,9 +1744,11 @@ export function Sidebar() {
             ) : null}
           </div>
         ) : null}
+          </>
+        )}
       </div>
 
-      {batchMode ? (
+      {batchMode && sideMode === "contacts" ? (
         <div className="sb-batch-bar">
           <div className="sb-batch-top">
             <span className="sb-batch-count">{t("已选 {0} 个", checkedAccountKeys.length)}</span>
@@ -1457,6 +1844,20 @@ export function Sidebar() {
         </button>
       ) : null}
       {ctxMenu ? <AccountContextMenu ctx={ctxMenu} snapshot={snapshot} onOpenWindow={handleOpenWindow} onClose={() => setCtxMenu(null)} /> : null}
+      {cueAvatarAcc ? <CueAccountAvatarPicker acc={cueAvatarAcc} onClose={() => setCueAvatarAcc(null)} /> : null}
+      {convMenu ? (
+        <ConvContextMenu
+          ctx={convMenu}
+          pinned={pins.has(convMenu.key)}
+          onTogglePin={togglePin}
+          onHide={() => {
+            const target = sideConversations.find((c) => c.key === convMenu.key);
+            if (target) hideConversation(target.key, target.ts);
+            else hideConversation(convMenu.key, Date.now());
+          }}
+          onClose={() => setConvMenu(null)}
+        />
+      ) : null}
       {quickAdd ? <QuickAddMenu snapshot={snapshot} hiddenProviders={hiddenProviders} onClose={() => setQuickAdd(null)} /> : null}
       {hoverAcc ? (
         <div

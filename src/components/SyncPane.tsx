@@ -965,6 +965,31 @@ export function SyncPane() {
   const snapshot = useStore((s) => s.snapshot);
   const platform = snapshot?.platform ?? "";
   const isIos = platform === "ios";
+  // v39.7（第 13 项）：「允许补回本机已删内容」——清空本机已删清单（账号 / 消息），下次同步从另一台设备补回。
+  const [clearedDeletedNotice, setClearedDeletedNotice] = useState("");
+  const [clearingDeleted, setClearingDeleted] = useState(false);
+  const askClearLocalDeleted = () => {
+    confirmAction(
+      t("允许补回本机已删内容？"),
+      t("会清空本机的「已删清单」（只影响这台设备，不会改动另一台设备的数据）。下次点「立即同步」时，本机删除过的账号与聊天消息会从另一台设备重新补回来。"),
+      t("清空本机已删记录"),
+      false,
+      () => {
+        setClearingDeleted(true);
+        setClearedDeletedNotice("");
+        void api
+          .clearLocalDeletedItems()
+          .then((snap) => {
+            acceptSnapshot(snap);
+            setClearedDeletedNotice(t("已清空本机已删记录，下次点「立即同步」即可从另一台设备补回"));
+          })
+          .catch((err) =>
+            setClearedDeletedNotice(t("清空失败：{0}", tBackend(String(err instanceof Error ? err.message : err))))
+          )
+          .finally(() => setClearingDeleted(false));
+      }
+    );
+  };
   return (
     <div className="settings-pane sync-pane">
       {isIos ? (
@@ -977,6 +1002,18 @@ export function SyncPane() {
       <CloudflareSyncCard />
       <GoogleDriveCard />
       <BackupFileCard />
+      <div className="card sync-reset-deleted-card">
+        <div className="card-title">{t("允许补回本机已删内容")}</div>
+        <div className="card-sub">
+          {t("本机主动删除的账号与消息只记录在本机（不会发给另一台设备，也不改云端数据）。清空这份记录后，下次同步会把它们从另一台设备补回来。")}
+        </div>
+        <div className="sync-actions">
+          <button type="button" className="btn sm" disabled={clearingDeleted} onClick={askClearLocalDeleted}>
+            {clearingDeleted ? t("处理中…") : t("允许补回本机已删内容")}
+          </button>
+        </div>
+        {clearedDeletedNotice ? <div className="result-box">{clearedDeletedNotice}</div> : null}
+      </div>
     </div>
   );
 }

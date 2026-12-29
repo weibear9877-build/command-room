@@ -1,4 +1,5 @@
 import React, { useEffect } from "react";
+import { createPortal } from "react-dom";
 import type { AccountRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo, QuotaDetail } from "../types";
 import { Icon, type IconName } from "./Icons";
 import {
@@ -8,7 +9,50 @@ import {
   type AccountPresenceState,
   type QuotaStatus,
 } from "../lib/quota";
+import { resolveCueAccountAvatar } from "../lib/cue";
+import { getState, useStore } from "../lib/store";
 import { t } from "../i18n";
+
+const EMPTY_CUE_PREFS: Record<string, string> = {};
+
+/**
+ * v39.7：弹层 portal 挂载点 —— 挂在 .app 直接子级（保留 .platform-ios 后代选择器生效，
+ * 且 z-index 与底部 TabBar 同处 .app 堆叠上下文，不会像 .ios-tab-content 内的弹层那样被 Tab 栏盖住）。
+ */
+export function appPortalTarget(): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  return (document.querySelector(".app") as HTMLElement | null) || document.body;
+}
+
+/**
+ * v39.7：iOS 顶层底部操作表（portal 到 .app 直接子级 → z-index 4200 高于底部 Tab 栏 40，
+ * 适配 env(safe-area-inset-bottom)，所有按钮含「取消」完整可见可点）。桌面端消息气泡确认也用同一组件。
+ */
+export function IosSheet({
+  children,
+  onClose,
+  busy,
+}: {
+  children: React.ReactNode;
+  onClose: () => void;
+  busy?: boolean;
+}) {
+  const target = appPortalTarget();
+  if (!target) return null;
+  return createPortal(
+    <div
+      className="ios-sheet-scrim"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <div className="ios-sheet" role="dialog" aria-modal="true" onClick={(ev) => ev.stopPropagation()}>
+        {children}
+      </div>
+    </div>,
+    target
+  );
+}
 
 // ---------- modal ----------
 export function Modal({
@@ -183,23 +227,65 @@ export function AccountAvatar({
   size = 38,
   presence,
   showLogo = true,
+  onAvatarClick,
 }: {
   acc: AccountRecord;
   provider?: ProviderInfo | null;
   size?: number;
   presence?: AccountPresenceState;
   showLogo?: boolean;
+  /** v39.7：Cue 账号可点击头像打开「换头像」弹窗（桌面侧栏 + iOS 列表）。 */
+  onAvatarClick?: () => void;
 }) {
-  const av = resolveAccountAvatarUrl(acc);
-  return (
-    <span className={`avatar ${size <= 34 ? "avatar-sm" : ""}`} style={{ width: size, height: size }}>
-      {av ? <img src={av} alt="" className="avatar-img" draggable={false} /> : <span className="avatar-text">{avatarText(acc)}</span>}
+  // v39.7：Cue 账号级自定义头像（cueAvatarPrefs[`acct:<uuid>`]）优先于 avatarUrl / 默认字母头像。
+  const cuePrefs = useStore((s) => (acc.providerId === "cue" ? s.cueAvatarPrefs : EMPTY_CUE_PREFS));
+  const cueAv = acc.providerId === "cue" ? resolveCueAccountAvatar(cuePrefs, acc.uuid) : null;
+  const av = cueAv?.kind === "img" ? cueAv.src : resolveAccountAvatarUrl(acc);
+  const cueEmoji = cueAv?.kind === "emoji" ? cueAv : null;
+  const inner = (
+    <>
+      {av ? (
+        <img src={av} alt="" className="avatar-img" draggable={false} />
+      ) : cueEmoji ? (
+        <span
+          className="avatar-text avatar-emoji"
+          style={{ background: cueEmoji.bg, fontSize: Math.max(12, Math.round(size * 0.52)) }}
+        >
+          {cueEmoji.emoji}
+        </span>
+      ) : (
+        <span className="avatar-text">{avatarText(acc)}</span>
+      )}
       {showLogo && provider ? (
         <span className="avatar-badge">
           <ProviderLogo provider={provider} size={12} />
         </span>
       ) : null}
       {presence ? <span className={`presence-dot ${presence}`} title={presenceTitle(presence)} /> : null}
+    </>
+  );
+  const cls = `avatar ${size <= 34 ? "avatar-sm" : ""} ${onAvatarClick ? "avatar-btn" : ""}`.trim();
+  if (onAvatarClick) {
+    return (
+      <button
+        type="button"
+        className={cls}
+        style={{ width: size, height: size }}
+        title={t("点击更换头像")}
+        aria-label={t("点击更换头像")}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+          onAvatarClick();
+        }}
+      >
+        {inner}
+      </button>
+    );
+  }
+  return (
+    <span className={cls} style={{ width: size, height: size }}>
+      {inner}
     </span>
   );
 }
@@ -223,7 +309,9 @@ export function GroupAvatar({
 }) {
   // v38（H7）：拆成「先算单元格数据 → 再渲染」两步；侧栏 GroupRow 直接拿算好的 cells，
   // 不再把整份 snapshot 传给每一行（避免每行缓存失效）。
-  return <GroupAvatarCells cells={groupAvatarCells(snapshot, group)} size={size} />;
+  // v39.7：订阅 cueAvatarPrefs，Cue 账号换了自定义头像后群聊拼图头像同步更新。
+  const cuePrefs = useStore((s) => s.cueAvatarPrefs);
+  return <GroupAvatarCells cells={groupAvatarCells(snapshot, group, cuePrefs)} size={size} />;
 }
 
 /** v38（H7）：群聊拼图头像的单元格数据（提前从 snapshot 解析，GroupRow 可按内容比较保持引用稳定）。 */
@@ -234,13 +322,19 @@ export interface GroupAvatarCell {
   provider?: ProviderInfo | null;
 }
 
-export function groupAvatarCells(snapshot: ManagerSnapshot, group: GroupChatRecord): GroupAvatarCell[] {
+export function groupAvatarCells(
+  snapshot: ManagerSnapshot,
+  group: GroupChatRecord,
+  cueAvatarPrefs?: Record<string, string>
+): GroupAvatarCell[] {
+  const cuePrefs = cueAvatarPrefs ?? getState().cueAvatarPrefs;
   return group.members.slice(0, 9).map((m) => {
     const acc = snapshot.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
     const prov = snapshot.providers.find((p) => p.id === m.providerId);
+    const cueAv = acc && acc.providerId === "cue" ? resolveCueAccountAvatar(cuePrefs, acc.uuid) : null;
     return {
       key: `${m.providerId}:${m.uuid}`,
-      avatarUrl: acc ? (resolveAccountAvatarUrl(acc) ?? "") : "",
+      avatarUrl: cueAv?.kind === "img" ? cueAv.src ?? "" : acc ? (resolveAccountAvatarUrl(acc) ?? "") : "",
       initial: acc ? avatarText(acc) : "",
       provider: acc ? null : prov ?? null,
     };

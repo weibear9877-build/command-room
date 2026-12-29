@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { AccountRecord, CueAgentProfile, CueGroupMembersView, ManagerSnapshot } from "../types";
 import * as api from "../lib/ipc";
 import { acceptSnapshot, notifyInlineError, setCueAvatarPref, useStore } from "../lib/store";
+import { localizeAccountAlias } from "../lib/quota";
 import {
   CUE_AVATAR_PRESETS,
   CUE_MASCOT_COLORS,
   CUE_MASCOT_FACES,
   CUE_MASCOT_SHAPES,
   buildCueMascotDataUrl,
+  cueAccountAvatarUid,
   cueMascotComboPref,
   lookupCueAgentAvatarPref,
   parseCueMascotComboPref,
@@ -28,6 +31,7 @@ export function CueAgentAvatar({
   isManus,
   official,
   size = 22,
+  accountUuid,
 }: {
   prefs: Record<string, string>;
   uid?: string | null;
@@ -35,8 +39,10 @@ export function CueAgentAvatar({
   isManus?: boolean;
   official?: { iconType?: string | null; icon?: string | null; avatarUrl?: string | null };
   size?: number;
+  /** v39.7：Cue 账号 uuid（Agent 未单独设头像时回退到账号级头像 acct:<uuid>）。 */
+  accountUuid?: string | null;
 }) {
-  const av = resolveCueAgentAvatar(prefs, uid, name, isManus, official);
+  const av = resolveCueAgentAvatar(prefs, uid, name, isManus, official, accountUuid);
   if (av.kind === "img") return <img src={av.src} alt="" className="cue-agent-avatar-img" style={{ width: size, height: size }} draggable={false} />;
   if (av.kind === "emoji")
     return (
@@ -54,9 +60,11 @@ export function CueAgentAvatar({
 interface AvatarPickerState {
   uid: string;
   name: string;
+  /** v39.7：标题里展示的昵称（账号级换头像时传账号备注名；不传则用 name / uid）。 */
+  displayName?: string;
 }
 
-function CueAvatarPicker({
+export function CueAvatarPicker({
   state,
   onClose,
 }: {
@@ -76,7 +84,7 @@ function CueAvatarPicker({
   return (
     <div className="cue-avatar-picker" onMouseDown={(ev) => ev.stopPropagation()}>
       <div className="cue-avatar-picker-head">
-        <span>{t("选择「{0}」的头像", state.name || state.uid)}</span>
+        <span>{t("选择「{0}」的头像", state.displayName ?? (state.name || state.uid))}</span>
         <button type="button" className="mini-link" onClick={onClose}>
           {t("关闭")}
         </button>
@@ -215,6 +223,42 @@ function CueAvatarPicker({
         ) : null}
       </div>
     </div>
+  );
+}
+
+/**
+ * v39.7：Cue 账号头像弹窗（桌面侧栏 + iOS 通讯录/消息列表点击 Cue 账号头像打开）。
+ * 复用 CueAvatarPicker（预设 + 官方吉祥物 DIY + 图片 URL / 上传），存储写 cueAvatarPrefs[`acct:<uuid>`]；
+ * 通过 portal 挂到 body，避免被 iOS Tab 栏 / 滚动容器裁剪。
+ */
+export function CueAccountAvatarPicker({ acc, onClose }: { acc: AccountRecord; onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <div
+      className="cue-avatar-modal-scrim"
+      onMouseDown={(ev) => {
+        if (ev.target === ev.currentTarget) onClose();
+      }}
+    >
+      <div className="cue-avatar-modal-card" role="dialog" aria-modal="true" aria-label={t("选择头像")}>
+        <CueAvatarPicker
+          state={{
+            uid: cueAccountAvatarUid(acc.uuid),
+            name: "",
+            displayName: localizeAccountAlias(acc.alias),
+          }}
+          onClose={onClose}
+        />
+      </div>
+    </div>,
+    document.body
   );
 }
 

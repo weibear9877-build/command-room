@@ -139,6 +139,19 @@ export function DirectChatPane({
   quoteRef.current = quote;
   const onQuote = useCallback((q: QuotedMessage) => setQuote(q), []);
   const cancelQuote = useCallback(() => setQuote(null), []);
+  // v39.7（第 13 项）：删除单聊消息（单条 / 多选）——乐观临时消息同步剔除，再调后端按 ID 删除并刷新快照。
+  const deleteMessages = async (ids: string[]) => {
+    const idSet = new Set(ids);
+    setOptimistic((prev) => prev.filter((m) => !idSet.has(m.id)));
+    setThinkingPlaceholder((cur) => (cur && idSet.has(cur.id) ? null : cur));
+    setQuote((cur) => (cur && idSet.has(cur.id) ? null : cur));
+    try {
+      const snap = await api.deleteDirectMessages(acc.providerId, acc.uuid, ids);
+      acceptSnapshot(snap);
+    } catch (err) {
+      notifyInlineError(err);
+    }
+  };
   const topicsRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -381,16 +394,26 @@ export function DirectChatPane({
 
   // v35.5：头像节点用 useMemo 保持引用稳定，避免流式刷新时所有历史消息行因 avatar 新引用而重绘。
   // 依赖签名串（而不是对象引用）：快照每次反序列化都会重建 cueAgents/provider 对象，签名相同即复用同一节点。
-  const avatarSig = JSON.stringify([
-    isCue,
-    activeCueAgent ?? null,
+  // v39.7：改为轻量字段拼接（不再 JSON.stringify 整组对象/整张头像偏好表，只取 CueAgentAvatar 实际用到的字段）。
+  const avatarName = activeCueAgent?.name ?? displayName;
+  const avatarSig = [
+    isCue ? 1 : 0,
+    activeCueAgent?.agentUid ?? "",
+    avatarName,
+    activeCueAgent?.isManus ? 1 : 0,
+    activeCueAgent?.iconType ?? "",
+    activeCueAgent?.icon ?? "",
+    activeCueAgent?.avatarUrl ?? "",
     displayName,
     acc.avatarUrl ?? "",
-    cueAvatarPrefs,
+    acc.uuid,
+    cueAvatarPrefs[activeCueAgent?.agentUid ?? ""] ?? "",
+    cueAvatarPrefs[`name:${avatarName}`] ?? "",
+    cueAvatarPrefs[`acct:${acc.uuid}`] ?? "",
     provider?.id ?? "",
     provider?.name ?? "",
     provider?.shortName ?? "",
-  ]);
+  ].join("\u0001");
   const bubbleAvatar: React.ReactNode = useMemo(
     () =>
       isCue ? (
@@ -403,6 +426,7 @@ export function DirectChatPane({
               name={av?.name ?? displayName}
               isManus={av?.isManus}
               official={{ iconType: av?.iconType, icon: av?.icon, avatarUrl: av?.avatarUrl }}
+              accountUuid={acc.uuid}
               size={28}
             />
           );
@@ -547,11 +571,12 @@ export function DirectChatPane({
         onResend={resend}
         approvalBusy={approvalBusy}
         onQuote={onQuote}
+        onDeleteMessages={deleteMessages}
       />
       <Composer
         draftKey={`${acc.providerId}:${acc.uuid}`}
         providerId={acc.providerId}
-        placeholder={t("给 {0} 发消息", displayName)}
+        placeholder=""
         sending={sending}
         compact={compact}
         isIos={platform === "ios"}

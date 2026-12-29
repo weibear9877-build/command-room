@@ -40,6 +40,20 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   quoteRef.current = quote;
   const onQuote = useCallback((q: QuotedMessage) => setQuote(q), []);
   const cancelQuote = useCallback(() => setQuote(null), []);
+  // v39.7（第 13 项）：删除群聊消息（单条 / 多选）——乐观临时批次同步剔除，再调后端按 ID 删除并刷新快照。
+  const deleteMessages = async (ids: string[]) => {
+    const idSet = new Set(ids);
+    setOptimisticBatches((prev) =>
+      prev.filter((b) => !idSet.has(b.tempId) && !b.placeholders.some((p) => idSet.has(p.id)))
+    );
+    setQuote((cur) => (cur && idSet.has(cur.id) ? null : cur));
+    try {
+      const snap = await api.deleteGroupMessages(group.id, ids);
+      acceptSnapshot(snap);
+    } catch (err) {
+      notifyInlineError(err);
+    }
+  };
   const owner = `group:${group.id}`;
   const historyStart = snapshot.historyStarts?.[owner] ?? 0;
   // v38（H7）：流式文本覆盖（60fps 只更新这个独立槽位，不再重建整份 snapshot）。
@@ -410,11 +424,12 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
         onResend={resend}
         approvalBusy={approvalBusy}
         onQuote={onQuote}
+        onDeleteMessages={deleteMessages}
       />
       <Composer
         draftKey={`group:${group.id}`}
         providerId="__group__"
-        placeholder={t("给 {0} 发消息", group.name)}
+        placeholder=""
         sending={sending}
         isIos={snapshot.platform === "ios"}
         quote={quote}

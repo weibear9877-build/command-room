@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import * as api from "../lib/ipc";
 import { formatFileBytes } from "../lib/format";
 import type { CachedMediaPayload, MediaCacheFileItem, MediaCacheOverview } from "../types";
@@ -25,7 +26,7 @@ import {
   saveProtoChatFont,
   type ProtoChatFontSettings,
 } from "../lib/protoFont";
-import { CollapseCard, Modal, Segmented, Spinner, Switch } from "./common";
+import { appPortalTarget, CollapseCard, Modal, Segmented, Spinner, Switch } from "./common";
 import { SyncPane } from "./SyncPane";
 import { Icon } from "./Icons";
 import { KernelModal } from "./KernelModal";
@@ -463,7 +464,9 @@ function decodeBase64Utf8(b64: string): string {
 const PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
 
 // v33.2：设置 → 协议缓存（自定义缓存位置 / 容量总览与上限 / 分类一把清理 / 明细勾选删除 + v35 点击直接预览）
-function MediaCachePane() {
+// v39.6.1：导出供 iOS 设置子页复用；hideDirectory=true 时隐藏桌面专属的「自定义缓存位置 / 选择目录」卡片，
+// 并把确认框 / 预览窗 portal 到 .app 顶层（避免 iOS 下端被 Tab 栏盖住）。
+export function MediaCachePane({ hideDirectory = false }: { hideDirectory?: boolean } = {}) {
   const [overview, setOverview] = useState<MediaCacheOverview | null>(null);
   const [files, setFiles] = useState<MediaCacheFileItem[]>([]);
   const [filter, setFilter] = useState<"all" | "image" | "document" | "other">("all");
@@ -744,8 +747,12 @@ function MediaCachePane() {
     );
   }
 
+  const layer = (node: ReactNode) =>
+    hideDirectory ? createPortal(node, appPortalTarget() ?? document.body) : node;
+
   return (
-    <div className="settings-pane">
+    <div className={`settings-pane${hideDirectory ? " ios-media-cache" : ""}`}>
+      {!hideDirectory ? (
       <div className="card">
         <div className="card-title">{t("自定义缓存位置")}</div>
         <div className="card-sub">
@@ -765,6 +772,7 @@ function MediaCachePane() {
         </div>
         <div className="card-sub mono">{t("默认目录：{0}", overview.defaultDir)}</div>
       </div>
+      ) : null}
 
       <div className="card">
         <div className="card-title">{t("容量总览与上限设置")}</div>
@@ -914,7 +922,7 @@ function MediaCachePane() {
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}
 
       {/* v35.5：正面居中确认框（独立 fixed 遮罩层，不被滚动容器裁切/滚出视野） */}
-      {pendingClear ? (
+      {pendingClear ? layer(
         <div className="helm-front-overlay" role="presentation">
           <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={clearLabel(pendingClear)}>
             <div className="helm-front-title is-error">{clearLabel(pendingClear)}</div>
@@ -937,7 +945,7 @@ function MediaCachePane() {
           </div>
         </div>
       ) : null}
-      {pendingDelete ? (
+      {pendingDelete ? layer(
         <div className="helm-front-overlay" role="presentation">
           <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={t("确认删除所选")}>
             <div className="helm-front-title is-error">{t("确认删除所选")}</div>
@@ -961,7 +969,7 @@ function MediaCachePane() {
           </div>
         </div>
       ) : null}
-      {pendingSaveLimits ? (
+      {pendingSaveLimits ? layer(
         <div className="helm-front-overlay" role="presentation">
           <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={t("确认保存上限并清理")}>
             <div className="helm-front-title">{t("确认保存上限并清理")}</div>
@@ -985,7 +993,7 @@ function MediaCachePane() {
           </div>
         </div>
       ) : null}
-      {resultModal ? (
+      {resultModal ? layer(
         <div className="helm-front-overlay" role="presentation">
           <div className="helm-front-dialog" role="alertdialog" aria-modal="true" aria-label={resultModal.title}>
             <div className={`helm-front-title ${resultModal.ok ? "is-ok" : "is-error"}`}>{resultModal.title}</div>
@@ -999,7 +1007,7 @@ function MediaCachePane() {
         </div>
       ) : null}
 
-      {previewFile ? (
+      {previewFile ? layer(
         <Modal
           onClose={() => {
             if (!previewSaving) closePreview();
@@ -1198,7 +1206,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v39.6</div>
+          <div className="settings-nav-footer">Helm v39.6.1</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

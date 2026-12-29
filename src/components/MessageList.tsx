@@ -2,13 +2,14 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import type {
   AccountRecord,
   CueAgentProfile,
+  DirectApprovalRequest,
   GroupChatMessage,
   GroupMediaAttachment,
   ManagerSnapshot,
   ProviderInfo,
 } from "../types";
 import * as api from "../lib/ipc";
-import { notifyInlineError, useStore } from "../lib/store";
+import { confirmAction, notifyInlineError, useStore } from "../lib/store";
 import {
   getOrCreateMediaBlobUrl,
   lookupCachedMediaUrl,
@@ -19,11 +20,12 @@ import {
   type HelmMediaDragPayload,
 } from "../lib/media";
 import { formatChatDividerTime, formatFileBytes, shouldShowChatTimeDivider } from "../lib/format";
-import { resolveCueAgentAvatar } from "../lib/cue";
+import { resolveCueAccountAvatar, resolveCueAgentAvatar } from "../lib/cue";
 import { localizeAccountAlias, resolveAccountAvatarUrl } from "../lib/quota";
 import { renderMarkdown, stripInternalWidgetTags } from "../lib/markdown";
 import { sanitizeDocSnippet } from "../lib/attachments";
-import { ProviderLogo, Spinner } from "./common";
+import { IosSheet, ProviderLogo, Spinner } from "./common";
+import { Icon } from "./Icons";
 import {
   clampMenuPosition,
   copyTextToClipboard,
@@ -42,7 +44,7 @@ const LONG_PRESS_MS = 460;
 const LONG_PRESS_MOVE_TOLERANCE = 9;
 // v39.2：悬浮菜单的兜底尺寸（真实尺寸由 layout effect 量出来后再夹紧）
 const MENU_FALLBACK_WIDTH = 132;
-const MENU_FALLBACK_HEIGHT = 120;
+const MENU_FALLBACK_HEIGHT = 210;
 // v39.2：对方（AI）消息的「已读」记录——会话打开查看即记为已读，持久化到本机 localStorage（最多保留 3000 条）
 const READ_MSGS_STORAGE_KEY = "helm_read_msgs_v2";
 const READ_MSGS_MAX = 3000;
@@ -399,6 +401,10 @@ interface BubbleProps {
   readRevealed?: boolean;
   /** v39.2：iOS 点击气泡切换「已读」显示 */
   onRevealRead?: (msgId: string) => void;
+  /** v39.7（第 13 项）：聊天多选模式——每条消息左侧出现圆圈勾选框，点击整条切换勾选 */
+  multiMode?: boolean;
+  multiChecked?: boolean;
+  onToggleMulti?: (msgId: string) => void;
 }
 
 const MessageBubble = React.memo(function MessageBubble({
@@ -427,6 +433,9 @@ const MessageBubble = React.memo(function MessageBubble({
   read,
   readRevealed,
   onRevealRead,
+  multiMode,
+  multiChecked,
+  onToggleMulti,
 }: BubbleProps) {
   const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
   const [approvalText, setApprovalText] = useState("");
@@ -484,6 +493,11 @@ const MessageBubble = React.memo(function MessageBubble({
   // v39.2：电脑右击气泡 → 同款 3 项菜单；iOS 选字态下放行系统原生选词/「拷贝」菜单
   const handleContextMenu = (ev: React.MouseEvent) => {
     if (!bubbleTextRef.current) return;
+    if (multiMode) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
     if (ios) {
       if (selecting) return;
       ev.preventDefault();
@@ -497,6 +511,7 @@ const MessageBubble = React.memo(function MessageBubble({
 
   // v39.2：iOS 长按气泡 460ms 弹菜单；手指移动超过 9px 立即取消，不干扰正常上下滑动
   const handleTouchStart = (ev: React.TouchEvent) => {
+    if (multiMode) return;
     if (!ios || selecting || !bubbleTextRef.current) return;
     const t0 = ev.touches?.[0];
     if (!t0) return;
@@ -593,7 +608,24 @@ const MessageBubble = React.memo(function MessageBubble({
     const hasBubble = Boolean(fullText) || media.length > 0;
     const showHoverBtns = !ios && (Boolean(fullText) || Boolean(onResend && (fullText || media.length > 0)));
     return (
-      <div className={`msg-row user ${compact ? "compact" : ""}`} data-msg-id={msg.id}>
+      <div
+        className={`msg-row user ${compact ? "compact" : ""} ${multiMode ? "multi" : ""}`.trim()}
+        data-msg-id={msg.id}
+        onClickCapture={
+          multiMode
+            ? (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                onToggleMulti?.(msg.id);
+              }
+            : undefined
+        }
+      >
+        {multiMode ? (
+          <span className={`msg-check ${multiChecked ? "checked" : ""}`.trim()} aria-hidden="true">
+            {multiChecked ? <Icon name="check" size={12} strokeWidth={3} /> : null}
+          </span>
+        ) : null}
         <div className="msg-user-col">
           {hasBubble ? (
             <div
@@ -686,7 +718,7 @@ const MessageBubble = React.memo(function MessageBubble({
       senderProfile ??
       cueAgents?.find((a) => a.name === senderLabel) ??
       (cueActiveAgent && cueActiveAgent.name === senderLabel ? cueActiveAgent : undefined);
-    const av = resolveCueAgentAvatar(cueAvatarPrefs, prof?.agentUid, senderLabel, prof?.isManus, prof);
+    const av = resolveCueAgentAvatar(cueAvatarPrefs, prof?.agentUid, senderLabel, prof?.isManus, prof, accountUuid);
     bubbleAvatar =
       av.kind === "img" ? (
         <img src={av.src} alt="" className="msg-avatar-img" />
@@ -780,7 +812,24 @@ const MessageBubble = React.memo(function MessageBubble({
     ) : null;
 
   return (
-    <div className={`msg-row assistant ${compact ? "compact" : ""}`} data-msg-id={msg.id}>
+    <div
+      className={`msg-row assistant ${compact ? "compact" : ""} ${multiMode ? "multi" : ""}`.trim()}
+      data-msg-id={msg.id}
+      onClickCapture={
+        multiMode
+          ? (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              onToggleMulti?.(msg.id);
+            }
+          : undefined
+      }
+    >
+      {multiMode ? (
+        <span className={`msg-check ${multiChecked ? "checked" : ""}`.trim()} aria-hidden="true">
+          {multiChecked ? <Icon name="check" size={12} strokeWidth={3} /> : null}
+        </span>
+      ) : null}
       <div className={`msg-avatar ${isCue ? "cue" : ""}`}>{bubbleAvatar}</div>
       <div className="msg-main">
         <div className="msg-meta">
@@ -930,6 +979,55 @@ interface MessageRowProps {
   read?: boolean;
   readRevealed?: boolean;
   onRevealRead?: (msgId: string) => void;
+  /** v39.7（第 13 项）：多选模式 / 该条是否勾选 / 切换勾选 */
+  multiMode?: boolean;
+  multiChecked?: boolean;
+  onToggleMulti?: (msgId: string) => void;
+}
+
+function sameApproval(a: DirectApprovalRequest, b: DirectApprovalRequest): boolean {
+  if (a === b) return true;
+  if (
+    a.provider !== b.provider ||
+    a.approvalId !== b.approvalId ||
+    (a.conversationId ?? "") !== (b.conversationId ?? "") ||
+    (a.dispatchId ?? "") !== (b.dispatchId ?? "") ||
+    (a.displayHint ?? "") !== (b.displayHint ?? "") ||
+    (a.messageRevision ?? -1) !== (b.messageRevision ?? -1) ||
+    (a.inputMode ?? "") !== (b.inputMode ?? "") ||
+    (a.inputPlaceholder ?? "") !== (b.inputPlaceholder ?? "") ||
+    a.summary !== b.summary ||
+    (a.options?.length ?? 0) !== (b.options?.length ?? 0)
+  ) {
+    return false;
+  }
+  const oa = a.options ?? [];
+  const ob = b.options ?? [];
+  for (let i = 0; i < oa.length; i += 1) {
+    if (
+      oa[i].label !== ob[i].label ||
+      oa[i].decision !== ob[i].decision ||
+      Boolean(oa[i].destructive) !== Boolean(ob[i].destructive)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** v39.7：Cue Agent 列表的轻量内容签名（替代 JSON.stringify 整数组，避免每次 render 序列化大对象）。 */
+function cueAgentsSignature(list?: CueAgentProfile[]): string {
+  if (!list) return "";
+  let out = "";
+  for (const a of list) {
+    out += `${a.agentUid}|${a.sessionUid}|${a.name}|${a.isManus ? 1 : 0}|${a.isChannel ? 1 : 0}|${a.isCustom ? 1 : 0}|${a.iconType ?? ""}|${a.icon ?? ""}|${a.avatarUrl ?? ""}|${a.description ?? ""}|${a.rolePrompt ?? ""};`;
+  }
+  return out;
+}
+
+function cueAgentSignature(a?: CueAgentProfile | null): string {
+  if (!a) return "";
+  return `${a.agentUid}|${a.sessionUid}|${a.name}|${a.isManus ? 1 : 0}|${a.isChannel ? 1 : 0}|${a.isCustom ? 1 : 0}|${a.iconType ?? ""}|${a.icon ?? ""}|${a.avatarUrl ?? ""}|${a.description ?? ""}|${a.rolePrompt ?? ""}`;
 }
 
 function sameMessage(a: GroupChatMessage, b: GroupChatMessage): boolean {
@@ -965,7 +1063,7 @@ function sameMessage(a: GroupChatMessage, b: GroupChatMessage): boolean {
   const pa = a.pendingApproval ?? null;
   const pb = b.pendingApproval ?? null;
   if ((pa === null) !== (pb === null)) return false;
-  if (pa && pb && JSON.stringify(pa) !== JSON.stringify(pb)) return false;
+  if (pa && pb && !sameApproval(pa, pb)) return false;
   return true;
 }
 
@@ -997,6 +1095,9 @@ const MessageRow = React.memo(
     read,
     readRevealed,
     onRevealRead,
+    multiMode,
+    multiChecked,
+    onToggleMulti,
   }: MessageRowProps) {
     return (
       <React.Fragment>
@@ -1031,6 +1132,9 @@ const MessageRow = React.memo(
           read={read}
           readRevealed={readRevealed}
           onRevealRead={onRevealRead}
+          multiMode={multiMode}
+          multiChecked={multiChecked}
+          onToggleMulti={onToggleMulti}
         />
       </React.Fragment>
     );
@@ -1061,6 +1165,9 @@ const MessageRow = React.memo(
     prev.read === next.read &&
     prev.readRevealed === next.readRevealed &&
     prev.onRevealRead === next.onRevealRead &&
+    prev.multiMode === next.multiMode &&
+    prev.multiChecked === next.multiChecked &&
+    prev.onToggleMulti === next.onToggleMulti &&
     sameMessage(prev.msg, next.msg)
 );
 
@@ -1090,6 +1197,8 @@ export interface MessageListProps {
   approvalBusy?: boolean;
   /** v39.2：选中某条气泡「引用回复」（引用全文，不截断） */
   onQuote?: (quote: QuotedMessage) => void;
+  /** v39.7（第 13 项）：删除消息（单条或多选）——父组件调后端并刷新快照 */
+  onDeleteMessages?: (ids: string[]) => void | Promise<void>;
 }
 
 export function MessageList({
@@ -1116,7 +1225,10 @@ export function MessageList({
   onResend,
   approvalBusy,
   onQuote,
+  onDeleteMessages,
 }: MessageListProps) {
+  // v39.7：Cue 账号级自定义头像（cueAvatarPrefs[`acct:<uuid>`]）用于群聊成员头像单元格。
+  const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(CHAT_PAGE_SIZE);
   const [older, setOlder] = useState<GroupChatMessage[]>([]);
@@ -1132,6 +1244,11 @@ export function MessageList({
   const [menu, setMenu] = useState<BubbleMenuPayload | null>(null);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   const [selectingId, setSelectingId] = useState<string | null>(null);
+  // v39.7（第 13 项）：微信风删消息 / 多选（multiIds 勾选集合；pendingDelete 仅 iOS 顶层确认表用）
+  const [multiMode, setMultiMode] = useState(false);
+  const [multiIds, setMultiIds] = useState<Set<string>>(new Set());
+  const [pendingDelete, setPendingDelete] = useState<string[] | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const [toast, setToast] = useState("");
   // v39.2：iOS 端「已读」默认不显示，点击气泡或长按出菜单时才淡入该条消息的已读（点空白 / 再点自动隐藏）
   const [readRevealId, setReadRevealId] = useState<string | null>(null);
@@ -1178,6 +1295,7 @@ export function MessageList({
 
   const openMenu = useCallback(
     (payload: BubbleMenuPayload) => {
+      if (multiMode) return;
       setSelectingId(null);
       // v39.2：iOS 长按弹出菜单的同时，淡入显示该条消息的「已读」
       if (isIos) setReadRevealId(payload.id);
@@ -1186,7 +1304,7 @@ export function MessageList({
       setMenuPos(clampMenuPosition(payload.x, payload.y, MENU_FALLBACK_WIDTH, MENU_FALLBACK_HEIGHT, vw, vh));
       setMenu(payload);
     },
-    [isIos]
+    [isIos, multiMode]
   );
   const exitSelect = useCallback(() => setSelectingId(null), []);
 
@@ -1283,6 +1401,9 @@ export function MessageList({
       setMenu(null);
       setSelectingId(null);
       setReadRevealId(null);
+      setMultiMode(false);
+      setMultiIds(new Set());
+      setPendingDelete(null);
     } else {
       setOlderCursor((cur) => (cur > historyStart ? cur : historyStart));
     }
@@ -1290,9 +1411,10 @@ export function MessageList({
 
   // v35.5：快照每次反序列化都会重建 cueAgents / cueActiveAgent 数组与对象；按内容签名稳定引用，
   // 让 React.memo 的历史消息行在流式刷新时真正跳过重绘。
-  const cueAgentsSig = cueAgents ? JSON.stringify(cueAgents) : "";
+  // v39.7：改用轻量字段拼接签名（不再 JSON.stringify 大对象）。
+  const cueAgentsSig = cueAgentsSignature(cueAgents);
   const cueAgentsStable = useMemo(() => cueAgents, [cueAgentsSig]);
-  const cueActiveSig = cueActiveAgent ? JSON.stringify(cueActiveAgent) : "";
+  const cueActiveSig = cueAgentSignature(cueActiveAgent);
   const cueActiveStable = useMemo(() => cueActiveAgent, [cueActiveSig]);
 
   // v36.1：群聊里按每条消息的 sender（providerId + uuid）解析实际回复成员；按内容签名缓存稳定引用，
@@ -1305,7 +1427,9 @@ export function MessageList({
     const acc = snapshot.accounts.find((a) => a.providerId === sender.providerId && a.uuid === sender.uuid);
     const prov = snapshot.providers.find((p) => p.id === sender.providerId);
     const name = acc ? localizeAccountAlias(acc.alias) : (msg.senderName || sender.uuid.slice(0, 6));
-    const avatarUrl = acc ? (resolveAccountAvatarUrl(acc) ?? "") : "";
+    // v39.7：Cue 账号级自定义头像也应用到群聊成员头像单元格（与侧栏/通讯录一致）。
+    const cueAv = acc && acc.providerId === "cue" ? resolveCueAccountAvatar(cueAvatarPrefs, acc.uuid) : null;
+    const avatarUrl = cueAv?.kind === "img" ? cueAv.src ?? "" : acc ? (resolveAccountAvatarUrl(acc) ?? "") : "";
     const providerShort = prov?.shortName ?? sender.providerId;
     const initial = Array.from(name.trim())[0]?.toUpperCase() || "AI";
     const key = `${sender.providerId}|${sender.uuid}|${name}|${providerShort}|${initial}|${avatarUrl}`;
@@ -1367,18 +1491,49 @@ export function MessageList({
 
   // v37：iOS 键盘弹起 / 收起时可视视口高度变化——原本贴在底部的消息列表继续贴着最新消息，
   // 配合全屏聊天页高度跟随可视视口，输入栏永远在键盘上方且不遮最新消息。
+  // v39.7：点输入框（键盘动画约 250–350ms）与 data-ios-kb 翻成 1 时多补几帧，确保滚到最新一条。
   useEffect(() => {
-    const stick = () => {
-      if (!atBottomRef.current) return;
+    const stickNow = () => {
       const el = scrollRef.current;
       if (el) el.scrollTop = el.scrollHeight;
     };
+    const timers: number[] = [];
+    const bump = () => {
+      if (!atBottomRef.current) return;
+      stickNow();
+      requestAnimationFrame(stickNow);
+      timers.push(window.setTimeout(stickNow, 120), window.setTimeout(stickNow, 320));
+    };
+    const onFocusIn = (ev: FocusEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target || typeof target.closest !== "function") return;
+      if (!target.closest(".composer")) return;
+      // 点输入框弹键盘：先认定贴底，键盘动画结束后多补几帧滚到最新消息。
+      atBottomRef.current = true;
+      timers.push(
+        window.setTimeout(stickNow, 0),
+        window.setTimeout(stickNow, 150),
+        window.setTimeout(stickNow, 350),
+        window.setTimeout(stickNow, 650)
+      );
+    };
     const vv = typeof window !== "undefined" ? window.visualViewport : null;
-    if (vv) vv.addEventListener("resize", stick);
-    window.addEventListener("resize", stick);
+    if (vv) vv.addEventListener("resize", bump);
+    window.addEventListener("resize", bump);
+    document.addEventListener("focusin", onFocusIn, true);
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            if (document.documentElement.dataset.iosKb === "1") bump();
+          })
+        : null;
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-ios-kb"] });
     return () => {
-      if (vv) vv.removeEventListener("resize", stick);
-      window.removeEventListener("resize", stick);
+      if (vv) vv.removeEventListener("resize", bump);
+      window.removeEventListener("resize", bump);
+      document.removeEventListener("focusin", onFocusIn, true);
+      mo?.disconnect();
+      for (const id of timers) window.clearTimeout(id);
     };
   }, []);
 
@@ -1458,6 +1613,55 @@ export function MessageList({
     onQuote?.(target);
   };
 
+  // v39.7（第 13 项）：删除 / 多选（微信风）——单条删除弹确认；多选进入勾选模式批量删除。
+  const exitMulti = useCallback(() => {
+    setMultiMode(false);
+    setMultiIds(new Set());
+  }, []);
+  const toggleMulti = useCallback((id: string) => {
+    setMultiIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const deletePromptText = (count: number) =>
+    count > 1
+      ? t("确定删除选中的 {0} 条消息吗？只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。", count)
+      : t("确定删除这条消息吗？只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。");
+  const doDeleteIds = (ids: string[]) => {
+    if (ids.length === 0 || deleteBusy) return;
+    setDeleteBusy(true);
+    void Promise.resolve(onDeleteMessages?.(ids)).finally(() => {
+      setDeleteBusy(false);
+      setPendingDelete(null);
+      setMultiMode(false);
+      setMultiIds(new Set());
+      setMenu(null);
+    });
+  };
+  const askDeleteIds = (ids: string[]) => {
+    if (ids.length === 0) return;
+    setMenu(null);
+    if (isIos) {
+      setPendingDelete(ids);
+      return;
+    }
+    confirmAction(t("删除聊天消息"), deletePromptText(ids.length), t("删除"), true, () => doDeleteIds(ids));
+  };
+  const menuDelete = () => {
+    if (!menu) return;
+    askDeleteIds([menu.id]);
+  };
+  const menuMulti = () => {
+    if (!menu) return;
+    setMenu(null);
+    setSelectingId(null);
+    setMultiMode(true);
+    setMultiIds(new Set([menu.id]));
+  };
+
   const visible = windowed.visible;
   let prevMs: number | null = null;
 
@@ -1474,6 +1678,24 @@ export function MessageList({
 
   return (
     <div className={`msg-list ${compact ? "compact" : ""}`} ref={scrollRef} onScroll={onScroll} data-owner={owner}>
+      {multiMode ? (
+        <div className="msg-multi-bar" role="toolbar">
+          <span className="msg-multi-count">{t("已选 {0} 条", multiIds.size)}</span>
+          <span className="msg-multi-actions">
+            <button type="button" className="msg-multi-btn" onClick={exitMulti}>
+              {t("取消")}
+            </button>
+            <button
+              type="button"
+              className="msg-multi-btn danger"
+              disabled={multiIds.size === 0 || deleteBusy}
+              onClick={() => askDeleteIds(Array.from(multiIds))}
+            >
+              {deleteBusy ? t("删除中…") : t("删除")}
+            </button>
+          </span>
+        </div>
+      ) : null}
       {remainingOlder > 0 ? (
         <div className="load-older-row">
           <button type="button" className="load-older-btn" disabled={loadingOlder} onClick={() => void loadOlder()}>
@@ -1519,6 +1741,9 @@ export function MessageList({
             read={readKeys.has(`${owner}|${msg.id}`)}
             readRevealed={isIos && readRevealId === msg.id}
             onRevealRead={toggleReadReveal}
+            multiMode={multiMode}
+            multiChecked={multiIds.has(msg.id)}
+            onToggleMulti={toggleMulti}
           />
         );
       })}
@@ -1547,7 +1772,40 @@ export function MessageList({
           <button type="button" role="menuitem" className="msg-menu-item" onClick={menuQuote}>
             {t("引用")}
           </button>
+          <button type="button" role="menuitem" className="msg-menu-item" onClick={menuMulti}>
+            {t("多选")}
+          </button>
+          <button type="button" role="menuitem" className="msg-menu-item danger" onClick={menuDelete}>
+            {t("删除")}
+          </button>
         </div>
+      ) : null}
+      {pendingDelete ? (
+        <IosSheet
+          onClose={() => {
+            if (!deleteBusy) setPendingDelete(null);
+          }}
+          busy={deleteBusy}
+        >
+          <div className="ios-sheet-title">{t("删除聊天消息")}</div>
+          <div className="ios-sheet-desc">{deletePromptText(pendingDelete.length)}</div>
+          <button
+            type="button"
+            className="ios-sheet-btn danger"
+            disabled={deleteBusy}
+            onClick={() => doDeleteIds(pendingDelete)}
+          >
+            {deleteBusy ? t("删除中…") : t("删除")}
+          </button>
+          <button
+            type="button"
+            className="ios-sheet-btn cancel"
+            disabled={deleteBusy}
+            onClick={() => setPendingDelete(null)}
+          >
+            {t("取消")}
+          </button>
+        </IosSheet>
       ) : null}
     </div>
   );

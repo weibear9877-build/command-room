@@ -6,13 +6,14 @@ import { requestLocalNotifyPermission } from "../lib/localNotify";
 import { getLanguage, setLanguage, t } from "../i18n";
 import { Segmented, Switch } from "./common";
 import { Icon } from "./Icons";
-import { ProtoFontCard } from "./SettingsModal";
+import { ProtoFontCard, MediaCachePane } from "./SettingsModal";
 
-export type IosSettingsSub = null | "general" | "appearance" | "about";
+export type IosSettingsSub = null | "general" | "appearance" | "mediaCache" | "about";
 
 export function iosSettingsSubTitle(sub: IosSettingsSub): string {
   if (sub === "general") return t("常规");
   if (sub === "appearance") return t("外观");
+  if (sub === "mediaCache") return t("协议缓存");
   if (sub === "about") return t("关于 Helm");
   return t("设置");
 }
@@ -166,7 +167,7 @@ function IosAboutSub() {
     <div className="ios-settings-about">
       <img src="/logos/app-logo.png" alt="" draggable={false} />
       <div className="ios-settings-about-name">Helm</div>
-      <div className="ios-settings-about-ver">v39.6 · 0.9.5</div>
+      <div className="ios-settings-about-ver">v39.6.1 · 0.9.5</div>
       <div>{t("iOS 纯协议版 · 消息 / 通讯录 / 同步 / 设置")}</div>
     </div>
   );
@@ -191,6 +192,7 @@ export function IosSettingsPane({
   if (!snapshot) return null;
   if (sub === "general") return <IosGeneralSub />;
   if (sub === "appearance") return <IosAppearanceSub />;
+  if (sub === "mediaCache") return <MediaCachePane hideDirectory />;
   if (sub === "about") return <IosAboutSub />;
 
   const sync = cloudSyncStateText(snapshot);
@@ -216,12 +218,16 @@ export function IosSettingsPane({
           <span className="ios-cell-value">{theme === "dark" ? t("深色") : t("浅色")}</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
+        <button type="button" className="ios-cell" onClick={() => onSub("mediaCache")}>
+          <span className="ios-cell-label">{t("协议缓存")}</span>
+          <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
+        </button>
         <IosLocalNotifyCell />
       </div>
       <div className="ios-settings-card">
         <button type="button" className="ios-cell" onClick={() => onSub("about")}>
           <span className="ios-cell-label">{t("关于 Helm")}</span>
-          <span className="ios-cell-value">v39.6</span>
+          <span className="ios-cell-value">v39.6.1</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
       </div>

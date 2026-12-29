@@ -296,6 +296,11 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
   const autoResize = useCallback(() => {
     const el = taRef.current;
     if (!el) return;
+    // v39.7：无占位文字后，空输入保持清爽单行高度（rows=1 原生高度）；有文字时才按 scrollHeight 自适应增高。
+    if (!el.value) {
+      el.style.height = "";
+      return;
+    }
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, compact ? 110 : 180)}px`;
   }, [compact]);
