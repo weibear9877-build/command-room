@@ -9,7 +9,7 @@
 //! - **登录会话链（`ls_…`，一次性轮换）只存设备本地 `pickle_sessions.json`，绝不写入同步包**。
 //!
 //! 接口事实参考只读调研报告（`handoffs/🔍-调研-pickle-双登录与协议接入方案/调研报告.md`）；
-//! 全部实现为 Helm 自写代码，未抄录任何 AGPL 源码。
+//! 全部实现为 Alan 自写代码，未抄录任何 AGPL 源码。
 
 use crate::protocol_client::{
   build_fresh_protocol_http_client, build_fresh_protocol_stream_client, jitter_around_ms,
@@ -102,7 +102,7 @@ impl PickleApiError {
       PickleApiError::Unauthenticated => "尚未登录 Pickle 账号，请先完成短信或谷歌授权登录".to_string(),
       PickleApiError::InvalidSession => "Pickle 登录会话已失效，请重新登录".to_string(),
       PickleApiError::PassiveTicketExpired => {
-        "手机端不执行登录，请保持电脑端 Helm 在线自动续票（短票过期后电脑端同步会自动续期）".to_string()
+        "手机端不执行登录，请保持电脑端 Alan 在线自动续票（短票过期后电脑端同步会自动续期）".to_string()
       }
       PickleApiError::CloudFrontBlock => {
         "Pickle 服务返回 CloudFront 403（客户端 Build 可能过旧）：请在「协议请求头高级设置」点「同步官网最新 Build」后重试".to_string()
@@ -3201,7 +3201,9 @@ fn pump_outcome_to_protocol(
           thread_url: Some(pickle_thread_url(room)),
         })
       } else {
-        ProtocolOutcome::FallbackWebView(message)
+        // v39.7：send_message 已成功（消息已送达）但实时流超时/断开且无正文 → 落「收到，主人」，不标红发送失败。
+        eprintln!("[pickle] pump timeout after send (delivered-no-reply): {message}");
+        crate::protocol_client::delivered_no_reply(Some(pickle_thread_url(room)))
       }
     }
     PicklePumpOutcome::Error(e) => {

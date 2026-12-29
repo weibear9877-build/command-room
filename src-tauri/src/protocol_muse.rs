@@ -7418,16 +7418,11 @@ async fn stream_muse_reply_core_ext(
     )
   } else {
     eprintln!(
-      "[muse-stream] exit reason=fallback_empty elapsed={}s",
+      "[muse-stream] exit reason=fallback_empty elapsed={}s (delivered-no-reply)",
       started_at.elapsed().as_secs()
     );
-    (
-      ProtocolOutcome::FallbackWebView(
-        "Muse 原生协议暂未收到完整回复（可能服务端处理超时或长连接中断），请点击「同步回复」或稍后重试"
-          .to_string(),
-      ),
-      state.captured_candidates,
-    )
+    // v39.7：chat.stream 已成功发出，但本轮流式拉取为空/超时 → 已送达但无回复，落「收到，主人」而非标红发送失败。
+    (crate::protocol_client::delivered_no_reply(None), state.captured_candidates)
   }
 }
 
@@ -7582,7 +7577,7 @@ fn side_chat_account_lock(account_uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
   )
 }
 
-pub const BRAIN_SIDE_CHAT_TITLE: &str = "Helm内置大脑旁聊";
+pub const BRAIN_SIDE_CHAT_TITLE: &str = "Alan内置大脑旁聊";
 
 pub async fn send_side_chat_prompt(
   account_uuid: &str,
@@ -7590,7 +7585,7 @@ pub async fn send_side_chat_prompt(
   cookie_header: &str,
   prompt: &str,
 ) -> ProtocolOutcome<ProtocolReply> {
-  send_side_chat_prompt_with_title(account_uuid, "Helm翻译旁聊", proxy_url, cookie_header, prompt)
+  send_side_chat_prompt_with_title(account_uuid, "Alan翻译旁聊", proxy_url, cookie_header, prompt)
     .await
 }
 

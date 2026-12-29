@@ -112,6 +112,59 @@ pub struct ProtocolReply {
   pub thread_url: Option<String>,
 }
 
+/// v39.7：协议聊天「消息已成功送达服务端，但后续轮询/流式拉取为空或超时」时的统一正常回复。
+/// 不再走 FallbackWebView（前端会标红「发送失败」并触发网页兜底），而是按正常回复落盘。
+pub const DELIVERED_NO_REPLY_TEXT: &str = "收到，主人";
+
+/// v39.7：构造「已送达但无回复」的正常 ProtocolOutcome::Ok 回复。
+pub fn delivered_no_reply(thread_url: Option<String>) -> ProtocolOutcome<ProtocolReply> {
+  ProtocolOutcome::Ok(ProtocolReply {
+    text: DELIVERED_NO_REPLY_TEXT.to_string(),
+    media: Vec::new(),
+    thread_url,
+  })
+}
+
+/// v39.7：判断错误文案是否为本机环回代理端口拒连（Connection refused / os error 61）。
+pub fn looks_like_local_proxy_refused(msg: &str) -> bool {
+  let low = msg.to_ascii_lowercase();
+  low.contains("connection refused") || low.contains("os error 61")
+}
+
+/// v39.7：提取本机环回代理 URL 的端口（127.0.0.1 / localhost / ::1）。
+pub fn loopback_proxy_port(proxy: &url::Url) -> Option<u16> {
+  let host = proxy.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
+  if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+    return None;
+  }
+  proxy.port_or_known_default()
+}
+
+/// v39.7：该本机端口是否属于内置 sing-box（运行时池/中转/链式）或代理池本地路由监听端口。
+pub fn is_internal_local_proxy_port(port: u16) -> bool {
+  crate::proxy_bridge::is_pool_route_port(port) || crate::singbox_sidecar::runtime_owns_local_port(port)
+}
+
+/// v39.7：针对本机代理端口拒连的清晰提示——内置 sing-box 端口自动唤醒中；外部端口（如 7897）未开启时明确标出端口号。
+pub fn decorate_local_proxy_refused_message(proxy_url: Option<&url::Url>, msg: String) -> String {
+  if !looks_like_local_proxy_refused(&msg) {
+    return msg;
+  }
+  let Some(proxy) = proxy_url else {
+    return msg;
+  };
+  let Some(port) = loopback_proxy_port(proxy) else {
+    return msg;
+  };
+  if is_internal_local_proxy_port(port) {
+    format!("{msg}（本机内置 sing-box 代理端口 {port} 暂时不可用，已自动尝试重建并唤醒，请直接重试）")
+  } else {
+    format!(
+      "本机代理端口 127.0.0.1:{port} 未开启（Connection refused）：请先启动对应的代理软件（如 Clash / 小火箭），或在账号设置里改用内置代理池。（原始错误：{msg}）"
+    )
+  }
+}
+
 pub fn build_fresh_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,

@@ -303,13 +303,13 @@ fn now_unix_ms() -> u64 {
     .unwrap_or(0)
 }
 
-#[cfg(target_os = "ios")]
 fn is_local_listener_reachable(port: u16) -> bool {
   let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
   std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
 }
 
-#[cfg(target_os = "ios")]
+/// v39.7：把所有端口已不通（iOS 后台挂起被回收 / 监听任务退出）的代理池本地路由标记失效并清理，
+/// 下次 resolve 时自动重建监听；全平台通用（桌面端自愈也会调用）。
 pub fn invalidate_unreachable_pool_listeners() {
   let Some(map) = POOL_ACCOUNT_MAP.get() else {
     return;
@@ -348,6 +348,19 @@ pub fn invalidate_unreachable_pool_listeners() {
   }
 }
 
+/// v39.7：该端口是否属于某个账号的代理池本地路由监听端口（POOL_ACCOUNT_MAP 内且标记存活）。
+pub fn is_pool_route_port(port: u16) -> bool {
+  let Some(map) = POOL_ACCOUNT_MAP.get() else {
+    return false;
+  };
+  let Ok(guard) = map.lock() else {
+    return false;
+  };
+  guard.values().any(|(local_url, _, _, alive, _)| {
+    alive.load(Ordering::Acquire) && local_url.port() == Some(port)
+  })
+}
+
 pub fn is_dynamic_rotating_proxy(proxy_url: &url::Url) -> bool {
   if crate::platform::proxy_url_has_rand_template(proxy_url.as_str()) {
     return true;
@@ -378,9 +391,8 @@ pub fn resolve_pool_http_proxy(
   let map = POOL_ACCOUNT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理池路由锁异常".to_string())?;
   if let Some((local_url, state_arc, dyn_flag, alive, last_checked_ms)) = guard.get(account_uuid) {
-    #[cfg_attr(not(target_os = "ios"), allow(unused_mut))]
+    // v39.7：全平台（含桌面端）都做 3 秒节流的监听存活探测——端口不通就作废旧路由并重建监听。
     let mut still_alive = alive.load(Ordering::Acquire);
-    #[cfg(target_os = "ios")]
     if still_alive {
       let now = now_unix_ms();
       let prev = last_checked_ms.load(Ordering::Relaxed);
@@ -393,8 +405,6 @@ pub fn resolve_pool_http_proxy(
         }
       }
     }
-    #[cfg(not(target_os = "ios"))]
-    let _ = last_checked_ms;
     if still_alive {
       dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
       let url_clone = local_url.clone();

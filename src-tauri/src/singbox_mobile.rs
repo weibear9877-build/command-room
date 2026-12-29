@@ -242,6 +242,19 @@ fn loopback_url(port: u16) -> Url {
   Url::parse(&format!("http://127.0.0.1:{port}")).expect("valid loopback proxy URL")
 }
 
+/// v39.7：该本机端口是否属于当前移动端 sing-box 运行时（代理池节点 / 中转 / 链式）。
+pub fn runtime_owns_local_port(port: u16) -> bool {
+  let Ok(state) = RUNTIME.lock() else {
+    return false;
+  };
+  let Some(rt) = state.current.as_ref() else {
+    return false;
+  };
+  rt.pools.values().flatten().any(|n| n.url.port() == Some(port))
+    || rt.chained.values().any(|u| u.port() == Some(port))
+    || rt.relay_url.as_ref().and_then(|u| u.port()) == Some(port)
+}
+
 pub fn get_pool_local_nodes(pool_id: &str) -> Vec<PoolLocalNode> {
   RUNTIME
     .lock()

@@ -2852,6 +2852,32 @@ mod desktop_runtime {
       .and_then(|r| r.clone())
   }
 
+  /// v39.7：该本机端口是否属于当前桌面端 sing-box 运行时（代理池节点 / 中转 / 链式）。
+  pub fn runtime_owns_local_port(port: u16) -> bool {
+    if let Some(map) = POOL_LOCAL_URLS.get() {
+      if let Ok(r) = map.read() {
+        if r.values().flatten().any(|n| n.url.port() == Some(port)) {
+          return true;
+        }
+      }
+    }
+    if let Some(map) = CHAINED_ACCOUNT_URLS.get() {
+      if let Ok(r) = map.read() {
+        if r.values().any(|u| u.port() == Some(port)) {
+          return true;
+        }
+      }
+    }
+    if let Some(lock) = RELAY_LOCAL_URL.get() {
+      if let Ok(r) = lock.read() {
+        if r.as_ref().and_then(|u| u.port()) == Some(port) {
+          return true;
+        }
+      }
+    }
+    false
+  }
+
   fn runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
       .path()
@@ -3029,7 +3055,16 @@ mod desktop_runtime {
       let lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
       if let Ok(mut guard) = lock.lock() {
         if let Some(ref mut existing) = *guard {
-          if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
+          // v39.7：配置未变且子进程仍在，还需确认至少一个本地代理端口仍在监听——端口全不通则强制重启重建。
+          let ports_alive = existing.ports.is_empty()
+            || existing.ports.iter().any(|port| {
+              let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+              std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
+            });
+          if existing.config_hash == next_hash
+            && matches!(existing.child.try_wait(), Ok(None))
+            && ports_alive
+          {
             return Ok(());
           }
         }
@@ -3640,7 +3675,7 @@ mod desktop_runtime {
 pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
   get_skipped_pool_node_reason, probe_chained_proxy_temp, probe_subscription_node_temp,
-  shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
+  runtime_owns_local_port, shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
 };
 
 #[cfg(desktop)]
@@ -3658,9 +3693,14 @@ mod mobile_runtime;
 pub use mobile_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
   get_skipped_pool_node_reason, last_sync_error, probe_chained_proxy_temp,
-  probe_subscription_node_temp, shutdown_all, sync_runtime, test_subscription_nodes_temp,
-  validate_subscription_nodes,
+  probe_subscription_node_temp, runtime_owns_local_port, shutdown_all, sync_runtime,
+  test_subscription_nodes_temp, validate_subscription_nodes,
 };
+
+#[cfg(not(any(desktop, mobile)))]
+pub fn runtime_owns_local_port(_port: u16) -> bool {
+  false
+}
 
 #[cfg(not(any(desktop, mobile)))]
 pub fn get_chained_account_proxy(_account_uuid: &str) -> Option<Url> {

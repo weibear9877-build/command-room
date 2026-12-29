@@ -1306,10 +1306,12 @@ pub async fn send_and_stream_reply(
       Ok(Some(c)) => c,
       Ok(None) => break,
       Err(err) => {
-        return ProtocolOutcome::FallbackWebView(format!(
-          "接收 Gemini 流式响应中断: {}",
+        // v39.7：generate 请求已返回 2xx（服务端已接收消息），流式读取中途中断属于「已送达但拉取不到回复」→ 落「收到，主人」。
+        eprintln!(
+          "[gemini] stream interrupted after 200 (delivered-no-reply): {}",
           format_reqwest_error(&err)
-        ));
+        );
+        return crate::protocol_client::delivered_no_reply(format_thread_state(&cid, &rid, &rcid));
       }
     };
     full_raw.push_str(&String::from_utf8_lossy(&chunk));
@@ -1351,13 +1353,17 @@ pub async fn send_and_stream_reply(
     .text
     .or(final_parsed.thought)
     .unwrap_or_default();
+  let thread_url = format_thread_state(
+    final_parsed.cid.as_deref().unwrap_or(&cid),
+    final_parsed.rid.as_deref().unwrap_or(&rid),
+    final_parsed.rcid.as_deref().unwrap_or(&rcid),
+  );
   if final_text.trim().is_empty() && final_parsed.media.is_empty() {
     if let Some(code) = final_parsed.rpc_error_code {
       return ProtocolOutcome::FallbackWebView(format!("Gemini 返回服务错误码 {code}"));
     }
-    return ProtocolOutcome::FallbackWebView(
-      "Gemini 未返回有效内容，请检查代理或重新导入 Cookie".to_string(),
-    );
+    // v39.7：请求已成功（2xx）但流式响应为空/超时 → 已送达但无回复，落「收到，主人」不标红发送失败。
+    return crate::protocol_client::delivered_no_reply(thread_url);
   }
 
   let mut media = final_parsed.media;
@@ -1367,12 +1373,6 @@ pub async fn send_and_stream_reply(
       media.push(m);
     }
   }
-
-  let thread_url = format_thread_state(
-    final_parsed.cid.as_deref().unwrap_or(&cid),
-    final_parsed.rid.as_deref().unwrap_or(&rid),
-    final_parsed.rcid.as_deref().unwrap_or(&rcid),
-  );
 
   ProtocolOutcome::Ok(ProtocolReply {
     text: final_text,

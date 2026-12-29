@@ -1562,7 +1562,9 @@ async fn poll_hark_reply(
           } else {
             format!("Hark 轮询连续 5 次网络失败（{last_poll_err}），请检查代理节点或稍后重试")
           };
-          return ProtocolOutcome::FallbackWebView(hint);
+          // v39.7：发送已成功，后续轮询连续失败同样属于「已送达但拉取不到回复」→ 不标红发送失败。
+          eprintln!("[hark] poll failed after send cid={cid}: {hint}");
+          return crate::protocol_client::delivered_no_reply(Some(format!("https://app.hark.com/chat/{cid}")));
         }
       }
     }
@@ -1658,7 +1660,9 @@ async fn poll_hark_reply(
     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
   }
 
-  ProtocolOutcome::FallbackWebView("Hark 协议拉取回复超时，请稍后重试或切回网页会话".to_string())
+  // v39.7：发送已成功（send_ok=true 后才进入本函数）但等待/拉取回复超时或为空 → 已送达无回复，落「收到，主人」。
+  eprintln!("[hark] poll timeout after send cid={cid}; marking delivered-no-reply");
+  crate::protocol_client::delivered_no_reply(Some(format!("https://app.hark.com/chat/{cid}")))
 }
 
 pub async fn send_and_poll_reply(

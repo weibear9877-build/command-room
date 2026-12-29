@@ -1026,14 +1026,14 @@ pub async fn fetch_lan_sync_bundle(
   .await
   .map_err(|_| {
     if cfg!(target_os = "android") {
-      "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗，并在系统设置中授予Helm“本地网络”权限".to_string()
+      "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗，并在系统设置中授予Alan“本地网络”权限".to_string()
     } else {
       "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗".to_string()
     }
   })?
   .map_err(|e| {
     if cfg!(target_os = "android") && e.kind() == std::io::ErrorKind::PermissionDenied {
-      format!("无法连接到 {ip}:{port}：{e}（请在系统设置中授予Helm“本地网络”权限）")
+      format!("无法连接到 {ip}:{port}：{e}（请在系统设置中授予Alan“本地网络”权限）")
     } else {
       format!("无法连接到 {ip}:{port}：{e}")
     }
@@ -2045,7 +2045,7 @@ pub async fn google_drive_oauth_loopback(
       return Err(format!("Google Drive 授权被取消或拒绝：{err}"));
     }
     if state_opt.as_deref() != Some(state.as_str()) {
-      let resp = gdrive_oauth_response(false, "授权校验失败", "state 不匹配，请回到Helm重新发起授权。");
+      let resp = gdrive_oauth_response(false, "授权校验失败", "state 不匹配，请回到Alan重新发起授权。");
       let _ = stream.write_all(resp.as_bytes()).await;
       let _ = stream.shutdown().await;
       continue;
@@ -2059,7 +2059,7 @@ pub async fn google_drive_oauth_loopback(
     let resp = gdrive_oauth_response(
       true,
       "Google Drive 授权成功",
-      "已取得 Refresh Token，可以关闭此页面并回到「Helm」继续加密上传 / 拉取同步。",
+      "已取得 Refresh Token，可以关闭此页面并回到「Alan」继续加密上传 / 拉取同步。",
     );
     let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.shutdown().await;
@@ -2681,7 +2681,7 @@ pub async fn upload_cloud_sync_bundle(
           "POST",
           "https://api.github.com/gists".to_string(),
           serde_json::json!({
-            "description": "Helm Encrypted Cloud Sync Vault (AES-256-GCM)",
+            "description": "Alan Encrypted Cloud Sync Vault (AES-256-GCM)",
             "public": false,
             "files": files_obj
           })

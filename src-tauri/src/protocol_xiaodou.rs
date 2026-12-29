@@ -1612,10 +1612,6 @@ pub async fn send_and_stream_reply_in_channel(
     }
   }
 
-  if final_text.is_empty() && collected_media.is_empty() {
-    return ProtocolOutcome::FallbackWebView("小豆未返回有效文本内容".to_string());
-  }
-
   let final_conv_id = acc
     .conversation_id
     .filter(|s| !s.is_empty())
@@ -1625,6 +1621,11 @@ pub async fn send_and_stream_reply_in_channel(
   } else {
     Some(format!("{XIAODOU_WEB_ORIGIN}/chat/{final_conv_id}"))
   };
+
+  if final_text.is_empty() && collected_media.is_empty() {
+    // v39.7：POST /chat/completion 已成功（2xx 已接收消息）但 SSE 与兜底拉取均为空/超时 → 落「收到，主人」。
+    return crate::protocol_client::delivered_no_reply(thread_url);
+  }
 
   ProtocolOutcome::Ok(ProtocolReply {
     text: final_text,

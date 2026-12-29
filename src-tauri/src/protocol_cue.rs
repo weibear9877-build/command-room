@@ -4433,7 +4433,20 @@ pub async fn send_and_stream_reply_with_meta_attachments(
       "[cue-ws] empty reply for session={} user_acked={} seen_running={} settled={}",
       session_uid, acc.user_msg_acked, acc.seen_running, acc.settled
     );
-    return ProtocolOutcome::FallbackWebView("Cue 未返回有效回复".to_string());
+    // v39.7：user_message 已成功发出（ws.send 成功）但流式/兜底拉取均为空或超时——
+    // 属于「已送达但无回复」，绝不走 FallbackWebView 标红「发送失败」，直接落一条正常回复「收到，主人」。
+    return ProtocolOutcome::Ok(CueSendResult {
+      reply: ProtocolReply {
+        text: crate::protocol_client::DELIVERED_NO_REPLY_TEXT.to_string(),
+        media: Vec::new(),
+        thread_url: Some(thread_url),
+      },
+      last_event_id: acc.last_event_id.clone(),
+      user_remote_id: Some(msg_id),
+      assistant_remote_id: None,
+      sender_name: None,
+      bubbles: Vec::new(),
+    });
   }
 
   let last_event_id = acc.last_event_id.clone();

@@ -2193,7 +2193,13 @@ async fn send_and_receive_via_messaging_room(
     return ProtocolOutcome::Ok(build_result(last_pushed, Vec::new(), last_remote_ids, false));
   }
 
-  ProtocolOutcome::FallbackWebView("Dot 聊天房间暂未返回回复，请稍后重试".to_string())
+  // v39.7：POST /messaging/rooms/{id}/messages 已成功（消息已送达）但轮询为空或超时 → 落「收到，主人」。
+  ProtocolOutcome::Ok(build_result(
+    crate::protocol_client::DELIVERED_NO_REPLY_TEXT.to_string(),
+    Vec::new(),
+    last_remote_ids,
+    true,
+  ))
 }
 
 fn extract_confirmed_room_reply(
@@ -4022,7 +4028,8 @@ async fn send_and_stream_via_asb(
   }
 
   if accumulated.trim().is_empty() {
-    return ProtocolOutcome::FallbackWebView("Dot 暂未返回有效回复，建议稍后重试".to_string());
+    // v39.7：AddUserMessage 已成功（消息已送达）但流式/兜底读取为空或超时 → 落「收到，主人」，不标红发送失败。
+    return ProtocolOutcome::Ok(ok_result(crate::protocol_client::DELIVERED_NO_REPLY_TEXT.to_string(), true));
   }
 
   ProtocolOutcome::Ok(ok_result(accumulated, true))
