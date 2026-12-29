@@ -682,7 +682,7 @@ fn write_local_deleted_items(
 ) -> Result<(), String> {
   let path = app_data_dir.join(LOCAL_DELETED_ITEMS_FILE);
   let tmp = app_data_dir.join(format!("{LOCAL_DELETED_ITEMS_FILE}.tmp"));
-  let body = serde_json::to_string_pretty(&LocalDeletedItemsFile {
+  let body = serde_json::to_string(&LocalDeletedItemsFile {
     message_ids: message_ids.to_vec(),
     account_keys: account_keys.to_vec(),
   })
@@ -4795,7 +4795,7 @@ impl SessionManager {
       summary.as_deref().unwrap_or("").trim(),
     );
     let (logs, log_lines) = crate::observability::read_sanitized_logs(256 * 1024);
-    let meta_pretty = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".to_string());
+    let meta_pretty = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string());
     let bundle = format!(
       "=== Helm Diagnostic Bundle ===\nGeneratedAtMs: {}\nSummary: {}\n\n--- Environment Meta (Sanitized) ---\n{}\n\n--- Logs (Sanitized) ---\n{}\n",
       now_ms(),
