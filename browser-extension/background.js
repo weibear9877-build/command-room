@@ -63,14 +63,14 @@ const pendingNoteRpc = new Map();
 function callNoteRpc(payload, timeoutMs = 12000) {
   if (connectionStatus !== "connected") {
     return Promise.reject(
-      new Error(trBg("尚未连接到本地叠号桌面端", "Not connected to Command Room Desktop"))
+      new Error(trBg("尚未连接到本地Alan桌面端", "Not connected to Alan Desktop"))
     );
   }
   const requestId = `note_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingNoteRpc.delete(requestId);
-      reject(new Error(trBg("请求叠号笔记本超时", "Notebook request timed out")));
+      reject(new Error(trBg("请求Alan笔记本超时", "Notebook request timed out")));
     }, timeoutMs);
     pendingNoteRpc.set(requestId, { resolve, reject, timer });
     if (!sendWs({ ...payload, requestId })) {
@@ -442,7 +442,7 @@ async function connectWs(force = false) {
     for (const entry of pendingNoteRpc.values()) {
       clearTimeout(entry.timer);
       entry.reject(
-        new Error(trBg("与叠号桌面端的连接已断开", "Disconnected from Command Room Desktop"))
+        new Error(trBg("与Alan桌面端的连接已断开", "Disconnected from Alan Desktop"))
       );
     }
     pendingNoteRpc.clear();
@@ -459,7 +459,7 @@ async function connectWs(force = false) {
         pendingUserPrompt: null,
         error:
           ev?.reason ||
-          trBg("与叠号桌面端的连接已断开", "Disconnected from Command Room Desktop"),
+          trBg("与Alan桌面端的连接已断开", "Disconnected from Alan Desktop"),
       };
     }
     void cleanupAutomationSession();
@@ -472,7 +472,7 @@ async function connectWs(force = false) {
   socket.addEventListener("error", () => {
     if (ws !== socket) return;
     if (connectionStatus === "connecting") {
-      lastError = trBg("无法连接到本地叠号桌面端", "Unable to connect to Command Room Desktop");
+      lastError = trBg("无法连接到本地Alan桌面端", "Unable to connect to Alan Desktop");
     }
   });
 }
@@ -603,8 +603,8 @@ function currentOverlayLabel(actionDetail) {
   const who = acc ? acc.alias : "AI";
   const engineTag = activeEngine === "cdp" ? "CDP" : "DOM";
   return actionDetail
-    ? trBg(`叠号 (${engineTag}) · ${who}：${actionDetail}`, `Command Room (${engineTag}) · ${who}: ${actionDetail}`)
-    : trBg(`叠号 (${engineTag}) · ${who} 正在操控页面…`, `Command Room (${engineTag}) · ${who} controlling page…`);
+    ? trBg(`Alan (${engineTag}) · ${who}：${actionDetail}`, `Alan (${engineTag}) · ${who}: ${actionDetail}`)
+    : trBg(`Alan (${engineTag}) · ${who} 正在操控页面…`, `Alan (${engineTag}) · ${who} controlling page…`);
 }
 
 chrome.webNavigation?.onCommitted?.addListener((details) => {
@@ -1277,7 +1277,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (connectionStatus !== "connected") {
       sendResponse({
         ok: false,
-        error: trBg("尚未连接到本地叠号桌面端", "Not connected to Command Room Desktop"),
+        error: trBg("尚未连接到本地Alan桌面端", "Not connected to Alan Desktop"),
       });
       return false;
     }
@@ -1596,7 +1596,7 @@ async function readGoogleCookiesForTab(tab) {
       }
     }
   } else {
-    throw new Error("扩展缺少 cookies 权限，请在 chrome://extensions 中重新加载「叠号浏览器伴侣」");
+    throw new Error("扩展缺少 cookies 权限，请在 chrome://extensions 中重新加载「Alan浏览器伴侣」");
   }
 
   const dedup = new Map();
