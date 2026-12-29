@@ -3114,6 +3114,9 @@ impl SessionManager {
       }
       drop(previous);
       self.mark_store_dirty();
+      // v39.7（第 13 项）：记入本机已删清单——云同步合并时不再把本机删掉的账号补回来（不影响另一端；本机清单不随同步包发送）。
+      let deleted_account_key = format!("{}:{}", provider_id.as_str(), uuid);
+      let _ = Self::save_local_deleted_items(&mut locked, &[], &[deleted_account_key]);
       #[cfg(desktop)]
       locked
         .group_context_synced

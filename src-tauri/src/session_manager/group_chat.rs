@@ -1373,6 +1373,71 @@ impl SessionManager {
     site_adapters::reset_overrides(&app_data_dir)
   }
 
+  /// v39.7（第 13 项）：按消息 ID 删除群聊里的指定消息（只删本机记录；不撤回、不影响远端；
+  /// 删掉的 ID 记入本机已删清单 local_deleted_items.json，云同步合并时不再把本机删过的消息补回来）。
+  pub async fn delete_group_messages(
+    &self,
+    group_id: String,
+    message_ids: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let ids: HashSet<String> = message_ids
+      .into_iter()
+      .map(|id| id.trim().to_string())
+      .filter(|id| !id.is_empty())
+      .collect();
+    if ids.is_empty() {
+      return Err("缺少要删除的消息 ID".to_string());
+    }
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    let removed: Vec<String> = locked.store.group_chats[idx]
+      .messages
+      .iter()
+      .filter(|m| ids.contains(&m.id))
+      .map(|m| m.id.clone())
+      .collect();
+    if removed.is_empty() {
+      return Ok(Self::snapshot_from_locked(&locked));
+    }
+    let removed_set: HashSet<String> = removed.iter().cloned().collect();
+    let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
+    let kept: Vec<GroupChatMessage> = prev
+      .iter()
+      .filter(|m| !removed_set.contains(&m.id))
+      .cloned()
+      .collect();
+    locked.store.group_chats[idx].messages = kept;
+    let prev_msg_ledger = locked.local_deleted_message_ids.clone();
+    let prev_acc_ledger = locked.local_deleted_account_keys.clone();
+    if let Err(err) = Self::save_local_deleted_items(&mut locked, &removed, &[]) {
+      locked.store.group_chats[idx].messages = prev;
+      return Err(err);
+    }
+    if let Err(err) = locked.persist_metadata() {
+      locked.store.group_chats[idx].messages = prev;
+      locked.local_deleted_message_ids = prev_msg_ledger;
+      locked.local_deleted_account_keys = prev_acc_ledger;
+      let _ = write_local_deleted_items(
+        &locked.app_data_dir,
+        &locked.local_deleted_message_ids.clone(),
+        &locked.local_deleted_account_keys.clone(),
+      );
+      return Err(err);
+    }
+    if let Ok(mut map) = self.group_webview_interactions.lock() {
+      for id in &removed {
+        map.remove(id);
+      }
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
   pub async fn clear_group_messages(
     &self,
     group_id: String,

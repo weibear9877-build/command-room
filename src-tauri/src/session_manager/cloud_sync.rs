@@ -653,6 +653,36 @@ impl SessionManager {
       }
       let previous = locked.store.clone();
 
+      // v39.7（第 13 项）：本机主动删过的账号 / 消息清单（只存本机 local_deleted_items.json，不随同步包发送、不改 Worker）——
+      // 合并前跳过这些条目：同步只合入新内容，绝不把本机删掉的账号或消息再补回来，也不删除另一端上的数据。
+      if !locked.local_deleted_account_keys.is_empty() {
+        let deleted_account_keys: HashSet<String> = locked
+          .local_deleted_account_keys
+          .iter()
+          .cloned()
+          .collect();
+        payload.accounts.retain(|acc| {
+          let norm_uuid = normalize_uuid(&acc.uuid).unwrap_or_else(|| acc.uuid.clone());
+          !deleted_account_keys.contains(&format!("{}:{}", acc.provider_id.as_str(), norm_uuid))
+        });
+      }
+      if !locked.local_deleted_message_ids.is_empty() {
+        let deleted_message_ids: HashSet<String> = locked
+          .local_deleted_message_ids
+          .iter()
+          .cloned()
+          .collect();
+        for grp in &mut payload.group_chats {
+          grp.messages.retain(|m| !deleted_message_ids.contains(&m.id));
+        }
+        for dc in &mut payload.direct_chats {
+          dc.messages.retain(|m| !deleted_message_ids.contains(&m.id));
+          for topic in &mut dc.archived_topics {
+            topic.messages.retain(|m| !deleted_message_ids.contains(&m.id));
+          }
+        }
+      }
+
       if sel.settings && !payload.custom_providers.is_empty() {
         for cp in payload.custom_providers {
           let Some(pid) = ProviderId::parse(&cp.id).filter(|p| p.is_custom()) else {
@@ -3793,12 +3823,21 @@ impl SessionManager {
     let snap_opt = {
       let mut locked = self.inner.lock().await;
       let mut changed = false;
+      // v39.7（第 13 项）：实时事件同样跳过本机已删消息（只加新内容，不把本机删过的消息再补回来）。
+      let deleted_message_ids: HashSet<String> = locked
+        .local_deleted_message_ids
+        .iter()
+        .cloned()
+        .collect();
 
       for event in decoded {
         match event {
           crate::self_hosted_sync::SyncEventPayload::GroupUpsert { mut group } => {
             if group.id.trim().is_empty() || group.name.trim().is_empty() {
               continue;
+            }
+            if !deleted_message_ids.is_empty() {
+              group.messages.retain(|m| !deleted_message_ids.contains(&m.id));
             }
             if let Some(existing) = locked
               .store
@@ -3846,6 +3885,9 @@ impl SessionManager {
             }
           }
           crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert { group_id, mut message } => {
+            if deleted_message_ids.contains(&message.id) {
+              continue;
+            }
             if matches!(
               message.status,
               GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
@@ -3906,6 +3948,9 @@ impl SessionManager {
             thread_url,
             mut message,
           } => {
+            if deleted_message_ids.contains(&message.id) {
+              continue;
+            }
             let Some(norm_uuid) = normalize_uuid(&account_uuid) else {
               continue;
             };

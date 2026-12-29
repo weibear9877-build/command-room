@@ -5933,6 +5933,86 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// v39.7（第 13 项）：按消息 ID 删除单聊当前对话里的指定消息（只删本机记录；不撤回、不影响远端；
+  /// 删掉的 ID 记入本机已删清单 local_deleted_items.json，云同步合并时不再把本机删过的消息补回来）。
+  pub async fn delete_direct_messages(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    message_ids: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let ids: HashSet<String> = message_ids
+      .into_iter()
+      .map(|id| id.trim().to_string())
+      .filter(|id| !id.is_empty())
+      .collect();
+    if ids.is_empty() {
+      return Err("缺少要删除的消息 ID".to_string());
+    }
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let removed: Vec<String> = {
+        let Some(chat) = locked.store.cue_direct_chats.iter().find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id && c.account_uuid == uuid
+        }) else {
+          return Err("未找到对应的单聊记录".to_string());
+        };
+        chat.messages
+          .iter()
+          .filter(|m| ids.contains(&m.id))
+          .map(|m| m.id.clone())
+          .collect()
+      };
+      if removed.is_empty() {
+        Self::snapshot_from_locked(&locked)
+      } else {
+        let removed_set: HashSet<String> = removed.iter().cloned().collect();
+        let backup = {
+          let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id && c.account_uuid == uuid
+          }) else {
+            return Err("未找到对应的单聊记录".to_string());
+          };
+          let backup = chat.messages.clone();
+          chat.messages.retain(|m| !removed_set.contains(&m.id));
+          backup
+        };
+        let prev_msg_ledger = locked.local_deleted_message_ids.clone();
+        let prev_acc_ledger = locked.local_deleted_account_keys.clone();
+        if let Err(err) = Self::save_local_deleted_items(&mut locked, &removed, &[]) {
+          if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id && c.account_uuid == uuid
+          }) {
+            chat.messages = backup;
+          }
+          return Err(err);
+        }
+        if let Err(err) = locked.persist_metadata() {
+          if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id && c.account_uuid == uuid
+          }) {
+            chat.messages = backup;
+          }
+          locked.local_deleted_message_ids = prev_msg_ledger;
+          locked.local_deleted_account_keys = prev_acc_ledger;
+          let _ = write_local_deleted_items(
+            &locked.app_data_dir,
+            &locked.local_deleted_message_ids.clone(),
+            &locked.local_deleted_account_keys.clone(),
+          );
+          return Err(err);
+        }
+        self.mark_store_dirty();
+        Self::snapshot_from_locked(&locked)
+      }
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
   pub async fn switch_direct_chat_topic(
     self: &Arc<Self>,
     app: &AppHandle,

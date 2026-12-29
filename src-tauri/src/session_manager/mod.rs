@@ -631,10 +631,75 @@ struct SnapshotCacheEntry {
   built_at_ms: u64,
 }
 
+// ===== v39.7（第 13 项）：本机独立「已删清单」（不随同步包发送、不发给另一端、不改 Worker）=====
+// 只存本机 <app_data_dir>/local_deleted_items.json：本机主动删除的消息 ID 与账号 key。
+// 云同步合并时跳过这些条目 —— 只合入新内容，绝不把本机删掉的账号 / 消息再补回来，也不影响另一端数据。
+const LOCAL_DELETED_ITEMS_FILE: &str = "local_deleted_items.json";
+const LOCAL_DELETED_MESSAGE_IDS_MAX: usize = 20000;
+const LOCAL_DELETED_ACCOUNT_KEYS_MAX: usize = 5000;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LocalDeletedItemsFile {
+  message_ids: Vec<String>,
+  account_keys: Vec<String>,
+}
+
+fn clean_local_deleted_list(items: Vec<String>, max: usize) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  let mut seen: HashSet<String> = HashSet::new();
+  for item in items {
+    let trimmed = item.trim().to_string();
+    if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+      out.push(trimmed);
+    }
+  }
+  if out.len() > max {
+    let drop_count = out.len() - max;
+    out.drain(0..drop_count);
+  }
+  out
+}
+
+fn load_local_deleted_items(app_data_dir: &Path) -> (Vec<String>, Vec<String>) {
+  let path = app_data_dir.join(LOCAL_DELETED_ITEMS_FILE);
+  let Ok(raw) = std::fs::read_to_string(&path) else {
+    return (Vec::new(), Vec::new());
+  };
+  let Ok(parsed) = serde_json::from_str::<LocalDeletedItemsFile>(&raw) else {
+    return (Vec::new(), Vec::new());
+  };
+  (
+    clean_local_deleted_list(parsed.message_ids, LOCAL_DELETED_MESSAGE_IDS_MAX),
+    clean_local_deleted_list(parsed.account_keys, LOCAL_DELETED_ACCOUNT_KEYS_MAX),
+  )
+}
+
+fn write_local_deleted_items(
+  app_data_dir: &Path,
+  message_ids: &[String],
+  account_keys: &[String],
+) -> Result<(), String> {
+  let path = app_data_dir.join(LOCAL_DELETED_ITEMS_FILE);
+  let tmp = app_data_dir.join(format!("{LOCAL_DELETED_ITEMS_FILE}.tmp"));
+  let body = serde_json::to_string_pretty(&LocalDeletedItemsFile {
+    message_ids: message_ids.to_vec(),
+    account_keys: account_keys.to_vec(),
+  })
+  .map_err(|err| format!("序列化本机已删清单失败：{err}"))?;
+  std::fs::write(&tmp, body).map_err(|err| format!("写入本机已删清单失败：{err}"))?;
+  std::fs::rename(&tmp, &path).map_err(|err| format!("保存本机已删清单失败：{err}"))?;
+  Ok(())
+}
+
 pub(crate) struct InnerState {
   storage: AccountStorage,
   pub(crate) app_data_dir: PathBuf,
   pub(crate) store: AccountsStoreFile,
+  /// v39.7（第 13 项）：本机主动删过的消息 ID（上限 20000）与账号 key `providerId:uuid`（上限 5000）——
+  /// 只存本机 local_deleted_items.json，不随同步包发送；云同步合并时跳过这些条目。
+  pub(crate) local_deleted_message_ids: Vec<String>,
+  pub(crate) local_deleted_account_keys: Vec<String>,
   conflicts: Vec<ConflictItem>,
   selected_provider_id: ProviderId,
   active_slot: Option<ActiveSessionSlot>,
@@ -1380,6 +1445,52 @@ impl Drop for MuseInFlightGuard<'_> {
 }
 
 impl SessionManager {
+  /// v39.7（第 13 项）：把本机主动删除的消息 ID / 账号 key 记入本机清单（只写 <app_data_dir>/local_deleted_items.json，
+  /// 不放进同步包、不发给另一端、不改 Worker）；超出上限自动淘汰最旧记录。写盘成功后才更新内存，失败返回错误由调用方回滚。
+  pub(crate) fn save_local_deleted_items(
+    locked: &mut InnerState,
+    message_ids_to_add: &[String],
+    account_keys_to_add: &[String],
+  ) -> Result<(), String> {
+    let mut message_ids = locked.local_deleted_message_ids.clone();
+    let mut message_seen: HashSet<String> = message_ids.iter().cloned().collect();
+    for id in message_ids_to_add {
+      let trimmed = id.trim();
+      if !trimmed.is_empty() && message_seen.insert(trimmed.to_string()) {
+        message_ids.push(trimmed.to_string());
+      }
+    }
+    if message_ids.len() > LOCAL_DELETED_MESSAGE_IDS_MAX {
+      let drop_count = message_ids.len() - LOCAL_DELETED_MESSAGE_IDS_MAX;
+      message_ids.drain(0..drop_count);
+    }
+    let mut account_keys = locked.local_deleted_account_keys.clone();
+    let mut account_seen: HashSet<String> = account_keys.iter().cloned().collect();
+    for key in account_keys_to_add {
+      let trimmed = key.trim();
+      if !trimmed.is_empty() && account_seen.insert(trimmed.to_string()) {
+        account_keys.push(trimmed.to_string());
+      }
+    }
+    if account_keys.len() > LOCAL_DELETED_ACCOUNT_KEYS_MAX {
+      let drop_count = account_keys.len() - LOCAL_DELETED_ACCOUNT_KEYS_MAX;
+      account_keys.drain(0..drop_count);
+    }
+    write_local_deleted_items(&locked.app_data_dir, &message_ids, &account_keys)?;
+    locked.local_deleted_message_ids = message_ids;
+    locked.local_deleted_account_keys = account_keys;
+    Ok(())
+  }
+
+  /// v39.7（第 13 项）：清空本机已删清单（允许下次同步从另一台设备把本机删掉的账号与消息补回来；只影响本机文件）。
+  pub async fn clear_local_deleted_items(&self) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    write_local_deleted_items(&locked.app_data_dir, &[], &[])?;
+    locked.local_deleted_message_ids.clear();
+    locked.local_deleted_account_keys.clear();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
   pub fn new(app_data_dir: PathBuf) -> Self {
     // v34：登记数据目录，供协议端按账号 uuid + FP # 确定性派生固定的设备号（x-client-id / oai-did）。
     crate::protocol_identity::set_app_data_dir(&app_data_dir);
@@ -1549,6 +1660,7 @@ impl SessionManager {
     let cf_sync_rt = cf_sync::CfSyncRuntime::new();
     // v38（H2）：启动时解析一次协议缓存目录并缓存进 InnerState（此后只在写 prefs 时更新）。
     let initial_media_cache_dir = Self::resolve_media_cache_dir(&app_data_dir);
+    let (local_deleted_message_ids, local_deleted_account_keys) = load_local_deleted_items(&app_data_dir);
     // v35.2（W2）：启动时把当前 UI 缩放同步给 Win32 最大化按钮命中测试。
     crate::fp_browser::set_hittest_ui_zoom_percent(initial_ui_zoom);
 
@@ -1610,6 +1722,8 @@ impl SessionManager {
         storage: loaded.storage,
         app_data_dir,
         store: loaded.store,
+        local_deleted_message_ids,
+        local_deleted_account_keys,
         conflicts: loaded.conflicts,
         selected_provider_id: initial_provider,
         active_slot: None,
