@@ -68,10 +68,10 @@ function IosLatencyTag({ latency }: { latency?: AccountProxyLatency }) {
   } else if (latency.status === "ok" && typeof latency.latencyMs === "number") {
     const ms = Math.max(0, Math.round(latency.latencyMs));
     text = `${ms}ms`;
-    if (ms < 200) {
+    if (ms < 300) {
       level = "fast";
       title = t("当前配置代理延迟约 {0} ms（畅通）", ms);
-    } else if (ms < 600) {
+    } else if (ms < 800) {
       level = "mid";
       title = t("当前配置代理延迟约 {0} ms（偏慢）", ms);
     } else {

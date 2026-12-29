@@ -517,7 +517,7 @@ function accountRowPropsEqual(prev: AccountRowProps, next: AccountRowProps): boo
   );
 }
 
-// v33.1：代理延迟小徽标（协议/网页徽标右侧、时间左侧）——绿 <200ms / 橙 200-599ms / 红 ≥600ms 或超时，直连淡灰，未测出 --。
+// v33.1：代理延迟小徽标（协议/网页徽标右侧、时间左侧）——绿 <300ms / 橙 300-799ms / 红 ≥800ms 或超时，直连淡灰，未测出 --。
 // 只读 store 里后端去重缓存的轻量数字，无高频轮询、不挤占账号名（white-space: nowrap + flex-shrink: 0）。
 const LatencyBadge = React.memo(function LatencyBadge({ latency }: { latency: AccountProxyLatency }) {
   let level = "pending";
@@ -534,10 +534,10 @@ const LatencyBadge = React.memo(function LatencyBadge({ latency }: { latency: Ac
   } else if (latency.status === "ok" && typeof latency.latencyMs === "number") {
     const ms = Math.max(0, Math.round(latency.latencyMs));
     text = `${ms}ms`;
-    if (ms < 200) {
+    if (ms < 300) {
       level = "fast";
       title = t("当前配置代理延迟约 {0} ms（畅通）", ms);
-    } else if (ms < 600) {
+    } else if (ms < 800) {
       level = "mid";
       title = t("当前配置代理延迟约 {0} ms（偏慢）", ms);
     } else {
