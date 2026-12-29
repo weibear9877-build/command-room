@@ -8842,7 +8842,7 @@ button.ios-contact-section-head:active { background: var(--bg-hover); }
 }
 .ios-contact-section-head.collapsed .ios-contact-chevron { transform: rotate(-90deg); }
 
-/* 通讯录账号行代理延迟小标签（与桌面侧栏同阈值：<200 绿 / <600 橙 / ≥600 红 / 超时红 / 直连灰） */
+/* 通讯录账号行代理延迟小标签（与桌面侧栏同阈值：<300 绿 / 300-799 橙 / ≥800 红 / 超时红 / 直连灰） */
 .ios-lat {
   flex: 0 0 auto;
   font-size: 11px;
@@ -9020,7 +9020,7 @@ html[data-ios-kb="1"] .platform-ios .composer.compact { padding-bottom: 6px; }
   z-index: 2;
 }
 .desktop-rail .rail-group { display: flex; flex-direction: column; align-items: center; gap: 6px; }
-.desktop-rail .rail-bottom { margin-top: auto; }
+.desktop-rail .rail-bottom { margin-top: 6px; }
 .rail-btn {
   position: relative;
   width: 38px;
@@ -9056,18 +9056,6 @@ html[data-ios-kb="1"] .platform-ios .composer.compact { padding-bottom: 6px; }
   font-variant-numeric: tabular-nums;
   box-shadow: 0 0 0 1.5px var(--bg-chrome);
 }
-.rail-dot {
-  position: absolute;
-  right: 4px;
-  bottom: 4px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #b8b8be;
-  box-shadow: 0 0 0 1.5px var(--bg-chrome);
-}
-.rail-dot.on { background: #34c759; }
-
 /* 桌面「消息」视图：最近会话行（复用 .sb-row 外观；置顶微灰底） */
 .sb-conv-list { display: flex; flex-direction: column; }
 .sb-row.pinned { background: rgba(0, 0, 0, 0.035); }
