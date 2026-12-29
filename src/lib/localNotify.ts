@@ -40,7 +40,7 @@ export function notifyLocalReply(title: string, body: string): void {
     const N = notificationCtor();
     if (N && N.permission === "granted") {
       const text = body.trim().slice(0, 120);
-      const n = new N(title || "Helm", { body: text, tag: "helm-local-reply" });
+      const n = new N(title || "Alan", { body: text, tag: "helm-local-reply" });
       window.setTimeout(() => {
         try {
           n.close?.();

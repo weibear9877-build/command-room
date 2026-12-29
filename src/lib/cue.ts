@@ -234,19 +234,6 @@ export function buildCueBotAvatarDataUrl(bg: string, body: string, ink: string):
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-/** v39.7：Cue 账号级头像预设在 localStorage 里的 key 前缀（与 Cue Agent 头像共用同一份 cueAvatarPrefs）。 */
-export const CUE_ACCOUNT_AVATAR_PREFIX = "acct:";
-
-export function cueAccountAvatarUid(uuid?: string | null): string {
-  const u = (uuid ?? "").trim();
-  return u ? `${CUE_ACCOUNT_AVATAR_PREFIX}${u}` : "";
-}
-
-export function lookupCueAccountAvatarPref(prefs: Record<string, string>, uuid?: string | null): string {
-  const uid = cueAccountAvatarUid(uuid);
-  return uid ? prefs[uid] ?? "" : "";
-}
-
 export const CUE_AVATAR_PRESETS: CueAvatarPreset[] = [
   { id: "cue", label: "Cue 官方", img: "/logos/cue.png" },
   { id: "cue-bot-blue", label: "官方蓝机器人", img: buildCueBotAvatarDataUrl("#ffffff", "#3d8bff", "#1f2430") },
@@ -327,28 +314,22 @@ export function renderCueAvatarPref(pref: string): CueAvatarRender | null {
   return null;
 }
 
-/** v39.7：Cue 账号级头像（点击 Cue 账号头像更换后存于 cueAvatarPrefs[`acct:<uuid>`]）；未设置返回 null。 */
-export function resolveCueAccountAvatar(prefs: Record<string, string>, accUuid?: string | null): CueAvatarRender | null {
-  const pref = lookupCueAccountAvatarPref(prefs, accUuid);
-  return pref ? renderCueAvatarPref(pref) : null;
-}
-
+/**
+ * v39.7：Cue 头像一律按「每个 Agent 独立」解析——只读该 Agent 自己的 agentUid / name 偏好，
+ * 绝不回退到账号级头像（acct:<uuid>），避免改一个账号就把全部 Agent 头像串掉。
+ * 未单独设置时按官方图标 / 吉祥物 / 首字母兜底。
+ */
 export function resolveCueAgentAvatar(
   prefs: Record<string, string>,
   agentUid?: string | null,
   agentName?: string | null,
   isManus?: boolean,
-  official?: { iconType?: string | null; icon?: string | null; avatarUrl?: string | null },
-  /** v39.7：Cue 账号 uuid —— Agent 未单独设头像时回退到账号级头像（列表与聊天气泡保持一致）。 */
-  accountUuid?: string | null
+  official?: { iconType?: string | null; icon?: string | null; avatarUrl?: string | null }
 ): CueAvatarRender {
   const name = (agentName ?? "").trim();
   const pref = lookupCueAgentAvatarPref(prefs, agentUid, name);
   const fromAgent = pref ? renderCueAvatarPref(pref) : null;
   if (fromAgent) return fromAgent;
-  // v39.7：账号级头像（acct:<uuid>）优先于官方默认图标，保证「换了账号头像 → 气泡/列表同步变」。
-  const fromAccount = resolveCueAccountAvatar(prefs, accountUuid);
-  if (fromAccount) return fromAccount;
   const iconType = (official?.iconType ?? "").trim().toUpperCase();
   const iconRaw = (official?.icon ?? "").trim();
   if (iconType === "ICON_TYPE_CHARACTER") {
