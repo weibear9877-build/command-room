@@ -140,6 +140,25 @@ icons_block = (
     "        CFBundleIcons:\n"
     "          CFBundlePrimaryIcon:\n"
     "            CFBundleIconFiles:\n"
+    "              - AppIcon20x20\n"
+    "              - AppIcon29x29\n"
+    "              - AppIcon40x40\n"
+    "              - AppIcon60x60\n"
+    "        CFBundleIcons~ipad:\n"
+    "          CFBundlePrimaryIcon:\n"
+    "            CFBundleIconFiles:\n"
+    "              - AppIcon20x20\n"
+    "              - AppIcon29x29\n"
+    "              - AppIcon40x40\n"
+    "              - AppIcon60x60\n"
+    "              - AppIcon76x76\n"
+    "              - AppIcon83.5x83.5\n"
+)
+# v39.6.4：旧版 CFBundleIcons 只有 AppIcon60x60，iOS 通知横幅 / 通知中心缺小尺寸图标；已存在旧块时直接升级。
+old_icons_block = (
+    "        CFBundleIcons:\n"
+    "          CFBundlePrimaryIcon:\n"
+    "            CFBundleIconFiles:\n"
     "              - AppIcon60x60\n"
     "        CFBundleIcons~ipad:\n"
     "          CFBundlePrimaryIcon:\n"
@@ -150,7 +169,9 @@ icons_block = (
 )
 
 text = text.replace("      - path: Assets.xcassets\n", "")
-if "CFBundleIcons:" not in text:
+if old_icons_block in text:
+    text = text.replace(old_icons_block, icons_block, 1)
+elif "CFBundleIcons:" not in text:
     launch_anchor = "        UILaunchScreen: {}\n"
     if launch_anchor in text:
         text = text.replace(launch_anchor, launch_anchor + icons_block, 1)
@@ -202,6 +223,22 @@ cp -f "$ICON_SRC_DIR/AppIcon-60x60@2x.png" "$APP_PATH/AppIcon60x60@2x.png"
 cp -f "$ICON_SRC_DIR/AppIcon-60x60@3x.png" "$APP_PATH/AppIcon60x60@3x.png"
 cp -f "$ICON_SRC_DIR/AppIcon-76x76@2x.png" "$APP_PATH/AppIcon76x76@2x~ipad.png"
 cp -f "$ICON_SRC_DIR/AppIcon-83.5x83.5@2x.png" "$APP_PATH/AppIcon83.5x83.5@2x~ipad.png"
+# v39.6.4：补齐 iOS 通知横幅 / 通知中心的小尺寸图标（对应 CFBundleIconFiles 里的 AppIcon20x20 / 29x29 / 40x40）。
+# iOS 按 CFBundleIconFiles 的基准名自动拼 @2x/@3x 后缀取图，输出文件名去掉源文件名尺寸后的连字符；
+# 源文件不存在时跳过，避免 set -e 报错。
+for icon_spec in \
+  "AppIcon-20x20@2x.png:AppIcon20x20@2x.png" \
+  "AppIcon-20x20@3x.png:AppIcon20x20@3x.png" \
+  "AppIcon-29x29@2x.png:AppIcon29x29@2x.png" \
+  "AppIcon-29x29@3x.png:AppIcon29x29@3x.png" \
+  "AppIcon-40x40@2x.png:AppIcon40x40@2x.png" \
+  "AppIcon-40x40@3x.png:AppIcon40x40@3x.png"; do
+  icon_src="$ICON_SRC_DIR/${icon_spec%%:*}"
+  icon_dst="$APP_PATH/${icon_spec##*:}"
+  if [ -f "$icon_src" ]; then
+    cp -f "$icon_src" "$icon_dst"
+  fi
+done
 
 if [ ! -f "$APP_PATH/Assets.car" ] && [ ! -f "$APP_PATH/AppIcon60x60@2x.png" ]; then
   echo "构建产物缺少 AppIcon（未生成 Assets.car 且无兜底 PNG）" >&2
