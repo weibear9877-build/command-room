@@ -1517,14 +1517,23 @@ async fn poll_hark_reply(
   let mut last_emitted = String::new();
   let mut saw_change = pre_texts.is_none();
   let started_at = Instant::now();
-  let hard_deadline = started_at + Duration::from_secs(240);
-  let mut idle_deadline = started_at + Duration::from_secs(90);
+  let hard_deadline = started_at + Duration::from_secs(120);
+  let mut idle_deadline = started_at + Duration::from_secs(60);
   let mut settled_polls: u8 = 0;
   let mut prev_media_len: usize = 0;
+  let mut consecutive_poll_errors: u32 = 0;
+  let mut last_poll_err = String::new();
+  let mut effective_pre_poll_ok = pre_poll_ok;
+  let mut dynamic_before_ids: HashSet<String> = before_ids.clone();
+  let mut captured_fallback_baseline = pre_poll_ok;
+  let mut fallback_allowed_ids: HashSet<String> = HashSet::new();
 
   while Instant::now() < idle_deadline && Instant::now() < hard_deadline {
+    let mut got_poll_snapshot = false;
     match poll_hark_once_with_retry(client, proxy_url, cookie_header, cid, manager_id).await {
       Ok(Some(poll_json)) => {
+        consecutive_poll_errors = 0;
+        got_poll_snapshot = true;
         if let Some(frames) = poll_json.get("frames").and_then(|v| v.as_array()) {
           for fr in frames {
             if let Some(raw_str) = fr.as_str() {
@@ -1535,7 +1544,9 @@ async fn poll_hark_reply(
           }
         }
       }
-      Ok(None) => {}
+      Ok(None) => {
+        consecutive_poll_errors = 0;
+      }
       Err(err) => {
         if let Some(msg) = err.strip_prefix("NEEDS_AUTH:") {
           return ProtocolOutcome::NeedsAuth(msg.to_string());
@@ -1543,6 +1554,46 @@ async fn poll_hark_reply(
         if let Some(msg) = err.strip_prefix("BLOCKED:") {
           return ProtocolOutcome::FallbackWebView(msg.to_string());
         }
+        consecutive_poll_errors += 1;
+        last_poll_err = err;
+        if consecutive_poll_errors >= 5 {
+          let hint = if last_poll_err.contains("429") {
+            "Hark 轮询连续 5 次触发限流（HTTP 429），请稍后或更换代理节点后重试".to_string()
+          } else {
+            format!("Hark 轮询连续 5 次网络失败（{last_poll_err}），请检查代理节点或稍后重试")
+          };
+          return ProtocolOutcome::FallbackWebView(hint);
+        }
+      }
+    }
+
+    // v39.6.3：若发送前 pre_poll 失败，首帧只把“已完成的历史消息”记入排除集；
+    // 仍处于 streaming/running 状态的消息、以及后续轮次新出现的消息一律允许认领，避免漏抓真实新回复。
+    if !effective_pre_poll_ok && got_poll_snapshot {
+      for m in messages.values() {
+        let low = m.job_status.to_ascii_lowercase();
+        let active = m.is_streaming
+          || matches!(
+            low.as_str(),
+            "running" | "pending" | "queued" | "generating" | "searching" | "processing"
+          );
+        if active {
+          fallback_allowed_ids.insert(m.id.clone());
+        } else if !captured_fallback_baseline && expected_response_id != Some(m.id.as_str()) {
+          dynamic_before_ids.insert(m.id.clone());
+        }
+      }
+      if !captured_fallback_baseline {
+        captured_fallback_baseline = true;
+      } else {
+        for m in messages.values() {
+          if !dynamic_before_ids.contains(&m.id) && m.role.eq_ignore_ascii_case("assistant") {
+            fallback_allowed_ids.insert(m.id.clone());
+          }
+        }
+      }
+      if !fallback_allowed_ids.is_empty() {
+        effective_pre_poll_ok = true;
       }
     }
 
@@ -1553,14 +1604,14 @@ async fn poll_hark_reply(
     let prev_emitted_len = last_emitted.len();
     if let Some(outcome) = evaluate_hark_poll_state_inner(
       &messages,
-      before_ids,
+      &dynamic_before_ids,
       &mut last_emitted,
       &progress_tx,
       &mut idle_deadline,
       hard_deadline,
       guard,
       expected_response_id,
-      pre_poll_ok,
+      effective_pre_poll_ok,
     ) {
       match outcome {
         HarkPollDecision::NeedsApproval(partial_text, approval) => {
@@ -1598,11 +1649,11 @@ async fn poll_hark_reply(
       prev_media_len = 0;
     }
 
-    // v34：回复轮询间隔带随机浮动（原固定 300/450ms → 约 ±35%）
+    // v39.6.3：轮询降频（流式约 500ms，无输出 800–1200ms），减少 429 压力
     let sleep_ms = if !last_emitted.is_empty() {
-      crate::protocol_client::jitter_around_ms(300, 110)
+      crate::protocol_client::jitter_around_ms(500, 100)
     } else {
-      crate::protocol_client::jitter_around_ms(450, 160)
+      crate::protocol_client::jitter_around_ms(1000, 200)
     };
     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
   }
@@ -1651,7 +1702,11 @@ pub async fn send_and_poll_reply(
   let manager_id = Uuid::new_v4().hyphenated().to_string();
 
   let mut pre_poll_ok = false;
-  for _ in 0..2 {
+  let pre_poll_backoffs_ms = [0u64, 500u64, 1000u64];
+  for delay_ms in pre_poll_backoffs_ms {
+    if delay_ms > 0 {
+      tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     match poll_hark_once_with_retry(&mut client, proxy_url, cookie_header, &cid, &manager_id).await {
       Ok(Some(pre_json)) => {
         if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
