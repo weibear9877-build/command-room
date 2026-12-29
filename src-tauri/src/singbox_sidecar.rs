@@ -3409,7 +3409,8 @@ mod desktop_runtime {
       "http%3A%2F%2Fconnectivitycheck.gstatic.com%2Fgenerate_204",
     ];
     // v25.2：单节点整体测速截止 6s（并发 8），避免死节点串联 3 个探测 URL 拖到 18s
-    const NODE_TEST_DEADLINE: Duration = Duration::from_secs(6);
+    // v39.6.2：加入「预热后计第二次」，截止放宽到 8s
+    const NODE_TEST_DEADLINE: Duration = Duration::from_secs(8);
     const NODE_TEST_CONCURRENCY: usize = 8;
 
     let rt_dir = runtime_dir(app)?;
@@ -3502,7 +3503,23 @@ mod desktop_runtime {
                 let body: Value = resp.json().await.unwrap_or(Value::Null);
                 if status.is_success() {
                   if let Some(delay) = body.get("delay").and_then(|v| v.as_u64()).filter(|d| *d > 0) {
-                    final_res = Ok((delay, format!("节点连通 · 延迟 {delay}ms{suffix}")));
+                    // v39.6.2：预热后计第二次——首次已把节点连接跑热，立即用同一 api_url 再测一次；
+                    // 第二次成功取第二次延迟（去掉冷握手底噪），失败则平滑回退第一次延迟。
+                    let retry_url = format!(
+                      "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url={probe_encoded}&timeout=4000"
+                    );
+                    let warm_delay = match cli.get(&retry_url).send().await {
+                      Ok(retry_resp) if retry_resp.status().is_success() => {
+                        let retry_body: Value = retry_resp.json().await.unwrap_or(Value::Null);
+                        retry_body
+                          .get("delay")
+                          .and_then(|v| v.as_u64())
+                          .filter(|d| *d > 0)
+                      }
+                      _ => None,
+                    };
+                    let final_delay = warm_delay.unwrap_or(delay);
+                    final_res = Ok((final_delay, format!("节点连通 · 延迟 {final_delay}ms{suffix}")));
                     break;
                   }
                   final_res = Err("测速未返回有效延迟".to_string());

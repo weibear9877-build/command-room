@@ -6159,7 +6159,13 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
   let mut last_res: Option<ProxyTestResult> = None;
   for url in PROXY_LATENCY_PROBE_URLS {
     let (res, should_fallback) = probe_generate_204(&client, url, used_proxy).await;
-    if res.ok || !should_fallback {
+    if res.ok {
+      // v39.6.2：去掉冷握手底噪——首次探测已消费响应体、连接留在同一个 keep-alive 池里，
+      // 立刻对同一个 url 再测一次；第二次成功则返回第二次结果，失败（如远端未保持 keep-alive）平滑回退第一次。
+      let (warm_res, _) = probe_generate_204(&client, url, used_proxy).await;
+      return Ok(if warm_res.ok { warm_res } else { res });
+    }
+    if !should_fallback {
       return Ok(res);
     }
     last_res = Some(res);
