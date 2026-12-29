@@ -14,8 +14,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
@@ -3203,65 +3201,38 @@ async fn connect_muse_noise_with_refresh(
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
 
-    let mut base_ws_url = if attempt == 0 {
+    let request_id = Uuid::new_v4().hyphenated().to_string();
+    let mut ws_url = if attempt == 0 {
       resolve_noise_ws_url(&creds.gateway_url)
     } else {
       url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap()
     };
-    let Some(ws_host) = base_ws_url.host_str().map(ToString::to_string) else {
+    let Some(ws_host) = ws_url.host_str().map(ToString::to_string) else {
       last_ws_err = Some("Muse 网关地址缺少主机名".to_string());
       continue;
     };
-    let ws_port = base_ws_url.port_or_known_default().unwrap_or(443);
-    base_ws_url.set_query(None);
+    let ws_port = ws_url.port_or_known_default().unwrap_or(443);
+    {
+      let mut q = ws_url.query_pairs_mut();
+      q.append_pair("vm_id", &creds.vm_id);
+      q.append_pair("auth_token", &creds.auth_token);
+      if let Some(ref nt) = creds.notary_token {
+        q.append_pair("notary_token", nt);
+      }
+      q.append_pair("app_id", "hatch-web");
+      q.append_pair("request_id", &request_id);
+    }
 
-    // v39.6.2：Muse Noise WS 防 429 —— 每次握手都重新生成独立 request_id、重新建立该账号自己的
-    // 代理隧道；绝不跨账号共享任何 WS 连接 / 凭据 / vm_id。遇 429 仅在本账号本连接内按
-    // 1500ms / 3000ms 退避最多重试 2 次（每次都是全新的独立 tcp_stream 与独立请求）。
+    // v39.6.2：Muse Noise WS 遇 429 Too Many Requests 仅在本账号本次连接内做局部退避重试
+    // （最多重试 2 次，退避 1500ms / 3000ms）；每次重试都重新建立该账号自己的独立 tcp_stream，
+    // 沿用该账号原本的 ws_url / proxy_url / vm_id / auth_token / notary_token / request_id。
+    // 不改任何请求头，不引入任何全局状态或跨账号共享。
     let mut ws_connected = false;
     let mut rate_limit_exhausted = false;
     for ws_try in 0..3u32 {
       if ws_try > 0 {
         let backoff_ms = if ws_try == 1 { 1500 } else { 3000 };
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-      }
-      let request_id = Uuid::new_v4().hyphenated().to_string();
-      let mut ws_url = base_ws_url.clone();
-      {
-        let mut q = ws_url.query_pairs_mut();
-        q.append_pair("vm_id", &creds.vm_id);
-        q.append_pair("auth_token", &creds.auth_token);
-        if let Some(ref nt) = creds.notary_token {
-          q.append_pair("notary_token", nt);
-        }
-        q.append_pair("app_id", "hatch-web");
-        q.append_pair("request_id", &request_id);
-      }
-
-      // v39.6.2：握手请求补齐与网页端一致的基础请求头（Origin / User-Agent / Accept-Language /
-      // sec-ch-ua*），避免裸 WS 客户端特征触发 429。
-      let mut ws_request = match ws_url.as_str().into_client_request() {
-        Ok(r) => r,
-        Err(e) => {
-          last_ws_err = Some(format!("Muse Noise WS 请求构造失败: {e}"));
-          break;
-        }
-      };
-      {
-        let headers = ws_request.headers_mut();
-        headers.insert("Origin", HeaderValue::from_static(MUSE_ORIGIN));
-        headers.insert(
-          "Accept-Language",
-          HeaderValue::from_static(crate::protocol_identity::OVERSEAS_ACCEPT_LANGUAGE),
-        );
-        if let Ok(v) = HeaderValue::from_str(crate::fp_browser::protocol_chrome_ua()) {
-          headers.insert("User-Agent", v);
-        }
-        if let Ok(v) = HeaderValue::from_str(crate::fp_browser::protocol_sec_ch_ua()) {
-          headers.insert("sec-ch-ua", v);
-        }
-        headers.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
-        headers.insert("sec-ch-ua-platform", HeaderValue::from_static("\"Windows\""));
       }
 
       let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
@@ -3274,7 +3245,7 @@ async fn connect_muse_noise_with_refresh(
 
       match tokio::time::timeout(
         Duration::from_secs(12),
-        tokio_tungstenite::client_async_tls(ws_request, tcp_stream),
+        tokio_tungstenite::client_async_tls(ws_url.as_str(), tcp_stream),
       )
       .await
       {
@@ -3310,7 +3281,7 @@ async fn connect_muse_noise_with_refresh(
       break;
     }
     if rate_limit_exhausted {
-      // 仍 429：不再反复冲击网关，直接返回清晰的错误给上层回退 WebView。
+      // 仍 429：不再反复冲击网关，直接返回清晰错误给上层回退 WebView。
       return ProtocolOutcome::FallbackWebView(
         last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败: HTTP 429 Too Many Requests".to_string()),
       );
