@@ -107,7 +107,7 @@ export function useIosTabSwipe(
       }
       const target = ev.target as HTMLElement | null;
       if (target && typeof target.closest === "function") {
-        if (target.closest("input, textarea, select, .mac-switch, .modal-scrim, .ios-swipe-actions, .ios-add-menu")) {
+        if (target.closest("input, textarea, select, .mac-switch, .modal-scrim, .ios-swipe-actions, .ios-add-menu, .ios-sheet-scrim, .ios-batchbar, .ios-search-bar, .cue-avatar-modal-scrim")) {
           lock = "v";
           return;
         }
@@ -166,10 +166,27 @@ export function useIosTabSwipe(
   }, [enabled]);
 }
 
+/** v39.7：当前是否有可编辑控件聚焦（iOS 软键盘弹起的前提条件）。 */
+function iosHasEditableFocus(): boolean {
+  if (typeof document === "undefined") return false;
+  const el = document.activeElement as HTMLElement | null;
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const type = (el.getAttribute("type") || "text").toLowerCase();
+    return type !== "button" && type !== "checkbox" && type !== "radio" && type !== "file" && type !== "submit" && type !== "range";
+  }
+  return Boolean(el.isContentEditable);
+}
+
 /**
  * v37：iOS 键盘 / 可视视口适配。
  * 把 visualViewport 的可见高度与偏移写入 CSS 变量（--ios-vv-height / --ios-vv-top / --ios-kb-inset），
  * 并给 <html> 打上 data-ios-kb=1/0（键盘弹起时输入栏贴合键盘上方、不再额外垫底部安全区）。
+ * v39.7：WKWebView 弹软键盘时布局视口 window.innerHeight 会跟着变矮（vv.height === innerHeight），
+ * 旧算法 `innerHeight - vv.height - offsetTop` 恒为 0，data-ios-kb 永远落不到 1，输入栏仍垫着
+ * 8 + 34(安全区) px 空白顶高消息。改为记录「无键盘基准高度 baseH」，用 baseH − 当前可见底边 判定键盘弹起。
  */
 export function useIosViewportFit(enabled: boolean): void {
   useEffect(() => {
@@ -177,19 +194,40 @@ export function useIosViewportFit(enabled: boolean): void {
     const vv = window.visualViewport;
     const root = document.documentElement;
     let raf = 0;
+    let baseH = 0;
     const apply = () => {
       raf = 0;
       if (!vv) return;
       const h = Math.max(0, Math.round(vv.height));
       const top = Math.max(0, Math.round(vv.offsetTop));
+      const innerH = Math.max(0, Math.round(window.innerHeight || 0));
+      // 可见底边：取布局视口底边与可视视口底边中较小者（两种 WebView 行为都覆盖）。
+      const visibleBottom = innerH > 0 ? Math.min(innerH, h + top) : h + top;
+      // 基准高度：只在「更高」时才更新（键盘收起 / 旋转到更大尺寸时自动刷新）。
+      const tallest = Math.max(innerH, h + top);
+      if (tallest > baseH) baseH = tallest;
+      // 键盘高度（估算）：基准高度 − 当前可见底边。
+      const kb = Math.max(0, Math.round(baseH - visibleBottom));
       root.style.setProperty("--ios-vv-height", `${h}px`);
       root.style.setProperty("--ios-vv-top", `${top}px`);
-      const kb = Math.max(0, Math.round(window.innerHeight - h - top));
       root.style.setProperty("--ios-kb-inset", `${kb}px`);
-      root.dataset.iosKb = kb > 40 ? "1" : "0";
+      // 键盘弹起 = 视口明显变矮(>90px) 且 有输入控件聚焦（避免横屏/分屏缩小被误判）。
+      const open = kb > 90 && (iosHasEditableFocus() || top > 0);
+      const nextFlag = open ? "1" : "0";
+      if (root.dataset.iosKb !== nextFlag) root.dataset.iosKb = nextFlag;
     };
     const schedule = () => {
       if (!raf) raf = requestAnimationFrame(apply);
+    };
+    const onOrientation = () => {
+      // 旋转屏幕后重新采样基准高度（下一帧按当前 innerHeight 重新设定）。
+      baseH = 0;
+      schedule();
+    };
+    const onFocusChange = () => {
+      schedule();
+      // iOS 键盘动画约 250–350ms，补两帧确保最终高度生效。
+      window.setTimeout(schedule, 320);
     };
     apply();
     if (vv) {
@@ -197,6 +235,9 @@ export function useIosViewportFit(enabled: boolean): void {
       vv.addEventListener("scroll", schedule);
     }
     window.addEventListener("resize", schedule);
+    window.addEventListener("orientationchange", onOrientation);
+    document.addEventListener("focusin", onFocusChange, true);
+    document.addEventListener("focusout", onFocusChange, true);
     return () => {
       if (raf) cancelAnimationFrame(raf);
       if (vv) {
@@ -204,6 +245,9 @@ export function useIosViewportFit(enabled: boolean): void {
         vv.removeEventListener("scroll", schedule);
       }
       window.removeEventListener("resize", schedule);
+      window.removeEventListener("orientationchange", onOrientation);
+      document.removeEventListener("focusin", onFocusChange, true);
+      document.removeEventListener("focusout", onFocusChange, true);
       root.style.removeProperty("--ios-vv-height");
       root.style.removeProperty("--ios-vv-top");
       root.style.removeProperty("--ios-kb-inset");

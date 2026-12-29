@@ -21,8 +21,11 @@ import { useActivePoll } from "./activePoll";
 
 export type PlatformFilter = string;
 
-/** v37：iOS 微信风全屏四 Tab（消息 · 通讯录 · 同步 · 设置）。 */
+/** v39.7：iOS 微信风全屏四 Tab（消息 · 通讯录 · 同步 · 设置）。 */
 export type IosTab = "messages" | "contacts" | "sync" | "settings";
+
+/** v39.7：桌面端最左侧竖图标栅当前停留的页面（消息 / 通讯录）。 */
+export type DesktopSideMode = "messages" | "contacts";
 
 export type SettingsSection = "general" | "appearance" | "sync" | "kernel" | "mobileKernel" | "proxy" | "optimize" | "mediaCache";
 
@@ -67,6 +70,8 @@ export interface AppState {
   stageCleared: boolean;
   detailDrawerOpen: boolean;
   sidebarSearch: string;
+  /** v39.7：桌面端竖图标栅当前停留的「消息」还是「通讯录」（持久化到 localStorage）。 */
+  sideMode: DesktopSideMode;
   theme: ThemeMode;
   cueAvatarPrefs: Record<string, string>;
   proxyHealth: Record<string, AccountProxyHealthResult>;
@@ -151,6 +156,25 @@ export const SIDEBAR_MAX_WIDTH = 420;
 export const SIDEBAR_DEFAULT_WIDTH = 278;
 const SIDEBAR_WIDTH_KEY = "commandroom.sidebarWidth.v1";
 const SIDEBAR_COLLAPSED_KEY = "commandroom.sidebarCollapsed.v1";
+const DESKTOP_SIDE_MODE_KEY = "maam.desktop.sideMode.v1";
+
+function loadDesktopSideMode(): DesktopSideMode {
+  try {
+    return localStorage.getItem(DESKTOP_SIDE_MODE_KEY) === "contacts" ? "contacts" : "messages";
+  } catch {
+    return "messages";
+  }
+}
+
+/** v39.7：切换桌面左侧栅「消息 / 通讯录」并记住选择。 */
+export function setSideMode(mode: DesktopSideMode): void {
+  try {
+    localStorage.setItem(DESKTOP_SIDE_MODE_KEY, mode);
+  } catch {
+    // ignore
+  }
+  if (state.sideMode !== mode) setState({ sideMode: mode });
+}
 
 const initialSplit = loadSplitLayout();
 const initialSidebar = loadSidebarWidth();
@@ -289,6 +313,7 @@ let state: AppState = {
   stageCleared: false,
   detailDrawerOpen: false,
   sidebarSearch: "",
+  sideMode: loadDesktopSideMode(),
   theme: loadSavedTheme(),
   cueAvatarPrefs: loadCueAgentAvatarPrefs(),
   proxyHealth: {},

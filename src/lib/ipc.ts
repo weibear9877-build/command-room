@@ -293,6 +293,9 @@ export const resolveDirectApproval = (providerId: string, uuid: string, msgId: s
   call<ManagerSnapshot>("resolve_direct_approval", { providerId, uuid, msgId, decision });
 export const clearDirectChat = (providerId: string, uuid: string) =>
   call<ManagerSnapshot>("clear_direct_chat", { providerId, uuid });
+/** v39.7（第 13 项）：按消息 ID 删除单聊当前对话里的指定消息（只删本机，记入本机已删清单不同步给另一端）。 */
+export const deleteDirectMessages = (providerId: string, uuid: string, messageIds: string[]) =>
+  call<ManagerSnapshot>("delete_direct_messages", { providerId, uuid, messageIds });
 export const switchDirectChatTopic = (providerId: string, uuid: string, topicId: string) =>
   call<ManagerSnapshot>("switch_direct_chat_topic", { providerId, uuid, topicId });
 export const deleteDirectChatTopic = (providerId: string, uuid: string, topicId: string) =>
@@ -323,6 +326,11 @@ export const retryGroupMessage = (groupId: string, msgId: string, resumeCommande
 export const resolveGroupApproval = (groupId: string, msgId: string, decision: string, inputText?: string | null) =>
   call<ManagerSnapshot>("resolve_group_approval", { groupId, msgId, decision, inputText: inputText ?? null });
 export const clearGroupMessages = (groupId: string) => call<ManagerSnapshot>("clear_group_messages", { groupId });
+/** v39.7（第 13 项）：按消息 ID 删除群聊里的指定消息（只删本机，记入本机已删清单不同步给另一端）。 */
+export const deleteGroupMessages = (groupId: string, messageIds: string[]) =>
+  call<ManagerSnapshot>("delete_group_messages", { groupId, messageIds });
+/** v39.7（第 13 项）：清空本机已删清单（允许下次同步把本机删掉的账号与消息从另一端补回来）。 */
+export const clearLocalDeletedItems = () => call<ManagerSnapshot>("clear_local_deleted_items");
 export const startGroupNewTopic = (groupId: string, keepSharedContext: boolean) =>
   call<ManagerSnapshot>("start_group_new_topic", { groupId, keepSharedContext });
 export const stopGroupRelay = (groupId: string) => call<ManagerSnapshot>("stop_group_relay", { groupId });

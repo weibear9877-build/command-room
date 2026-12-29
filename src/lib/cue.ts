@@ -219,8 +219,39 @@ export interface CueAvatarPreset {
   bg?: string;
 }
 
+/** v39.7：Cue 官方 logo 同款机器人头像（蓝 / 白底 / 暗夜 三款，纯 SVG data URL，随主题不丢图）。 */
+export function buildCueBotAvatarDataUrl(bg: string, body: string, ink: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">` +
+    `<rect x="0" y="0" width="96" height="96" rx="22" fill="${bg}"/>` +
+    `<rect x="36" y="18" width="24" height="16" rx="6" fill="${body}"/>` +
+    `<rect x="10" y="46" width="14" height="20" rx="6" fill="${body}"/>` +
+    `<rect x="72" y="46" width="14" height="20" rx="6" fill="${body}"/>` +
+    `<rect x="22" y="28" width="52" height="54" rx="15" fill="${body}"/>` +
+    `<ellipse cx="40" cy="55" rx="11" ry="12" fill="#ffffff"/>` +
+    `<ellipse cx="40" cy="55" rx="5" ry="7" fill="${ink}"/>` +
+    `<path d="M55 46 L67 55 L55 64" fill="none" stroke="${ink}" stroke-width="6.6" stroke-linecap="round" stroke-linejoin="round"/>` +
+    `</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/** v39.7：Cue 账号级头像预设在 localStorage 里的 key 前缀（与 Cue Agent 头像共用同一份 cueAvatarPrefs）。 */
+export const CUE_ACCOUNT_AVATAR_PREFIX = "acct:";
+
+export function cueAccountAvatarUid(uuid?: string | null): string {
+  const u = (uuid ?? "").trim();
+  return u ? `${CUE_ACCOUNT_AVATAR_PREFIX}${u}` : "";
+}
+
+export function lookupCueAccountAvatarPref(prefs: Record<string, string>, uuid?: string | null): string {
+  const uid = cueAccountAvatarUid(uuid);
+  return uid ? prefs[uid] ?? "" : "";
+}
+
 export const CUE_AVATAR_PRESETS: CueAvatarPreset[] = [
   { id: "cue", label: "Cue 官方", img: "/logos/cue.png" },
+  { id: "cue-bot-blue", label: "官方蓝机器人", img: buildCueBotAvatarDataUrl("#ffffff", "#3d8bff", "#1f2430") },
+  { id: "cue-bot-solid", label: "官方蓝底", img: buildCueBotAvatarDataUrl("#3d8bff", "#ffffff", "#1f2430") },
+  { id: "cue-bot-dark", label: "官方暗夜", img: buildCueBotAvatarDataUrl("#1f2430", "#3d8bff", "#ffffff") },
   ...CUE_MASCOT_PRESET_SPECS.map((m) => ({
     id: m.id,
     label: m.label,
@@ -280,27 +311,44 @@ export interface CueAvatarRender {
   initial?: string;
 }
 
+/** v39.7：把一条头像预设字符串（img:dataUrl / mascot:color:shape:face / 预设 id）渲染成可展示的形态。 */
+export function renderCueAvatarPref(pref: string): CueAvatarRender | null {
+  if (!pref) return null;
+  if (pref.startsWith("img:")) {
+    return { kind: "img", src: pref.slice(4) };
+  }
+  const combo = parseCueMascotComboPref(pref);
+  if (combo) return { kind: "img", src: buildCueMascotDataUrl(combo.color, combo.shape, combo.face) };
+  const preset = CUE_AVATAR_PRESETS.find((p) => p.id === pref);
+  if (preset) {
+    if (preset.img) return { kind: "img", src: preset.img };
+    return { kind: "emoji", emoji: preset.emoji ?? "", bg: preset.bg ?? "#3b82f6" };
+  }
+  return null;
+}
+
+/** v39.7：Cue 账号级头像（点击 Cue 账号头像更换后存于 cueAvatarPrefs[`acct:<uuid>`]）；未设置返回 null。 */
+export function resolveCueAccountAvatar(prefs: Record<string, string>, accUuid?: string | null): CueAvatarRender | null {
+  const pref = lookupCueAccountAvatarPref(prefs, accUuid);
+  return pref ? renderCueAvatarPref(pref) : null;
+}
+
 export function resolveCueAgentAvatar(
   prefs: Record<string, string>,
   agentUid?: string | null,
   agentName?: string | null,
   isManus?: boolean,
-  official?: { iconType?: string | null; icon?: string | null; avatarUrl?: string | null }
+  official?: { iconType?: string | null; icon?: string | null; avatarUrl?: string | null },
+  /** v39.7：Cue 账号 uuid —— Agent 未单独设头像时回退到账号级头像（列表与聊天气泡保持一致）。 */
+  accountUuid?: string | null
 ): CueAvatarRender {
   const name = (agentName ?? "").trim();
   const pref = lookupCueAgentAvatarPref(prefs, agentUid, name);
-  if (pref.startsWith("img:")) {
-    return { kind: "img", src: pref.slice(4) };
-  }
-  if (pref) {
-    const combo = parseCueMascotComboPref(pref);
-    if (combo) return { kind: "img", src: buildCueMascotDataUrl(combo.color, combo.shape, combo.face) };
-    const preset = CUE_AVATAR_PRESETS.find((p) => p.id === pref);
-    if (preset) {
-      if (preset.img) return { kind: "img", src: preset.img };
-      return { kind: "emoji", emoji: preset.emoji ?? "", bg: preset.bg ?? "#3b82f6" };
-    }
-  }
+  const fromAgent = pref ? renderCueAvatarPref(pref) : null;
+  if (fromAgent) return fromAgent;
+  // v39.7：账号级头像（acct:<uuid>）优先于官方默认图标，保证「换了账号头像 → 气泡/列表同步变」。
+  const fromAccount = resolveCueAccountAvatar(prefs, accountUuid);
+  if (fromAccount) return fromAccount;
   const iconType = (official?.iconType ?? "").trim().toUpperCase();
   const iconRaw = (official?.icon ?? "").trim();
   if (iconType === "ICON_TYPE_CHARACTER") {
