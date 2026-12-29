@@ -8,6 +8,7 @@ import {
   closeIosChat,
   confirmAction,
   notifyInlineError,
+  setModal,
   switchToAccount,
   toggleDetailDrawer,
   useStore,
@@ -614,7 +615,17 @@ export function DirectChatPane({
             <div className="ios-chat-name">{displayName}</div>
             <div className="ios-chat-sub">{iosChatSubtitle}</div>
           </div>
-          <div className="ios-chat-spacer" />
+          <button
+            type="button"
+            className="ios-chat-more"
+            onClick={() =>
+              void setModal({ kind: "account", mode: "rename", providerId: acc.providerId, account: acc })
+            }
+            aria-label={t("账号设置")}
+            title={t("账号设置")}
+          >
+            <Icon name="more" size={20} />
+          </button>
         </header>
       ) : (
       <header className="pane-header">
