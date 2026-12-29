@@ -1,11 +1,11 @@
 {
   "extName": {
-    "message": "Command Room Browser Companion"
+    "message": "Alan Browser Companion"
   },
   "extDesc": {
-    "message": "Connect to local Command Room Desktop so Muse, Hark, Cue, Dot, Xiaodou and custom models can safely read pages and automate Chrome."
+    "message": "Connect to local Alan Desktop so Muse, Hark, Cue, Dot, Xiaodou and custom models can safely read pages and automate Chrome."
   },
   "actionTitle": {
-    "message": "Open Command Room Side Panel"
+    "message": "Open Alan Side Panel"
   }
 }
