@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Helm",
-  "mainBinaryName": "Helm",
-  "version": "39.6.5",
+  "productName": "Alan",
+  "mainBinaryName": "Alan",
+  "version": "39.7",
   "identifier": "com.commandroom.app",
   "build": {
     "beforeDevCommand": "npm run dev",
