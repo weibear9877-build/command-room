@@ -2245,7 +2245,6 @@ export const english = {
   "已读取文件 {0}（{1}）。请先填写上面的「备份口令」，再点「导入已选文件并合并」。": "Read {0} ({1}). Fill in the backup passphrase above, then tap “Import selected file & merge”.",
   "已读取文件 {0}（{1}），正在导入并合并…": "Read {0} ({1}), importing & merging…",
   "备份内容为空，请重新选择 .maam 文件": "Backup content is empty, please choose the .maam file again",
-  "消息提醒": "Message alerts",
   "新回复到达时触发本地提示、本地通知（已授权时）与轻量震动；关闭后不再提醒或震动，仅保留未读角标。未签名 iOS 版无远程后台推送。": "Shows a local prompt, local notification (if allowed) and light vibration when a new reply arrives. Turning it off stops alerts and vibration and keeps unread badges. The unsigned iOS build has no remote push.",
   "已授权本地通知：新回复到达时会弹本地通知并轻量震动": "Local notifications allowed: new replies will show a notification and light vibration",
   "系统通知权限被拒绝：仅保留轻量震动与未读角标（可在系统设置里重新允许通知）": "System notification permission denied: only light vibration and unread badges remain (you can re-allow notifications in system settings)",
