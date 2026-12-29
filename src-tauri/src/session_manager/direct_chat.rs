@@ -3665,7 +3665,7 @@ impl SessionManager {
             &mgr.auto_approve,
             true,
             initial_outcome,
-            Some(prog_tx),
+            Some(prog_tx.clone()),
           )
           .await
         } => Some(res),
