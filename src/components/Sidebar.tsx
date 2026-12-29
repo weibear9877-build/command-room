@@ -10,7 +10,6 @@ import {
   getState,
   HELM_ACCOUNT_MIME,
   notifyInlineError,
-  openSettings,
   parseSplitSlotKey,
   readAccountDragPayload,
   retestProxyLatencies,
@@ -859,7 +858,6 @@ export function Sidebar() {
   const splitSlots = useStore((s) => s.splitSlots);
   const switchingKey = useStore((s) => s.switchingKey);
   const unread = useStore((s) => s.unread);
-  const showDock = useStore((s) => s.showDock);
   const stageCleared = useStore((s) => s.stageCleared);
   const proxyLatency = useStore((s) => s.proxyLatency);
   const latencyTesting = useStore((s) => s.proxyLatencyTesting);
@@ -1837,12 +1835,6 @@ export function Sidebar() {
         </div>
       ) : null}
 
-      {!showDock ? (
-        <button type="button" className="sb-gear-btn" onClick={() => openSettings("general")} title={t("设置")}>
-          <Icon name="settings" size={15} />
-          <span>{t("设置")}</span>
-        </button>
-      ) : null}
       {ctxMenu ? <AccountContextMenu ctx={ctxMenu} snapshot={snapshot} onOpenWindow={handleOpenWindow} onClose={() => setCtxMenu(null)} /> : null}
       {cueAvatarAcc ? <CueAccountAvatarPicker acc={cueAvatarAcc} onClose={() => setCueAvatarAcc(null)} /> : null}
       {convMenu ? (

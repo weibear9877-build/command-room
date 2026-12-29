@@ -50,7 +50,6 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: "general", label: t("常规"), icon: "settings" },
   { id: "appearance", label: t("外观"), icon: "sun" },
-  { id: "sync", label: t("同步"), icon: "sync" },
   // v36.1：原「指纹内核」改名「电脑指纹内核」，正下方新增「手机指纹内核」（全软件唯一集中管理手机型号、预设与参数）。
   // v38：左栏图标换成「指纹 + 右下角小显示器 / 小手机角标」，一眼区分电脑与手机指纹内核。
   { id: "kernel", label: t("电脑指纹内核"), icon: "fingerprint-desktop" },
@@ -1188,6 +1187,33 @@ export function SettingsModal() {
   if (modal.kind !== "settings") return null;
   const section = modal.section;
   const go = (next: SettingsSection) => setState({ modal: { kind: "settings", section: next } });
+
+  // v39.6.2：设置里不再有「同步」项；从左栏同步按钮进来时是独立的「同步」弹窗（无左侧设置导航）。
+  if (section === "sync") {
+    return (
+      <Modal onClose={closeModal} width={860} className="settings-modal" dismissable>
+        <div className="settings-shell">
+          <section className="settings-content">
+            <div className="settings-head">
+              <span className="settings-head-title">{t("同步")}</span>
+              <button type="button" className="modal-x" onClick={closeModal} aria-label={t("关闭")}>
+                ×
+              </button>
+            </div>
+            <div className="settings-body">
+              <SyncPane />
+            </div>
+            <div className="settings-foot-simple">
+              <button type="button" className="btn" onClick={closeModal}>
+                {t("关闭")}
+              </button>
+            </div>
+          </section>
+        </div>
+      </Modal>
+    );
+  }
+
   const activeItem = NAV_ITEMS.find((n) => n.id === section) ?? NAV_ITEMS[0];
 
   return (
@@ -1218,7 +1244,6 @@ export function SettingsModal() {
           <div className="settings-body">
             {section === "general" ? <GeneralPane onSaved={() => {}} /> : null}
             {section === "appearance" ? <AppearancePane /> : null}
-            {section === "sync" ? <SyncPane /> : null}
             {section === "kernel" ? (
               <div className="settings-pane">
                 <KernelModal />

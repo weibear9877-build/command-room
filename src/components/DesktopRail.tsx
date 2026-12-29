@@ -5,14 +5,13 @@ import { t } from "../i18n";
 /**
  * v39.7（第 12 项）：桌面端最左侧 52px 竖图标栏（仿 PC 微信 / Pickle 竖栏）。
  * - 上半区：消息（带总未读红点角标）/ 通讯录 —— 切换侧栏显示「最近会话」或「通讯录」；
- * - 底部：同步（独立按钮，带已连接绿点 / 未连接灰点，直达设置→同步）/ 设置（打开 SettingsModal）；
+ * - 紧随其后：同步（独立按钮，打开独立的「同步」弹窗）/ 设置（打开 SettingsModal）；
  * - 图标直接复用 iOS 底栏的 IosTabIcon（细线 / 选中填充同一套），双端视觉统一。
  * 仅桌面端（非 platform-ios）渲染，iOS 仍用 IosShell 的底部 Tab 栏。
  */
 export function DesktopRail() {
   const sideMode = useStore((s) => s.sideMode);
   const unread = useStore((s) => s.unread);
-  const snapshot = useStore((s) => s.snapshot);
   const modal = useStore((s) => s.modal);
 
   let totalUnread = 0;
@@ -20,13 +19,6 @@ export function DesktopRail() {
     if (v > 0 && (k.startsWith("acc:") || k.startsWith("group:"))) totalUnread += v;
   }
 
-  const cf = snapshot?.cfSyncStatus;
-  const webdav = snapshot?.settings?.webdav;
-  const syncConnected = Boolean(
-    cf?.connected ||
-      snapshot?.settings?.cfSync?.enabled ||
-      (webdav?.gdriveRefreshToken?.trim() && webdav?.gdriveClientId?.trim())
-  );
   const settingsOpen = modal.kind === "settings";
   const syncActive = settingsOpen && modal.section === "sync";
   const settingsActive = settingsOpen && modal.section !== "sync";
@@ -62,17 +54,12 @@ export function DesktopRail() {
         <button
           type="button"
           className={`rail-btn ${syncActive ? "active" : ""}`}
-          title={syncConnected ? t("同步（已连接）") : t("同步（未连接）")}
+          title={t("同步")}
           aria-label={t("同步")}
           data-rail="sync"
           onClick={() => openSettings("sync")}
         >
           <IosTabIcon name="sync" size={22} active={syncActive} />
-          <span
-            className={`rail-dot ${syncConnected ? "on" : ""}`}
-            title={syncConnected ? t("已连接") : t("未连接")}
-            aria-hidden="true"
-          />
         </button>
         <button
           type="button"
