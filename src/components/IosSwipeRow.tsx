@@ -70,8 +70,8 @@ export function IosSwipeRow({
       const dx = t.clientX - startX;
       const dy = t.clientY - startY;
       if (lock === "") {
-        if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
-        if (Math.abs(dy) >= Math.abs(dx)) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        if (Math.abs(dy) * 1.2 >= Math.abs(dx)) {
           lock = "v";
           return;
         }
@@ -112,7 +112,11 @@ export function IosSwipeRow({
   const offset = dragX !== null ? dragX : open ? -totalW : 0;
   return (
     <div className={`ios-swipe-row ${className}`}>
-      <div className="ios-swipe-actions" aria-hidden={!open}>
+      <div
+        className="ios-swipe-actions"
+        aria-hidden={!open}
+        style={{ visibility: open || dragX !== null ? "visible" : "hidden" }}
+      >
         {actions.map((a) => (
           <button
             key={a.key}

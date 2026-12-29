@@ -266,12 +266,13 @@ function IosTopBar({
         {refreshBtn}
         <button
           type="button"
-          className={`ios-topbar-text-btn ${batchMode ? "active" : ""}`}
+          className="ios-topbar-btn"
           title={batchMode ? t("退出多选") : t("多选")}
+          aria-label={batchMode ? t("退出多选") : t("多选")}
           aria-pressed={batchMode}
           onClick={onToggleBatch}
         >
-          {batchMode ? t("退出") : t("多选")}
+          <Icon name={batchMode ? "close" : "check"} size={17} />
         </button>
       </>
     );
