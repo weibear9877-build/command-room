@@ -74,15 +74,16 @@ text = text.replace("      PRODUCT_NAME: 叠号\n", "      PRODUCT_NAME: Account
 if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        CFBundleDisplayName: Helm\n        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDisplayName: Alan\n        LSRequiresIPhoneOS: true\n",
         1,
     )
-# v36.2：iOS 屏幕上的 App 名称统一从「叠号」改为 Helm（兼容 tauri ios init 生成的旧模板）。
-text = re.sub(r"(?m)^(\s*CFBundleDisplayName:\s*).*$", r"\1Helm", text)
-if "        CFBundleName: Helm\n" not in text and "        CFBundleName:" not in text:
+# v39.7：iOS 屏幕上的 App 名称统一为 Alan（兼容 tauri ios init 生成的旧模板）。
+text = re.sub(r"(?m)^(\s*CFBundleDisplayName:\s*).*$", r"\1Alan", text)
+text = re.sub(r"(?m)^(\s*CFBundleName:\s*).*$", r"\1Alan", text)
+if "        CFBundleName: Alan\n" not in text and "        CFBundleName:" not in text:
     text = text.replace(
-        "        CFBundleDisplayName: Helm\n",
-        "        CFBundleDisplayName: Helm\n        CFBundleName: Helm\n",
+        "        CFBundleDisplayName: Alan\n",
+        "        CFBundleDisplayName: Alan\n        CFBundleName: Alan\n",
         1,
     )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
