@@ -150,7 +150,7 @@ export function ManageModal() {
     if (busy) return;
     setConfirm({
       title: t("移除账号"),
-      message: t("确定移除「{0}」吗？只会从 Helm 移除该账号，不会删除远端平台账号，且无法撤销。", alias),
+      message: t("确定移除「{0}」吗？只会从 Alan 移除该账号，不会删除远端平台账号，且无法撤销。", alias),
       confirmLabel: t("移除"),
       danger: true,
       run: () => {
@@ -181,7 +181,7 @@ export function ManageModal() {
     setConfirm({
       title: t("批量删除账号"),
       message: t(
-        "确定移除选中的 {0} 个账号吗？只会从 Helm 移除，不会删除远端平台账号，且无法撤销。",
+        "确定移除选中的 {0} 个账号吗？只会从 Alan 移除，不会删除远端平台账号，且无法撤销。",
         targets.length
       ),
       confirmLabel: t("移除 {0} 个账号", targets.length),
@@ -277,7 +277,7 @@ export function ManageModal() {
     setConfirm({
       title: t("删除自定义平台"),
       message: t(
-        "确定删除自定义平台「{0}」吗？会同时移除该平台下的 {1} 个账号条目（仅从 Helm 本机移除，不会删除远端网站账号），且无法撤销。",
+        "确定删除自定义平台「{0}」吗？会同时移除该平台下的 {1} 个账号条目（仅从 Alan 本机移除，不会删除远端网站账号），且无法撤销。",
         rec.name,
         count
       ),

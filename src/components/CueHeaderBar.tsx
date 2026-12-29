@@ -10,7 +10,6 @@ import {
   CUE_MASCOT_FACES,
   CUE_MASCOT_SHAPES,
   buildCueMascotDataUrl,
-  cueAccountAvatarUid,
   cueMascotComboPref,
   lookupCueAgentAvatarPref,
   parseCueMascotComboPref,
@@ -21,7 +20,7 @@ import {
   type CueOpenTab,
 } from "../lib/cue";
 import { Icon } from "./Icons";
-import { Spinner } from "./common";
+import { appPortalTarget, Spinner } from "./common";
 import { t, tBackend } from "../i18n";
 
 export function CueAgentAvatar({
@@ -31,7 +30,6 @@ export function CueAgentAvatar({
   isManus,
   official,
   size = 22,
-  accountUuid,
 }: {
   prefs: Record<string, string>;
   uid?: string | null;
@@ -39,10 +37,8 @@ export function CueAgentAvatar({
   isManus?: boolean;
   official?: { iconType?: string | null; icon?: string | null; avatarUrl?: string | null };
   size?: number;
-  /** v39.7：Cue 账号 uuid（Agent 未单独设头像时回退到账号级头像 acct:<uuid>）。 */
-  accountUuid?: string | null;
 }) {
-  const av = resolveCueAgentAvatar(prefs, uid, name, isManus, official, accountUuid);
+  const av = resolveCueAgentAvatar(prefs, uid, name, isManus, official);
   if (av.kind === "img") return <img src={av.src} alt="" className="cue-agent-avatar-img" style={{ width: size, height: size }} draggable={false} />;
   if (av.kind === "emoji")
     return (
@@ -227,19 +223,46 @@ export function CueAvatarPicker({
 }
 
 /**
- * v39.7：Cue 账号头像弹窗（桌面侧栏 + iOS 通讯录/消息列表点击 Cue 账号头像打开）。
- * 复用 CueAvatarPicker（预设 + 官方吉祥物 DIY + 图片 URL / 上传），存储写 cueAvatarPrefs[`acct:<uuid>`]；
- * 通过 portal 挂到 body，避免被 iOS Tab 栏 / 滚动容器裁剪。
+ * v39.7：Cue 头像弹窗（桌面侧栏 / 会话顶栏 + iOS 消息与通讯录点击 Cue 账号头像打开）。
+ * 第一步列出该账号下每个 Cue Agent（各自头像独立），点任意 Agent 进入 CueAvatarPicker
+ * （预设 + 官方吉祥物 DIY + 图片 URL / 上传），保存写入 cueAvatarPrefs[agentUid]——
+ * 每个 Agent 独立设置、独立保存、互不串扰，绝不再写账号级 acct:<uuid>。
+ * 通过 portal 挂到 .app 直接子级，双端自适应不裁切。
  */
-export function CueAccountAvatarPicker({ acc, onClose }: { acc: AccountRecord; onClose: () => void }) {
+export function CueAgentAvatarModal({ acc, onClose }: { acc: AccountRecord; onClose: () => void }) {
+  const liveAcc =
+    useStore((s) => s.snapshot?.accounts.find((a) => a.providerId === acc.providerId && a.uuid === acc.uuid)) ?? acc;
+  const prefs = useStore((s) => s.cueAvatarPrefs);
+  const [selected, setSelected] = useState<{ uid: string; name: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const agents = useMemo(
+    () => (liveAcc.cueAgents ?? []).filter((a) => !a.isChannel && (a.agentUid ?? "").trim() !== ""),
+    [liveAcc.cueAgents]
+  );
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") onClose();
+      if (ev.key !== "Escape") return;
+      if (selected) setSelected(null);
+      else onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  if (typeof document === "undefined") return null;
+  }, [onClose, selected]);
+  const target = appPortalTarget();
+  if (!target) return null;
+  const syncAgents = async () => {
+    if (busy) return;
+    setBusy(true);
+    setErr("");
+    try {
+      acceptSnapshot(await api.syncCueAgents(liveAcc.uuid));
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   return createPortal(
     <div
       className="cue-avatar-modal-scrim"
@@ -247,18 +270,63 @@ export function CueAccountAvatarPicker({ acc, onClose }: { acc: AccountRecord; o
         if (ev.target === ev.currentTarget) onClose();
       }}
     >
-      <div className="cue-avatar-modal-card" role="dialog" aria-modal="true" aria-label={t("选择头像")}>
-        <CueAvatarPicker
-          state={{
-            uid: cueAccountAvatarUid(acc.uuid),
-            name: "",
-            displayName: localizeAccountAlias(acc.alias),
-          }}
-          onClose={onClose}
-        />
+      <div
+        className="cue-avatar-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label={selected ? t("选择「{0}」的头像", selected.name) : t("选择要换头像的 Agent")}
+      >
+        {selected ? (
+          <>
+            <button type="button" className="mini-link cue-agent-picker-back" onClick={() => setSelected(null)}>
+              ‹ {t("返回 Agent 列表")}
+            </button>
+            <CueAvatarPicker state={{ uid: selected.uid, name: selected.name, displayName: selected.name }} onClose={onClose} />
+          </>
+        ) : (
+          <div className="cue-agent-avatar-list">
+            <div className="cue-agent-avatar-list-head">
+              <span>{t("选择「{0}」的 Agent 头像", localizeAccountAlias(liveAcc.alias))}</span>
+              <button type="button" className="mini-link" onClick={onClose}>
+                {t("关闭")}
+              </button>
+            </div>
+            <div className="cue-agent-avatar-list-sub">{t("每个 Cue Agent 的头像独立保存、互不影响")}</div>
+            {agents.length === 0 ? (
+              <div className="cue-agent-avatar-empty">
+                <span>{t("还没有拉取到该 Cue 账号的 Agent 列表")}</span>
+                <button type="button" className="btn sm" disabled={busy} onClick={() => void syncAgents()}>
+                  {busy ? t("同步中…") : t("同步 Agent")}
+                </button>
+              </div>
+            ) : (
+              agents.map((ag) => (
+                <button
+                  key={ag.agentUid}
+                  type="button"
+                  className="cue-agent-avatar-row"
+                  onClick={() => setSelected({ uid: ag.agentUid, name: ag.name })}
+                >
+                  <CueAgentAvatar
+                    prefs={prefs}
+                    uid={ag.agentUid}
+                    name={ag.name}
+                    isManus={ag.isManus}
+                    official={{ iconType: ag.iconType, icon: ag.icon, avatarUrl: ag.avatarUrl }}
+                    size={34}
+                  />
+                  <span className="cue-agent-avatar-row-name">{ag.name}</span>
+                  <span className="cue-agent-avatar-row-tag">{ag.isCustom ? t("自定义") : ag.isManus ? "Manus" : "Agent"}</span>
+                  <span className="cue-agent-avatar-row-action">{t("换头像")} ›</span>
+                </button>
+              ))
+            )}
+            {err ? <div className="cue-agent-avatar-err">{err}</div> : null}
+          </div>
+        )}
       </div>
     </div>,
-    document.body
+    target
   );
 }
 
@@ -654,7 +722,7 @@ export function CueHeaderBar({ acc, snapshot }: { acc: AccountRecord; snapshot: 
                       <button
                         type="button"
                         className="cue-avatar-btn"
-                        title={t("点击更换头像")}
+                        title={t("点击更换该 Agent 头像")}
                         onClick={(ev) => {
                           ev.stopPropagation();
                           setAvatarPicker({ uid: ag.agentUid, name: ag.name });

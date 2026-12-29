@@ -883,7 +883,7 @@ function IosProtocolOnlyStage({ acc, provider, snapshot }: { acc: AccountRecord;
           </div>
           <div className="ios-proto-desc">
             {isPickle
-              ? t("手机端不支持 Pickle 登录（短信与谷歌授权均不提供）。请在电脑端 Helm 登录 Pickle，保持电脑端在线自动续票，iPhone 端用同步过来的 5 分钟短票直接发消息；短票过期时仍可查看全部历史记录。")
+              ? t("手机端不支持 Pickle 登录（短信与谷歌授权均不提供）。请在电脑端 Alan 登录 Pickle，保持电脑端在线自动续票，iPhone 端用同步过来的 5 分钟短票直接发消息；短票过期时仍可查看全部历史记录。")
               : t("请在电脑端指纹浏览器登录后同步账号（谷歌云盘 / Cloudflare 实时同步均可）；iPhone 端不再打开网页聊天与网页弹窗。")}
           </div>
           <div className="ios-proto-acc">
@@ -943,14 +943,14 @@ export function Stage() {
 
   if (!snapshot) return <main className="stage" />;
 
-  // v33.0：单屏顶栏 × 清空右侧舞台 —— 只显示钦银信标图标 + Helm，不动任何后台账号与浏览器窗口。
+  // v33.0：单屏顶栏 × 清空右侧舞台 —— 只显示 Alan 图标 + 名称，不动任何后台账号与浏览器窗口。
   if (stageCleared) {
     return (
       <main className="stage">
         <div className="stage-empty helm-rest">
           <div className="helm-rest-inner">
             <img src="/logos/app-logo.png" alt="" className="helm-rest-logo" draggable={false} />
-            <div className="helm-rest-name">Helm</div>
+            <div className="helm-rest-name">Alan</div>
           </div>
         </div>
       </main>

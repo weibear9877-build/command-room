@@ -24,7 +24,7 @@ import { Icon } from "./Icons";
 import { IosTabBar } from "./IosTabBar";
 import { IosSwipeRow, type IosSwipeAction } from "./IosSwipeRow";
 import { IosSettingsPane, iosSettingsSubTitle, type IosSettingsSub } from "./IosSettingsPane";
-import { CueAccountAvatarPicker } from "./CueHeaderBar";
+import { CueAgentAvatarModal } from "./CueHeaderBar";
 import { SyncPane } from "./SyncPane";
 import { Stage } from "./Stage";
 import { t, tBackend } from "../i18n";
@@ -214,7 +214,7 @@ function IosTopBar({
   batchMode: boolean;
   onToggleBatch: () => void;
 }) {
-  let title = "Helm";
+  let title = "Alan";
   let left: React.ReactNode = null;
   let right: React.ReactNode = null;
   const searchBtn = (
@@ -242,7 +242,7 @@ function IosTopBar({
     </button>
   );
   if (tab === "messages") {
-    title = "Helm";
+    title = "Alan";
     right = (
       <>
         {searchBtn}
@@ -1014,7 +1014,7 @@ function IosContactsTab({
               <div className="ios-sheet-title">{t("删除账号")}</div>
               <div className="ios-sheet-desc">
                 {t(
-                  "「{0}」：将从 Helm 移除该账号，并同时清除本机聊天记录与登录凭据（Cookie / 代理 / 指纹资料），不可恢复；不会删除远端平台账号。",
+                  "「{0}」：将从 Alan 移除该账号，并同时清除本机聊天记录与登录凭据（Cookie / 代理 / 指纹资料），不可恢复；不会删除远端平台账号。",
                   localizeAccountAlias(deleteTarget.acc.alias)
                 )}
               </div>
@@ -1443,7 +1443,7 @@ export function IosShell() {
         </>
       )}
       {cueAvatarTarget ? (
-        <CueAccountAvatarPicker acc={cueAvatarTarget} onClose={() => setCueAvatarTarget(null)} />
+        <CueAgentAvatarModal acc={cueAvatarTarget} onClose={() => setCueAvatarTarget(null)} />
       ) : null}
     </div>
   );

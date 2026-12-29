@@ -20,9 +20,22 @@ import {
   type HelmMediaDragPayload,
 } from "../lib/media";
 import { formatChatDividerTime, formatFileBytes, shouldShowChatTimeDivider } from "../lib/format";
-import { resolveCueAccountAvatar, resolveCueAgentAvatar } from "../lib/cue";
+import { resolveCueAgentAvatar } from "../lib/cue";
 import { localizeAccountAlias, resolveAccountAvatarUrl } from "../lib/quota";
 import { renderMarkdown, stripInternalWidgetTags } from "../lib/markdown";
+
+/** v39.7：旧版「已送达但拉取无回复」会落 error 文案，前端按中性「收到，主人」展示（新版本后端已直接落 Ok 回复）。 */
+const DELIVERED_NO_REPLY_ERRORS = new Set([
+  "Cue 未返回有效回复",
+  "Hark 协议拉取回复超时，请稍后重试或切回网页会话",
+  "Muse 原生协议暂未收到完整回复（可能服务端处理超时或长连接中断），请点击「同步回复」或稍后重试",
+  "Dot 暂未返回有效回复，建议稍后重试",
+  "Dot 聊天房间暂未返回回复，请稍后重试",
+  "Gemini 未返回有效内容，请检查代理或重新导入 Cookie",
+  "小豆未返回有效文本内容",
+  "等待 Pickle 回复超时",
+  "Pickle 实时流已断开",
+]);
 import { sanitizeDocSnippet } from "../lib/attachments";
 import { IosSheet, ProviderLogo, Spinner } from "./common";
 import { Icon } from "./Icons";
@@ -470,8 +483,10 @@ const MessageBubble = React.memo(function MessageBubble({
 
   const isCue = providerId === "cue";
   const isManualStop = msg.status === "error" && ["已手动停止生成", "已停止生成"].includes((msg.error ?? "").trim());
-  const isCueDeliveredNoReply = isCue && msg.status === "error" && (msg.error ?? "").trim() === "Cue 未返回有效回复";
-  const isError = msg.status === "error" && !isManualStop && !isCueDeliveredNoReply;
+  // v39.7：全协议统一——服务端已接收消息但拉取回复为空/超时的历史旧记录（后端现在直接落「收到，主人」，
+  // 这里兼容旧数据）：不标红「发送失败」，中性显示「收到，主人」。
+  const isDeliveredNoReply = msg.status === "error" && DELIVERED_NO_REPLY_ERRORS.has((msg.error ?? "").trim());
+  const isError = msg.status === "error" && !isManualStop && !isDeliveredNoReply;
   const isCueGroupChat = isCue && Boolean(cueActiveAgent?.isChannel);
 
   // v39.2：气泡发送者 / 全文（user 分支与 assistant 分支各自在 return 前写入 sender）
@@ -726,7 +741,7 @@ const MessageBubble = React.memo(function MessageBubble({
       senderProfile ??
       cueAgents?.find((a) => a.name === senderLabel) ??
       (cueActiveAgent && cueActiveAgent.name === senderLabel ? cueActiveAgent : undefined);
-    const av = resolveCueAgentAvatar(cueAvatarPrefs, prof?.agentUid, senderLabel, prof?.isManus, prof, accountUuid);
+    const av = resolveCueAgentAvatar(cueAvatarPrefs, prof?.agentUid, senderLabel, prof?.isManus, prof);
     bubbleAvatar =
       av.kind === "img" ? (
         <img src={av.src} alt="" className="msg-avatar-img" />
@@ -779,7 +794,7 @@ const MessageBubble = React.memo(function MessageBubble({
     isCueGroupChat &&
     !msg.content.trim() &&
     (msg.media?.length ?? 0) === 0 &&
-    (msg.status === "sending" || msg.status === "streaming" || isManualStop || isCueDeliveredNoReply)
+    (msg.status === "sending" || msg.status === "streaming" || isManualStop || isDeliveredNoReply)
   ) {
     return null;
   }
@@ -874,7 +889,7 @@ const MessageBubble = React.memo(function MessageBubble({
             </div>
           ) : null}
           {!displayContent.trim() && media.length === 0 ? (
-            isCueDeliveredNoReply ? (
+            isDeliveredNoReply ? (
               <div className="msg-text neutral">{t("收到，主人")}</div>
             ) : isManualStop ? (
               <div className="msg-text neutral">{t("已停止生成")}</div>
@@ -1235,8 +1250,6 @@ export function MessageList({
   onQuote,
   onDeleteMessages,
 }: MessageListProps) {
-  // v39.7：Cue 账号级自定义头像（cueAvatarPrefs[`acct:<uuid>`]）用于群聊成员头像单元格。
-  const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(CHAT_PAGE_SIZE);
   const [older, setOlder] = useState<GroupChatMessage[]>([]);
@@ -1435,9 +1448,8 @@ export function MessageList({
     const acc = snapshot.accounts.find((a) => a.providerId === sender.providerId && a.uuid === sender.uuid);
     const prov = snapshot.providers.find((p) => p.id === sender.providerId);
     const name = acc ? localizeAccountAlias(acc.alias) : (msg.senderName || sender.uuid.slice(0, 6));
-    // v39.7：Cue 账号级自定义头像也应用到群聊成员头像单元格（与侧栏/通讯录一致）。
-    const cueAv = acc && acc.providerId === "cue" ? resolveCueAccountAvatar(cueAvatarPrefs, acc.uuid) : null;
-    const avatarUrl = cueAv?.kind === "img" ? cueAv.src ?? "" : acc ? (resolveAccountAvatarUrl(acc) ?? "") : "";
+    // v39.7：群聊成员头像单元格只显示账号自身头像/首字母（Cue 头像改为每个 Agent 独立，不再有账号级覆盖）。
+    const avatarUrl = acc ? (resolveAccountAvatarUrl(acc) ?? "") : "";
     const providerShort = prov?.shortName ?? sender.providerId;
     const initial = Array.from(name.trim())[0]?.toUpperCase() || "AI";
     const key = `${sender.providerId}|${sender.uuid}|${name}|${providerShort}|${initial}|${avatarUrl}`;

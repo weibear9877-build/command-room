@@ -46,7 +46,7 @@ import {
   type GroupAvatarCell,
 } from "./common";
 import { Icon } from "./Icons";
-import { CueAccountAvatarPicker } from "./CueHeaderBar";
+import { CueAgentAvatarModal } from "./CueHeaderBar";
 import { t, tBackend } from "../i18n";
 
 const PINNED_KEY = "maam.desktop.pinnedIds";
@@ -760,7 +760,7 @@ function AccountContextMenu({
           onClose();
           confirmAction(
             t("移除账号"),
-            t("确定移除「{0}」吗？只会从 Helm 移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
+            t("确定移除「{0}」吗？只会从 Alan 移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
             t("移除"),
             true,
             () => {
@@ -863,7 +863,6 @@ export function Sidebar() {
   const latencyTesting = useStore((s) => s.proxyLatencyTesting);
   const fpRunningUuids = useStore((s) => s.fpRunningUuids);
   const hiddenProviders = useStore((s) => s.hiddenProviders);
-  const cueAvatarPrefs = useStore((s) => s.cueAvatarPrefs);
   const sideMode = useStore((s) => s.sideMode);
   // v39.7：Cue 账号头像选择器（点击侧栏 Cue 账号头像打开）。
   const [cueAvatarAcc, setCueAvatarAcc] = useState<AccountRecord | null>(null);
@@ -1224,7 +1223,7 @@ export function Sidebar() {
   const handleRemove = useCallback((acc: AccountRecord) => {
     confirmAction(
       t("移除账号"),
-      t("确定移除「{0}」吗？只会从 Helm 移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
+      t("确定移除「{0}」吗？只会从 Alan 移除该账号，不会删除远端平台账号。", localizeAccountAlias(acc.alias)),
       t("移除"),
       true,
       () => {
@@ -1447,7 +1446,7 @@ export function Sidebar() {
     return (
       <GroupRow
         key={g.id}
-        avatarCells={groupAvatarCells(snapshot, g, cueAvatarPrefs)}
+        avatarCells={groupAvatarCells(snapshot, g)}
         group={g}
         active={snapshot.activeGroupId === g.id}
         preview={preview}
@@ -1523,7 +1522,7 @@ export function Sidebar() {
         }}
       >
         {isGroup && c.group ? (
-          <GroupAvatarCells cells={groupAvatarCells(snapshot, c.group, cueAvatarPrefs)} />
+          <GroupAvatarCells cells={groupAvatarCells(snapshot, c.group)} />
         ) : accTarget ? (
           <AccountAvatar
             acc={accTarget}
@@ -1827,7 +1826,7 @@ export function Sidebar() {
                 if (accs.length === 0) return;
                 confirmAction(
                   t("批量移除账号"),
-                  t("确定移除选中的 {0} 个账号吗？只会从 Helm 移除，不会删除远端平台账号，且无法撤销。", accs.length),
+                  t("确定移除选中的 {0} 个账号吗？只会从 Alan 移除，不会删除远端平台账号，且无法撤销。", accs.length),
                   t("移除 {0} 个账号", accs.length),
                   true,
                   () => {
@@ -1856,7 +1855,7 @@ export function Sidebar() {
       ) : null}
 
       {ctxMenu ? <AccountContextMenu ctx={ctxMenu} snapshot={snapshot} onOpenWindow={handleOpenWindow} onClose={() => setCtxMenu(null)} /> : null}
-      {cueAvatarAcc ? <CueAccountAvatarPicker acc={cueAvatarAcc} onClose={() => setCueAvatarAcc(null)} /> : null}
+      {cueAvatarAcc ? <CueAgentAvatarModal acc={cueAvatarAcc} onClose={() => setCueAvatarAcc(null)} /> : null}
       {convMenu ? (
         <ConvContextMenu
           ctx={convMenu}

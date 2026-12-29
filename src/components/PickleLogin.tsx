@@ -5,7 +5,7 @@ import { acceptSnapshot, closeModal, useStore } from "../lib/store";
 import { Segmented, Spinner } from "./common";
 import { t } from "../i18n";
 
-const IOS_NO_LOGIN_HINT = "手机端不支持 Pickle 登录，请在电脑端登录后同步（保持电脑端 Helm 在线自动续票）";
+const IOS_NO_LOGIN_HINT = "手机端不支持 Pickle 登录，请在电脑端登录后同步（保持电脑端 Alan 在线自动续票）";
 
 export type PickleHeaderDraft = {
   xClientVersion: string;
@@ -455,7 +455,7 @@ export function PickleLogin({ acc, onError, isIos }: { acc: AccountRecord; onErr
       <div className="auth-body">
         <div className="auth-hint ios-protocol-hint">{t(IOS_NO_LOGIN_HINT)}</div>
         {waitState ? (
-          <div className="auth-hint">{t("当前状态：等待队列（{0}）。请保持电脑端 Helm 在线自动续票。", waitState)}</div>
+          <div className="auth-hint">{t("当前状态：等待队列（{0}）。请保持电脑端 Alan 在线自动续票。", waitState)}</div>
         ) : null}
       </div>
     );

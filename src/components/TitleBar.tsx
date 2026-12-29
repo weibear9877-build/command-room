@@ -41,7 +41,7 @@ export function TitleBar() {
           </button>
         ) : null}
         <img src="/logos/app-logo.png" alt="" className="titlebar-logo" draggable={false} />
-        <span className="titlebar-title">Helm</span>
+        <span className="titlebar-title">Alan</span>
       </div>
       <div className="titlebar-drag-space wx-drag-region" aria-hidden="true" />
       <div className="titlebar-right">

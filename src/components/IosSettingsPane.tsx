@@ -9,14 +9,15 @@ import { Icon } from "./Icons";
 import { ProtoFontCard, MediaCachePane, ReplySoundControl } from "./SettingsModal";
 import { ProxyPoolModal } from "./ProxyPoolModal";
 
-export type IosSettingsSub = null | "general" | "appearance" | "mediaCache" | "proxy" | "about";
+export type IosSettingsSub = null | "general" | "appearance" | "mediaCache" | "proxy" | "notify" | "about";
 
 export function iosSettingsSubTitle(sub: IosSettingsSub): string {
   if (sub === "general") return t("常规");
   if (sub === "appearance") return t("外观");
   if (sub === "mediaCache") return t("协议缓存");
   if (sub === "proxy") return t("代理池");
-  if (sub === "about") return t("关于 Helm");
+  if (sub === "notify") return t("消息提醒");
+  if (sub === "about") return t("关于 Alan");
   return t("设置");
 }
 
@@ -96,6 +97,32 @@ function IosReplyNotifyPrivacyCell() {
         <span className="ios-cell-hint">{t("开启后通知只显示发送者/账号名，正文固定为「发来一条新消息」，不显示具体聊天内容")}</span>
       </div>
       <Switch checked={hideDetail} onChange={(v) => setHideDetail(setReplyNotifyHideDetail(v))} />
+    </div>
+  );
+}
+
+/**
+ * v39.7：iOS 设置二级菜单「消息提醒 >」——统一归拢三项：
+ * 1) 消息提醒总开关（本地通知权限 + 轻量震动）
+ * 2) 回复提示音（含试听与静音）
+ * 3) 隐藏通知内容（类似微信，不显示正文）
+ */
+function IosNotifySub() {
+  return (
+    <div className="settings-pane ios-settings-sub">
+      <div className="card">
+        <IosLocalNotifyCell />
+      </div>
+      <div className="card">
+        <div className="ios-reply-sound-cell">
+          <div className="ios-reply-sound-title">{t("回复提示音")}</div>
+          <div className="ios-cell-hint">{t("选择 AI 回复到达时的提示音音色，切换后立即生效并自动记忆")}</div>
+          <ReplySoundControl />
+        </div>
+      </div>
+      <div className="card">
+        <IosReplyNotifyPrivacyCell />
+      </div>
     </div>
   );
 }
@@ -182,8 +209,8 @@ function IosAboutSub() {
   return (
     <div className="ios-settings-about">
       <img src="/logos/app-logo.png" alt="" draggable={false} />
-      <div className="ios-settings-about-name">Helm</div>
-      <div className="ios-settings-about-ver">v39.6.5</div>
+      <div className="ios-settings-about-name">Alan</div>
+      <div className="ios-settings-about-ver">v39.7</div>
       <div>{t("iOS 纯协议版 · 消息 / 通讯录 / 同步 / 设置")}</div>
     </div>
   );
@@ -191,7 +218,7 @@ function IosAboutSub() {
 
 /**
  * v37：iOS 设置页（微信风分段白卡 + › 右箭头）。
- * 主页面：云同步（绿点 已连接 / 灰点 未连接）› / 常规 › / 外观 › / 本地消息提醒 开关 / 关于 Helm v39.3 ›。
+ * 主页面：云同步（绿点 已连接 / 灰点 未连接）› / 常规 › / 外观 › / 本地消息提醒 开关 / 关于 Alan v39.7 ›。
  * 彻底移除：电脑指纹内核、手机指纹内核、关闭最小化到系统托盘、全局呼出/隐藏快捷键、文件下载位置、防止电脑休眠。
  */
 export function IosSettingsPane({
@@ -217,6 +244,7 @@ export function IosSettingsPane({
       </div>
     );
   }
+  if (sub === "notify") return <IosNotifySub />;
   if (sub === "about") return <IosAboutSub />;
 
   const sync = cloudSyncStateText(snapshot);
@@ -246,13 +274,13 @@ export function IosSettingsPane({
           <span className="ios-cell-label">{t("协议缓存")}</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
-        <IosLocalNotifyCell />
-        <div className="ios-reply-sound-cell">
-          <div className="ios-reply-sound-title">{t("回复提示音")}</div>
-          <div className="ios-cell-hint">{t("选择 AI 回复到达时的提示音音色，切换后立即生效并自动记忆")}</div>
-          <ReplySoundControl />
-        </div>
-        <IosReplyNotifyPrivacyCell />
+        <button type="button" className="ios-cell" onClick={() => onSub("notify")}>
+          <span className="ios-cell-label">{t("消息提醒")}</span>
+          <span className="ios-cell-value">
+            {snapshot.settings?.localReplyNotifyEnabled !== false ? t("已开启") : t("已关闭")}
+          </span>
+          <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
+        </button>
         <button type="button" className="ios-cell" onClick={() => onSub("proxy")}>
           <span className="ios-cell-label">{t("代理池")}</span>
           <span className="ios-cell-value">{t("{0} 个池", snapshot.proxyPools?.length ?? 0)}</span>
@@ -261,8 +289,8 @@ export function IosSettingsPane({
       </div>
       <div className="ios-settings-card">
         <button type="button" className="ios-cell" onClick={() => onSub("about")}>
-          <span className="ios-cell-label">{t("关于 Helm")}</span>
-          <span className="ios-cell-value">v39.6.5</span>
+          <span className="ios-cell-label">{t("关于 Alan")}</span>
+          <span className="ios-cell-value">v39.7</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
       </div>

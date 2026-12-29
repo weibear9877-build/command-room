@@ -468,7 +468,6 @@ export function DirectChatPane({
     acc.uuid,
     cueAvatarPrefs[activeCueAgent?.agentUid ?? ""] ?? "",
     cueAvatarPrefs[`name:${avatarName}`] ?? "",
-    cueAvatarPrefs[`acct:${acc.uuid}`] ?? "",
     provider?.id ?? "",
     provider?.name ?? "",
     provider?.shortName ?? "",
@@ -485,7 +484,6 @@ export function DirectChatPane({
               name={av?.name ?? displayName}
               isManus={av?.isManus}
               official={{ iconType: av?.iconType, icon: av?.icon, avatarUrl: av?.avatarUrl }}
-              accountUuid={acc.uuid}
               size={28}
             />
           );

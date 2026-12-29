@@ -798,7 +798,7 @@ function GoogleDriveCard() {
           <div className="sync-qr-wrap">
             <div className="sync-qr-svg" dangerouslySetInnerHTML={{ __html: qrSvg }} />
             <div className="card-sub">
-              {t("用 iPhone 版 Helm 的「扫描同步配置码」扫这个二维码；或在手机端粘贴下面的配置码：")}
+              {t("用 iPhone 版 Alan 的「扫描同步配置码」扫这个二维码；或在手机端粘贴下面的配置码：")}
               <textarea className="textarea mono sync-uri-text" rows={3} readOnly value={configUri} />
             </div>
           </div>
@@ -815,7 +815,7 @@ function GoogleDriveCard() {
         <ol className="sync-help-list">
           <li>{t("在 Google Cloud Console 建一个桌面应用 OAuth Client（类型选「桌面应用」），把 Client ID / Client Secret 填到上面。")}</li>
           <li>{t("点「浏览器授权登录 Google Drive」，在打开的浏览器里用你的谷歌账号同意授权（仅电脑端可用）。")}</li>
-          <li>{t("授权成功后回到这里点「生成同步配置码」，用 iPhone 版 Helm 扫码即可免网页授权拉取谷歌云盘同步包。")}</li>
+          <li>{t("授权成功后回到这里点「生成同步配置码」，用 iPhone 版 Alan 扫码即可免网页授权拉取谷歌云盘同步包。")}</li>
         </ol>
       ) : null}
     </CollapseCard>
