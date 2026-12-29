@@ -40,7 +40,7 @@ ${StrLoc}
 
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
-!define INSTALLDIRNAME "CommandRoom"
+!define INSTALLDIRNAME "Alan"
 !define VERSION "{{version}}"
 !define VERSIONWITHBUILD "{{version_with_build}}"
 !define HOMEPAGE "{{homepage}}"
@@ -697,7 +697,7 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
-  ; 强制结束可能占用安装目录文件的残留进程（sing-box 内核、指挥室主程序），
+  ; 强制结束可能占用安装目录文件的残留进程（sing-box 内核、Alan 主程序），
   ; 避免覆盖安装时报 "Error opening file for writing: sing-box.exe"。
   nsExec::ExecToLog 'taskkill /F /IM sing-box.exe /T'
   nsExec::ExecToLog 'taskkill /F /IM ${MAINBINARYNAME}.exe /T'
