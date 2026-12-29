@@ -204,6 +204,21 @@ export function App() {
 
   const platform = snapshot?.platform ?? "";
   const isIosPlatform = platform === "ios";
+  // v39.7：iOS 界面缩放（如 110%/125%/150%）——原生 WKWebView.set_zoom 会让 CSS 视口宽度不变而界面跑出屏幕外。
+  // 改为在根容器 .app 按 100%/scale 反算逻辑宽高并等比 scale（origin 左上），视觉上严丝合缝贴合屏幕宽度，
+  // 顶栏 / 列表 / 弹窗 / 底部 Tab 栏全部随容器一起缩放，绝不横向溢出。
+  const uiZoomRaw = Number(snapshot?.settings?.uiZoomPercent ?? 100);
+  const iosZoom = isIosPlatform && Number.isFinite(uiZoomRaw) ? Math.min(150, Math.max(70, uiZoomRaw)) / 100 : 1;
+  const iosZoomActive = isIosPlatform && Math.abs(iosZoom - 1) > 0.001;
+  const iosZoomStyle: CSSProperties | null = iosZoomActive
+    ? {
+        width: `calc(100vw / ${iosZoom})`,
+        height: `calc(var(--ios-vv-height, 100dvh) / ${iosZoom})`,
+        transform: `translate3d(0, var(--ios-vv-top, 0px), 0) scale(${iosZoom})`,
+        transformOrigin: "top left",
+        overflow: "hidden",
+      }
+    : null;
   // v37：iOS 端改为全屏四 Tab 外壳（IosShell），不再渲染 TitleBar / Sidebar / Dock。
   const dockVisible = isIosPlatform ? false : showDock;
   const modal = useStore((s) => s.modal);
@@ -214,7 +229,8 @@ export function App() {
     <div
       className={`app platform-${platform || "unknown"} ${dockVisible ? "with-dock" : "no-dock"} ${sidebarCollapsed ? "sb-collapsed" : ""}`}
       data-sb-custom={sidebarWidthCustom ? "1" : "0"}
-      style={{ "--sb-width": `${sidebarWidth}px` } as CSSProperties}
+      data-ios-zoom={iosZoomActive ? "1" : "0"}
+      style={{ "--sb-width": `${sidebarWidth}px`, ...(iosZoomStyle ?? {}) } as CSSProperties}
     >
       {isIosPlatform ? (
         <IosShell />
@@ -241,7 +257,7 @@ export function App() {
       {!snapshot && !bootError ? (
         <div className="boot-screen">
           <Spinner size={22} />
-          <div>正在加载 Helm…</div>
+          <div>正在加载 Alan…</div>
         </div>
       ) : null}
       {bootError ? (
