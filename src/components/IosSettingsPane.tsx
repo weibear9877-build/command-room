@@ -1,19 +1,21 @@
 import { useEffect, useState } from "react";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, notifyInlineError, setState, useStore } from "../lib/store";
+import { acceptSnapshot, getReplyNotifyHideDetail, notifyInlineError, setReplyNotifyHideDetail, setState, useStore } from "../lib/store";
 import { applyTheme } from "../lib/theme";
 import { requestLocalNotifyPermission } from "../lib/localNotify";
 import { getLanguage, setLanguage, t } from "../i18n";
 import { Segmented, Switch } from "./common";
 import { Icon } from "./Icons";
-import { ProtoFontCard, MediaCachePane } from "./SettingsModal";
+import { ProtoFontCard, MediaCachePane, ReplySoundControl } from "./SettingsModal";
+import { ProxyPoolModal } from "./ProxyPoolModal";
 
-export type IosSettingsSub = null | "general" | "appearance" | "mediaCache" | "about";
+export type IosSettingsSub = null | "general" | "appearance" | "mediaCache" | "proxy" | "about";
 
 export function iosSettingsSubTitle(sub: IosSettingsSub): string {
   if (sub === "general") return t("常规");
   if (sub === "appearance") return t("外观");
   if (sub === "mediaCache") return t("协议缓存");
+  if (sub === "proxy") return t("代理池");
   if (sub === "about") return t("关于 Helm");
   return t("设置");
 }
@@ -52,9 +54,9 @@ function IosLocalNotifyCell() {
         if (perm === "granted") setHint(t("已授权本地通知：新回复到达时会弹本地通知并轻量震动"));
         else if (perm === "denied") setHint(t("系统通知权限被拒绝：仅保留轻量震动与未读角标（可在系统设置里重新允许通知）"));
         else if (perm === "unsupported") setHint(t("当前环境不支持系统本地通知：新回复到达时会轻量震动并显示未读角标"));
-        else setHint(t("本地消息提醒已开启（新回复到达时轻量提示）"));
+        else setHint(t("消息提醒已开启（新回复到达时轻量提示）"));
       } else {
-        setHint(t("本地消息提醒已关闭：不再触发本地通知与震动，未读角标照常显示"));
+        setHint(t("消息提醒已关闭：不再触发本地通知与震动，未读角标照常显示"));
       }
       const s = settings;
       if (s) {
@@ -76,10 +78,24 @@ function IosLocalNotifyCell() {
   return (
     <div className="ios-cell-switch">
       <div className="ios-cell-switch-main">
-        <span className="ios-cell-label">{t("本地消息提醒")}</span>
+        <span className="ios-cell-label">{t("消息提醒")}</span>
         {hint ? <span className="ios-cell-hint">{hint}</span> : null}
       </div>
       <Switch checked={localNotify} onChange={(v) => void toggle(v)} disabled={busy} />
+    </div>
+  );
+}
+
+// v39.6.5：隐藏通知内容（类似微信）——与桌面端共用同一 localStorage 开关，切换立即生效。
+function IosReplyNotifyPrivacyCell() {
+  const [hideDetail, setHideDetail] = useState(() => getReplyNotifyHideDetail());
+  return (
+    <div className="ios-cell-switch">
+      <div className="ios-cell-switch-main">
+        <span className="ios-cell-label">{t("隐藏通知内容（类似微信）")}</span>
+        <span className="ios-cell-hint">{t("开启后通知只显示发送者/账号名，正文固定为「发来一条新消息」，不显示具体聊天内容")}</span>
+      </div>
+      <Switch checked={hideDetail} onChange={(v) => setHideDetail(setReplyNotifyHideDetail(v))} />
     </div>
   );
 }
@@ -167,7 +183,7 @@ function IosAboutSub() {
     <div className="ios-settings-about">
       <img src="/logos/app-logo.png" alt="" draggable={false} />
       <div className="ios-settings-about-name">Helm</div>
-      <div className="ios-settings-about-ver">v39.6.1 · 0.9.5</div>
+      <div className="ios-settings-about-ver">v39.6.5</div>
       <div>{t("iOS 纯协议版 · 消息 / 通讯录 / 同步 / 设置")}</div>
     </div>
   );
@@ -193,6 +209,14 @@ export function IosSettingsPane({
   if (sub === "general") return <IosGeneralSub />;
   if (sub === "appearance") return <IosAppearanceSub />;
   if (sub === "mediaCache") return <MediaCachePane hideDirectory />;
+  // v39.6.5：iOS 设置 → 全局代理池（后端代理池命令双端通用，复用桌面 <ProxyPoolModal />）。
+  if (sub === "proxy") {
+    return (
+      <div className="ios-proxy-page">
+        <ProxyPoolModal />
+      </div>
+    );
+  }
   if (sub === "about") return <IosAboutSub />;
 
   const sync = cloudSyncStateText(snapshot);
@@ -223,11 +247,22 @@ export function IosSettingsPane({
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
         <IosLocalNotifyCell />
+        <div className="ios-reply-sound-cell">
+          <div className="ios-reply-sound-title">{t("回复提示音")}</div>
+          <div className="ios-cell-hint">{t("选择 AI 回复到达时的提示音音色，切换后立即生效并自动记忆")}</div>
+          <ReplySoundControl />
+        </div>
+        <IosReplyNotifyPrivacyCell />
+        <button type="button" className="ios-cell" onClick={() => onSub("proxy")}>
+          <span className="ios-cell-label">{t("代理池")}</span>
+          <span className="ios-cell-value">{t("{0} 个池", snapshot.proxyPools?.length ?? 0)}</span>
+          <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
+        </button>
       </div>
       <div className="ios-settings-card">
         <button type="button" className="ios-cell" onClick={() => onSub("about")}>
           <span className="ios-cell-label">{t("关于 Helm")}</span>
-          <span className="ios-cell-value">v39.6.1</span>
+          <span className="ios-cell-value">v39.6.5</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
       </div>

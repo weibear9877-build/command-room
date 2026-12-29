@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DirectUploadAttachment } from "../types";
 import { readFileAsBase64 } from "../lib/format";
 import {
@@ -69,6 +69,22 @@ async function buildDraftFile(file: File, providerId: string): Promise<DraftFile
   };
 }
 
+/** v39.6.5：群聊 @ 候选成员（普通群聊来自成员列表；Cue 频道群聊来自群成员接口）。 */
+export interface MentionCandidate {
+  id: string;
+  label: string;
+  sub?: string;
+}
+
+/** v39.6.5：光标前是否正处于「@关键词」输入中（位于行首或空白之后，关键词不含空白与 @，最多 24 字）。 */
+function matchMentionQuery(text: string, caret: number): { start: number; query: string } | null {
+  const before = text.slice(0, caret);
+  const m = before.match(/(?:^|\s)@([^\s@]{0,24})$/);
+  if (!m) return null;
+  const query = m[1] ?? "";
+  return { start: caret - query.length - 1, query };
+}
+
 export interface ComposerProps {
   draftKey: string;
   providerId: string;
@@ -82,6 +98,8 @@ export interface ComposerProps {
   quote?: { sender: string; text: string } | null;
   /** v39.2：点预览条右侧 × 取消引用 */
   onCancelQuote?: () => void;
+  /** v39.6.5：输入 @ 时弹出的候选成员列表（普通群聊 / Cue 群聊共用）。 */
+  mentionCandidates?: MentionCandidate[];
   onSend: (text: string, attachments: DirectUploadAttachment[]) => void | Promise<void>;
   onError?: (message: string) => void;
 }
@@ -97,7 +115,7 @@ function joinDictationText(base: string, recognized: string): string {
   return base + recognized;
 }
 
-export function Composer({ draftKey, providerId, placeholder, sending, compact, disabled, isIos, quote, onCancelQuote, onSend, onError }: ComposerProps) {
+export function Composer({ draftKey, providerId, placeholder, sending, compact, disabled, isIos, quote, onCancelQuote, mentionCandidates, onSend, onError }: ComposerProps) {
   const [text, setText] = useState(() => draftTexts[draftKey] ?? "");
   const [files, setFiles] = useState<DraftFile[]>(() => draftFiles[draftKey] ?? []);
   const [listening, setListening] = useState(false);
@@ -126,6 +144,7 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
       keyRef.current = draftKey;
       setText(draftTexts[draftKey] ?? "");
       setFiles(draftFiles[draftKey] ?? []);
+      setMention(null);
     }
   }, [draftKey]);
 
@@ -137,6 +156,69 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
     setFiles(next);
     draftFiles[draftKey] = next;
   };
+
+  // v39.6.5：群聊 @ 候选成员弹窗——输入/光标变化时同步匹配状态，候选最多展示 8 条。
+  const [mention, setMention] = useState<{ start: number; query: string; index: number } | null>(null);
+  const syncMention = useCallback(
+    (nextText: string, caret: number) => {
+      if (!mentionCandidates || mentionCandidates.length === 0) {
+        setMention((prev) => (prev ? null : prev));
+        return;
+      }
+      const hit = matchMentionQuery(nextText, caret);
+      if (!hit) {
+        setMention((prev) => (prev ? null : prev));
+        return;
+      }
+      setMention((prev) =>
+        prev && prev.start === hit.start && prev.query === hit.query ? prev : { start: hit.start, query: hit.query, index: 0 }
+      );
+    },
+    [mentionCandidates]
+  );
+  const mentionList = useMemo(() => {
+    if (!mention || !mentionCandidates || mentionCandidates.length === 0) return [];
+    const q = mention.query.trim().toLowerCase();
+    const matched = q
+      ? mentionCandidates.filter(
+          (c) => c.label.toLowerCase().includes(q) || (c.sub ?? "").toLowerCase().includes(q)
+        )
+      : mentionCandidates;
+    return matched.slice(0, 8);
+  }, [mention, mentionCandidates]);
+  const mentionOpen = mention !== null && mentionList.length > 0;
+  const mentionActiveIndex = mentionOpen && mention ? Math.min(mention.index, mentionList.length - 1) : 0;
+  useEffect(() => {
+    if (!mentionCandidates || mentionCandidates.length === 0) setMention((prev) => (prev ? null : prev));
+  }, [mentionCandidates]);
+  const insertMention = useCallback(
+    (cand: MentionCandidate) => {
+      if (!mention) return;
+      const el = taRef.current;
+      const cur = el ? el.value : draftTexts[keyRef.current] ?? "";
+      const caret = el ? el.selectionStart ?? cur.length : cur.length;
+      const start = Math.min(mention.start, caret);
+      const before = cur.slice(0, start);
+      const after = cur.slice(caret);
+      const insertion = `@${cand.label} `;
+      const next = before + insertion + after;
+      updateText(next);
+      setMention(null);
+      const nextCaret = before.length + insertion.length;
+      window.requestAnimationFrame(() => {
+        const ta = taRef.current;
+        if (!ta) return;
+        ta.focus();
+        try {
+          ta.setSelectionRange(nextCaret, nextCaret);
+        } catch {
+          /* ignore */
+        }
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [mention, draftKey]
+  );
 
   const applyVoiceText = useCallback((recognized: string) => {
     const k = keyRef.current;
@@ -365,6 +447,7 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
       }));
     updateText("");
     updateFiles([]);
+    setMention(null);
     if (taRef.current) taRef.current.style.height = "";
     try {
       await onSend(content, attachments);
@@ -461,21 +544,82 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
           <Icon name="plus" size={17} strokeWidth={2.2} />
         </button>
         <div className="composer-box">
+          {mentionOpen ? (
+            <div className="mention-popup" role="listbox" aria-label={t("候选成员")}>
+              {mentionList.map((c, i) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  role="option"
+                  aria-selected={i === mentionActiveIndex}
+                  className={`mention-item${i === mentionActiveIndex ? " active" : ""}`}
+                  onMouseDown={(ev) => ev.preventDefault()}
+                  onMouseEnter={() => setMention((prev) => (prev ? { ...prev, index: i } : prev))}
+                  onClick={() => insertMention(c)}
+                >
+                  <span className="mention-item-label">{c.label}</span>
+                  {c.sub ? <span className="mention-item-sub">{c.sub}</span> : null}
+                </button>
+              ))}
+            </div>
+          ) : null}
           <textarea
             ref={taRef}
             className="composer-input"
             rows={1}
             value={text}
             placeholder={placeholder}
-            onChange={(ev) => updateText(ev.target.value)}
+            onChange={(ev) => {
+              const next = ev.target.value;
+              updateText(next);
+              const composing = composingRef.current || Boolean((ev.nativeEvent as { isComposing?: boolean }).isComposing);
+              if (!composing) syncMention(next, ev.target.selectionStart ?? next.length);
+            }}
+            onSelect={(ev) => {
+              if (composingRef.current) return;
+              const el = ev.currentTarget;
+              syncMention(el.value, el.selectionStart ?? el.value.length);
+            }}
             onCompositionStart={() => {
               composingRef.current = true;
             }}
-            onCompositionEnd={() => {
+            onCompositionEnd={(ev) => {
               composingRef.current = false;
+              const el = ev.currentTarget;
+              syncMention(el.value, el.selectionStart ?? el.value.length);
             }}
             onKeyDown={(ev) => {
-              if (ev.key === "Enter" && !ev.shiftKey && !composingRef.current && !ev.nativeEvent.isComposing) {
+              if (composingRef.current || ev.nativeEvent.isComposing) return;
+              // v39.6.5：@ 候选弹窗打开时，方向键移动高亮、Enter/Tab 选人（而不是发送）、Escape 关闭。
+              if (mentionOpen) {
+                if (ev.key === "ArrowDown") {
+                  ev.preventDefault();
+                  setMention((prev) =>
+                    prev ? { ...prev, index: (mentionActiveIndex + 1) % mentionList.length } : prev
+                  );
+                  return;
+                }
+                if (ev.key === "ArrowUp") {
+                  ev.preventDefault();
+                  setMention((prev) =>
+                    prev
+                      ? { ...prev, index: (mentionActiveIndex - 1 + mentionList.length) % mentionList.length }
+                      : prev
+                  );
+                  return;
+                }
+                if (ev.key === "Escape") {
+                  ev.preventDefault();
+                  setMention(null);
+                  return;
+                }
+                if (ev.key === "Enter" || ev.key === "Tab") {
+                  ev.preventDefault();
+                  insertMention(mentionList[mentionActiveIndex]);
+                  return;
+                }
+              }
+              if (ev.key === "Enter" && !ev.shiftKey) {
                 ev.preventDefault();
                 void submit().catch(() => {});
               }

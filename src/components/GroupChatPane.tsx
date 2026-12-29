@@ -251,6 +251,20 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   );
   const onSyncReplyMsg = useCallback((id: string) => void syncReply(id), [syncReply]);
   const groupAvatar = useMemo(() => <Icon name="group" size={16} />, []);
+  // v39.6.5：@ 候选成员——与 aliasOf 保持一致（本地化后的账号备注名）；sub 放平台短名。
+  const mentionCandidates = useMemo(
+    () =>
+      group.members.map((m) => {
+        const acc = snapshot.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
+        const prov = snapshot.providers.find((p) => p.id === m.providerId);
+        return {
+          id: `${m.providerId}:${m.uuid}`,
+          label: acc ? localizeAccountAlias(acc.alias) : m.uuid.slice(0, 6),
+          sub: prov?.shortName ?? m.providerId,
+        };
+      }),
+    [group.members, snapshot.accounts, snapshot.providers]
+  );
 
   const exportMd = async () => {
     if (messages.length === 0) return;
@@ -434,6 +448,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
         isIos={snapshot.platform === "ios"}
         quote={quote}
         onCancelQuote={cancelQuote}
+        mentionCandidates={mentionCandidates}
         onSend={doSend}
         onError={(m) => setError(m)}
       />

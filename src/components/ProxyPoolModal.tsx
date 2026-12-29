@@ -299,9 +299,11 @@ export function ProxyPoolModal() {
             </div>
             <div className="row-input">
               <input className="input grow" placeholder={t("节点过滤关键词（空格或 | 分隔，留空默认全选）")} value={draft.subFilter} disabled={saving} onChange={(ev) => patch({ subFilter: ev.target.value })} />
-              <button type="button" className="btn sm" disabled={saving || loadingSub} onClick={() => void importFile()}>
-                {t("导入文件")}
-              </button>
+              {snapshot.platform !== "ios" ? (
+                <button type="button" className="btn sm" disabled={saving || loadingSub} onClick={() => void importFile()}>
+                  {t("导入文件")}
+                </button>
+              ) : null}
             </div>
             {subError ? <div className="inline-error">{tBackend(subError)}</div> : null}
             {draft.subNodes.length > 0 ? (
@@ -454,7 +456,7 @@ export function ProxyPoolModal() {
     <div className="settings-pane pool-pane">
       <div className="pane-top-row">
         <div>
-          <div className="pane-top-title">{t("全局代理池")}</div>
+          <div className="pane-top-title">{snapshot.platform === "ios" ? t("代理池") : t("全局代理池")}</div>
           <div className="pane-desc">{t("共 {0} 个代理池 · 自动健康检查与轮询隔离", pools.length)}</div>
         </div>
         <button type="button" className="btn primary" onClick={() => startEdit(null)}>

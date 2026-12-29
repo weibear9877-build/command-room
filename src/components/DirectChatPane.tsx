@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AccountRecord, CueAgentProfile, DirectUploadAttachment, GroupChatMessage, ProviderInfo } from "../types";
+import type { AccountRecord, CueAgentProfile, CueGroupMemberInfo, DirectUploadAttachment, GroupChatMessage, ProviderInfo } from "../types";
 import * as api from "../lib/ipc";
 import {
   acceptSnapshot,
@@ -71,6 +71,33 @@ export function buildConversationMarkdown(title: string, messages: GroupChatMess
   return lines.join("\n");
 }
 
+// v39.6.5：Cue 频道群聊的 @ 候选成员——按 uuid + agentUid 轻量缓存（5 分钟）/ 防重复请求。
+const CUE_MENTION_CACHE_TTL_MS = 5 * 60 * 1000;
+const cueMentionMembersCache = new Map<string, { at: number; members: CueGroupMemberInfo[] }>();
+const cueMentionMembersInFlight = new Map<string, Promise<CueGroupMemberInfo[]>>();
+
+function loadCueGroupMentionMembers(uuid: string, groupId: string): Promise<CueGroupMemberInfo[]> {
+  const key = `${uuid}:${groupId}`;
+  const cached = cueMentionMembersCache.get(key);
+  if (cached && cached.members.length > 0 && Date.now() - cached.at < CUE_MENTION_CACHE_TTL_MS) {
+    return Promise.resolve(cached.members);
+  }
+  const pending = cueMentionMembersInFlight.get(key);
+  if (pending) return pending;
+  const req = api
+    .getCueGroupMembers(uuid, groupId)
+    .then((view) => {
+      const members = view.members ?? [];
+      cueMentionMembersCache.set(key, { at: Date.now(), members });
+      return members;
+    })
+    .finally(() => {
+      cueMentionMembersInFlight.delete(key);
+    });
+  cueMentionMembersInFlight.set(key, req);
+  return req;
+}
+
 export function directChatView(acc: AccountRecord, snapshot: import("../types").ManagerSnapshot) {
   const pid = acc.providerId;
   const chat = (snapshot.cueDirectChats ?? []).find((c) => (c.providerId ?? "cue") === pid && c.accountUuid === acc.uuid);
@@ -140,6 +167,37 @@ export function DirectChatPane({
   quoteRef.current = quote;
   const onQuote = useCallback((q: QuotedMessage) => setQuote(q), []);
   const cancelQuote = useCallback(() => setQuote(null), []);
+  // v39.6.5：Cue 频道群聊（isChannel === true）才拉取群成员作为 @ 候选；普通直聊 / 非频道账号不传。
+  const activeCueGroupId = isCue && activeCueAgent?.isChannel === true ? activeCueAgent.agentUid ?? "" : "";
+  const [cueMentionMembers, setCueMentionMembers] = useState<CueGroupMemberInfo[]>([]);
+  useEffect(() => {
+    if (!activeCueGroupId) {
+      setCueMentionMembers([]);
+      return;
+    }
+    let alive = true;
+    void loadCueGroupMentionMembers(acc.uuid, activeCueGroupId)
+      .then((members) => {
+        if (alive) setCueMentionMembers(members);
+      })
+      .catch(() => {
+        if (alive) setCueMentionMembers([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [acc.uuid, activeCueGroupId]);
+  const mentionCandidates = useMemo(
+    () =>
+      activeCueGroupId
+        ? cueMentionMembers.map((m) => ({
+            id: m.agentId,
+            label: m.name || m.email || m.agentId,
+            sub: provider?.shortName ?? "Cue",
+          }))
+        : undefined,
+    [activeCueGroupId, cueMentionMembers, provider?.shortName]
+  );
   // v39.7（第 13 项）：删除单聊消息（单条 / 多选）——乐观临时消息同步剔除，再调后端按 ID 删除并刷新快照。
   const deleteMessages = async (ids: string[]) => {
     const idSet = new Set(ids);
@@ -583,6 +641,7 @@ export function DirectChatPane({
         isIos={platform === "ios"}
         quote={quote}
         onCancelQuote={cancelQuote}
+        mentionCandidates={mentionCandidates}
         onSend={doSend}
         onError={(m) => setStageError(m)}
       />

@@ -6,10 +6,17 @@ import type { CachedMediaPayload, MediaCacheFileItem, MediaCacheOverview } from 
 import {
   acceptSnapshot,
   closeModal,
+  getReplySoundPreset,
+  getReplyNotifyHideDetail,
   notifyInlineError,
+  playReplyChime,
+  REPLY_SOUND_PRESETS,
+  setReplyNotifyHideDetail,
+  setReplySoundPreset,
   setShowDock,
   setState,
   useStore,
+  type ReplySoundPresetId,
   type SettingsSection,
 } from "../lib/store";
 import { applyTheme } from "../lib/theme";
@@ -190,6 +197,50 @@ export function ProtoFontCard({ collapsible = false }: { collapsible?: boolean }
   );
 }
 
+// v39.6.4：回复提示音——10 种 Web Audio 合成音色选择 + 试听（桌面端与 iOS 端共用）。
+// v39.6.5：按用户要求，音色下拉 + 试听直接内嵌进「本地消息提醒」同一张卡片里（不再单独占一张卡）。
+export function ReplySoundControl() {
+  const [preset, setPreset] = useState<ReplySoundPresetId>(() => getReplySoundPreset());
+  const choosePreset = (id: string) => {
+    const next = setReplySoundPreset(id);
+    setPreset(next);
+    playReplyChime(next);
+  };
+  return (
+    <div className="kv-row reply-sound-control">
+      <span className="kv-label">{t("提示音音色")}</span>
+      <div className="row-input grow">
+        <select
+          className="input select grow"
+          value={preset}
+          aria-label={t("提示音音色")}
+          onChange={(ev) => choosePreset(ev.target.value)}
+        >
+          {REPLY_SOUND_PRESETS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {t(p.label)}
+            </option>
+          ))}
+        </select>
+        <button type="button" className="btn sm" onClick={() => playReplyChime(preset)}>
+          {t("试听")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** v39.6.4：独立卡片形态（保留导出兼容旧引用；v39.6.5 起桌面端/iOS 端均用内嵌的 ReplySoundControl）。 */
+export function ReplySoundCard() {
+  return (
+    <div className="card reply-sound-card">
+      <div className="card-title">{t("回复提示音")}</div>
+      <div className="card-sub">{t("选择 AI 回复到达时的提示音音色，切换后立即生效并自动记忆")}</div>
+      <ReplySoundControl />
+    </div>
+  );
+}
+
 function GeneralPane({ onSaved }: { onSaved: () => void }) {
   const snapshot = useStore((s) => s.snapshot);
   const settings = snapshot?.settings;
@@ -204,6 +255,8 @@ function GeneralPane({ onSaved }: { onSaved: () => void }) {
   // v36.2：本地消息提醒（新回复的前端提示、本地通知与轻量震动；关闭后不再提醒/震动，仅保留未读角标）。
   const [localNotify, setLocalNotify] = useState(settings?.localReplyNotifyEnabled !== false);
   const [localNotifyHint, setLocalNotifyHint] = useState("");
+  // v39.6.5：隐藏通知内容（类似微信）——纯前端 localStorage 开关，切换立即生效。
+  const [hideNotifyDetail, setHideNotifyDetail] = useState(() => getReplyNotifyHideDetail());
 
   useEffect(() => {
     if (!settings) return;
@@ -272,9 +325,9 @@ function GeneralPane({ onSaved }: { onSaved: () => void }) {
       if (perm === "granted") setLocalNotifyHint(t("已授权本地通知：新回复到达时会弹本地通知并轻量震动"));
       else if (perm === "denied") setLocalNotifyHint(t("系统通知权限被拒绝：仅保留轻量震动与未读角标（可在系统设置里重新允许通知）"));
       else if (perm === "unsupported") setLocalNotifyHint(t("当前环境不支持系统本地通知：新回复到达时会轻量震动并显示未读角标"));
-      else setLocalNotifyHint(t("本地消息提醒已开启（新回复到达时轻量提示）"));
+      else setLocalNotifyHint(t("消息提醒已开启（新回复到达时轻量提示）"));
     } else {
-      setLocalNotifyHint(t("本地消息提醒已关闭：不再触发本地通知与震动，未读角标照常显示"));
+      setLocalNotifyHint(t("消息提醒已关闭：不再触发本地通知与震动，未读角标照常显示"));
     }
     try {
       const snap = await api.updateAppSettings({
@@ -376,13 +429,27 @@ function GeneralPane({ onSaved }: { onSaved: () => void }) {
         </label>
         <label className="switch-row local-reply-notify-row">
           <span>
-            {t("本地消息提醒")}
+            {t("消息提醒")}
             <span className="switch-sub">
               {t("新回复到达时触发本地提示、本地通知（已授权时）与轻量震动；关闭后不再提醒或震动，仅保留未读角标。未签名 iOS 版无远程后台推送。")}
             </span>
             {localNotifyHint ? <span className="switch-sub local-reply-notify-hint">{localNotifyHint}</span> : null}
           </span>
           <Switch checked={localNotify} onChange={(v) => void toggleLocalNotify(v)} disabled={saving} />
+        </label>
+        <div className="local-reply-sound-row">
+          <div className="local-reply-sound-title">{t("回复提示音")}</div>
+          <div className="card-sub">{t("选择 AI 回复到达时的提示音音色，切换后立即生效并自动记忆")}</div>
+          <ReplySoundControl />
+        </div>
+        <label className="switch-row">
+          <span>
+            {t("隐藏通知内容（类似微信）")}
+            <span className="switch-sub">
+              {t("开启后通知只显示发送者/账号名，正文固定为「发来一条新消息」，不显示具体聊天内容")}
+            </span>
+          </span>
+          <Switch checked={hideNotifyDetail} onChange={(v) => setHideNotifyDetail(setReplyNotifyHideDetail(v))} />
         </label>
       </div>
       {error ? <div className="inline-error">{tBackend(error)}</div> : null}
@@ -463,7 +530,7 @@ function decodeBase64Utf8(b64: string): string {
 const PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
 
 // v33.2：设置 → 协议缓存（自定义缓存位置 / 容量总览与上限 / 分类一把清理 / 明细勾选删除 + v35 点击直接预览）
-// v39.6.1：导出供 iOS 设置子页复用；hideDirectory=true 时隐藏桌面专属的「自定义缓存位置 / 选择目录」卡片，
+// 导出供 iOS 设置子页复用；hideDirectory=true 时隐藏桌面专属的「自定义缓存位置 / 选择目录」卡片，
 // 并把确认框 / 预览窗 portal 到 .app 顶层（避免 iOS 下端被 Tab 栏盖住）。
 export function MediaCachePane({ hideDirectory = false }: { hideDirectory?: boolean } = {}) {
   const [overview, setOverview] = useState<MediaCacheOverview | null>(null);
@@ -1232,7 +1299,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Helm v39.6.1</div>
+          <div className="settings-nav-footer">Helm v39.6.5</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

@@ -44,7 +44,8 @@ const LONG_PRESS_MS = 460;
 const LONG_PRESS_MOVE_TOLERANCE = 9;
 // v39.2：悬浮菜单的兜底尺寸（真实尺寸由 layout effect 量出来后再夹紧）
 const MENU_FALLBACK_WIDTH = 132;
-const MENU_FALLBACK_HEIGHT = 210;
+// v39.6.4：菜单新增「重发」一项，兜底高度 210 → 252（靠近底部时防止菜单顶出视口）
+const MENU_FALLBACK_HEIGHT = 252;
 // v39.2：对方（AI）消息的「已读」记录——会话打开查看即记为已读，持久化到本机 localStorage（最多保留 3000 条）
 const READ_MSGS_STORAGE_KEY = "helm_read_msgs_v2";
 const READ_MSGS_MAX = 3000;
@@ -73,6 +74,8 @@ export interface BubbleMenuPayload {
   text: string;
   x: number;
   y: number;
+  /** v39.6.4：仅自己发出的消息才带（有正文或带附件时），用于菜单里渲染「重发」。 */
+  resendMsg?: GroupChatMessage;
 }
 
 // v33.2：拖出 Helm 窗口到 Windows 外部（桌面 / 资源管理器 / 微信 / 钉钉 / 网页上传框）——原生 OLE CF_HDROP 拖放。
@@ -477,9 +480,13 @@ const MessageBubble = React.memo(function MessageBubble({
   const bubbleTextRef = useRef(bubbleText);
   bubbleTextRef.current = bubbleText;
 
+  // v39.6.4：仅自己发出的消息才允许从气泡菜单「重发」（有正文或带附件时）；对方灰色气泡不带 resendMsg。
+  const canResendThis = isUser && Boolean(onResend) && (Boolean(fullText) || (msg.media?.length ?? 0) > 0);
+  const canOpenMenu = Boolean(bubbleTextRef.current) || canResendThis;
+
   const openBubbleMenu = (x: number, y: number) => {
     const text = bubbleTextRef.current;
-    if (!text) return;
+    if (!text && !canResendThis) return;
     clearPressTimer();
     onOpenMenu?.({
       id: msg.id,
@@ -487,12 +494,13 @@ const MessageBubble = React.memo(function MessageBubble({
       text,
       x,
       y,
+      resendMsg: canResendThis ? msg : undefined,
     });
   };
 
-  // v39.2：电脑右击气泡 → 同款 3 项菜单；iOS 选字态下放行系统原生选词/「拷贝」菜单
+  // v39.2：电脑右击气泡 → 同款菜单；iOS 选字态下放行系统原生选词/「拷贝」菜单
   const handleContextMenu = (ev: React.MouseEvent) => {
-    if (!bubbleTextRef.current) return;
+    if (!canOpenMenu) return;
     if (multiMode) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -512,7 +520,7 @@ const MessageBubble = React.memo(function MessageBubble({
   // v39.2：iOS 长按气泡 460ms 弹菜单；手指移动超过 9px 立即取消，不干扰正常上下滑动
   const handleTouchStart = (ev: React.TouchEvent) => {
     if (multiMode) return;
-    if (!ios || selecting || !bubbleTextRef.current) return;
+    if (!ios || selecting || !canOpenMenu) return;
     const t0 = ev.touches?.[0];
     if (!t0) return;
     clearPressTimer();
@@ -1613,6 +1621,14 @@ export function MessageList({
     onQuote?.(target);
   };
 
+  // v39.6.4：重发（仅自己发出的消息带 resendMsg）——把该条消息交回父组件重发
+  const menuResend = () => {
+    if (!menu) return;
+    const target = menu.resendMsg;
+    setMenu(null);
+    if (target && onResend) onResend(target);
+  };
+
   // v39.7（第 13 项）：删除 / 多选（微信风）——单条删除弹确认；多选进入勾选模式批量删除。
   const exitMulti = useCallback(() => {
     setMultiMode(false);
@@ -1763,15 +1779,24 @@ export function MessageList({
           onContextMenu={(ev) => ev.preventDefault()}
           onTouchStart={(ev) => ev.stopPropagation()}
         >
-          <button type="button" role="menuitem" className="msg-menu-item" onClick={menuSelect}>
-            {t("选择")}
-          </button>
-          <button type="button" role="menuitem" className="msg-menu-item" onClick={menuCopy}>
-            {t("复制")}
-          </button>
-          <button type="button" role="menuitem" className="msg-menu-item" onClick={menuQuote}>
-            {t("引用")}
-          </button>
+          {menu.text ? (
+            <>
+              <button type="button" role="menuitem" className="msg-menu-item" onClick={menuSelect}>
+                {t("选择")}
+              </button>
+              <button type="button" role="menuitem" className="msg-menu-item" onClick={menuCopy}>
+                {t("复制")}
+              </button>
+              <button type="button" role="menuitem" className="msg-menu-item" onClick={menuQuote}>
+                {t("引用")}
+              </button>
+            </>
+          ) : null}
+          {menu.resendMsg && onResend ? (
+            <button type="button" role="menuitem" className="msg-menu-item" onClick={menuResend}>
+              {t("重发")}
+            </button>
+          ) : null}
           <button type="button" role="menuitem" className="msg-menu-item" onClick={menuMulti}>
             {t("多选")}
           </button>

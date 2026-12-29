@@ -886,6 +886,8 @@ export function Sidebar() {
   const [quickAdd, setQuickAdd] = useState<{ x: number; y: number } | null>(null);
   const [quotaHover, setQuotaHover] = useState<QuotaHoverState | null>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
+  // v39.6.5：悬停显示额度卡的延迟定时器（260ms）——鼠标只是划过账号行时不立即弹卡/不卡顿。
+  const hoverShowTimer = useRef<number | undefined>(undefined);
   const sidebarRef = useRef<HTMLElement | null>(null);
   // v36.2：iOS 移动端列表下拉 / 顶部按钮手动刷新（状态 + 代理延迟）。
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -946,6 +948,8 @@ export function Sidebar() {
     return () => {
       if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
       hoverTimer.current = undefined;
+      if (hoverShowTimer.current) window.clearTimeout(hoverShowTimer.current);
+      hoverShowTimer.current = undefined;
     };
   }, []);
   // v32.3: drag account row → another row (same group = swap order via backend reorder_accounts)
@@ -1118,48 +1122,64 @@ export function Sidebar() {
 
   const handleHoverQuota = useCallback(
     (acc: AccountRecord, el: HTMLElement | null) => {
-      if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+      // v39.6.5：先清掉旧的显示 / 隐藏定时器（移出时两个都清，保持原有 120ms 平滑隐藏）。
+      if (hoverShowTimer.current) {
+        window.clearTimeout(hoverShowTimer.current);
+        hoverShowTimer.current = undefined;
+      }
+      if (hoverTimer.current) {
+        window.clearTimeout(hoverTimer.current);
+        hoverTimer.current = undefined;
+      }
       if (!el) {
-        hoverTimer.current = window.setTimeout(() => setQuotaHover(null), 120);
+        hoverTimer.current = window.setTimeout(() => {
+          hoverTimer.current = undefined;
+          setQuotaHover(null);
+        }, 120);
         return;
       }
-      const sb = sidebarRef.current?.getBoundingClientRect();
-      const r = el.getBoundingClientRect();
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const estH = 190;
-      // v32.2：优先把额度卡贴在侧栏右侧（left = sidebar.right + 8），绝不直接盖住账号行；
-      // 只有窗口太窄放不下，或右侧舞台正被 Windows 原生指纹窗口（贴靠的 chrome.exe）占据时
-      // 才退回侧栏内、放在悬停行下方/上方（卡片本身 pointer-events:none，不拦鼠标点击）。
-      const rightLeft = sb ? Math.round(sb.right + 8) : Math.round(r.right + 8);
-      const rightWidth = 280;
-      const minWidth = 220;
-      const fitsRight = rightLeft + minWidth <= vw - 8;
-      let nativeCoversRight = false;
-      if (snapshot?.platform === "windows" && fitsRight) {
-        const holes = document.querySelectorAll<HTMLElement>(".fp-single-hole, [data-fp-slot-hole]");
-        holes.forEach((h) => {
-          const hr = h.getBoundingClientRect();
-          if (hr.width > 1 && hr.height > 1 && rightLeft < hr.right && rightLeft + rightWidth > hr.left) {
-            nativeCoversRight = true;
-          }
-        });
-      }
-      if (fitsRight && !nativeCoversRight) {
-        const width = Math.min(rightWidth, Math.max(minWidth, vw - rightLeft - 8));
-        const top = Math.max(44, Math.min(vh - estH - 8, Math.round(r.top - 10)));
-        setQuotaHover({ providerId: acc.providerId, uuid: acc.uuid, top, left: rightLeft, width });
-        return;
-      }
-      const left = sb ? Math.round(sb.left + 8) : Math.max(8, Math.round(r.left));
-      const width = sb ? Math.max(200, Math.round(sb.width - 16)) : 262;
-      const row = el.closest<HTMLElement>(".sb-row");
-      const rowRect = row ? row.getBoundingClientRect() : r;
-      const below = Math.round(rowRect.bottom + 6);
-      const above = Math.round(rowRect.top - estH - 6);
-      const top =
-        below + estH <= vh - 8 ? below : Math.max(44, Math.min(vh - estH - 8, above >= 44 ? above : below));
-      setQuotaHover({ providerId: acc.providerId, uuid: acc.uuid, top, left, width });
+      // v39.6.5：悬停 260ms 后才测量行位置并弹出额度卡——鼠标只是划过每个账号行时不卡顿。
+      hoverShowTimer.current = window.setTimeout(() => {
+        hoverShowTimer.current = undefined;
+        if (!el.isConnected) return;
+        const sb = sidebarRef.current?.getBoundingClientRect();
+        const r = el.getBoundingClientRect();
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const estH = 190;
+        // v32.2：优先把额度卡贴在侧栏右侧（left = sidebar.right + 8），绝不直接盖住账号行；
+        // 只有窗口太窄放不下，或右侧舞台正被 Windows 原生指纹窗口（贴靠的 chrome.exe）占据时
+        // 才退回侧栏内、放在悬停行下方/上方（卡片本身 pointer-events:none，不拦鼠标点击）。
+        const rightLeft = sb ? Math.round(sb.right + 8) : Math.round(r.right + 8);
+        const rightWidth = 280;
+        const minWidth = 220;
+        const fitsRight = rightLeft + minWidth <= vw - 8;
+        let nativeCoversRight = false;
+        if (snapshot?.platform === "windows" && fitsRight) {
+          const holes = document.querySelectorAll<HTMLElement>(".fp-single-hole, [data-fp-slot-hole]");
+          holes.forEach((h) => {
+            const hr = h.getBoundingClientRect();
+            if (hr.width > 1 && hr.height > 1 && rightLeft < hr.right && rightLeft + rightWidth > hr.left) {
+              nativeCoversRight = true;
+            }
+          });
+        }
+        if (fitsRight && !nativeCoversRight) {
+          const width = Math.min(rightWidth, Math.max(minWidth, vw - rightLeft - 8));
+          const top = Math.max(44, Math.min(vh - estH - 8, Math.round(r.top - 10)));
+          setQuotaHover({ providerId: acc.providerId, uuid: acc.uuid, top, left: rightLeft, width });
+          return;
+        }
+        const left = sb ? Math.round(sb.left + 8) : Math.max(8, Math.round(r.left));
+        const width = sb ? Math.max(200, Math.round(sb.width - 16)) : 262;
+        const row = el.closest<HTMLElement>(".sb-row");
+        const rowRect = row ? row.getBoundingClientRect() : r;
+        const below = Math.round(rowRect.bottom + 6);
+        const above = Math.round(rowRect.top - estH - 6);
+        const top =
+          below + estH <= vh - 8 ? below : Math.max(44, Math.min(vh - estH - 8, above >= 44 ? above : below));
+        setQuotaHover({ providerId: acc.providerId, uuid: acc.uuid, top, left, width });
+      }, 260);
     },
     [snapshot?.platform]
   );
@@ -1856,10 +1876,14 @@ export function Sidebar() {
           className="quota-hover-card"
           style={{ top: quotaHover!.top, left: quotaHover!.left, width: quotaHover!.width }}
           onMouseEnter={() => {
+            if (hoverShowTimer.current) window.clearTimeout(hoverShowTimer.current);
             if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
           }}
           onMouseLeave={() => {
-            hoverTimer.current = window.setTimeout(() => setQuotaHover(null), 120);
+            hoverTimer.current = window.setTimeout(() => {
+              hoverTimer.current = undefined;
+              setQuotaHover(null);
+            }, 120);
           }}
         >
           <div className="quota-hover-head">
