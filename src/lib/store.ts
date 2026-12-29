@@ -261,13 +261,29 @@ function loadSidebarCollapsed(): boolean {
   }
 }
 
-/** v33.2：设置左侧账号栏宽度（拖拽分割条时高频调用；持久化到 localStorage）。 */
+// v39.6.4：侧栏拖拽调宽的 localStorage 写入防抖计时器（内存 state 仍每帧实时更新，保持跟手）。
+let sidebarWidthSaveTimer: number | null = null;
+
+/** v33.2：设置左侧账号栏宽度（拖拽分割条时高频调用；v39.6.4：180ms 防抖写 localStorage，避免每移动 1px 就同步写磁盘）。 */
 export function setSidebarWidth(width: number, custom = true): void {
   const next = clampSidebarWidth(width);
   if (state.sidebarWidth === next && state.sidebarWidthCustom === custom) return;
   if (custom) {
+    if (sidebarWidthSaveTimer !== null) window.clearTimeout(sidebarWidthSaveTimer);
+    sidebarWidthSaveTimer = window.setTimeout(() => {
+      sidebarWidthSaveTimer = null;
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(state.sidebarWidth));
+      } catch {
+        // ignore
+      }
+    }, 180);
+  } else if (sidebarWidthSaveTimer !== null) {
+    // 双击恢复默认等非自定义宽度：把尚未落盘的上一次拖拽宽度按原逻辑立即写入，再取消定时器。
+    window.clearTimeout(sidebarWidthSaveTimer);
+    sidebarWidthSaveTimer = null;
     try {
-      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(next));
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(state.sidebarWidth));
     } catch {
       // ignore
     }
@@ -639,10 +655,10 @@ function reconcileUnreadFromSnapshot(next: ManagerSnapshot): void {
   unreadInitialized = true;
   if (notifyAllowed && newReplies.length > 0) {
     const first = newReplies[0];
-    notifyLocalReply(
-      newReplies.length > 1 ? `${first.title} +${newReplies.length - 1}` : first.title,
-      first.body || "收到新回复"
-    );
+    const title = newReplies.length > 1 ? `${first.title} +${newReplies.length - 1}` : first.title;
+    // v39.6.5：开启「隐藏通知内容（类似微信）」后保留发送者/账号名标题，正文固定为「发来一条新消息」。
+    const body = getReplyNotifyHideDetail() ? "发来一条新消息" : first.body || "收到新回复";
+    notifyLocalReply(title, body);
   }
 }
 
@@ -1185,23 +1201,198 @@ function handleStreamText(key: string, id: string, content: string): void {
 }
 
 // ---------- notifications (reply sounds / open target) ----------
-function playReplyChime(): void {
+// v39.6.4：回复提示音 10 种音色（全部 Web Audio 实时合成，零外部音频文件；localStorage 记忆当前音色）。
+// v39.6.5：新增 silent「静音（不播放声音）」选项。
+export type ReplySoundPresetId =
+  | "classic"
+  | "dingdong"
+  | "marimba"
+  | "bubble"
+  | "droplet"
+  | "piano"
+  | "blip"
+  | "chime"
+  | "thump"
+  | "chirp"
+  | "silent";
+
+export interface ReplySoundPreset {
+  id: ReplySoundPresetId;
+  label: string;
+}
+
+export const REPLY_SOUND_PRESETS: ReadonlyArray<ReplySoundPreset> = [
+  { id: "classic", label: "经典嘀" },
+  { id: "dingdong", label: "清脆叮咚" },
+  { id: "marimba", label: "柔和木琴" },
+  { id: "bubble", label: "轻气泡啵" },
+  { id: "droplet", label: "清澈水滴" },
+  { id: "piano", label: "钢琴轻敲" },
+  { id: "blip", label: "电子哔哔" },
+  { id: "chime", label: "风铃三音" },
+  { id: "thump", label: "低沉咚声" },
+  { id: "chirp", label: "雀跃上扬" },
+  { id: "silent", label: "静音（不播放声音）" },
+];
+
+const REPLY_SOUND_STORAGE_KEY = "commandroom.replySoundPreset.v1";
+const REPLY_NOTIFY_HIDE_DETAIL_KEY = "commandroom.replyNotifyHideDetail.v1";
+const DEFAULT_REPLY_SOUND_PRESET: ReplySoundPresetId = "classic";
+
+/** v39.6.5：隐藏通知内容（类似微信）——开启后保留发送者/账号名标题，只把通知正文固定为「发来一条新消息」。默认关闭。 */
+export function getReplyNotifyHideDetail(): boolean {
+  try {
+    return localStorage.getItem(REPLY_NOTIFY_HIDE_DETAIL_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** v39.6.5：设置隐藏通知内容（立即持久化到 localStorage；返回规范化后的开关值）。 */
+export function setReplyNotifyHideDetail(hide: boolean): boolean {
+  const next = Boolean(hide);
+  try {
+    localStorage.setItem(REPLY_NOTIFY_HIDE_DETAIL_KEY, next ? "1" : "0");
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+function isReplySoundPresetId(value: unknown): value is ReplySoundPresetId {
+  return typeof value === "string" && REPLY_SOUND_PRESETS.some((p) => p.id === value);
+}
+
+/** v39.6.4：读取当前选择的回复提示音音色（默认 classic，即原版 880Hz 单音，兼容旧行为）。 */
+export function getReplySoundPreset(): ReplySoundPresetId {
+  try {
+    const raw = localStorage.getItem(REPLY_SOUND_STORAGE_KEY);
+    if (isReplySoundPresetId(raw)) return raw;
+  } catch {
+    // ignore
+  }
+  return DEFAULT_REPLY_SOUND_PRESET;
+}
+
+/** v39.6.4：保存当前选择的回复提示音音色（立即持久化并实时生效；返回规范化后的 id）。 */
+export function setReplySoundPreset(id: string): ReplySoundPresetId {
+  const next: ReplySoundPresetId = isReplySoundPresetId(id) ? id : DEFAULT_REPLY_SOUND_PRESET;
+  try {
+    localStorage.setItem(REPLY_SOUND_STORAGE_KEY, next);
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+interface ReplyToneOptions {
+  freq: number;
+  endFreq?: number;
+  type?: OscillatorType;
+  at?: number;
+  attack?: number;
+  decay?: number;
+  peak?: number;
+}
+
+/** 调度一个合成音符（支持起音 / 指数衰减 / 滑音），返回该音符结束的时间偏移（秒）。 */
+function scheduleReplyTone(ctx: AudioContext, dest: AudioNode, opts: ReplyToneOptions): number {
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  const at = Math.max(0, opts.at ?? 0);
+  const attack = Math.max(0.004, opts.attack ?? 0.012);
+  const decay = Math.max(0.03, opts.decay ?? 0.24);
+  const peak = Math.max(0.0002, opts.peak ?? 0.08);
+  const t0 = ctx.currentTime + at;
+  osc.type = opts.type ?? "sine";
+  osc.frequency.setValueAtTime(Math.max(20, opts.freq), t0);
+  if (opts.endFreq && opts.endFreq > 0) {
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, opts.endFreq), t0 + attack + decay);
+  }
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(peak, t0 + attack);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + attack + decay);
+  osc.connect(gain);
+  gain.connect(dest);
+  osc.start(t0);
+  osc.stop(t0 + attack + decay + 0.02);
+  return at + attack + decay + 0.04;
+}
+
+/**
+ * v39.6.4：播放 AI 回复提示音。不传参时使用当前选择的音色；传入 presetOverride 可立即试听指定音色。
+ */
+export function playReplyChime(presetOverride?: ReplySoundPresetId | string): void {
   try {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
+    const preset: ReplySoundPresetId = isReplySoundPresetId(presetOverride) ? presetOverride : getReplySoundPreset();
+    // v39.6.5：选中「静音」时直接返回，不创建 AudioContext——试听与真实回复均完全不出声。
+    if (preset === "silent") return;
     const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.value = 880;
-    gain.gain.setValueAtTime(0.0001, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.08, ctx.currentTime + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.5);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.55);
-    window.setTimeout(() => void ctx.close().catch(() => {}), 800);
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    const master = ctx.createGain();
+    master.gain.value = 1;
+    master.connect(ctx.destination);
+    let tail = 0.6;
+    switch (preset) {
+      case "dingdong": // 清脆叮咚：C6 → E6 双音
+        tail = Math.max(
+          scheduleReplyTone(ctx, master, { freq: 1046.5, type: "sine", at: 0, attack: 0.008, decay: 0.26, peak: 0.075 }),
+          scheduleReplyTone(ctx, master, { freq: 1318.51, type: "sine", at: 0.14, attack: 0.008, decay: 0.3, peak: 0.07 })
+        );
+        break;
+      case "marimba": // 柔和木琴：温暖三角波短音 + 轻泛音
+        tail = Math.max(
+          scheduleReplyTone(ctx, master, { freq: 587.33, type: "triangle", at: 0, attack: 0.006, decay: 0.24, peak: 0.085 }),
+          scheduleReplyTone(ctx, master, { freq: 1174.66, type: "triangle", at: 0.004, attack: 0.006, decay: 0.1, peak: 0.022 })
+        );
+        break;
+      case "bubble": // 轻气泡啵：上滑泡泡音
+        tail = scheduleReplyTone(ctx, master, { freq: 300, endFreq: 980, type: "sine", at: 0, attack: 0.02, decay: 0.15, peak: 0.095 });
+        break;
+      case "droplet": // 清澈水滴：高频快滑水滴（两滴）
+        tail = Math.max(
+          scheduleReplyTone(ctx, master, { freq: 1250, endFreq: 2400, type: "sine", at: 0, attack: 0.006, decay: 0.075, peak: 0.06 }),
+          scheduleReplyTone(ctx, master, { freq: 1600, endFreq: 2900, type: "sine", at: 0.11, attack: 0.006, decay: 0.07, peak: 0.042 })
+        );
+        break;
+      case "piano": // 钢琴轻敲：基音 + 泛音柔和短奏
+        tail = Math.max(
+          scheduleReplyTone(ctx, master, { freq: 523.25, type: "sine", at: 0, attack: 0.006, decay: 0.46, peak: 0.08 }),
+          scheduleReplyTone(ctx, master, { freq: 1046.5, type: "sine", at: 0, attack: 0.006, decay: 0.24, peak: 0.034 }),
+          scheduleReplyTone(ctx, master, { freq: 1567.98, type: "sine", at: 0, attack: 0.004, decay: 0.13, peak: 0.018 })
+        );
+        break;
+      case "blip": // 电子哔哔：双短促科技音
+        tail = Math.max(
+          scheduleReplyTone(ctx, master, { freq: 1320, type: "square", at: 0, attack: 0.004, decay: 0.06, peak: 0.035 }),
+          scheduleReplyTone(ctx, master, { freq: 1760, type: "triangle", at: 0.1, attack: 0.004, decay: 0.08, peak: 0.06 })
+        );
+        break;
+      case "chime": // 风铃三音：G5 → B5 → D6
+        tail = Math.max(
+          scheduleReplyTone(ctx, master, { freq: 783.99, type: "sine", at: 0, attack: 0.01, decay: 0.42, peak: 0.06 }),
+          scheduleReplyTone(ctx, master, { freq: 987.77, type: "sine", at: 0.12, attack: 0.01, decay: 0.42, peak: 0.058 }),
+          scheduleReplyTone(ctx, master, { freq: 1174.66, type: "sine", at: 0.24, attack: 0.01, decay: 0.48, peak: 0.056 })
+        );
+        break;
+      case "thump": // 低沉咚声：温和低频下滑
+        tail = scheduleReplyTone(ctx, master, { freq: 150, endFreq: 82, type: "sine", at: 0, attack: 0.014, decay: 0.3, peak: 0.11 });
+        break;
+      case "chirp": // 雀跃上扬：三连短音上扬
+        tail = Math.max(
+          scheduleReplyTone(ctx, master, { freq: 880, type: "sine", at: 0, attack: 0.006, decay: 0.08, peak: 0.065 }),
+          scheduleReplyTone(ctx, master, { freq: 1108.73, type: "sine", at: 0.07, attack: 0.006, decay: 0.08, peak: 0.068 }),
+          scheduleReplyTone(ctx, master, { freq: 1318.51, type: "sine", at: 0.14, attack: 0.006, decay: 0.14, peak: 0.07 })
+        );
+        break;
+      case "classic":
+      default: // 经典嘀：原版 880Hz 正弦单音
+        tail = scheduleReplyTone(ctx, master, { freq: 880, type: "sine", at: 0, attack: 0.02, decay: 0.48, peak: 0.08 });
+        break;
+    }
+    window.setTimeout(() => void ctx.close().catch(() => {}), Math.max(800, Math.ceil(tail * 1000) + 300));
   } catch {
     // ignore
   }
