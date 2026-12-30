@@ -18,6 +18,8 @@ use std::time::Duration;
 use tauri::host::{self, HostEvent, TrayOps};
 
 static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+/// 退出时后台收尾（存窗口状态 / core shutdown）完成通知：主线程最多等 1.5s 即强制结束进程
+static SHUTDOWN_WAIT: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
 
 fn process_name() -> String {
   std::env::current_exe()
@@ -39,16 +41,28 @@ pub fn handle_close_request(ui: &MainWindow) {
   }
 }
 
-/// 真正退出（UI 线程）：标记退出意图 → 存窗口状态 → core 收尾（等同旧版 RunEvent::Exit）→ 停事件循环。
+/// 真正退出（UI 线程）：先关事件循环（托盘图标随 tray 释放而移除），再在后台线程收尾并兜底强制结束进程，
+/// 绝不让 core shutdown 卡住事件循环退出、残留幽灵托盘图标或进程。
 pub fn quit_app_ui_thread() {
   if SHUTDOWN_DONE.swap(true, Ordering::SeqCst) {
     return;
   }
-  let app = tauri::AppHandle::<tauri::Wry>::new();
-  alan_core::mark_quit_requested();
-  alan_core::save_window_state_on_exit(&app);
-  alan_core::shutdown(&app);
   let _ = slint::quit_event_loop();
+  let (tx, rx) = std::sync::mpsc::channel::<()>();
+  if let Ok(mut g) = SHUTDOWN_WAIT.lock() {
+    *g = Some(rx);
+  }
+  std::thread::spawn(move || {
+    let app = tauri::AppHandle::<tauri::Wry>::new();
+    alan_core::mark_quit_requested();
+    let app2 = tauri::AppHandle::<tauri::Wry>::new();
+    std::thread::spawn(move || {
+      let _ = alan_core::save_window_state_on_exit(&app2);
+      alan_core::shutdown(&app2);
+      let _ = tx.send(());
+    });
+    let _ = app;
+  });
 }
 
 struct TrayOpsImpl {
@@ -117,16 +131,31 @@ fn current_hwnd(ui: &MainWindow) -> isize {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+  // 0) 渲染后端：默认软件渲染（winit-software）——远程桌面 / 核显 / 高缩放下不做 OpenGL 上下文与着色器编译，
+  //    避免 femtovg 卡死或无限期建不出首帧；可用环境变量 SLINT_BACKEND 覆盖（如 winit-femtovg）。
+  if std::env::var_os("SLINT_BACKEND").is_none() {
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+  }
+
   // 1) 第二实例带 cue:// 回调参数：转给已运行实例
   if alan_core::try_forward_cue_callback_from_cli() {
     return Ok(());
   }
 
-  // 2) 单实例（独立键 com.commandroom.app.native-slint）
+  // 2) 单实例：
+  //    - 已是第二个 Alan Slint 实例 → 通过 Win32 找到已有窗口，恢复显示并带到前台（绝不静默退出）
+  //    - 旧版 Alan（v39.7.x）正在运行 → 原生提示先退出旧版，避免两边同时写同一份 %APPDATA% 数据
   #[cfg(windows)]
   let _single_instance = match win32_frame::acquire_single_instance() {
-    Some(guard) => guard,
-    None => return Ok(()),
+    win32_frame::SingleInstanceState::Owned(guard) => guard,
+    win32_frame::SingleInstanceState::AlreadyRunning => {
+      win32_frame::activate_existing_window();
+      return Ok(());
+    }
+    win32_frame::SingleInstanceState::LegacyRunning => {
+      win32_frame::show_legacy_running_warning();
+      return Ok(());
+    }
   };
 
   // 3) 加密提供方 + 宿主初始化（数据目录 = %APPDATA%\com.commandroom.app，与旧版完全共用）
@@ -147,7 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // 5) Slint 主窗
   let ui = MainWindow::new()?;
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]
@@ -178,17 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     quit_app_ui_thread();
   });
 
-  // 8) core 启动
-  let app_handle = tauri::AppHandle::<tauri::Wry>::new();
-  let _session_mgr = match alan_core::bootstrap(&app_handle) {
-    Ok(mgr) => mgr,
-    Err(err) => {
-      eprintln!("alan_core::bootstrap failed: {err}");
-      return Err(err.into());
-    }
-  };
-
-  // 9) 应用状态（偏好 native-ui-prefs.json）
+  // 8) 应用状态（偏好 native-ui-prefs.json）—— 先建状态、先亮窗口，core 重初始化放到后台线程（启动秒开）
   let prefs = app::load_prefs(&app_data_dir);
   let ctx = Arc::new(app::AppCtx {
     state: Mutex::new(app::AppState::new(prefs)),
@@ -198,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   app::boot(&ui, &ctx);
   app::wire(&ui, &ctx);
 
-  // App 全局 data-transfer 回调（侧栏拖拽排序用）
+  // App 全局 data-transfer 回调（侧栏拖拽排序 / 拖入分屏格）
   {
     let app_global = ui.global::<App>();
     app_global.on_to_transfer(|key| {
@@ -209,57 +228,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app_global.on_transfer_key(|data| data.plain_text().unwrap_or_default());
   }
 
-  // 10) 首帧：get_manager_state + 运行中指纹窗口 + 延迟缓存 + 邮箱账号刷新
-  {
-    let ctx_mail = Arc::clone(&ctx);
-    rt.spawn(async move {
-      let _ = slint::invoke_from_event_loop(move || {
-        app::boot_mail_refresh(&ctx_mail);
-      });
-    });
-    let ctx2 = Arc::clone(&ctx);
-    rt.spawn(async move {
-      match alan_core::dispatch("get_manager_state", serde_json::json!({})).await {
-        Ok(value) => {
-          let _ = slint::invoke_from_event_loop(move || {
-            app::on_snapshot_event(&ctx2, value);
-          });
-        }
-        Err(err) => eprintln!("get_manager_state failed: {err}"),
-      }
-    });
-    let ctx3 = Arc::clone(&ctx);
-    rt.spawn(async move {
-      if let Ok(v) = alan_core::dispatch("list_fp_running_uuids", serde_json::json!({})).await {
-        let ctx_ev = Arc::clone(&ctx3);
-        let _ = slint::invoke_from_event_loop(move || {
-          app::on_fp_running(&ctx_ev, &serde_json::json!({ "uuids": v }));
-        });
-      }
-      if let Ok(v) = alan_core::dispatch("get_account_proxy_latencies", serde_json::json!({ "force": false })).await {
-        let ctx4 = Arc::clone(&ctx3);
-        let _ = slint::invoke_from_event_loop(move || {
-          if let Some(arr) = v.as_array() {
-            let mut st = ctx4.state.lock().unwrap();
-            for it in arr {
-              let pid = it.get("providerId").and_then(|x| x.as_str()).unwrap_or("");
-              let uuid = it.get("uuid").and_then(|x| x.as_str()).unwrap_or("");
-              st.latencies.insert(format!("{pid}:{uuid}"), it.clone());
-            }
-            drop(st);
-          }
-          app::refresh_now(&ctx4);
-        });
-      }
-    });
-  }
-
-  // 11) 事件订阅：manager-state-changed / manager-stream-text / fp-* / notification-open-target / download-event
-  {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HostEvent>();
+  // 9) 事件订阅（在 bootstrap 之前注册，避免漏掉启动期事件）
+  let event_rx = {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<HostEvent>();
     host::subscribe_events(tx);
+    rx
+  };
+  {
     let ctx = Arc::clone(&ctx);
     rt.spawn(async move {
+      let mut rx = event_rx;
       while let Some(ev) = rx.recv().await {
         let name = ev.name.clone();
         let payload = ev.payload.clone();
@@ -303,13 +281,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
               app::handle_download_event(&ctx2, &payload);
             });
           }
+          "ai-reply-notify" => {
+            let _ = slint::invoke_from_event_loop(move || {
+              app::handle_ai_reply_notify(&ctx2, &payload);
+            });
+          }
           _ => {}
         }
       }
     });
   }
 
-  // 12) 关闭请求
+  // 10) 关闭请求
   {
     let ui_weak = ui.as_weak();
     ui.window().on_close_requested(move || {
@@ -320,29 +303,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
   }
 
-  // 13) 初始几何
+  // 11) 先显示窗口（骨架秒弹），紧接着第一时间安装无边框框架 + 初始几何（不再等 250ms 二次重绘）
   apply_initial_geometry(&ui, &app_data_dir);
+  ui.show()?;
+  let frame_installed = Arc::new(AtomicBool::new(false));
+  #[cfg(windows)]
+  {
+    let hwnd = current_hwnd(&ui);
+    if hwnd != 0 && win32_frame::install_frame(hwnd) {
+      frame_installed.store(true, Ordering::SeqCst);
+    }
+  }
 
-  // 14) 250ms 节拍：HWND/DPI/最大化/焦点/几何 + toast 过期 + 偏好落盘
+  // 12) 250ms 节拍：框架兜底安装 / DPI / 最大化 / 焦点 / 几何上报 + toast 过期 + 偏好落盘
   let timer = Timer::default();
   let ui_timer = ui.as_weak();
-  let frame_installed = Arc::new(AtomicBool::new(false));
   let last_focus = Arc::new(AtomicBool::new(false));
   let last_geom: Arc<Mutex<Option<(i32, i32, u32, u32)>>> = Arc::new(Mutex::new(None));
-  let app_data_dir_timer = app_data_dir.clone();
   let ctx_timer = Arc::clone(&ctx);
+  let frame_installed_timer = Arc::clone(&frame_installed);
   timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
     let Some(ui) = ui_timer.upgrade() else { return };
     #[cfg(windows)]
     {
       win32_frame::update_geometry_from_ui(&ui);
-      if !frame_installed.load(Ordering::SeqCst) {
+      if !frame_installed_timer.load(Ordering::SeqCst) {
         let hwnd = current_hwnd(&ui);
-        if hwnd != 0 {
-          if win32_frame::install_frame(hwnd) {
-            frame_installed.store(true, Ordering::SeqCst);
-            apply_initial_geometry(&ui, &app_data_dir_timer);
-          }
+        if hwnd != 0 && win32_frame::install_frame(hwnd) {
+          frame_installed_timer.store(true, Ordering::SeqCst);
         }
       }
       let maximized = win32_frame::MAXIMIZED.load(Ordering::SeqCst);
@@ -366,26 +354,106 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(_) => false,
       };
-      if changed && frame_installed.load(Ordering::SeqCst) {
+      if changed && frame_installed_timer.load(Ordering::SeqCst) {
+        // Window::size()/position() 是逻辑像素，上报 core 前统一换算为物理像素（与旧版 Tauri 的 PhysicalSize/Position 一致）
+        let sf = win32_frame::scale_factor().max(0.1);
+        let phys_w = (size.width * sf).round().max(1.0) as u32;
+        let phys_h = (size.height * sf).round().max(1.0) as u32;
+        let phys_x = (pos.x * sf).round() as i32;
+        let phys_y = (pos.y * sf).round() as i32;
         let app = tauri::AppHandle::<tauri::Wry>::new();
-        let ev = tauri::WindowEvent::Resized(tauri::PhysicalSize::new(size.width, size.height));
+        let ev = tauri::WindowEvent::Resized(tauri::PhysicalSize::new(phys_w, phys_h));
         alan_core::handle_main_window_event(&app, &ev);
-        let ev2 = tauri::WindowEvent::Moved(tauri::PhysicalPosition::new(pos.x, pos.y));
+        let ev2 = tauri::WindowEvent::Moved(tauri::PhysicalPosition::new(phys_x, phys_y));
         alan_core::handle_main_window_event(&app, &ev2);
       }
     }
     app::tick_ui(&ctx_timer);
   });
 
-  // 15) 显示主窗并进入 Slint 事件循环
-  ui.show()?;
-  ui.run()?;
+  // 13) 后台线程：core bootstrap（读账号库 / 日志 / 快捷键 / 桥接）+ 首帧数据拉取
+  {
+    let ctx_boot = Arc::clone(&ctx);
+    let rt_boot = rt.handle().clone();
+    std::thread::Builder::new()
+      .name("alan-bootstrap".into())
+      .spawn(move || {
+        let app_handle = tauri::AppHandle::<tauri::Wry>::new();
+        match alan_core::bootstrap(&app_handle) {
+          Ok(mgr) => {
+            // 让 SessionManager 存活到进程结束（进程退出由操作系统回收）
+            Box::leak(Box::new(mgr));
+            let ctx_mail = Arc::clone(&ctx_boot);
+            let _ = slint::invoke_from_event_loop(move || {
+              app::boot_mail_refresh(&ctx_mail);
+            });
+            let ctx2 = Arc::clone(&ctx_boot);
+            rt_boot.spawn(async move {
+              match alan_core::dispatch("get_manager_state", serde_json::json!({})).await {
+                Ok(value) => {
+                  let _ = slint::invoke_from_event_loop(move || {
+                    app::on_snapshot_event(&ctx2, value);
+                  });
+                }
+                Err(err) => {
+                  eprintln!("get_manager_state failed: {err}");
+                  let ctx_err = Arc::clone(&ctx2);
+                  let _ = slint::invoke_from_event_loop(move || {
+                    app::push_app_toast(&ctx_err, &format!("读取账号状态失败：{err}"));
+                  });
+                }
+              }
+            });
+            let ctx3 = Arc::clone(&ctx_boot);
+            rt_boot.spawn(async move {
+              if let Ok(v) = alan_core::dispatch("list_fp_running_uuids", serde_json::json!({})).await {
+                let ctx_ev = Arc::clone(&ctx3);
+                let _ = slint::invoke_from_event_loop(move || {
+                  app::on_fp_running(&ctx_ev, &serde_json::json!({ "uuids": v }));
+                });
+              }
+              if let Ok(v) = alan_core::dispatch("get_account_proxy_latencies", serde_json::json!({ "force": false })).await {
+                let ctx4 = Arc::clone(&ctx3);
+                let _ = slint::invoke_from_event_loop(move || {
+                  if let Some(arr) = v.as_array() {
+                    let mut st = ctx4.state.lock().unwrap();
+                    for it in arr {
+                      let pid = it.get("providerId").and_then(|x| x.as_str()).unwrap_or("");
+                      let uuid = it.get("uuid").and_then(|x| x.as_str()).unwrap_or("");
+                      st.latencies.insert(format!("{pid}:{uuid}"), it.clone());
+                    }
+                    drop(st);
+                  }
+                  app::refresh_now(&ctx4);
+                });
+              }
+            });
+          }
+          Err(err) => {
+            eprintln!("alan_core::bootstrap failed: {err}");
+            let ctx_err = Arc::clone(&ctx_boot);
+            let msg = format!("启动核心失败：{err}");
+            let _ = slint::invoke_from_event_loop(move || {
+              app::push_app_toast(&ctx_err, &msg);
+            });
+          }
+        }
+      })
+      .ok();
+  }
 
-  if !SHUTDOWN_DONE.swap(true, Ordering::SeqCst) {
+  // 14) 进入 Slint 事件循环
+
+  // 退出：托盘图标随 tray 释放移除；等待后台收尾（最多 1.5s）后强制结束进程，绝不残留幽灵托盘/进程
+  drop(tray);
+  let rx = SHUTDOWN_WAIT.lock().ok().and_then(|mut g| g.take());
+  if let Some(rx) = rx {
+    let _ = rx.recv_timeout(Duration::from_millis(1500));
+  } else if !SHUTDOWN_DONE.swap(true, Ordering::SeqCst) {
     let app = tauri::AppHandle::<tauri::Wry>::new();
     alan_core::save_window_state_on_exit(&app);
     alan_core::shutdown(&app);
   }
   drop(rt);
-  Ok(())
+  std::process::exit(0);
 }

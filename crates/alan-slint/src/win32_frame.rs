@@ -18,11 +18,12 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use slint::winit_030::WinitWindowAccessor;
 use windows::Win32::UI::WindowsAndMessaging::{
-  GetClientRect, GetWindowLongPtrW, IsIconic, IsWindowVisible, IsZoomed, SetForegroundWindow,
-  SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-  HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SC_MAXIMIZE,
-  SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-  SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, WA_INACTIVE, WM_ACTIVATE, WM_GETMINMAXINFO,
+  FindWindowW, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindowVisible, IsZoomed, MessageBoxW,
+  SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE, HTBOTTOM,
+  HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP,
+  HTTOPLEFT, HTTOPRIGHT, MB_ICONWARNING, MB_OK, SC_MAXIMIZE, SC_RESTORE, SIZE_MAXIMIZED,
+  SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+  SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_GETMINMAXINFO,
   WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
   MINMAXINFO, WM_SYSCOMMAND,
 };
@@ -45,6 +46,16 @@ static SIZE_LOGICAL: Mutex<(f64, f64)> = Mutex::new((1240.0, 800.0));
 static POS_LOGICAL: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 static WORK_AREA: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(None);
 static SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// 标题栏右侧「分屏分段条 + 转入确认钮」占用的逻辑宽度（由 app.rs 随状态写入，
+/// WM_NCHITTEST 据此把该区域交还给 Slint 处理点击，而不是当作拖拽标题栏）。
+static TITLEBAR_EXTRA_BITS: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_titlebar_extra_width(w: f32) {
+  let w = w.max(0.0);
+  if (w - f32::from_bits(TITLEBAR_EXTRA_BITS.load(Ordering::SeqCst))).abs() > 0.5 {
+    TITLEBAR_EXTRA_BITS.store(w.to_bits(), Ordering::SeqCst);
+  }
+}
 
 // 标题栏按钮布局常量（必须与 ui/main.slint 的 TitleBar 保持一致）
 const TITLEBAR_H: f32 = 38.0;
@@ -72,11 +83,13 @@ pub fn update_geometry_from_ui(ui: &MainWindow) {
   set_scale(scale);
   let size = win.size();
   let pos = win.position();
+  // Slint 1.19 的 Window::size() / position() 返回的已经是逻辑像素（LogicalSize / LogicalPosition），
+  // 高 DPI 下绝不能再除一次 scale，否则 125% 屏会得到 80% 的错误几何。
   if let Ok(mut s) = SIZE_LOGICAL.lock() {
-    *s = (size.width as f64 / scale as f64, size.height as f64 / scale as f64);
+    *s = (size.width as f64, size.height as f64);
   }
   if let Ok(mut p) = POS_LOGICAL.lock() {
-    *p = (pos.x as f64 / scale as f64, pos.y as f64 / scale as f64);
+    *p = (pos.x as f64, pos.y as f64);
   }
   MAXIMIZED.store(win.is_maximized(), Ordering::SeqCst);
   MINIMIZED.store(win.is_minimized(), Ordering::SeqCst);
@@ -150,6 +163,8 @@ unsafe extern "system" fn subclass_proc(
       let max_x0 = close_x0 - gap - bw;
       let min_x0 = max_x0 - gap - bw;
       let theme_x0 = min_x0 - THEME_GAP * scale - bw;
+      let extra_w = f32::from_bits(TITLEBAR_EXTRA_BITS.load(Ordering::SeqCst)) * scale;
+      let extra_x0 = theme_x0 - THEME_GAP * scale - extra_w;
       if y >= by0 && y < by1 {
         if x >= close_x0 && x < close_x0 + bw {
           return LRESULT(HTCLIENT as isize);
@@ -161,6 +176,10 @@ unsafe extern "system" fn subclass_proc(
           return LRESULT(HTCLIENT as isize);
         }
         if x >= theme_x0 && x < theme_x0 + bw {
+          return LRESULT(HTCLIENT as isize);
+        }
+        // 标题栏右侧：分屏分段条 / 转入确认按钮 → 交给 Slint 自己响应点击
+        if extra_w > 0.0 && x >= extra_x0 && x < theme_x0 {
           return LRESULT(HTCLIENT as isize);
         }
       }
@@ -306,28 +325,107 @@ pub fn is_minimized_now() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 单实例互斥体：com.commandroom.app.native-slint（与旧版 Tauri 单实例键区分开）
+// 单实例互斥体
+// - 自己的实例键：Local\com.commandroom.app.native-slint（V1 / V1.1 互斥，防双开）
+// - 旧版（v39.7.5 Tauri + tauri-plugin-single-instance）的实例键：com.commandroom.app-sim
+//   两者同时持有，防止旧版与本版同时读写同一份 %APPDATA%\com.commandroom.app 数据。
 // ---------------------------------------------------------------------------
-pub struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+pub struct SingleInstanceGuard {
+  own: windows::Win32::Foundation::HANDLE,
+  legacy: windows::Win32::Foundation::HANDLE,
+}
 
 impl Drop for SingleInstanceGuard {
   fn drop(&mut self) {
     unsafe {
-      let _ = CloseHandle(self.0);
+      let _ = CloseHandle(self.own);
+      let _ = CloseHandle(self.legacy);
     }
   }
 }
 
-pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
-  let name = windows::core::HSTRING::from("Local\\com.commandroom.app.native-slint");
+pub enum SingleInstanceState {
+  /// 本进程是唯一实例，持有互斥体句柄（进程存活期间有效）
+  Owned(SingleInstanceGuard),
+  /// 已有 Alan Slint V1 / V1.1 在运行：把它的窗口带到前台并退出本进程
+  AlreadyRunning,
+  /// 旧版 Alan（v39.7.x）正在运行：提示用户先退出旧版，避免两边同时写同一数据目录
+  LegacyRunning,
+}
+
+pub fn acquire_single_instance() -> SingleInstanceState {
   unsafe {
-    let handle = CreateMutexW(None, false, windows::core::PCWSTR(name.as_ptr())).ok()?;
+    // 1) 旧版实例键（tauri-plugin-single-instance：{identifier}-sim = com.commandroom.app-sim）
+    let legacy_name = windows::core::HSTRING::from("com.commandroom.app-sim");
+    let legacy_handle = match CreateMutexW(None, false, windows::core::PCWSTR(legacy_name.as_ptr())) {
+      Ok(h) => h,
+      Err(_) => return SingleInstanceState::AlreadyRunning,
+    };
     if GetLastError() == ERROR_ALREADY_EXISTS {
-      let _ = CloseHandle(handle);
-      None
-    } else {
-      Some(SingleInstanceGuard(handle))
+      let _ = CloseHandle(legacy_handle);
+      return SingleInstanceState::LegacyRunning;
     }
+
+    // 2) 自己的实例键
+    let own_name = windows::core::HSTRING::from("Local\\com.commandroom.app.native-slint");
+    let own_handle = match CreateMutexW(None, false, windows::core::PCWSTR(own_name.as_ptr())) {
+      Ok(h) => h,
+      Err(_) => {
+        let _ = CloseHandle(legacy_handle);
+        return SingleInstanceState::AlreadyRunning;
+      }
+    };
+    if GetLastError() == ERROR_ALREADY_EXISTS {
+      let _ = CloseHandle(own_handle);
+      let _ = CloseHandle(legacy_handle);
+      return SingleInstanceState::AlreadyRunning;
+    }
+    SingleInstanceState::Owned(SingleInstanceGuard {
+      own: own_handle,
+      legacy: legacy_handle,
+    })
+  }
+}
+
+/// 第二次双击启动：找到已在运行的 Alan Slint 主窗口，恢复显示（可能被最小化或隐藏到托盘）并带到前台。
+pub fn activate_existing_window() {
+  unsafe {
+    let mut hwnd = HWND::default();
+    for title in ["Alan Slint V1.1", "Alan Slint V1"] {
+      let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+      if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), windows::core::PCWSTR(wide.as_ptr())) {
+        if !h.0.is_null() {
+          hwnd = h;
+          break;
+        }
+      }
+    }
+    if hwnd.0.is_null() {
+      return;
+    }
+    if IsIconic(hwnd).as_bool() {
+      let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else {
+      let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+    }
+    let _ = SetForegroundWindow(hwnd);
+  }
+}
+
+/// 旧版 Alan 正在运行时给出原生提示（release 版是 windows 子系统，没有控制台）。
+pub fn show_legacy_running_warning() {
+  unsafe {
+    let text: Vec<u16> = "检测到旧版 Alan（v39.7.x）正在运行。\n\n为避免两个版本同时读写同一份账号数据（%APPDATA%\\com.commandroom.app），\n请先完全退出旧版 Alan（托盘 → 退出），再启动 Alan Slint V1.1。"
+      .encode_utf16()
+      .chain(std::iter::once(0))
+      .collect();
+    let cap: Vec<u16> = "Alan Slint V1.1".encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = MessageBoxW(
+      None,
+      windows::core::PCWSTR(text.as_ptr()),
+      windows::core::PCWSTR(cap.as_ptr()),
+      MB_OK | MB_ICONWARNING,
+    );
   }
 }
 
@@ -545,4 +643,21 @@ pub fn clipboard_file_paths() -> Vec<std::path::PathBuf> {
 #[allow(dead_code)]
 fn _consts() {
   let _ = (SC_MAXIMIZE, SC_RESTORE, WM_SYSCOMMAND, MINMAXINFO::default());
+}
+
+/// 回复提示音（Windows 系统提示音兜底；不同预设映射不同提示音型）
+pub fn notify_beep(preset: &str) {
+  use windows::Win32::UI::WindowsAndMessaging::{MessageBeep, MB_ICONASTERISK, MB_ICONEXCLAMATION, MB_ICONHAND, MB_OK};
+  if preset == "silent" {
+    return;
+  }
+  let kind = match preset {
+    "dingdong" | "chime" | "chirp" => MB_ICONASTERISK,
+    "marimba" | "piano" | "thump" => MB_ICONEXCLAMATION,
+    "bubble" | "droplet" | "blip" | "classic" => MB_OK,
+    _ => MB_ICONASTERISK,
+  };
+  unsafe {
+    let _ = MessageBeep(kind);
+  }
 }
