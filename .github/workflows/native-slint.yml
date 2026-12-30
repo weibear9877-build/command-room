@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked -p alan-slint --target x86_64-pc-windows-msvc
+          cargo build --release -p alan-slint --target x86_64-pc-windows-msvc
 
       - name: Collect exe
         shell: bash
