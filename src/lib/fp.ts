@@ -183,17 +183,18 @@ function pushPane(ctx: FpSyncContext): void {
   if (ctx.platform !== "windows" && ctx.platform !== "macos" && ctx.platform !== "linux") return;
   const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
   const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+  // v39.7.5：路线 B 后舞台没有 .fp-single-hole 洞口时直接跳过——绝不再发无意义的贴靠几何 IPC。
   const holeEl = document.querySelector<HTMLElement>(".fp-single-hole");
-  const holeRect = holeEl ? holeEl.getBoundingClientRect() : null;
-  const measured = Boolean(holeRect && holeRect.width > 1 && holeRect.height > 1 && vw > 0 && vh > 0);
-  const stageRect = document.querySelector<HTMLElement>(".stage")?.getBoundingClientRect() ?? null;
+  if (!holeEl) return;
+  const holeRect = holeEl.getBoundingClientRect();
+  if (!(holeRect.width > 1 && holeRect.height > 1 && vw > 0 && vh > 0)) return;
   const clamp01 = (v: number, max: number) => Math.max(0, Math.min(Math.max(0, max), v));
   // v32.2：左/上取 ceil、右/下内缩取 ceil，保证原生面板始终严格落在 hole 内（绝不向顶栏/边框外溢）。
-  const width = measured ? clamp01(Math.ceil(holeRect!.left), vw) : stageRect ? Math.max(0, Math.min(vw, r(stageRect.left + 1))) : 0;
-  const topOffset = measured ? clamp01(Math.ceil(holeRect!.top), vh) : stageRect ? Math.max(0, Math.min(vh, r(stageRect.top))) : 0;
-  const rightInset = measured ? clamp01(Math.ceil(vw - holeRect!.right), vw) : stageRect ? clamp01(r(vw - stageRect.right + 1), vw) : 0;
-  const bottomInset = measured ? clamp01(Math.ceil(vh - holeRect!.bottom), vh) : stageRect ? clamp01(r(vh - stageRect.bottom + 1), vh) : 0;
-  const key = `${ctx.stageKind}|${ctx.detailDrawerOpen ? "drawer" : "nodrawer"}|${measured ? "hole" : "stage"}|${width}|${topOffset}|${rightInset}|${bottomInset}|${r(vw)}|${r(vh)}`;
+  const width = clamp01(Math.ceil(holeRect.left), vw);
+  const topOffset = clamp01(Math.ceil(holeRect.top), vh);
+  const rightInset = clamp01(Math.ceil(vw - holeRect.right), vw);
+  const bottomInset = clamp01(Math.ceil(vh - holeRect.bottom), vh);
+  const key = `${ctx.stageKind}|${ctx.detailDrawerOpen ? "drawer" : "nodrawer"}|hole|${width}|${topOffset}|${rightInset}|${bottomInset}|${r(vw)}|${r(vh)}`;
   if (lastPaneKey === key) return;
   lastPaneKey = key;
   void setDesktopLeftPaneWidth({
@@ -203,7 +204,7 @@ function pushPane(ctx: FpSyncContext): void {
     bottomInset,
     viewportWidth: vw > 0 ? vw : undefined,
     viewportHeight: vh > 0 ? vh : undefined,
-    measuredViewport: measured,
+    measuredViewport: true,
   }).catch(() => {});
 }
 
@@ -245,6 +246,15 @@ function pushAuth(ctx: FpSyncContext): void {
 export function syncFpLayoutNow(ctx: FpSyncContext): void {
   pendingCtx = ctx;
   lastCtx = ctx;
+  if (ctx.platform !== "windows" && ctx.platform !== "macos" && ctx.platform !== "linux") return;
+  // v39.7.5：路线 B 舞台不再有内嵌网页洞口（.fp-single-hole / .fp-auth-hole）——没洞就不用贴靠任何原生窗，
+  // 直接清零去重 key（保证下次真出现洞口时立即重推），不发 IPC、不排 rAF，彻底消除无效 IPC 风暴。
+  if (!hasFpDockHole()) {
+    lastSplitKey = "";
+    lastPaneKey = "";
+    if (lastAuthKeys.size > 0) lastAuthKeys = new Map();
+    return;
+  }
   if (splitRaf !== null) cancelAnimationFrame(splitRaf);
   if (paneRaf !== null) cancelAnimationFrame(paneRaf);
   splitRaf = requestAnimationFrame(() => {
@@ -256,6 +266,12 @@ export function syncFpLayoutNow(ctx: FpSyncContext): void {
   paneRaf = requestAnimationFrame(() => {
     if (pendingCtx) pushPane(pendingCtx);
   });
+}
+
+/** v39.7.5：当前页面是否存在可见的内嵌网页洞口（.fp-single-hole / .fp-auth-hole）。 */
+export function hasFpDockHole(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(document.querySelector(".fp-single-hole, .fp-auth-hole"));
 }
 
 /** Synchronously hide all docked native panes before a modal/overlay paints over them (prevents flashing). */

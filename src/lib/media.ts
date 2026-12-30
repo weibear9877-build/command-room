@@ -19,7 +19,15 @@ const cachedByUrl = new Map<string, string>();
 
 export function rememberCachedMediaUrl(url: string, cacheFile: string): void {
   const key = url.trim();
-  if (key && cacheFile.trim()) cachedByUrl.set(key, cacheFile.trim());
+  if (key && cacheFile.trim()) {
+    cachedByUrl.set(key, cacheFile.trim());
+    // v39.7.5：远程外链→缓存文件映射也有上限（只保留最近 200 条），绝不只进不出。
+    while (cachedByUrl.size > 200) {
+      const oldest = cachedByUrl.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      cachedByUrl.delete(oldest);
+    }
+  }
 }
 
 export function lookupCachedMediaUrl(url: string): string {
@@ -200,6 +208,20 @@ export function peekCachedMediaUrl(cacheFile: string): string | undefined {
   const url = mediaUrlCache.get(cacheFile);
   if (url) touch(mediaUrlCache, cacheFile, url);
   return url;
+}
+
+/** v39.7.5：切换会话时释放不再需要的媒体缓存——只淘汰引用计数为 0 的旧 blob URL（当前屏幕仍在显示的图片绝不破坏），
+ *  并把文本预览缓存收紧到最近 20 条，避免长时间使用后旧会话的图片解码与预览文本一直常驻内存。 */
+export function trimMediaCachesForChatSwitch(): void {
+  for (const key of Array.from(mediaUrlCache.keys())) {
+    if (mediaUrlCache.size <= 8) break;
+    if ((mediaRefCounts.get(key) ?? 0) > 0) continue;
+    revokeMediaEntry(key);
+  }
+  if (mediaTextPreviewCache.size > 20) {
+    const keys = Array.from(mediaTextPreviewCache.keys());
+    for (const k of keys.slice(0, keys.length - 20)) mediaTextPreviewCache.delete(k);
+  }
 }
 
 /** v32.2: drop every cached blob URL (e.g. before reloading / logging a profile out). */

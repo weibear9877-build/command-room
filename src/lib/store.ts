@@ -101,6 +101,8 @@ export interface AppState {
   /** v38（H7）：流式回复的文本覆盖（key = `${ownerKey}#${msgId}` → 累计正文）。
    *  60fps 的流式事件只更新这一独立槽位，不再重建整份 snapshot、不连累 Sidebar / TitleBar / Dock 重绘。 */
   streamText: Record<string, string>;
+  /** v39.7.5：界面语言切换计数——英文词典按需加载完成后自增，触发整树刷新（t() 仍同步）。 */
+  langEpoch: number;
 }
 
 const FP_SPLIT_LAYOUT_KEY = "maam_fp_split_layout_v1";
@@ -348,6 +350,7 @@ let state: AppState = {
   iosTab: "messages",
   iosChatOpen: false,
   streamText: {},
+  langEpoch: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -483,6 +486,11 @@ export function useFpRunningWatcher(): void {
 
 export function getState(): AppState {
   return state;
+}
+
+/** v39.7.5：语言切换完成后自增，让订阅它的 App 重新渲染整棵界面（英文词典懒加载无缝生效）。 */
+export function bumpLangEpoch(): void {
+  setState({ langEpoch: state.langEpoch + 1 });
 }
 
 export function subscribe(listener: () => void): () => void {

@@ -32,6 +32,29 @@ export function shouldShowChatTimeDivider(prevMs: number | null, currMs: number)
   );
 }
 
+/**
+ * v39.7.5：消息展示用「单调非递减时间戳」。
+ * MessageList 的渲染顺序严格按消息数组（后端因果落库顺序）走，绝不按时间排序；
+ * 即使某条回复的 createdAtMs 早于或等于触发它的用户提问（服务端时钟偏差 / 历史同步偏差），
+ * 这里也会把展示时间镐在「不早于前一条」的位置，从而不会在回复与提问之间凭空插出一条分隔线、
+ * 也不会让回复看起来“时间错乱地跑到提问上方”。
+ */
+export function monotonicMessageTimes(
+  messages: ReadonlyArray<{ createdAtMs?: number | null }>,
+  fallbackNow: number = Date.now()
+): number[] {
+  const out: number[] = new Array(messages.length);
+  let prev = 0;
+  for (let i = 0; i < messages.length; i += 1) {
+    const raw = messages[i]?.createdAtMs;
+    const base = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : fallbackNow;
+    const ts = base > prev ? base : prev;
+    out[i] = ts;
+    prev = ts;
+  }
+  return out;
+}
+
 export function formatLocalDateTime(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
