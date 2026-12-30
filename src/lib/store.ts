@@ -734,6 +734,16 @@ export function acceptSnapshot(next: ManagerSnapshot | null | undefined, force =
     }
     if (pruned) state = { ...state, streamText: pruned };
   }
+  // v39.7.4：streamText / pendingStreams 硬上限（超过 200 条按最旧清理），
+  // 配合上面的「已完结立即删 key」，完全杜绝流式文本槽只进不出。
+  if (Object.keys(state.streamText).length > STREAM_TEXT_HARD_LIMIT) {
+    state = { ...state, streamText: capStreamTextRecord(state.streamText) };
+  }
+  while (pendingStreams.size > PENDING_STREAM_HARD_LIMIT) {
+    const oldest = pendingStreams.keys().next().value;
+    if (oldest === undefined) break;
+    pendingStreams.delete(oldest);
+  }
   emit();
   return true;
 }
@@ -1155,6 +1165,18 @@ export function setCueAvatarPref(uid: string | null, name: string | null, value:
 const STREAMING_STATUSES = ["streaming", "queued", "sending"];
 const pendingStreams = new Map<string, { key: string; id: string; content: string }>();
 let streamRaf: number | null = null;
+// v39.7.4：流式文本槽硬上限——防止只进不出把 WebView JS 堆撑到 700MB。
+// streamText 最多 200 条（超过按最旧清理）；pendingStreams 最多 500 条。
+const STREAM_TEXT_HARD_LIMIT = 200;
+const PENDING_STREAM_HARD_LIMIT = 500;
+
+function capStreamTextRecord(map: Record<string, string>): Record<string, string> {
+  const keys = Object.keys(map);
+  if (keys.length <= STREAM_TEXT_HARD_LIMIT) return map;
+  const next: Record<string, string> = {};
+  for (const k of keys.slice(keys.length - STREAM_TEXT_HARD_LIMIT)) next[k] = map[k];
+  return next;
+}
 
 function findStreamMessage(snap: ManagerSnapshot, key: string, id: string): GroupChatMessage | undefined {
   if (key.startsWith("group:")) {
@@ -1195,7 +1217,12 @@ export function applyStreamOverrides(
 function flushStreams(): void {
   streamRaf = null;
   const snap = state.snapshot;
-  if (!snap || pendingStreams.size === 0) return;
+  if (pendingStreams.size === 0) return;
+  if (!snap) {
+    // v39.7.4：没有快照时也不能把待刷新文本留在 Map 里只进不出。
+    pendingStreams.clear();
+    return;
+  }
   const updates = Array.from(pendingStreams.values());
   pendingStreams.clear();
   const cur = state.streamText;
@@ -1207,13 +1234,20 @@ function flushStreams(): void {
     nextStream[`${upd.key}#${upd.id}`] = upd.content;
   }
   if (nextStream) {
-    state = { ...state, streamText: nextStream };
+    state = { ...state, streamText: capStreamTextRecord(nextStream) };
     emit();
   }
 }
 
 function handleStreamText(key: string, id: string, content: string): void {
-  pendingStreams.set(`${key}#${id}`, { key, id, content });
+  const mapKey = `${key}#${id}`;
+  pendingStreams.delete(mapKey);
+  pendingStreams.set(mapKey, { key, id, content });
+  while (pendingStreams.size > PENDING_STREAM_HARD_LIMIT) {
+    const oldest = pendingStreams.keys().next().value;
+    if (oldest === undefined) break;
+    pendingStreams.delete(oldest);
+  }
   if (streamRaf === null) streamRaf = requestAnimationFrame(flushStreams);
 }
 

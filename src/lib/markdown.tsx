@@ -101,10 +101,12 @@ function renderInlineWithBreaks(text: string, keyPrefix: string): React.ReactNod
 }
 
 /** Lightweight safe markdown renderer (no dangerouslySetInnerHTML). */
-// v39.6.5：渲染结果 LRU 缓存（上限 500 条，按用户 #3098 指定）。全部调用方都用默认 keyPrefix "md"，
+// v39.6.5：渲染结果 LRU 缓存。全部调用方都用默认 keyPrefix "md"，
 // 内部链接 onClick 只调用模块级稳定函数 openExternalUrl，返回的 React 元素树只读，按 content 缓存安全。
-const MARKDOWN_CACHE_LIMIT = 500;
-const MARKDOWN_CACHE_MAX_LENGTH = 16000;
+// v39.7.4：上限 500 → 120；单条超过 32 KB（16384 个 UTF-16 字符）不缓存——
+// 防止一篇长文档 / 长输出永久钉死几 MB 的 React 元素树撑爆 WebView JS 堆。
+const MARKDOWN_CACHE_LIMIT = 120;
+const MARKDOWN_CACHE_MAX_LENGTH = 16384;
 const markdownCache = new Map<string, React.ReactNode>();
 
 export function renderMarkdown(content: string, keyPrefix = "md"): React.ReactNode {
