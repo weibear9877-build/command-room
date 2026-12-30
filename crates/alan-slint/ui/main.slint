@@ -1,0 +1,1110 @@
+// Alan Slint V1 · 原生桌面壳界面（P1 骨架）
+// 视觉令牌严格对照 v39.7.5 src/styles.css 的 :root / :root[data-theme="dark"] 变量与实拍图 1:1 复刻。
+
+import { AboutSlint, ScrollView } from "std-widgets.slint";
+
+// ---------------------------------------------------------------------------
+// 设计令牌（src/styles.css :root 与 :root[data-theme="dark"] 原值；Slint 颜色 #RRGGBBAA）
+// ---------------------------------------------------------------------------
+export global Theme {
+    in-out property <bool> dark: false;
+
+    out property <color> bg-chrome: dark ? #1c1c1e : #f5f5f7;
+    out property <color> bg-sidebar: dark ? #1c1c1e : #f5f5f7;
+    out property <color> bg-canvas: dark ? #0f0f11 : #ffffff;
+    out property <color> bg-elevated: dark ? #2c2c2e : #ffffff;
+    out property <color> bg-hover: dark ? #ffffff12 : #0000000b;
+    out property <color> bg-active: dark ? #0a84ff3d : #007aff1a;
+    out property <color> divider: dark ? #38383a : #e5e5ea;
+    out property <color> text: dark ? #f5f5f7 : #1d1d1f;
+    out property <color> text-2: dark ? #a1a1a6 : #6e6e73;
+    out property <color> text-3: #8e8e93;
+    out property <color> accent: dark ? #0a84ff : #007aff;
+    out property <color> green: dark ? #30d158 : #34c759;
+    out property <color> orange: dark ? #ff9f0a : #ff9500;
+    out property <color> red: dark ? #ff453a : #ff3b30;
+    out property <color> yellow: dark ? #ffd60a : #ffcc00;
+    out property <color> input-bg: dark ? #2c2c2e : #ffffff;
+    out property <color> input-border: dark ? #48484a : #d1d1d6;
+
+    // 侧栏账号行：已打开（协议舞台）→ 绿底 + 绿色左侧竖条（.sb-row.open.lit-proto）
+    out property <color> row-open-bg: dark ? #30d15829 : #34c7591a;
+    out property <color> row-selected-bg: dark ? #ffffff17 : #78788024;
+    // 标签：协议（.tag.proto）
+    out property <color> proto-text: dark ? #30d158 : #248a3d;
+    out property <color> proto-bg: dark ? #30d1582e : #34c75929;
+    // 延迟徽标（.sb-lat.fast / .mid / .slow）
+    out property <color> lat-fast-text: #248a3d;
+    out property <color> lat-fast-bg: #34c75929;
+    out property <color> lat-mid-text: #b26a00;
+    out property <color> lat-mid-bg: #ff95002e;
+    out property <color> lat-slow-text: #d70015;
+    out property <color> lat-slow-bg: #ff3b3029;
+    out property <color> lat-idle-text: #8e8e93;
+    out property <color> lat-idle-bg: #788caa1f;
+    // 分段控件（.mac-seg / .mac-seg-btn）
+    out property <color> seg-bg: dark ? #ffffff12 : #0000000b;
+    out property <color> seg-active-bg: dark ? #2c2c2e : #ffffff;
+}
+
+export struct RowItem {
+    kind: int,          // 0 = 分组头, 1 = 账号行
+    key: string,
+    title: string,
+    meta: string,
+    initial: string,
+    provider: string,
+    provider-label: string,
+    mode-label: string, // "协议" / "网页" / ""
+    latency: string,    // "245ms" / ""
+    latency-tone: int,  // 0=无 1=fast 2=mid 3=slow
+    quota: string,      // "日剩 91% 月剩 15% · 8h29m" / 状态文案
+    selected: bool,
+    online: bool,
+    presence-tone: int, // 0=离线灰 1=在线绿 2=未知橙
+    collapsed: bool,
+    avatar-color: color,
+}
+
+// ---------------------------------------------------------------------------
+// 顶栏 38px：logo + "Alan" + 拖拽空白 + 主题切换 + 窗控（每键 28x26）
+// ---------------------------------------------------------------------------
+component TitleBar inherits Rectangle {
+    height: 38px;
+    width: 100%;
+    background: Theme.bg-chrome;
+
+    in property <bool> dark: false;
+    in property <bool> is-maximized: false;
+
+    callback toggle-theme();
+    callback minimize-window();
+    callback toggle-maximize-window();
+    callback close-window();
+
+    // 拖拽兜底（Windows 原生拖动/双击最大化/贴靠由 Win32 WM_NCHITTEST(HTCAPTION) 负责）
+    WindowMoveArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    HorizontalLayout {
+        x: 14px;
+        y: 0;
+        width: parent.width - 22px;
+        height: parent.height;
+        spacing: 0;
+
+        HorizontalLayout {
+            spacing: 8px;
+            width: 120px;
+            Image {
+                width: 18px;
+                height: 18px;
+                source: @image-url("../assets/logos/app-logo.png");
+                vertical-alignment: center;
+            }
+            Text {
+                text: "Alan";
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: 0.2px;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            background: transparent;
+        }
+
+        HorizontalLayout {
+            spacing: 2px;
+            height: parent.height;
+
+            // 主题切换（x0 = W-8-28*4-6-8；见 src/win32_frame.rs 常量）
+            Rectangle {
+                width: 28px;
+                height: 26px;
+                border-radius: 7px;
+                background: theme-touch.pressed
+                    ? Theme.bg-active
+                    : (theme-touch.has-hover ? Theme.bg-hover : transparent);
+                Text {
+                    text: root.dark ? "\u{E706}" : "\u{E708}";
+                    font-family: "Segoe MDL2 Assets";
+                    font-size: 13px;
+                    color: Theme.text-2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                theme-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-theme(); }
+                }
+            }
+
+            Rectangle { width: 8px; background: transparent; }
+
+            // 最小化
+            Rectangle {
+                width: 28px;
+                height: 26px;
+                border-radius: 7px;
+                background: min-touch.pressed
+                    ? Theme.bg-active
+                    : (min-touch.has-hover ? Theme.bg-hover : transparent);
+                Text {
+                    text: "\u{E921}";
+                    font-family: "Segoe MDL2 Assets";
+                    font-size: 10px;
+                    color: Theme.text-2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                min-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.minimize-window(); }
+                }
+            }
+
+            // 最大化 / 还原
+            Rectangle {
+                width: 28px;
+                height: 26px;
+                border-radius: 7px;
+                background: max-touch.pressed
+                    ? Theme.bg-active
+                    : (max-touch.has-hover ? Theme.bg-hover : transparent);
+                Text {
+                    text: root.is-maximized ? "\u{E923}" : "\u{E922}";
+                    font-family: "Segoe MDL2 Assets";
+                    font-size: 10px;
+                    color: Theme.text-2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                max-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-maximize-window(); }
+                }
+            }
+
+            // 关闭
+            Rectangle {
+                width: 28px;
+                height: 26px;
+                border-radius: 7px;
+                background: close-touch.pressed
+                    ? Theme.red
+                    : (close-touch.has-hover ? #e81123 : transparent);
+                Text {
+                    text: "\u{E8BB}";
+                    font-family: "Segoe MDL2 Assets";
+                    font-size: 10px;
+                    color: close-touch.has-hover ? #ffffff : Theme.text-2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                close-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.close-window(); }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 最左侧 52px 竖图标栏 DesktopRail：顶部 Alan 标 + 消息/通讯录 + 底部 同步/设置
+// ---------------------------------------------------------------------------
+component RailButton inherits Rectangle {
+    in property <bool> active: false;
+    in property <string> glyph;
+    callback clicked();
+
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    background: ta.pressed
+        ? Theme.bg-active
+        : (ta.has-hover ? Theme.bg-hover : (root.active ? Theme.bg-active : transparent));
+
+    Text {
+        text: root.glyph;
+        font-family: "Segoe MDL2 Assets";
+        font-size: 16px;
+        color: root.active ? Theme.accent : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DesktopRail inherits Rectangle {
+    width: 52px;
+    height: 100%;
+    background: Theme.bg-chrome;
+
+    in-out property <int> active-index: 1;
+    callback rail-clicked(int);
+
+    VerticalLayout {
+        y: 6px;
+        height: parent.height - 12px;
+        spacing: 6px;
+        alignment: center;
+
+        Image {
+            width: 28px;
+            height: 28px;
+            source: @image-url("../assets/logos/app-logo.png");
+        }
+        Rectangle { height: 4px; background: transparent; }
+
+        RailButton {
+            glyph: "\u{E8BD}";
+            active: root.active-index == 0;
+            clicked => { root.rail-clicked(0); }
+        }
+        RailButton {
+            glyph: "\u{E716}";
+            active: root.active-index == 1;
+            clicked => { root.rail-clicked(1); }
+        }
+
+        Rectangle { vertical-stretch: 1; background: transparent; }
+
+        RailButton {
+            glyph: "\u{E895}";
+            active: root.active-index == 2;
+            clicked => { root.rail-clicked(2); }
+        }
+        RailButton {
+            glyph: "\u{E713}";
+            active: root.active-index == 3;
+            clicked => { root.rail-clicked(3); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 侧栏：搜索框 + ✓/↻/+ 工具行 + 分组（置顶/群聊/平台）与账号行
+// ---------------------------------------------------------------------------
+component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> active: false;
+    callback clicked();
+
+    width: 28px;
+    height: 26px;
+    border-radius: 7px;
+    background: ta.pressed
+        ? Theme.bg-active
+        : (ta.has-hover ? Theme.bg-hover : (root.active ? Theme.bg-active : transparent));
+    Text {
+        text: root.glyph;
+        font-family: "Segoe MDL2 Assets";
+        font-size: 12px;
+        color: root.active ? Theme.accent : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SegButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 22px;
+    border-radius: 6px;
+    background: ta.pressed
+        ? Theme.bg-active
+        : (root.active ? Theme.seg-active-bg : (ta.has-hover ? Theme.bg-hover : transparent));
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.divider;
+    Text {
+        text: root.text;
+        font-size: 11.5px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? Theme.text : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Sidebar inherits Rectangle {
+    width: 278px;
+    height: 100%;
+    background: Theme.bg-sidebar;
+
+    in property <[RowItem]> rows;
+    in property <string> search-text;
+    in property <string> search-placeholder: "搜索会话、AI 或账号";
+    in property <string> empty-text;
+
+    callback search-edited(string);
+    callback group-clicked(string);
+    callback account-clicked(string);
+
+    VerticalLayout {
+        spacing: 0;
+
+        // 搜索框（高 30，圆角 8，白底描边，见 .sb-search）
+        Rectangle {
+            height: 46px;
+            background: transparent;
+
+            Rectangle {
+                x: 10px;
+                y: 10px;
+                width: parent.width - 20px;
+                height: 30px;
+                border-radius: 8px;
+                background: Theme.input-bg;
+                border-width: 1px;
+                border-color: Theme.input-border;
+
+                HorizontalLayout {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    spacing: 6px;
+
+                    Text {
+                        text: "\u{E721}";
+                        font-family: "Segoe MDL2 Assets";
+                        font-size: 12px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 100%;
+                        background: transparent;
+                        Text {
+                            visible: root.search-text == "";
+                            text: root.search-placeholder;
+                            font-size: 12.5px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                        }
+                        TextInput {
+                            visible: root.search-text != "" || self.has-focus;
+                            text: root.search-text;
+                            font-size: 12.5px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            single-line: true;
+                            edited => { root.search-edited(self.text); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 工具行 ✓ / ↻ / +
+        Rectangle {
+            height: 32px;
+            background: transparent;
+            HorizontalLayout {
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
+                spacing: 4px;
+                IconButton { glyph: "\u{E73E}"; clicked => { } }
+                IconButton { glyph: "\u{E72C}"; clicked => { } }
+                IconButton { glyph: "\u{E710}"; clicked => { } }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+            }
+        }
+
+        // 账号分组与账号行列表
+        if root.rows.length == 0 : Rectangle {
+            vertical-stretch: 1;
+            background: transparent;
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.empty-text;
+                        font-size: 12px;
+                        color: Theme.text-3;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+
+        if root.rows.length > 0 : ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+
+            VerticalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-bottom: 6px;
+                spacing: 2px;
+
+                for row in root.rows : Rectangle {
+                    height: row.kind == 0 ? 26px : 50px;
+
+                    if row.kind == 0 : Rectangle {
+                        background: transparent;
+                        border-radius: 8px;
+
+                        HorizontalLayout {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: 100%;
+                            spacing: 6px;
+                            Text {
+                                text: row.collapsed ? "\u{E76C}" : "\u{E70D}";
+                                font-family: "Segoe MDL2 Assets";
+                                font-size: 9px;
+                                color: Theme.text-3;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: row.title;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Theme.text-3;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Text {
+                                text: row.meta;
+                                font-size: 10.5px;
+                                color: Theme.text-3;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.group-clicked(row.key); }
+                        }
+                    }
+
+                    if row.kind == 1 : Rectangle {
+                        border-radius: 10px;
+                        background: row.selected ? Theme.row-open-bg : (row-touch.pressed ? Theme.bg-hover : transparent);
+
+                        // 左侧竖条（.sb-row.open::before，3px 绿色）
+                        if row.selected : Rectangle {
+                            x: 0;
+                            y: 8px;
+                            width: 3px;
+                            height: parent.height - 16px;
+                            border-radius: 2px;
+                            background: Theme.green;
+                        }
+
+                        HorizontalLayout {
+                            x: 10px;
+                            y: 0;
+                            width: parent.width - 18px;
+                            height: parent.height;
+                            spacing: 10px;
+
+                            // 头像 + 在线小圆点
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background: row.avatar-color;
+                                y: (parent.height - self.height) / 2;
+
+                                Text {
+                                    text: row.initial;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: #ffffff;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    x: 19px;
+                                    y: 19px;
+                                    width: 9px;
+                                    height: 9px;
+                                    border-radius: 4.5px;
+                                    border-width: 1.5px;
+                                    border-color: Theme.bg-sidebar;
+                                    background: row.presence-tone == 1
+                                        ? Theme.green
+                                        : (row.presence-tone == 2 ? Theme.orange : Theme.text-3);
+                                }
+                            }
+
+                            // 两行文字：别名 + 协议/延迟；额度/状态行
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                y: 0;
+                                height: parent.height;
+                                alignment: center;
+                                spacing: 1px;
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    height: 18px;
+
+                                    Text {
+                                        text: row.title;
+                                        font-size: 13px;
+                                        font-weight: row.selected ? 700 : 550;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    if row.mode-label != "" : Rectangle {
+                                        height: 15px;
+                                        border-radius: 4px;
+                                        background: Theme.proto-bg;
+                                        HorizontalLayout {
+                                            padding-left: 4px;
+                                            padding-right: 4px;
+                                            Text {
+                                                text: row.mode-label;
+                                                font-size: 9.5px;
+                                                font-weight: 600;
+                                                color: Theme.proto-text;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    if row.latency != "" : Rectangle {
+                                        height: 15px;
+                                        border-radius: 4px;
+                                        background: row.latency-tone == 1
+                                            ? Theme.lat-fast-bg
+                                            : (row.latency-tone == 2
+                                                ? Theme.lat-mid-bg
+                                                : (row.latency-tone == 3 ? Theme.lat-slow-bg : Theme.lat-idle-bg));
+                                        HorizontalLayout {
+                                            padding-left: 4px;
+                                            padding-right: 4px;
+                                            Text {
+                                                text: row.latency;
+                                                font-size: 9.5px;
+                                                font-weight: 650;
+                                                color: row.latency-tone == 1
+                                                    ? Theme.lat-fast-text
+                                                    : (row.latency-tone == 2
+                                                        ? Theme.lat-mid-text
+                                                        : (row.latency-tone == 3 ? Theme.lat-slow-text : Theme.lat-idle-text));
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    height: 16px;
+                                    Text {
+                                        text: row.quota;
+                                        font-size: 11px;
+                                        color: Theme.text-3;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        row-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.account-clicked(row.key); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 右侧舞台（P1 占位）：顶栏（状态点+账号名+平台+协议/网页+配额/节点/新对话+单屏/2分屏/4分屏）
+// ---------------------------------------------------------------------------
+component Stage inherits Rectangle {
+    background: Theme.bg-canvas;
+    height: 100%;
+    horizontal-stretch: 1;
+
+    in property <string> active-title: "";
+    in property <string> active-provider: "";
+    in property <string> active-quota-text: "";
+    in property <string> active-node-text: "";
+    in property <string> active-mode: "协议";
+    in property <string> active-initial: "";
+    in property <color> active-avatar-color: #8e8e93;
+    in property <int> active-presence: 0;
+    in property <string> body-text: "";
+    in property <bool> has-active: false;
+    in property <int> layout-mode: 1; // 1 单屏 / 2 二分屏 / 4 四分屏
+
+    callback tab-clicked(string);
+
+    VerticalLayout {
+        spacing: 0;
+
+        // 顶栏（对齐旧版 DirectChatPane 头部：圆点 + 账号名 + 平台 + 协议/网页 + 配额 + 节点 + 新对话）
+        Rectangle {
+            height: 44px;
+            background: Theme.bg-canvas;
+
+            HorizontalLayout {
+                x: 16px;
+                width: parent.width - 24px;
+                height: parent.height;
+                spacing: 8px;
+
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: root.active-presence == 1
+                        ? Theme.green
+                        : (root.active-presence == 2 ? Theme.orange : Theme.text-3);
+                    y: (parent.height - self.height) / 2;
+                }
+                Text {
+                    text: root.active-title;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                if root.active-provider != "" : Text {
+                    text: root.active-provider;
+                    font-size: 11.5px;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                }
+
+                // 协议 / 网页 分段
+                Rectangle {
+                    height: 26px;
+                    width: 78px;
+                    border-radius: 8px;
+                    background: Theme.seg-bg;
+                    HorizontalLayout {
+                        x: 2px;
+                        y: 2px;
+                        width: parent.width - 4px;
+                        height: parent.height - 4px;
+                        spacing: 1px;
+                        SegButton {
+                            text: "协议";
+                            horizontal-stretch: 1;
+                            active: root.active-mode == "协议";
+                            clicked => { root.tab-clicked("协议"); }
+                        }
+                        SegButton {
+                            text: "网页";
+                            horizontal-stretch: 1;
+                            active: root.active-mode == "网页";
+                            clicked => { root.tab-clicked("网页"); }
+                        }
+                    }
+                }
+
+                if root.active-quota-text != "" : Rectangle {
+                    height: 22px;
+                    border-radius: 11px;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: root.active-quota-text;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if root.active-node-text != "" : Rectangle {
+                    height: 22px;
+                    border-radius: 11px;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: root.active-node-text;
+                            font-size: 10.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if root.has-active : Rectangle {
+                    height: 24px;
+                    width: 62px;
+                    border-radius: 8px;
+                    background: Theme.bg-hover;
+                    Text {
+                        text: "新对话";
+                        font-size: 11.5px;
+                        color: Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                // 单屏 / 2分屏 / 4分屏
+                Rectangle {
+                    height: 26px;
+                    width: 128px;
+                    border-radius: 8px;
+                    background: Theme.seg-bg;
+                    HorizontalLayout {
+                        x: 2px;
+                        y: 2px;
+                        width: parent.width - 4px;
+                        height: parent.height - 4px;
+                        spacing: 1px;
+                        SegButton {
+                            text: "单屏";
+                            horizontal-stretch: 1;
+                            active: root.layout-mode == 1;
+                            clicked => { }
+                        }
+                        SegButton {
+                            text: "2分屏";
+                            horizontal-stretch: 1;
+                            active: root.layout-mode == 2;
+                            clicked => { }
+                        }
+                        SegButton {
+                            text: "4分屏";
+                            horizontal-stretch: 1;
+                            active: root.layout-mode == 4;
+                            clicked => { }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.divider; }
+
+        // 舞台正文（P1：空态 / 选中账号占位卡）
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-canvas;
+
+            if root.has-active : VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+                Rectangle {
+                    width: 56px;
+                    height: 56px;
+                    border-radius: 28px;
+                    background: root.active-avatar-color;
+                    Text {
+                        text: root.active-initial;
+                        font-size: 22px;
+                        font-weight: 600;
+                        color: #ffffff;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    text: root.active-title;
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    padding-left: 40px;
+                    padding-right: 40px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.body-text;
+                        font-size: 12px;
+                        color: Theme.text-3;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if !root.has-active : VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    padding-left: 40px;
+                    padding-right: 40px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.body-text;
+                        font-size: 13px;
+                        color: Theme.text-3;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 底部状态栏：进程名 · 版本 · Slint Royalty-free（AboutSlint）
+// ---------------------------------------------------------------------------
+component StatusBar inherits Rectangle {
+    height: 26px;
+    width: 100%;
+    background: Theme.bg-chrome;
+
+    in property <string> process-name: "AlanNative.exe";
+    in property <string> version-label: "Alan Slint V1";
+    callback slint-about();
+
+    Rectangle {
+        y: 0;
+        height: 1px;
+        width: 100%;
+        background: Theme.divider;
+    }
+
+    HorizontalLayout {
+        x: 14px;
+        y: 1px;
+        width: parent.width - 20px;
+        height: parent.height - 1px;
+        spacing: 8px;
+
+        Text {
+            text: "进程 " + root.process-name + " · 版本 " + root.version-label + " · 账号库 %APPDATA%\\com.commandroom.app（只读挂载）";
+            font-size: 10.5px;
+            color: Theme.text-3;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: "Slint Royalty-free · 原生渲染（零 WebView2）";
+            font-size: 10.5px;
+            color: Theme.text-3;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            width: 86px;
+            height: 20px;
+            border-radius: 6px;
+            background: slint-touch.has-hover ? Theme.bg-hover : transparent;
+            Text {
+                text: "Slint 信息";
+                font-size: 10.5px;
+                color: Theme.accent;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            slint-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.slint-about(); }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 主窗口
+// ---------------------------------------------------------------------------
+export component MainWindow inherits Window {
+    title: "Alan Slint V1";
+    icon: @image-url("../assets/logos/app-logo.png");
+    no-frame: true;
+    background: Theme.bg-chrome;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+    min-width: 480px;
+    min-height: 400px;
+
+    in-out property <bool> dark: false;
+
+    in-out property <[RowItem]> rows;
+    in-out property <string> search-text;
+    in property <string> empty-text: "未检测到账号库\n请先打开一次旧版 Alan 登录账号\n（%APPDATA%\\com.commandroom.app）";
+
+    in property <bool> is-maximized: false;
+    in property <int> rail-index: 1;
+
+    in property <string> active-title: "";
+    in property <string> active-provider: "";
+    in property <string> active-quota-text: "";
+    in property <string> active-node-text: "";
+    in property <string> active-mode: "协议";
+    in property <string> active-initial: "";
+    in property <color> active-avatar-color: #8e8e93;
+    in property <int> active-presence: 0;
+    in property <string> body-text;
+    in property <bool> has-active: false;
+
+    in property <string> process-name: "AlanNative.exe";
+    in property <string> version-label: "Alan Slint V1";
+    in-out property <bool> about-open: false;
+
+    callback toggle-theme();
+    callback minimize-window();
+    callback toggle-maximize-window();
+    callback close-window();
+    callback rail-clicked(int);
+    callback search-edited(string);
+    callback group-clicked(string);
+    callback account-clicked(string);
+    callback stage-tab-clicked(string);
+
+    VerticalLayout {
+        spacing: 0;
+        width: 100%;
+        height: 100%;
+
+        TitleBar {
+            width: 100%;
+            dark: root.dark;
+            is-maximized: root.is-maximized;
+            toggle-theme => { root.toggle-theme(); }
+            minimize-window => { root.minimize-window(); }
+            toggle-maximize-window => { root.toggle-maximize-window(); }
+            close-window => { root.close-window(); }
+        }
+
+        HorizontalLayout {
+            width: 100%;
+            vertical-stretch: 1;
+            spacing: 0;
+
+            DesktopRail {
+                active-index: root.rail-index;
+                rail-clicked(idx) => { root.rail-clicked(idx); }
+            }
+
+            Sidebar {
+                rows: root.rows;
+                search-text: root.search-text;
+                empty-text: root.empty-text;
+                search-edited(t) => { root.search-edited(t); }
+                group-clicked(k) => { root.group-clicked(k); }
+                account-clicked(k) => { root.account-clicked(k); }
+            }
+
+            Stage {
+                active-title: root.active-title;
+                active-provider: root.active-provider;
+                active-quota-text: root.active-quota-text;
+                active-node-text: root.active-node-text;
+                active-mode: root.active-mode;
+                active-initial: root.active-initial;
+                active-avatar-color: root.active-avatar-color;
+                active-presence: root.active-presence;
+                body-text: root.body-text;
+                has-active: root.has-active;
+                tab-clicked(t) => { root.stage-tab-clicked(t); }
+            }
+        }
+
+        StatusBar {
+            width: 100%;
+            process-name: root.process-name;
+            version-label: root.version-label;
+            slint-about => { root.about-open = !root.about-open; }
+        }
+    }
+
+    if root.about-open : Rectangle {
+        x: root.width - 320px;
+        y: root.height - 264px;
+        width: 300px;
+        height: 220px;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000038;
+        drop-shadow-offset-y: 6px;
+        z: 10;
+
+        Rectangle {
+            background: Theme.bg-elevated;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.divider;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+                alignment: center;
+                AboutSlint { }
+                Text {
+                    text: "Alan Slint V1 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    font-size: 11px;
+                    color: Theme.text-2;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 系统托盘（Slint SystemTrayIcon；Windows 走 Shell_NotifyIcon）
+// ---------------------------------------------------------------------------
+export component AlanTray inherits SystemTrayIcon {
+    in property <string> tooltip-text: "Alan · AI 助手账号切换器";
+    in property <string> toggle-text: "显示 / 隐藏窗口";
+    in property <string> quit-text: "退出 Alan";
+
+    icon: @image-url("../../../src-tauri/icons/32x32.png");
+    tooltip: root.tooltip-text;
+
+    clicked => { root.toggle-requested(); }
+
+    Menu {
+        MenuItem {
+            title: root.toggle-text;
+            activated => { root.toggle-requested(); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: root.quit-text;
+            activated => { root.quit-requested(); }
+        }
+    }
+
+    callback toggle-requested();
+    callback quit-requested();
+}
