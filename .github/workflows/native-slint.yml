@@ -1,0 +1,108 @@
+name: Native Slint (Windows)
+
+# Alan Slint V1 原生桌面版（Slint 1.19，无 WebView2 / 无 Tauri 运行时）独立构建工作流。
+# 与 release.yml 互不影响：只在本分支手动触发，不抢 dev 的构建，也不触碰 iPhone 版。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-slint-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-slint:
+    name: Windows x64 · Alan Slint V1 (portable exe)
+    runs-on: windows-2025
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates -> target
+
+      - name: Build alan-slint (release)
+        working-directory: crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p alan-slint --target x86_64-pc-windows-msvc
+
+      - name: Collect portable exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp crates/target/x86_64-pc-windows-msvc/release/AlanNative.exe out/Alan_Slint_V1_x64-portable.exe
+          ls -la out
+
+      - name: Verify PE import table (no WebView2Loader.dll / no Tauri runtime)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import struct, hashlib, sys
+          path = "out/Alan_Slint_V1_x64-portable.exe"
+          data = open(path, "rb").read()
+          pe = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[pe:pe+4] == b"PE\0\0", "not a PE file"
+          coff = pe + 4
+          nsec = struct.unpack_from("<H", data, coff + 2)[0]
+          opt_size = struct.unpack_from("<H", data, coff + 16)[0]
+          opt = coff + 20
+          magic = struct.unpack_from("<H", data, opt)[0]
+          dd = opt + (112 if magic == 0x20B else 96)
+          import_rva, import_size = struct.unpack_from("<II", data, dd + 8)
+          secs = []
+          so = opt + opt_size
+          for _ in range(nsec):
+              vsize, va, rsize, rptr = struct.unpack_from("<IIII", data, so + 8)
+              secs.append((va, vsize, rptr, rsize))
+              so += 40
+          def rva2off(rva):
+              for va, vsize, rptr, rsize in secs:
+                  if va <= rva < va + max(vsize, rsize):
+                      return rptr + (rva - va)
+              return None
+          def cstr(off):
+              end = data.index(b"\0", off)
+              return data[off:end].decode("ascii", "replace")
+          dlls = []
+          off = rva2off(import_rva) if import_rva else None
+          while off:
+              ilt, ts, fwd, name_rva, iat = struct.unpack_from("<IIIII", data, off)
+              if name_rva == 0:
+                  break
+              dlls.append(cstr(rva2off(name_rva)))
+              off += 20
+          sha = hashlib.sha256(data).hexdigest()
+          print("size_bytes =", len(data))
+          print("size_mb = %.2f" % (len(data) / 1048576.0))
+          print("sha256 =", sha)
+          print("imported_dlls =", dlls)
+          bad = [d for d in dlls if "webview2" in d.lower() or "tauri" in d.lower()]
+          if bad:
+              print("FORBIDDEN IMPORTS:", bad)
+              sys.exit(1)
+          print("OK: PE import table has no WebView2Loader.dll / Tauri runtime")
+          PYEOF
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-slint
+          path: out/Alan_Slint_V1_x64-portable.exe
+          if-no-files-found: error
+          retention-days: 14
