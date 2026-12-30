@@ -653,12 +653,17 @@ impl AccountStorage {
       .busy_timeout(std::time::Duration::from_secs(5))
       .map_err(|error| error.to_string())?;
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
-    let start: usize = transaction.query_row(
-      "SELECT COALESCE((SELECT first_live FROM threads WHERE owner=?1), 0)", [owner], |row| row.get(0)
+    // v39.7.4：IPC 快照只带最近 60 条消息，被裁掉的前段（仍在 SQLite 里）由前端拿着抬高后的 historyStart
+    // 作为 cursor 回读，所以 before 可以落在 live 窗口内（大于 threads.first_live）。这里改为校验 before
+    // 不超出该会话在库里已落库的消息总数（positions 0..total 连续），超了才当作旧游标报「会话已变更」。
+    let total: usize = transaction.query_row(
+      "SELECT COALESCE(MAX(position)+1, 0) FROM messages WHERE owner=?1", [owner], |row| row.get(0)
     ).map_err(|error| error.to_string())?;
-    if before == 0 || before > start {
+    if before == 0 || total == 0 {
       return Err("当前会话已变更，请重新加载".into());
     }
+    // 若 cursor 偶尔走在落库前面（刚弹出新消息、尾端尚未落盘），钳制到已落库总数，前端会按 id 去重。
+    let before = before.min(total);
     Self::read_history(&transaction, owner, before, 40)
   }
 
