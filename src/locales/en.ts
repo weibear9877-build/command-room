@@ -2436,4 +2436,12 @@ export const english = {
   "清空失败：{0}": "Clear failed: {0}",
   "本机主动删除的账号与消息只记录在本机（不会发给另一台设备，也不改云端数据）。清空这份记录后，下次同步会把它们从另一台设备补回来。": "Accounts and messages you delete on this device are only recorded locally (never sent to other devices and never changing cloud data). After clearing this record, the next sync will bring them back from your other device.",
   "会清空本机的「已删清单」（只影响这台设备，不会改动另一台设备的数据）。下次点「立即同步」时，本机删除过的账号与聊天消息会从另一台设备重新补回来。": "This clears this device's deleted-items list (only affects this device; other devices are untouched). On the next Sync Now, accounts and chat messages deleted on this device will be restored from your other device.",
+
+  // v39.7.5 group member kick + causal time ordering
+  "移出群成员": "Remove member",
+  "确定将「{0}」移出群聊「{1}」吗？": "Remove \"{0}\" from group \"{1}\"?",
+  "群聊至少需要保留 1 个成员": "A group needs at least 1 member",
+  "群聊至少需要保留 1 个成员，不能继续移出": "A group needs at least 1 member; cannot remove this one",
+  "移出该成员": "Remove this member",
+  "已退出": "Signed out",
 } as const;
