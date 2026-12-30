@@ -483,6 +483,30 @@ component Avatar inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
+// 矢量细线图标（SVG Path）；声明必须早于所有使用它的组件
+// ---------------------------------------------------------------------------
+component GlyphIcon inherits Path {
+    in property <string> d;
+    in property <color> tint: Theme.text-2;
+    in property <length> sw: 1.65px;
+    in property <bool> filled: false;
+    in property <int> even-odd: 0;
+    in property <length> sz: 22px;
+    width: root.sz;
+    height: root.sz;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: root.d;
+    fill: root.filled ? root.tint : transparent;
+    fill-rule: root.even-odd == 1 ? FillRule.evenodd : FillRule.nonzero;
+    stroke: root.tint;
+    stroke-width: root.sw;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+
+// ---------------------------------------------------------------------------
 // 顶栏 38px
 // ---------------------------------------------------------------------------
 component TitleBar inherits Rectangle {
@@ -623,7 +647,7 @@ component TitleBar inherits Rectangle {
                     d: root.dark
                         ? "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8Z M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
                         : "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z";
-                    col: Theme.text-2;
+                    tint: Theme.text-2;
                     sz: 15px;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
@@ -643,7 +667,7 @@ component TitleBar inherits Rectangle {
                 background: min-touch.pressed ? Theme.bg-active : (min-touch.has-hover ? Theme.bg-hover : transparent);
                 GlyphIcon {
                     d: "M5 12h14";
-                    col: Theme.text-2;
+                    tint: Theme.text-2;
                     sz: 15px;
                     sw: 1.5px;
                     x: (parent.width - self.width) / 2;
@@ -664,7 +688,7 @@ component TitleBar inherits Rectangle {
                     d: root.is-maximized
                         ? "M7 7h12v12h-12Z M5 15V6a1 1 0 0 1 1-1h9"
                         : "M5 5h14v14h-14Z";
-                    col: Theme.text-2;
+                    tint: Theme.text-2;
                     sz: 14px;
                     sw: 1.5px;
                     x: (parent.width - self.width) / 2;
@@ -683,7 +707,7 @@ component TitleBar inherits Rectangle {
                 background: close-touch.pressed ? Theme.red : (close-touch.has-hover ? #ff3b30 : transparent);
                 GlyphIcon {
                     d: "M6 6l12 12M18 6L6 18";
-                    col: close-touch.has-hover ? #ffffff : Theme.text-2;
+                    tint: close-touch.has-hover ? #ffffff : Theme.text-2;
                     sz: 14px;
                     sw: 1.7px;
                     x: (parent.width - self.width) / 2;
@@ -702,26 +726,6 @@ component TitleBar inherits Rectangle {
 // 最左侧 52px 竖图标栏（只留 4 个主图标：上 消息 + 通讯录；下 同步 + 设置；无 logo、无邮箱）
 // 图标为 SF / SVG 细线 Path 矢量（对齐 v39.7.5 IosTabIcon：未选中 1.65 细线，选中 2.05 填充 accent）
 // ---------------------------------------------------------------------------
-component GlyphIcon inherits Path {
-    in property <string> d;
-    in property <color> col: Theme.text-2;
-    in property <length> sw: 1.65px;
-    in property <bool> filled: false;
-    in property <int> even-odd: 0;
-    in property <length> sz: 22px;
-    width: root.sz;
-    height: root.sz;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    commands: root.d;
-    fill: root.filled ? root.col : transparent;
-    fill-rule: root.even-odd == 1 ? FillRule.evenodd : FillRule.nonzero;
-    stroke: root.col;
-    stroke-width: root.sw;
-    stroke-line-cap: round;
-    stroke-line-join: round;
-}
-
 component RailButton inherits Rectangle {
     in property <bool> active: false;
     in property <int> kind: 0; // 0 消息 1 通讯录 2 同步 3 设置
@@ -741,7 +745,7 @@ component RailButton inherits Rectangle {
     if root.kind == 0 : Rectangle {
         GlyphIcon {
             d: "M12 4.3c-4.7 0-8.5 3.15-8.5 7.05 0 1.92 1.01 3.65 2.66 4.9L4.9 19.85l3.95-1.68c.99.28 2.05.43 3.15.43 4.7 0 8.5-3.15 8.5-7.05S16.7 4.3 12 4.3Z";
-            col: root.ic;
+            tint: root.ic;
             sw: root.sw;
             filled: root.active;
             x: (parent.width - self.width) / 2;
@@ -749,7 +753,7 @@ component RailButton inherits Rectangle {
         }
         if !root.active : GlyphIcon {
             d: "M8.55 11.3L9.05 11.3 M11.75 11.3L12.25 11.3 M14.95 11.3L15.45 11.3";
-            col: root.ic;
+            tint: root.ic;
             sw: 2.1px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -758,7 +762,7 @@ component RailButton inherits Rectangle {
     if root.kind == 1 : Rectangle {
         GlyphIcon {
             d: "M9.1 4.65A3.45 3.45 0 0 0 9.1 11.55A3.45 3.45 0 0 0 9.1 4.65Z M2.9 19.5C3.4 16.3 5.85 14.45 9.1 14.45C12.35 14.45 14.8 16.3 15.3 19.5Z";
-            col: root.ic;
+            tint: root.ic;
             sw: root.sw;
             filled: root.active;
             x: (parent.width - self.width) / 2;
@@ -766,7 +770,7 @@ component RailButton inherits Rectangle {
         }
         GlyphIcon {
             d: "M15.35 5.15a3.1 3.1 0 0 1 0 5.9 M17.5 14.5c1.85 0.55 3.1 2 3.55 4.3";
-            col: root.ic;
+            tint: root.ic;
             sw: root.sw;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -774,7 +778,7 @@ component RailButton inherits Rectangle {
     }
     if root.kind == 2 : GlyphIcon {
         d: "M5.3 9.1a7.4 7.4 0 0 1 13.9-0.85 M19.45 4.45v3.95h-3.95 M18.7 14.9a7.4 7.4 0 0 1-13.9 0.85 M4.55 19.55v-3.95h3.95";
-        col: root.ic;
+        tint: root.ic;
         sw: root.sw;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -782,7 +786,7 @@ component RailButton inherits Rectangle {
     if root.kind == 3 : Rectangle {
         GlyphIcon {
             d: "M12 5.2a6.8 6.8 0 1 0 0 13.6 6.8 6.8 0 0 0 0-13.6Zm0 4.2a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2Z";
-            col: root.ic;
+            tint: root.ic;
             sw: root.sw;
             filled: root.active;
             even-odd: 1;
@@ -791,7 +795,7 @@ component RailButton inherits Rectangle {
         }
         GlyphIcon {
             d: "M12 5.2V2.5M18.8 12h2.7M12 18.8v2.7M5.2 12H2.5 M16.81 7.19l1.91-1.91M16.81 16.81l1.91 1.91M7.19 16.81l-1.91 1.91M7.19 7.19 5.28 5.28";
-            col: root.ic;
+            tint: root.ic;
             sw: root.sw;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -907,7 +911,7 @@ component PlatformLogo inherits Rectangle {
                 : (root.provider == "gmail" ? "G"
                 : (root.provider == "google" ? "G"
                 : (root.provider == "group" ? "群" : "A"))))));
-            font-size: root.sz * 0.62px;
+            font-size: root.sz * 0.62;
             font-weight: 700;
             color: #ffffff;
             horizontal-alignment: center;
@@ -919,7 +923,7 @@ component PlatformLogo inherits Rectangle {
 component AccountAvatar inherits Rectangle {
     in property <string> initial;
     in property <string> glyph;
-    in property <color> col: #8e8e93;
+    in property <color> tint: #8e8e93;
     in property <string> provider;
     in property <int> presence: 0;   // 0 unknown 1 online 2 low 3 limited 4 offline；-1 隐藏状态点
     in property <bool> show-badge: true;
@@ -932,7 +936,7 @@ component AccountAvatar inherits Rectangle {
         fs: root.sz * 0.37;
         glyph: root.glyph;
         initial: root.initial;
-        bg: root.col;
+        bg: root.tint;
     }
     // 头像右下角：平台小图标
     if root.show-badge : Rectangle {
@@ -940,7 +944,7 @@ component AccountAvatar inherits Rectangle {
         height: root.sz <= 34px ? 13px : 16px;
         x: parent.width - self.width + (root.sz <= 34px ? 2px : 3px);
         y: parent.height - self.height + (root.sz <= 34px ? 2px : 3px);
-        border-radius: 50%;
+        border-radius: 8px;
         background: Theme.bg-sidebar;
         border-width: 1px;
         border-color: Theme.divider;
@@ -1057,7 +1061,7 @@ component SidebarRow inherits Rectangle {
             alignment: center;
             GlyphIcon {
                 d: root.it.collapsed ? "M9 6l6 6-6 6" : "M6 9l6 6 6-6";
-                col: Theme.text-3;
+                tint: Theme.text-3;
                 sz: 11px;
                 sw: 2.3px;
             }
@@ -1124,7 +1128,7 @@ component SidebarRow inherits Rectangle {
                 GlyphIcon {
                     visible: root.it.checked;
                     d: "m5 12 5 5L20 7";
-                    col: #ffffff;
+                    tint: #ffffff;
                     sz: 11px;
                     sw: 2.6px;
                     x: (parent.width - self.width) / 2;
@@ -1140,7 +1144,7 @@ component SidebarRow inherits Rectangle {
                     sz: 38px;
                     initial: root.it.initial;
                     glyph: root.it.avatar-glyph;
-                    col: root.it.avatar-color;
+                    tint: root.it.avatar-color;
                     provider: root.it.provider;
                     presence: root.it.presence-tone;
                 }
@@ -1324,7 +1328,7 @@ component SidebarRow inherits Rectangle {
                     height: 24px;
                     border-radius: 6px;
                     background: p-touch.has-hover ? Theme.bg-hover : transparent;
-                    GlyphIcon { d: "M12 4.1c-4.7 0-8.5 3.2-8.5 7.1 0 1.9 1.02 3.62 2.66 4.86L4.9 19.7l3.86-1.6c1.01.29 2.08.45 3.24.45 4.7 0 8.5-3.2 8.5-7.1S16.7 4.1 12 4.1Z"; col: #2f9e57; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    GlyphIcon { d: "M12 4.1c-4.7 0-8.5 3.2-8.5 7.1 0 1.9 1.02 3.62 2.66 4.86L4.9 19.7l3.86-1.6c1.01.29 2.08.45 3.24.45 4.7 0 8.5-3.2 8.5-7.1S16.7 4.1 12 4.1Z"; tint: #2f9e57; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     p-touch := TouchArea { mouse-cursor: pointer; clicked => { root.row-op(root.it.key, root.it.kind, "proto"); } }
                 }
                 if root.it.can-web : Rectangle {
@@ -1332,7 +1336,7 @@ component SidebarRow inherits Rectangle {
                     height: 24px;
                     border-radius: 6px;
                     background: w-touch.has-hover ? Theme.bg-hover : transparent;
-                    GlyphIcon { d: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18Z M15.75 8.25L13.72 13.72 8.25 15.75 10.28 10.28Z"; col: #007aff; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    GlyphIcon { d: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18Z M15.75 8.25L13.72 13.72 8.25 15.75 10.28 10.28Z"; tint: #007aff; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     w-touch := TouchArea { mouse-cursor: pointer; clicked => { root.row-op(root.it.key, root.it.kind, "web"); } }
                 }
                 Rectangle {
@@ -1340,7 +1344,7 @@ component SidebarRow inherits Rectangle {
                     height: 24px;
                     border-radius: 6px;
                     background: pin-touch.has-hover ? Theme.bg-hover : transparent;
-                    GlyphIcon { d: "M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1Z"; col: root.it.pinned ? Theme.accent : Theme.text-3; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    GlyphIcon { d: "M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1Z"; tint: root.it.pinned ? Theme.accent : Theme.text-3; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     pin-touch := TouchArea { mouse-cursor: pointer; clicked => { root.row-op(root.it.key, root.it.kind, "pin"); } }
                 }
                 Rectangle {
@@ -1348,7 +1352,7 @@ component SidebarRow inherits Rectangle {
                     height: 24px;
                     border-radius: 6px;
                     background: del-touch.has-hover ? #ff3b3022 : transparent;
-                    GlyphIcon { d: "M3 6h18 M8 6V4h8v2 M19 6l-1 14H6L5 6 M10 11v6M14 11v6"; col: del-touch.has-hover ? Theme.red : Theme.text-3; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    GlyphIcon { d: "M3 6h18 M8 6V4h8v2 M19 6l-1 14H6L5 6 M10 11v6M14 11v6"; tint: del-touch.has-hover ? Theme.red : Theme.text-3; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     del-touch := TouchArea { mouse-cursor: pointer; clicked => { root.row-op(root.it.key, root.it.kind, "del"); } }
                 }
             }
@@ -1412,7 +1416,7 @@ component SidebarRow inherits Rectangle {
                     sz: 38px;
                     initial: root.it.initial;
                     glyph: root.it.avatar-glyph;
-                    col: root.it.avatar-color;
+                    tint: root.it.avatar-color;
                     provider: root.it.provider;
                     presence: -1;
                 }
@@ -1427,7 +1431,7 @@ component SidebarRow inherits Rectangle {
                     alignment: center;
                     if root.it.pinned : GlyphIcon {
                         d: "M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1Z";
-                        col: Theme.accent;
+                        tint: Theme.accent;
                         sz: 10px;
                         sw: 1.8px;
                     }
@@ -1505,7 +1509,7 @@ component SidebarRow inherits Rectangle {
             background: Theme.bg-elevated;
             border-width: 1px;
             border-color: Theme.divider;
-            GlyphIcon { d: "M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1Z"; col: root.it.pinned ? Theme.accent : Theme.text-3; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+            GlyphIcon { d: "M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1Z"; tint: root.it.pinned ? Theme.accent : Theme.text-3; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
             TouchArea { mouse-cursor: pointer; clicked => { root.row-op(root.it.key, root.it.kind, "pin"); } }
         }
 
@@ -1570,7 +1574,7 @@ component Sidebar inherits Rectangle {
             }
             moved => {
                 if (rh-handle.rh-pressed) {
-                    root.side-resized(rh-touch.mouse-x + rh-touch.absolute-position.x - root.absolute-position.x);
+                    root.side-resized((rh-touch.mouse-x + rh-touch.absolute-position.x - root.absolute-position.x) / 1px);
                 }
             }
         }
@@ -1606,7 +1610,7 @@ component Sidebar inherits Rectangle {
                         alignment: center;
                         GlyphIcon {
                             d: "M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14Z M20 20l-3.2-3.2";
-                            col: Theme.text-3;
+                            tint: Theme.text-3;
                             sz: 13px;
                             sw: 1.8px;
                         }
@@ -1635,7 +1639,7 @@ component Sidebar inherits Rectangle {
                             height: 16px;
                             border-radius: 8px;
                             background: clear-touch.has-hover ? Theme.divider : Theme.bg-hover;
-                            GlyphIcon { d: "M6 6l12 12M18 6L6 18"; col: Theme.text-3; sz: 8px; sw: 2.2px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                            GlyphIcon { d: "M6 6l12 12M18 6L6 18"; tint: Theme.text-3; sz: 8px; sw: 2.2px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                             clear-touch := TouchArea { mouse-cursor: pointer; clicked => { root.search-edited(""); } }
                         }
                     }
@@ -1646,7 +1650,7 @@ component Sidebar inherits Rectangle {
                     height: 30px;
                     border-radius: 8px;
                     background: root.batch-mode ? Theme.bg-active : (chk-touch.has-hover ? Theme.bg-hover : transparent);
-                    GlyphIcon { d: "m5 12 5 5L20 7"; col: root.batch-mode ? Theme.accent : Theme.text-2; sz: 15px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    GlyphIcon { d: "m5 12 5 5L20 7"; tint: root.batch-mode ? Theme.accent : Theme.text-2; sz: 15px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     chk-touch := TouchArea { mouse-cursor: pointer; clicked => { root.tool-check(); } }
                 }
                 if root.mode == 1 && root.side-w > 179px : Rectangle {
@@ -1654,7 +1658,7 @@ component Sidebar inherits Rectangle {
                     height: 30px;
                     border-radius: 8px;
                     background: root.loading ? Theme.bg-active : (ref-touch.has-hover ? Theme.bg-hover : transparent);
-                    GlyphIcon { d: "M21 12a9 9 0 1 1-2.64-6.36 M21 3v6h-6"; col: root.loading ? Theme.accent : Theme.text-2; sz: 15px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    GlyphIcon { d: "M21 12a9 9 0 1 1-2.64-6.36 M21 3v6h-6"; tint: root.loading ? Theme.accent : Theme.text-2; sz: 15px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     ref-touch := TouchArea { mouse-cursor: pointer; clicked => { root.tool-refresh(); } }
                 }
                 Rectangle {
@@ -1662,7 +1666,7 @@ component Sidebar inherits Rectangle {
                     height: 30px;
                     border-radius: 8px;
                     background: add-touch.has-hover ? Theme.bg-hover : transparent;
-                    GlyphIcon { d: "M12 5v14M5 12h14"; col: Theme.text-2; sz: 17px; sw: 2.1px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    GlyphIcon { d: "M12 5v14M5 12h14"; tint: Theme.text-2; sz: 17px; sw: 2.1px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     add-touch := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.tool-add(self.absolute-position.x, self.absolute-position.y + self.height); }
@@ -1827,7 +1831,7 @@ component MediaCard inherits Rectangle {
                 height: 22px;
                 border-radius: 6px;
                 background: dl2-touch.has-hover ? Theme.bg-hover : transparent;
-                GlyphIcon { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5M12 15V3"; col: root.own ? #ffffff : Theme.accent; sz: 12px; sw: 1.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                GlyphIcon { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5M12 15V3"; tint: root.own ? #ffffff : Theme.accent; sz: 12px; sw: 1.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                 dl2-touch := TouchArea { mouse-cursor: pointer; clicked => { root.download(); } }
             }
         }
@@ -1844,7 +1848,7 @@ component MediaCard inherits Rectangle {
                 : (root.kind == "video" ? "M5 5h14v14H5Z M10 9l5 3-5 3Z"
                 : (root.kind == "audio" ? "M9 18V5l12-2v13 M9 18a3 3 0 1 1-6 0a3 3 0 1 1 6 0Z M21 16a3 3 0 1 1-6 0a3 3 0 1 1 6 0Z"
                 : "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6"));
-            col: root.own ? #ffffff : Theme.text-2;
+            tint: root.own ? #ffffff : Theme.text-2;
             sz: 16px;
             sw: 1.7px;
         }
@@ -1872,7 +1876,7 @@ component MediaCard inherits Rectangle {
             height: 24px;
             border-radius: 7px;
             background: download-touch.has-hover ? Theme.bg-hover : transparent;
-            GlyphIcon { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5M12 15V3"; col: root.own ? #ffffff : Theme.accent; sz: 12px; sw: 1.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+            GlyphIcon { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5M12 15V3"; tint: root.own ? #ffffff : Theme.accent; sz: 12px; sw: 1.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
             download-touch := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.download(); }
@@ -2604,10 +2608,6 @@ component Pane inherits Rectangle {
     property <bool> show-pick-dot: root.width > 200px;
     property <bool> show-agent-pill: App.layout-mode > 1 ? root.width > 470px : root.width > 560px;
 
-    function pin-to-bottom() {
-        flick.scroll-to({ x: 0px, y: Math.max(0px, flick.content-height - flick.height) }, ScrollBehavior.instant);
-    }
-
     changed s => {
         if (root.s.key != root.last-key) {
             root.last-key = root.s.key;
@@ -2837,7 +2837,7 @@ component Pane inherits Rectangle {
                             vertical-alignment: center;
                             overflow: elide;
                         }
-                        GlyphIcon { d: "M6 9l6 6 6-6"; col: Theme.text-3; sz: 9px; sw: 2.2px; }
+                        GlyphIcon { d: "M6 9l6 6 6-6"; tint: Theme.text-3; sz: 9px; sw: 2.2px; }
                     }
                     TouchArea {
                         mouse-cursor: pointer;
@@ -2861,7 +2861,7 @@ component Pane inherits Rectangle {
                             vertical-alignment: center;
                             overflow: elide;
                         }
-                        GlyphIcon { d: "M6 9l6 6 6-6"; col: Theme.text-3; sz: 9px; sw: 2.2px; }
+                        GlyphIcon { d: "M6 9l6 6 6-6"; tint: Theme.text-3; sz: 9px; sw: 2.2px; }
                     }
                     TouchArea {
                         mouse-cursor: pointer;
@@ -2962,7 +2962,7 @@ component Pane inherits Rectangle {
                 y: 5px;
                 width: 56px;
                 height: 34px;
-                data: App.to-transfer("slot:" + root.slot-index);
+                data: App.to-transfer("slot:\{root.slot-index}");
             }
         }
 
@@ -3001,7 +3001,7 @@ component Pane inherits Rectangle {
                     x: (parent.width - self.width) / 2;
                     GlyphIcon {
                         d: "M12 4.3c-4.7 0-8.5 3.15-8.5 7.05 0 1.92 1.01 3.65 2.66 4.9L4.9 19.85l3.95-1.68c.99.28 2.05.43 3.15.43 4.7 0 8.5-3.15 8.5-7.05S16.7 4.3 12 4.3Z";
-                        col: Theme.accent;
+                        tint: Theme.accent;
                         sw: 1.8px;
                         sz: 30px;
                         x: (parent.width - self.width) / 2;
@@ -3088,7 +3088,7 @@ component Pane inherits Rectangle {
 
                     Rectangle {
                         width: 540px;
-                        height: web-card-layout.preferred-height + 44px;
+                        height: 500px;
                         border-radius: 16px;
                         background: Theme.bg-elevated;
                         border-width: 1px;
@@ -3203,7 +3203,7 @@ component Pane inherits Rectangle {
                                     spacing: 6px;
                                     GlyphIcon {
                                         d: root.s.is-auth-window-provider ? "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4 M10 17l5-5-5-5 M15 12H3" : "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14L21 3";
-                                        col: #ffffff;
+                                        tint: #ffffff;
                                         sz: 14px;
                                         sw: 2px;
                                     }
@@ -3283,7 +3283,7 @@ component Pane inherits Rectangle {
                     property <int> chat-tick: App.chat-rev;
                     changed chat-tick => {
                         if (root.stick) {
-                            root.pin-to-bottom();
+                            flick.scroll-to({ x: 0px, y: Math.max(0px, flick.content-height - flick.height) }, ScrollBehavior.instant);
                             root.pin-left = Math.max(root.pin-left, 3);
                             root.pin-pending = true;
                         }
@@ -3331,7 +3331,7 @@ component Pane inherits Rectangle {
                         running: root.pin-pending;
                         triggered => {
                             if (root.stick) {
-                                root.pin-to-bottom();
+                                flick.scroll-to({ x: 0px, y: Math.max(0px, flick.content-height - flick.height) }, ScrollBehavior.instant);
                             }
                             root.pin-left = root.pin-left - 1;
                             if (root.pin-left <= 0) {
@@ -3404,7 +3404,7 @@ component Pane inherits Rectangle {
                             background: qc-touch.has-hover ? Theme.divider : transparent;
                             GlyphIcon {
                                 d: "M6 6l12 12M18 6L6 18";
-                                col: Theme.text-3;
+                                tint: Theme.text-3;
                                 sz: 9px;
                                 sw: 2.2px;
                                 x: (parent.width - self.width) / 2;
@@ -3552,7 +3552,7 @@ component Pane inherits Rectangle {
                                     spacing: 4px;
                                     GlyphIcon {
                                         d: "M12 19V5M5 12l7-7 7 7";
-                                        col: #ffffff;
+                                        tint: #ffffff;
                                         sz: 12px;
                                         sw: 2.3px;
                                     }
@@ -4208,7 +4208,6 @@ component SetupPage inherits Rectangle {
                                     font-size: App.proto-font-size;
                                     color: Theme.text;
                                     wrap: word-wrap;
-                                    line-height: 1.55;
                                 }
                             }
 
@@ -4224,7 +4223,7 @@ component SetupPage inherits Rectangle {
                                     alignment: center;
                                     GlyphIcon {
                                         d: r.collapsed ? "M9 6l6 6-6 6" : "M6 9l6 6 6-6";
-                                        col: Theme.text-2;
+                                        tint: Theme.text-2;
                                         sz: 12px;
                                         sw: 2.3px;
                                     }
@@ -4373,7 +4372,7 @@ component SetupPage inherits Rectangle {
                                     }
                                     GlyphIcon {
                                         d: "M9 6l6 6-6 6";
-                                        col: r.kind == 7 ? #ffffff : (r.kind == 6 ? Theme.red : Theme.accent);
+                                        tint: r.kind == 7 ? #ffffff : (r.kind == 6 ? Theme.red : Theme.accent);
                                         sz: 10px;
                                         sw: 2.2px;
                                     }
@@ -4466,7 +4465,7 @@ component SetupPage inherits Rectangle {
                                         border-width: 1.5px;
                                         border-color: r.on ? Theme.accent : Theme.input-border;
                                         background: r.on ? Theme.accent : Theme.input-bg;
-                                        GlyphIcon { visible: r.on; d: "m5 12 5 5L20 7"; col: #ffffff; sz: 10px; sw: 2.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                        GlyphIcon { visible: r.on; d: "m5 12 5 5L20 7"; tint: #ffffff; sz: 10px; sw: 2.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                                     }
                                     Text { text: r.label; font-size: 12px; color: Theme.text; vertical-alignment: center; width: max(64px, self.preferred-width); }
                                     if r.sub != "" : Text { text: r.sub; font-size: 10.5px; color: Theme.text-3; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
@@ -4495,7 +4494,7 @@ component SetupPage inherits Rectangle {
                                     height: parent.height;
                                     spacing: 8px;
                                     alignment: center;
-                                    GlyphIcon { d: "M5 11h14v10H5Z M8 11V8a4 4 0 0 1 8 0v3"; col: Theme.proto-text; sz: 15px; sw: 1.9px; }
+                                    GlyphIcon { d: "M5 11h14v10H5Z M8 11V8a4 4 0 0 1 8 0v3"; tint: Theme.proto-text; sz: 15px; sw: 1.9px; }
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         alignment: center;
@@ -5432,7 +5431,7 @@ export component MainWindow inherits Window {
         animate opacity { duration: 140ms; }
         GlyphIcon {
             d: root.sidebar-collapsed ? "M9 6l6 6-6 6" : "M15 6l-6 6 6 6";
-            col: edge-touch.has-hover ? Theme.accent : (root.dark ? #f5f5f7 : #3a3a3c);
+            tint: edge-touch.has-hover ? Theme.accent : (root.dark ? #f5f5f7 : #3a3a3c);
             sz: 11px;
             sw: 2.3px;
             x: (parent.width - self.width) / 2;
@@ -5544,7 +5543,7 @@ export component MainWindow inherits Window {
         }
         GlyphIcon {
             d: "M6 6l12 12M18 6L6 18";
-            col: Theme.text-3;
+            tint: Theme.text-3;
             sz: 9px;
             sw: 2.2px;
             x: parent.width - 22px;
