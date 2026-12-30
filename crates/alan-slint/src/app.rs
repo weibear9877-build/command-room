@@ -3260,12 +3260,12 @@ fn setup_sections_for(st: &AppState, is_sync: bool) -> (Vec<NavItem>, String) {
     .map(|(id, label)| NavItem {
       id: SharedString::from(id.to_string()),
       label: SharedString::from(label.to_string()),
-      active: *id == active_id,
+      active: active_id.as_str() == *id,
     })
     .collect();
   let title = defs
     .iter()
-    .find(|(id, _)| *id == active_id)
+    .find(|(id, _)| active_id.as_str() == *id)
     .map(|(_, l)| l.to_string())
     .unwrap_or_default();
   (items, title)
@@ -3313,7 +3313,7 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
     let grid_ratio = st.grid_ratio;
 
     // 标题栏分屏分段条 + 转入确认钮（对齐 v39.7.5 TitleBar.tsx）
-    let visible_slots = if layout_mode == 1 { 1 } else if layout_mode == 2 { 2 } else { 4 };
+    let visible_slots: usize = if layout_mode == 1 { 1 } else if layout_mode == 2 { 2 } else { 4 };
     let sel_count = (0..visible_slots)
       .filter(|&i| st.split_selected[i] && slots[i].kind != 0)
       .count();
@@ -4201,7 +4201,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_layout_mode_clicked(move |mode| {
-      let new_mode = if mode == 2 { 2 } else if mode == 4 { 4 } else { 1 };
+      let new_mode: u8 = if mode == 2 { 2 } else if mode == 4 { 4 } else { 1 };
       {
         let mut st = ctx.state.lock().unwrap();
         let old = st.layout_mode;
@@ -5921,10 +5921,10 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
                   *x = from;
                 }
               }
-              if st.active_slot as usize == from {
-                st.active_slot = s as i32;
-              } else if st.active_slot as usize == s {
-                st.active_slot = from as i32;
+              if st.active_slot == from {
+                st.active_slot = s;
+              } else if st.active_slot == s {
+                st.active_slot = from;
               }
               st.prefs_dirty = true;
             }
@@ -6022,11 +6022,11 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         }
         match op_s.as_str() {
           "proto" => {
-            let slot = ctx.state.lock().unwrap().active_slot;
+            let slot = ctx.state.lock().unwrap().active_slot.clamp(0, 3) as usize;
             open_key_in_slot(&ctx, slot, &key_s);
           }
           "web" => {
-            let slot = ctx.state.lock().unwrap().active_slot;
+            let slot = ctx.state.lock().unwrap().active_slot.clamp(0, 3) as usize;
             start_fp_launch(&ctx, slot, &pid, &uuid);
           }
           "pin" => {
@@ -6522,7 +6522,6 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       st.mail_summaries = mailbox::load_cache(&mes);
       st.mail_selected = 0;
     }
-    drop(st);
     refresh_now(ctx);
     return;
   }
@@ -7752,15 +7751,15 @@ fn open_auth_menu(ctx: &Arc<AppCtx>, pid: &str, uuid: &str) {
   ];
   match pid {
     "pickle" => {
-      items.insert(0, mk("pkl_sms", "短信验证码登录（Pickle 官方 App 画像）", "向手机发送验证码并登录"));
-      items.push(mk("pkl_invite", "验证邀请码 / 邀请链接", "输入邀请码 / 邀请链接验证资格"));
-      items.push(mk("pkl_headers", "请求头高级设置（实时预览 / 自定义额外头）", "核心强制拦截含 moltskin 的 UA / 头值"));
-      items.push(mk("pkl_headers_edit", "编辑自定义请求头 JSON…", "自定义额外请求头（JSON 对象）"));
-      items.push(mk("pkl_build", "同步 Pickle 最新 Build", "拉取官方最新 App 版本画像"));
+      items.insert(0, mk("pkl_sms", "短信验证码登录（Pickle 官方 App 画像）", "向手机发送验证码并登录", false));
+      items.push(mk("pkl_invite", "验证邀请码 / 邀请链接", "输入邀请码 / 邀请链接验证资格", false));
+      items.push(mk("pkl_headers", "请求头高级设置（实时预览 / 自定义额外头）", "核心强制拦截含 moltskin 的 UA / 头值", false));
+      items.push(mk("pkl_headers_edit", "编辑自定义请求头 JSON…", "自定义额外请求头（JSON 对象）", false));
+      items.push(mk("pkl_build", "同步 Pickle 最新 Build", "拉取官方最新 App 版本画像", false));
     }
     "xiaodou" => {
-      items.push(mk("xd_sso", "打开小豆 SSO 登录窗口", "独立 Moltskin 159 大窗完成 SSO"));
-      items.push(mk("xd_sms", "短信验证码登录小豆", "向手机发送验证码并登录"));
+      items.push(mk("xd_sso", "打开小豆 SSO 登录窗口", "独立 Moltskin 159 大窗完成 SSO", false));
+      items.push(mk("xd_sms", "短信验证码登录小豆", "向手机发送验证码并登录", false));
     }
     _ => {}
   }
@@ -8639,14 +8638,14 @@ fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
     false,
   ));
   let mut sel_count = if chat_text_on { 1 } else { 0 };
-  for (k, _) in PROTO_SYNC_MEDIA_KINDS {
+  for &(k, _) in PROTO_SYNC_MEDIA_KINDS {
     if kind_on(k) {
       sel_count += 1;
     }
   }
   r.push(srow_g("cf", 1, "", "", &format!("同步内容（已选 {sel_count}/10 项，推送 / 拉取共用）"), "", false, false));
   r.push(srow_g("cf", 8, "cfc:chatText", "文字", "协议聊天记录的纯文字消息（单聊 / 群聊）", "", chat_text_on, false));
-  for (k, label) in PROTO_SYNC_MEDIA_KINDS {
+  for &(k, label) in PROTO_SYNC_MEDIA_KINDS {
     r.push(srow_g("cf", 8, &format!("cfc:{k}"), label, "", "", kind_on(k), false));
   }
   r.push(srow_g("cf", 1, "", "", "填 Worker 地址 + 房间加密口令：内容 AES-256-GCM 加密后按 2MB 分段实时互通，Windows 与手机填同一个口令即可。", "", false, false));
