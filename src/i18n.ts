@@ -1,9 +1,33 @@
-import { english } from "./locales/en";
-
 export type AppLanguage = "zh-CN" | "en";
 
 const LANGUAGE_STORAGE_KEY = "maam_language";
-const translations: Readonly<Record<string, string>> = english;
+// v39.7.5：英文大词典（src/locales/en.ts ~196 KB）改为按需加载——中文模式启动时 0 解析、0 驻留内存；
+// 只有切到英文时才动态 import()（切换时等词典就绪后再整树刷新，t() 仍保持同步可用）。
+let translations: Readonly<Record<string, string>> = {};
+let translationsLoaded = false;
+let translationsPromise: Promise<void> | null = null;
+
+/** 加载英文词典（幂等；失败时吞掉错误，t() 退回中文原文，不影响可用性）。 */
+export function loadEnglishTranslations(): Promise<void> {
+  if (translationsLoaded) return Promise.resolve();
+  if (!translationsPromise) {
+    translationsPromise = import("./locales/en")
+      .then((mod) => {
+        translations = mod.english;
+        translationsLoaded = true;
+      })
+      .catch(() => {})
+      .finally(() => {
+        translationsPromise = null;
+      });
+  }
+  return translationsPromise;
+}
+
+/** v39.7.5：应用启动前调用——仅当当前语言是英文时才加载词典；中文零加载。 */
+export function ensureTranslationsLoaded(): Promise<void> {
+  return language === "en" ? loadEnglishTranslations() : Promise.resolve();
+}
 
 function loadLanguage(): AppLanguage {
   try {
@@ -22,7 +46,8 @@ export function getLanguage(): AppLanguage {
   return language;
 }
 
-export function setLanguage(next: AppLanguage): void {
+/** v39.7.5：切换语言。切到英文时异步加载词典，返回的 Promise 就绪后由调用方 setState({}) 无缝刷新。 */
+export function setLanguage(next: AppLanguage): Promise<void> {
   language = next;
   document.documentElement.lang = next;
   document.title = next === "en" ? "Alan · AI Account Manager" : "Alan · AI 助手多账号工作台";
@@ -30,6 +55,7 @@ export function setLanguage(next: AppLanguage): void {
     localStorage.setItem(LANGUAGE_STORAGE_KEY, next);
   } catch {
   }
+  return next === "en" ? loadEnglishTranslations() : Promise.resolve();
 }
 
 export function escapeHtml(value: string): string {

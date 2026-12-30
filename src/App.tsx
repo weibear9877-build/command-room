@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties } from "react";
+import { lazy, Suspense, useEffect, useRef, type CSSProperties } from "react";
 import { clampSidebarWidth, initApp, setSidebarCollapsed, setSidebarWidth, setState, useStore, type AppState } from "./lib/store";
 import {
   installWindowRuntime,
@@ -14,15 +14,20 @@ import { Sidebar } from "./components/Sidebar";
 import { DesktopRail } from "./components/DesktopRail";
 import { Stage } from "./components/Stage";
 import { Dock } from "./components/Dock";
-import { IosShell } from "./components/IosShell";
-import { AccountModal } from "./components/AccountModal";
-import { GroupModal, ConfirmModal } from "./components/GroupModal";
-import { SettingsModal } from "./components/SettingsModal";
-import { AuthModal } from "./components/AuthModal";
-import { ManageModal } from "./components/ManageModal";
-import { CustomProviderModal } from "./components/CustomProviderModal";
+import { ConfirmModal } from "./components/ConfirmModal";
 import { Spinner } from "./components/common";
 import { t } from "./i18n";
+
+// v39.7.5：弹窗 / iOS 外壳全部改为 React.lazy 按需加载——桌面端永远不加载 IosShell（56 KB），
+// 不点设置 / 不改账号 / 不进管理页就不加载对应弹窗（SettingsModal 58 KB + KernelModal 59 KB 等），
+// 首屏主包只留桌面主界面，大幅减少解析与常驻内存。
+const IosShell = lazy(() => import("./components/IosShell").then((m) => ({ default: m.IosShell })));
+const AccountModal = lazy(() => import("./components/AccountModal").then((m) => ({ default: m.AccountModal })));
+const GroupModal = lazy(() => import("./components/GroupModal").then((m) => ({ default: m.GroupModal })));
+const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
+const AuthModal = lazy(() => import("./components/AuthModal").then((m) => ({ default: m.AuthModal })));
+const ManageModal = lazy(() => import("./components/ManageModal").then((m) => ({ default: m.ManageModal })));
+const CustomProviderModal = lazy(() => import("./components/CustomProviderModal").then((m) => ({ default: m.CustomProviderModal })));
 
 function ctxEqual(a: FpSyncContext, b: FpSyncContext): boolean {
   return fpCtxEqual(a, b);
@@ -117,6 +122,8 @@ export function App() {
   const uiZoomRaw = useStore((s) => Number(s.snapshot?.settings?.uiZoomPercent ?? 100));
   const bootError = useStore((s) => s.bootError);
   const showDock = useStore((s) => s.showDock);
+  // v39.7.5：语言切换后自增 → App 重渲染整棵界面（lazy 英文词典生效）。
+  const langEpoch = useStore((s) => s.langEpoch);
   const authNotice = useStore((s) => s.authNotice);
   const sidebarWidth = useStore((s) => s.sidebarWidth);
   const sidebarCollapsed = useStore((s) => s.sidebarCollapsed);
@@ -136,7 +143,23 @@ export function App() {
   }, [ctx]);
 
   useEffect(() => {
-    const onResync = () => forceFpLayoutResync(ctxRef.current);
+    // v39.7.5：resize / ResizeObserver 用 rAF 节流并在停手后补一次——拖动窗口 / 拖侧栏时不每帧都调 IPC。
+    let resyncRaf: number | null = null;
+    let resyncTrail: number | null = null;
+    const scheduleResync = () => {
+      if (resyncRaf === null) {
+        resyncRaf = requestAnimationFrame(() => {
+          resyncRaf = null;
+          forceFpLayoutResync(ctxRef.current);
+        });
+      }
+      if (resyncTrail !== null) window.clearTimeout(resyncTrail);
+      resyncTrail = window.setTimeout(() => {
+        resyncTrail = null;
+        forceFpLayoutResync(ctxRef.current);
+      }, 180);
+    };
+    const onResync = () => scheduleResync();
     const onForce = () => forceFpLayoutResync(ctxRef.current);
     window.addEventListener("commandroom:fp-resync", onResync);
     window.addEventListener("commandroom:fp-force-resync", onForce);
@@ -148,7 +171,7 @@ export function App() {
     let ro: ResizeObserver | null = null;
     const syncObserved = () => {
       if (typeof ResizeObserver === "undefined") return;
-      if (!ro) ro = new ResizeObserver(() => syncFpLayoutNow(ctxRef.current));
+      if (!ro) ro = new ResizeObserver(() => scheduleResync());
       const current = new Set<Element>();
       for (const sel of OBSERVE_SELECTORS) {
         document.querySelectorAll(sel).forEach((el) => current.add(el));
@@ -182,7 +205,7 @@ export function App() {
     let dprQuery: MediaQueryList | null = null;
     const onDprChange = () => {
       bindDpr();
-      forceFpLayoutResync(ctxRef.current);
+      scheduleResync();
     };
     const bindDpr = () => {
       if (dprQuery) dprQuery.removeEventListener("change", onDprChange);
@@ -195,6 +218,8 @@ export function App() {
       window.removeEventListener("commandroom:fp-force-resync", onForce);
       window.removeEventListener("resize", onResync);
       window.clearInterval(reattachTimer);
+      if (resyncRaf !== null) cancelAnimationFrame(resyncRaf);
+      if (resyncTrail !== null) window.clearTimeout(resyncTrail);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (dprQuery) dprQuery.removeEventListener("change", onDprChange);
       ro?.disconnect();
@@ -234,10 +259,13 @@ export function App() {
       className={`app platform-${platform || "unknown"} ${dockVisible ? "with-dock" : "no-dock"} ${sidebarCollapsed ? "sb-collapsed" : ""}`}
       data-sb-custom={sidebarWidthCustom ? "1" : "0"}
       data-ios-zoom={iosZoomActive ? "1" : "0"}
+      data-lang-epoch={langEpoch}
       style={{ "--sb-width": `${sidebarWidth}px`, ...(iosZoomStyle ?? {}) } as CSSProperties}
     >
       {isIosPlatform ? (
-        <IosShell />
+        <Suspense fallback={null}>
+          <IosShell />
+        </Suspense>
       ) : (
         <>
           <TitleBar />
@@ -250,12 +278,14 @@ export function App() {
           <Dock />
         </>
       )}
-      {modal.kind === "account" ? <AccountModal mode={modal.mode} providerId={modal.providerId} account={modal.account} /> : null}
-      {modal.kind === "group" ? <GroupModal group={modal.group} /> : null}
-      {modal.kind === "settings" && !isIosPlatform ? <SettingsModal /> : null}
-      {modal.kind === "auth" ? <AuthModal /> : null}
-      {modal.kind === "manage" ? <ManageModal /> : null}
-      {modal.kind === "customProvider" ? <CustomProviderModal /> : null}
+      <Suspense fallback={null}>
+        {modal.kind === "account" ? <AccountModal mode={modal.mode} providerId={modal.providerId} account={modal.account} /> : null}
+        {modal.kind === "group" ? <GroupModal group={modal.group} /> : null}
+        {modal.kind === "settings" && !isIosPlatform ? <SettingsModal /> : null}
+        {modal.kind === "auth" ? <AuthModal /> : null}
+        {modal.kind === "manage" ? <ManageModal /> : null}
+        {modal.kind === "customProvider" ? <CustomProviderModal /> : null}
+      </Suspense>
       {confirm ? <ConfirmModal /> : null}
 
       {!hasSnapshot && !bootError ? (
