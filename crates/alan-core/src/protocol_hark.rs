@@ -840,13 +840,9 @@ fn apply_hark_frame_val_with_ctx(
             let fields = p.get("fields").unwrap_or(p);
             let extracted_approval = extract_hark_pending_approval(fields, cid, ignored_request_ids);
             if let Some(existing) = messages.get_mut(id) {
-              if let Some(c) = fields
-                .get("content")
-                .or_else(|| fields.get("text"))
-                .or_else(|| fields.get("message"))
-                .and_then(|v| v.as_str())
-              {
-                existing.content = c.to_string();
+              let updated_text = hark_extract_message_text(fields);
+              if !updated_text.trim().is_empty() {
+                existing.content = updated_text;
               }
               if let Some(delta) = fields.get("delta").and_then(|v| v.as_str()) {
                 existing.content.push_str(delta);
@@ -951,6 +947,69 @@ fn apply_hark_frame_with_ctx(
   apply_hark_frame_val_with_ctx(&parsed, cid, ignored_request_ids, messages);
 }
 
+/// v40（第 2 回合）：Hark 助手角色宽松识别（assistant / ai / model / bot / agent）。
+fn is_hark_assistant_role(role: &str) -> bool {
+  let r = role.trim().to_ascii_lowercase();
+  matches!(r.as_str(), "assistant" | "ai" | "model" | "bot" | "agent")
+}
+
+/// v40（第 2 回合）：Hark 消息正文宽松抽取。
+/// - 字符串直接返回；
+/// - 数组（文本块 / parts / content blocks）：逐块抽取、按序换行去重拼接；
+/// - 对象：优先 text / content / value / body / message，再退 parts / segments / blocks / data；
+/// - 顶层依次查 content / text / message / body / parts / blocks。
+/// 仅用于把「真实存在的回复正文」读出来，不臆造任何字段。
+fn hark_extract_message_text(m: &Value) -> String {
+  fn from_val(v: &Value, depth: u8) -> String {
+    if depth == 0 {
+      return String::new();
+    }
+    match v {
+      Value::String(s) => s.clone(),
+      Value::Array(arr) => {
+        let mut parts: Vec<String> = Vec::new();
+        for it in arr {
+          let t = from_val(it, depth - 1);
+          let t = t.trim();
+          if !t.is_empty() && !parts.iter().any(|p| p == t) {
+            parts.push(t.to_string());
+          }
+        }
+        parts.join("\n")
+      }
+      Value::Object(map) => {
+        for k in ["text", "content", "value", "body", "message", "delta"] {
+          if let Some(sub) = map.get(k) {
+            let t = from_val(sub, depth - 1);
+            if !t.trim().is_empty() {
+              return t;
+            }
+          }
+        }
+        for k in ["parts", "segments", "blocks", "data", "items", "children"] {
+          if let Some(sub) = map.get(k) {
+            let t = from_val(sub, depth - 1);
+            if !t.trim().is_empty() {
+              return t;
+            }
+          }
+        }
+        String::new()
+      }
+      _ => String::new(),
+    }
+  }
+  for key in ["content", "text", "message", "body", "parts", "blocks"] {
+    if let Some(v) = m.get(key) {
+      let t = from_val(v, 4);
+      if !t.trim().is_empty() {
+        return t;
+      }
+    }
+  }
+  String::new()
+}
+
 fn upsert_hark_msg_with_ctx(
   fallback_id: Option<&str>,
   m: &Value,
@@ -962,13 +1021,9 @@ fn upsert_hark_msg_with_ctx(
     return;
   };
   let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("").to_string();
-  let content = m
-    .get("content")
-    .or_else(|| m.get("text"))
-    .or_else(|| m.get("message"))
-    .and_then(|v| v.as_str())
-    .unwrap_or("")
-    .to_string();
+  // v40（第 2 回合）：Hark 正文宽松抽取——兼容 content 为字符串 / 文本块数组 / 对象 / parts 等结构；
+  // 发 .docx 等附件后的长回复若是结构化正文，不再因 as_str() 得空串而漏抓、落回「收到，主人」。
+  let content = hark_extract_message_text(m);
   let is_streaming = m.get("isStreaming").and_then(|v| v.as_bool()).unwrap_or(false);
   let job_status = m.get("jobStatus").and_then(|v| v.as_str()).unwrap_or("").to_string();
   let error = m.get("error").and_then(|v| v.as_str()).map(ToString::to_string);
@@ -1599,7 +1654,7 @@ fn hark_messages_progress_sig(
 ) -> String {
   let mut parts: Vec<String> = messages
     .values()
-    .filter(|m| m.role.eq_ignore_ascii_case("assistant"))
+    .filter(|m| is_hark_assistant_role(&m.role))
     .filter(|m| !before_ids.contains(&m.id) && !dynamic_before_ids.contains(&m.id))
     .map(|m| {
       format!(
@@ -1718,7 +1773,7 @@ async fn poll_hark_reply(
         captured_fallback_baseline = true;
       } else {
         for m in messages.values() {
-          if !dynamic_before_ids.contains(&m.id) && m.role.eq_ignore_ascii_case("assistant") {
+          if !dynamic_before_ids.contains(&m.id) && is_hark_assistant_role(&m.role) {
             fallback_allowed_ids.insert(m.id.clone());
           }
         }
@@ -1797,7 +1852,7 @@ async fn poll_hark_reply(
         if before_ids.contains(&m.id) || dynamic_before_ids.contains(&m.id) {
           continue;
         }
-        if !m.role.eq_ignore_ascii_case("assistant") {
+        if !is_hark_assistant_role(&m.role) {
           continue;
         }
         let t = m.content.trim();
@@ -1847,7 +1902,7 @@ async fn poll_hark_reply(
     if dynamic_before_ids.contains(&m.id) || before_ids.contains(&m.id) {
       return false;
     }
-    if !m.role.eq_ignore_ascii_case("assistant") {
+    if !is_hark_assistant_role(&m.role) {
       return false;
     }
     let low = m.job_status.to_ascii_lowercase();
@@ -1933,7 +1988,7 @@ pub async fn fetch_recent_assistant_messages(
   }
   let mut out: Vec<(String, String)> = messages
     .values()
-    .filter(|m| m.role.eq_ignore_ascii_case("assistant"))
+    .filter(|m| is_hark_assistant_role(&m.role))
     .filter_map(|m| {
       let t = m.content.trim();
       if t.is_empty() {
@@ -2323,7 +2378,7 @@ pub async fn resolve_approval_and_resume_with_ignored(
                 let data = v.get("data").unwrap_or(v);
                 if let Some(arr) = data.get("messages").and_then(|m| m.as_array()) {
                   for item in arr.iter().rev() {
-                    if item.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+                    if item.get("role").and_then(|r| r.as_str()).is_some_and(is_hark_assistant_role) {
                       if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
                         latest_assistant_id = Some(id.to_string());
                         break;
@@ -2340,7 +2395,7 @@ pub async fn resolve_approval_and_resume_with_ignored(
                   for p in arr {
                     let msg_val = p.get("value").or_else(|| p.get("message"));
                     if let Some(mv) = msg_val {
-                      if mv.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+                      if mv.get("role").and_then(|r| r.as_str()).is_some_and(is_hark_assistant_role) {
                         if let Some(id) = p
                           .get("id")
                           .or_else(|| p.get("messageId"))
@@ -2358,7 +2413,7 @@ pub async fn resolve_approval_and_resume_with_ignored(
           }
         }
         for (id, m) in &messages {
-          if m.role.eq_ignore_ascii_case("assistant") {
+          if is_hark_assistant_role(&m.role) {
             pre_texts.insert(id.clone(), m.content.clone());
           }
           let low = m.job_status.to_ascii_lowercase();
@@ -2568,7 +2623,7 @@ fn evaluate_hark_poll_state_inner(
   let raw_candidates: Vec<&HarkMsgState> = messages
     .values()
     .filter(|m| {
-      if !m.role.eq_ignore_ascii_case("assistant") || before_ids.contains(&m.id) {
+      if !is_hark_assistant_role(&m.role) || before_ids.contains(&m.id) {
         return false;
       }
       if !pre_poll_ok {
