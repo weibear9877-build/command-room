@@ -1420,6 +1420,15 @@ component SidebarRow inherits Rectangle {
                     provider: root.it.provider;
                     presence: -1;
                 }
+                if root.it.is-cue && !root.batch-mode : TouchArea {
+                    x: 0;
+                    y: 0;
+                    width: 100%;
+                    height: 100%;
+                    z: 2;
+                    mouse-cursor: pointer;
+                    clicked => { root.avatar-clicked(root.it.key); }
+                }
             }
             VerticalLayout {
                 horizontal-stretch: 1;
@@ -2182,7 +2191,8 @@ component MsgRow inherits Rectangle {
                         }
                         if root.m.has-quote : Rectangle {
                             // v39.7.5 .msg-quote-card：白 16% 底 + 左 3px 白 60% 条 + sender 11/700 + 正文 12px 三行截断
-                            width: parent.width;
+                            // 固定 300px 宽度（Slint 中不能用 parent.width，否则与气泡自适应宽度形成 binding loop）
+                            width: 300px;
                             border-radius: 6px;
                             background: #ffffff29;
                             clip: true;
@@ -3276,6 +3286,57 @@ component Pane inherits Rectangle {
             VerticalLayout {
                 spacing: 0;
 
+                // 多选模式顶部 sticky 操作条（v39.7.5 .msg-multi-bar）
+                if root.s.multi : Rectangle {
+                    height: 48px;
+                    background: Theme.bg-canvas;
+                    Rectangle {
+                        x: 12px;
+                        y: 4px;
+                        width: parent.width - 24px;
+                        height: 40px;
+                        border-radius: 12px;
+                        background: Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        drop-shadow-blur: 10px;
+                        drop-shadow-color: #00000018;
+                        drop-shadow-offset-y: 2px;
+                        HorizontalLayout {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            spacing: 8px;
+                            alignment: center;
+                            Text {
+                                text: "已选 \{root.s.multi-count} 条";
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Rectangle {
+                                width: 60px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background: mc-touch.has-hover ? Theme.bg-active : Theme.bg-hover;
+                                Text { text: "取消"; font-size: 11.5px; font-weight: 600; color: Theme.text-2; horizontal-alignment: center; vertical-alignment: center; }
+                                mc-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.multi-toggle(root.slot-index); } }
+                            }
+                            Rectangle {
+                                width: 66px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background: Theme.red;
+                                opacity: root.s.multi-count > 0 ? 1 : 0.45;
+                                Text { text: "删除"; font-size: 11.5px; font-weight: 600; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; enabled: root.s.multi-count > 0; clicked => { root.delete-selected(root.slot-index); } }
+                            }
+                        }
+                    }
+                }
+
                 // 消息列表：只实例化本格消息（不再 all-visible:false 占位），多段重钉底（90ms / 260ms）
                 Rectangle {
                     vertical-stretch: 1;
@@ -4014,6 +4075,193 @@ component AvatarPicker inherits Rectangle {
 // ---------------------------------------------------------------------------
 // 同步页 / 设置页（通用行渲染：标题 / 说明 / 开关 / 信息 / 按钮 / 输入框）
 // ---------------------------------------------------------------------------
+component DockBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+    width: 72px;
+    height: 40px;
+    border-radius: 10px;
+    background: db-touch.has-hover ? Theme.bg-hover : (root.active ? Theme.bg-active : transparent);
+    Text {
+        text: root.label;
+        font-size: 11.5px;
+        font-weight: root.active ? 650 : 550;
+        color: root.active ? Theme.accent : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        visible: root.active;
+        y: parent.height - 4px;
+        x: (parent.width - 18px) / 2;
+        width: 18px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+    db-touch := TouchArea {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        z: 1;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// 底部 72px 浮动 Dock（v39.7.5 Dock.tsx：全部 / 平台过滤（可再点取消）/ 更多 / 设置）
+component DockBar inherits Rectangle {
+    in property <[NavItem]> items;
+    in property <bool> all-active: true;
+    callback click(string);
+    callback more(length, length);
+
+    height: 52px;
+    width: dock-layout.preferred-width + 20px;
+    border-radius: 16px;
+    background: Theme.menu-bg;
+    border-width: 1px;
+    border-color: Theme.divider;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #0000002e;
+    drop-shadow-offset-y: 6px;
+
+    HorizontalLayout {
+        x: 10px;
+        y: 6px;
+        width: parent.width - 20px;
+        height: 40px;
+        spacing: 6px;
+        alignment: center;
+        dock-layout := HorizontalLayout {
+            spacing: 6px;
+            DockBtn { label: "全部"; active: root.all-active; clicked => { root.click("all"); } }
+            for p in root.items : DockBtn {
+                label: p.label;
+                active: p.active;
+                clicked => { root.click(p.id); }
+            }
+            DockBtn { label: "更多"; active: false; clicked => { root.more(self.absolute-position.x, self.absolute-position.y - 64px); } }
+            DockBtn { label: "设置"; active: false; clicked => { root.click("settings"); } }
+        }
+    }
+}
+
+component DetailDrawer inherits Rectangle {
+    width: 298px;
+    height: 100%;
+    background: Theme.bg-sidebar;
+    in property <string> title;
+    in property <string> sub;
+    in property <[SetupRow]> rows;
+    callback close();
+    callback action(string);
+
+    Rectangle { x: 0; y: 0; width: 1px; height: 100%; background: Theme.divider; }
+
+    VerticalLayout {
+        spacing: 0;
+        Rectangle {
+            height: 40px;
+            background: transparent;
+            HorizontalLayout {
+                x: 12px;
+                width: parent.width - 18px;
+                height: parent.height;
+                spacing: 6px;
+                alignment: center;
+                Text { text: root.title; font-size: 13px; font-weight: 650; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                if root.sub != "" : Text { text: root.sub; font-size: 10.5px; color: Theme.text-3; vertical-alignment: center; }
+                IconBtn { glyph: "\u{E8BB}"; fs: 10px; width: 24px; height: 24px; clicked => { root.close(); } }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.divider; }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 10px;
+                padding-bottom: 16px;
+                spacing: 5px;
+                for r in root.rows : Rectangle {
+                    height: r.kind == 0 ? 22px
+                        : (r.kind == 2 ? 34px
+                        : (r.kind == 3 ? 28px
+                        : (r.kind == 1 ? 28px
+                        : (r.kind == 4 || r.kind == 6 ? 32px : 0px))));
+                    background: transparent;
+
+                    if r.kind == 0 : Text {
+                        text: r.label;
+                        font-size: 11px;
+                        font-weight: 650;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                    if r.kind == 1 : Text {
+                        text: r.sub != "" ? r.sub : r.label;
+                        font-size: 11px;
+                        color: Theme.accent;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                    if r.kind == 2 : Rectangle {
+                        border-radius: 8px;
+                        background: Theme.bg-hover;
+                        HorizontalLayout {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            spacing: 6px;
+                            alignment: center;
+                            Rectangle {
+                                width: 22px;
+                                height: 22px;
+                                border-radius: 11px;
+                                background: Theme.accent;
+                                Text { text: "●"; font-size: 8px; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 0px;
+                                alignment: center;
+                                Text { text: r.label; font-size: 11.5px; font-weight: 600; color: Theme.text; overflow: elide; }
+                                Text { text: r.sub; font-size: 10px; color: Theme.text-3; overflow: elide; }
+                            }
+                        }
+                    }
+                    if r.kind == 3 : HorizontalLayout {
+                        spacing: 6px;
+                        height: parent.height;
+                        alignment: center;
+                        Text { text: r.label; font-size: 11px; color: Theme.text-3; width: 78px; overflow: elide; vertical-alignment: center; }
+                        Text { text: r.value; font-size: 11.5px; color: Theme.text-2; horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center; }
+                    }
+                    if r.kind == 4 || r.kind == 6 : Rectangle {
+                        border-radius: 8px;
+                        background: dbtn.has-hover ? Theme.bg-active : Theme.bg-hover;
+                        HorizontalLayout {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            spacing: 6px;
+                            alignment: center;
+                            Text { text: r.label; font-size: 11.5px; font-weight: 600; color: r.kind == 6 ? Theme.red : Theme.accent; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                            GlyphIcon { d: "M9 6l6 6-6 6"; tint: r.kind == 6 ? Theme.red : Theme.accent; sz: 9px; sw: 2.2px; }
+                        }
+                        dbtn := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.action(r.id); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component SetupPage inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
@@ -4026,9 +4274,6 @@ component SetupPage inherits Rectangle {
     callback setup-close();
     callback setup-section-clicked(string);
     callback setup-card-toggle(string);
-    callback toggle-sidebar();
-    callback app-toast-close();
-    callback boot-reload();
 
     width: 100%;
     height: 100%;
@@ -4149,10 +4394,7 @@ component SetupPage inherits Rectangle {
 
             // 右侧内容区
             VerticalLayout {
-                x: 0;
-                y: 0;
                 horizontal-stretch: 1;
-                height: 100%;
                 spacing: 0;
 
                 if root.subtitle != "" : Rectangle {
@@ -5090,6 +5332,13 @@ export component MainWindow inherits Window {
     in property <bool> boot-loading: true;
     in property <string> boot-error: "";
     in property <string> app-toast-text: "";
+    in property <bool> show-dock: true;
+    in-out property <[NavItem]> dock-items;
+    in property <bool> dock-all-active: true;
+    in property <bool> drawer-open: false;
+    in property <string> drawer-title: "";
+    in property <string> drawer-sub: "";
+    in-out property <[SetupRow]> drawer-rows;
     in-out property <bool> about-open: false;
     in property <string> toast-text: "";
 
@@ -5145,6 +5394,13 @@ export component MainWindow inherits Window {
     callback setup-close();
     callback setup-section-clicked(string);
     callback setup-card-toggle(string);
+    callback toggle-sidebar();
+    callback app-toast-close();
+    callback boot-reload();
+    callback drawer-close();
+    callback drawer-action(string);
+    callback dock-click(string);
+    callback dock-more(length, length);
 
     callback slot-activated(int);
     callback slot-close(int);
@@ -5385,6 +5641,14 @@ export component MainWindow inherits Window {
                 split-ratio-changed(r) => { root.split-ratio-changed(r); }
                 grid-ratio-changed(r) => { root.grid-ratio-changed(r); }
             }
+
+            if (root.rail-index == 0 || root.rail-index == 1) && root.drawer-open : DetailDrawer {
+                title: root.drawer-title;
+                sub: root.drawer-sub;
+                rows: root.drawer-rows;
+                close => { root.drawer-close(); }
+                action(v) => { root.drawer-action(v); }
+            }
         }
 
     }
@@ -5409,6 +5673,17 @@ export component MainWindow inherits Window {
         setup-close => { root.setup-close(); }
         setup-section-clicked(id) => { root.setup-section-clicked(id); }
         setup-card-toggle(id) => { root.setup-card-toggle(id); }
+    }
+
+    // 底部浮动 Dock（显示在主界面；可在 设置 → 外观 关闭）
+    if root.show-dock && (root.rail-index == 0 || root.rail-index == 1) && !root.boot-loading : DockBar {
+        x: (root.width - self.width) / 2;
+        y: root.height - 64px;
+        z: 42;
+        items: root.dock-items;
+        all-active: root.dock-all-active;
+        click(id) => { root.dock-click(id); }
+        more(mx, my) => { root.dock-more(mx, my); }
     }
 
     // 侧栏边缘 18×46 折叠 / 展开胶囊（v39.7.5 .sb-edge-btn：展开时 hover 才显，折叠后常显在 left 3px）
