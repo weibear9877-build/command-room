@@ -110,7 +110,11 @@ function SidebarEdge() {
 }
 
 export function App() {
-  const snapshot = useStore((s) => s.snapshot);
+  // v39.7.1：不再整对象订阅 s.snapshot（流式吐字 / 后台账号更新都会重建 snapshot 引用，导致整棵根组件陪跑重绘）；
+  // App 自身只用到 platform / uiZoomPercent / 是否已有快照这三个标量，逐个订阅用 Object.is 比较，值不变就不重绘。
+  const platform = useStore((s) => s.snapshot?.platform ?? "");
+  const hasSnapshot = useStore((s) => s.snapshot !== null);
+  const uiZoomRaw = useStore((s) => Number(s.snapshot?.settings?.uiZoomPercent ?? 100));
   const bootError = useStore((s) => s.bootError);
   const showDock = useStore((s) => s.showDock);
   const authNotice = useStore((s) => s.authNotice);
@@ -202,22 +206,22 @@ export function App() {
     window.dispatchEvent(new CustomEvent("commandroom:fp-force-resync"));
   }, [ctx.stageKind, ctx.splitMode, ctx.activeAccount?.uuid]);
 
-  const platform = snapshot?.platform ?? "";
   const isIosPlatform = platform === "ios";
-  // v39.7：iOS 界面缩放（如 110%/125%/150%）——原生 WKWebView.set_zoom 会让 CSS 视口宽度不变而界面跑出屏幕外。
-  // 改为在根容器 .app 按 100%/scale 反算逻辑宽高并等比 scale（origin 左上），视觉上严丝合缝贴合屏幕宽度，
-  // 顶栏 / 列表 / 弹窗 / 底部 Tab 栏全部随容器一起缩放，绝不横向溢出。
-  const uiZoomRaw = Number(snapshot?.settings?.uiZoomPercent ?? 100);
-  const iosZoom = isIosPlatform && Number.isFinite(uiZoomRaw) ? Math.min(150, Math.max(70, uiZoomRaw)) / 100 : 1;
+  // v39.7：iOS 界面缩放（70%–150% 任意整数百分比）——原生 WKWebView.set_zoom 会让 CSS 视口宽度不变而界面跑出屏幕外。
+  // 改为在根容器 .app 按 100%/scale 反算逻辑宽高并等比 scale（origin 0 0），视觉上严丝合缝贴合屏幕宽度与可视高度，
+  // 顶栏 / 列表 / 弹窗 / 底部 Tab 栏全部随容器一起缩放，绝不横向溢出；
+  // v39.7.1：把 scale 写入 --ios-zoom，CSS 里被缩放的 env() 安全区（刘海 / 底部 Home 条）同步除以 scale，视觉高度还原真机。
+  const iosZoom = isIosPlatform && Number.isFinite(uiZoomRaw) ? Math.min(150, Math.max(70, Math.round(uiZoomRaw))) / 100 : 1;
   const iosZoomActive = isIosPlatform && Math.abs(iosZoom - 1) > 0.001;
   const iosZoomStyle: CSSProperties | null = iosZoomActive
-    ? {
+    ? ({
         width: `calc(100vw / ${iosZoom})`,
         height: `calc(var(--ios-vv-height, 100dvh) / ${iosZoom})`,
         transform: `translate3d(0, var(--ios-vv-top, 0px), 0) scale(${iosZoom})`,
-        transformOrigin: "top left",
+        transformOrigin: "0 0",
         overflow: "hidden",
-      }
+        "--ios-zoom": String(iosZoom),
+      } as CSSProperties)
     : null;
   // v37：iOS 端改为全屏四 Tab 外壳（IosShell），不再渲染 TitleBar / Sidebar / Dock。
   const dockVisible = isIosPlatform ? false : showDock;
@@ -254,7 +258,7 @@ export function App() {
       {modal.kind === "customProvider" ? <CustomProviderModal /> : null}
       {confirm ? <ConfirmModal /> : null}
 
-      {!snapshot && !bootError ? (
+      {!hasSnapshot && !bootError ? (
         <div className="boot-screen">
           <Spinner size={22} />
           <div>正在加载 Alan…</div>
