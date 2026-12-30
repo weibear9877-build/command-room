@@ -1,5 +1,19 @@
 use super::*;
 
+/// v39.7.2：Hark / Muse 协议轮次硬超时兜底——足够正常长回复，但任何死卡（连接挂起 / 半开流 / 服务端不结束）
+/// 都必定退出并把气泡落成真实超时报错，绝不让占位气泡永远停在「思考中… / sending」。
+const HARK_PROTOCOL_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
+const MUSE_PROTOCOL_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn protocol_turn_timeout_outcome(
+  provider_label: &str,
+  secs: u64,
+) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+  crate::protocol_client::ProtocolOutcome::FallbackWebView(format!(
+    "{provider_label} 协议等待回复超时（{secs} 秒），请稍后重试或切回网页会话"
+  ))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedBrainTarget {
   Protocol {
@@ -222,20 +236,31 @@ impl SessionManager {
 
     let _channel_guard = self.acquire_account_protocol_channel(target_key).await;
     let initial_outcome = if target_key.provider_id.is_hark() {
-      crate::protocol_hark::send_and_poll_reply(
-        proxy_url.as_ref(),
-        &cookie_header,
-        timezone.as_deref(),
-        prompt,
-        attachments,
-        None,
-        progress_tx.clone(),
-        None,
+      match tokio::time::timeout(
+        HARK_PROTOCOL_TURN_TIMEOUT,
+        crate::protocol_hark::send_and_poll_reply(
+          proxy_url.as_ref(),
+          &cookie_header,
+          timezone.as_deref(),
+          prompt,
+          attachments,
+          None,
+          progress_tx.clone(),
+          None,
+        ),
       )
       .await
+      {
+        Ok(outcome) => outcome,
+        Err(_) => {
+          eprintln!("[direct] Hark protocol turn hard-timeout after 150s (gateway)");
+          protocol_turn_timeout_outcome("Hark", 150)
+        }
+      }
     } else if target_key.provider_id.is_muse() {
-      self
-        .send_muse_side_chat_with_tracking(
+      match tokio::time::timeout(
+        MUSE_PROTOCOL_TURN_TIMEOUT,
+        self.send_muse_side_chat_with_tracking(
           target_key,
           "Alan网关旁聊",
           proxy_url.as_ref(),
@@ -244,8 +269,16 @@ impl SessionManager {
           attachments,
           progress_tx.clone(),
           None,
-        )
-        .await
+        ),
+      )
+      .await
+      {
+        Ok(outcome) => outcome,
+        Err(_) => {
+          eprintln!("[direct] Muse protocol turn hard-timeout after 180s (gateway)");
+          protocol_turn_timeout_outcome("Muse", 180)
+        }
+      }
     } else if target_key.provider_id.is_cue() {
       let _cue_guard = self.acquire_cue_ws_turn(&target_key.uuid).await;
       crate::protocol_cue::send_and_stream_reply(
@@ -2566,21 +2599,32 @@ impl SessionManager {
 
     let _channel_guard = mgr.acquire_account_protocol_channel(target_key).await;
     let initial_outcome = if target_key.provider_id.is_hark() {
-      crate::protocol_hark::send_and_poll_reply(
-        proxy_url.as_ref(),
-        &cookie_header,
-        timezone.as_deref(),
-        prompt_for_proto,
-        attachments,
-        bound_thread_url,
-        Some(prog_tx.clone()),
-        None,
+      match tokio::time::timeout(
+        HARK_PROTOCOL_TURN_TIMEOUT,
+        crate::protocol_hark::send_and_poll_reply(
+          proxy_url.as_ref(),
+          &cookie_header,
+          timezone.as_deref(),
+          prompt_for_proto,
+          attachments,
+          bound_thread_url,
+          Some(prog_tx.clone()),
+          None,
+        ),
       )
       .await
+      {
+        Ok(outcome) => outcome,
+        Err(_) => {
+          eprintln!("[direct] Hark protocol turn hard-timeout after 150s");
+          protocol_turn_timeout_outcome("Hark", 150)
+        }
+      }
     } else if target_key.provider_id.is_muse() {
       if use_muse_side_chat {
-        mgr
-          .send_muse_side_chat_with_tracking(
+        match tokio::time::timeout(
+          MUSE_PROTOCOL_TURN_TIMEOUT,
+          mgr.send_muse_side_chat_with_tracking(
             target_key,
             crate::protocol_muse::BRAIN_SIDE_CHAT_TITLE,
             proxy_url.as_ref(),
@@ -2589,11 +2633,20 @@ impl SessionManager {
             attachments,
             Some(prog_tx.clone()),
             None,
-          )
-          .await
+          ),
+        )
+        .await
+        {
+          Ok(outcome) => outcome,
+          Err(_) => {
+            eprintln!("[direct] Muse protocol turn hard-timeout after 180s (side chat)");
+            protocol_turn_timeout_outcome("Muse", 180)
+          }
+        }
       } else {
-        mgr
-          .send_muse_protocol_with_tracking(
+        match tokio::time::timeout(
+          MUSE_PROTOCOL_TURN_TIMEOUT,
+          mgr.send_muse_protocol_with_tracking(
             target_key,
             proxy_url.as_ref(),
             &cookie_header,
@@ -2601,8 +2654,16 @@ impl SessionManager {
             attachments,
             Some(prog_tx.clone()),
             None,
-          )
-          .await
+          ),
+        )
+        .await
+        {
+          Ok(outcome) => outcome,
+          Err(_) => {
+            eprintln!("[direct] Muse protocol turn hard-timeout after 180s");
+            protocol_turn_timeout_outcome("Muse", 180)
+          }
+        }
       }
     } else if target_key.provider_id.is_xiaodou() {
       let clear_ctx = {
@@ -3457,21 +3518,32 @@ impl SessionManager {
           let _channel_guard = mgr.acquire_account_protocol_channel(&key).await;
           let initial_outcome = if key.provider_id.is_hark() {
             let hark_prompt = context_prompt.as_deref().unwrap_or(&content);
-            crate::protocol_hark::send_and_poll_reply(
-              proxy_url.as_ref(),
-              &cookie_header,
-              timezone.as_deref(),
-              hark_prompt,
-              &attachments,
-              bound_thread_url.as_deref(),
-              Some(prog_tx.clone()),
-              None,
+            match tokio::time::timeout(
+              HARK_PROTOCOL_TURN_TIMEOUT,
+              crate::protocol_hark::send_and_poll_reply(
+                proxy_url.as_ref(),
+                &cookie_header,
+                timezone.as_deref(),
+                hark_prompt,
+                &attachments,
+                bound_thread_url.as_deref(),
+                Some(prog_tx.clone()),
+                None,
+              ),
             )
             .await
+            {
+              Ok(outcome) => outcome,
+              Err(_) => {
+                eprintln!("[direct] Hark protocol turn hard-timeout after 150s");
+                protocol_turn_timeout_outcome("Hark", 150)
+              }
+            }
           } else if key.provider_id.is_muse() {
             let prompt_to_send = context_prompt.as_deref().unwrap_or(&content);
-            mgr
-              .send_muse_protocol_with_tracking(
+            match tokio::time::timeout(
+              MUSE_PROTOCOL_TURN_TIMEOUT,
+              mgr.send_muse_protocol_with_tracking(
                 &key,
                 proxy_url.as_ref(),
                 &cookie_header,
@@ -3479,8 +3551,16 @@ impl SessionManager {
                 &attachments,
                 Some(prog_tx.clone()),
                 None,
-              )
-              .await
+              ),
+            )
+            .await
+            {
+              Ok(outcome) => outcome,
+              Err(_) => {
+                eprintln!("[direct] Muse protocol turn hard-timeout after 180s");
+                protocol_turn_timeout_outcome("Muse", 180)
+              }
+            }
           } else if key.provider_id.is_xiaodou() {
             let clear_ctx = {
               let mut locked = mgr.inner.lock().await;

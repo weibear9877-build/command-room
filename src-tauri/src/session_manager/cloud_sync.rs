@@ -1579,7 +1579,8 @@ impl SessionManager {
               s.isolate_same_proxy_keep_alive = v;
             }
             if let Some(v) = prefs.max_warm_desktop_views {
-              s.max_warm_desktop_views = v.clamp(1, 12);
+              // v39.7.2：允许 0..=24（0 = 不开机自动预热），不再把 0 强行抬成 1。
+              s.max_warm_desktop_views = normalize_max_warm_desktop_views(v);
             }
             if let Some(v) = prefs.idle_reclaim_mins {
               s.idle_reclaim_mins = v.clamp(1, 240);

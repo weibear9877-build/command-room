@@ -3440,6 +3440,23 @@ impl SessionManager {
       .await
   }
 
+  /// v39.7.2：默认 max_warm_desktop_views = 0（不开机自动预热任何隐藏 WebView2）。
+  /// 但用户主动发起的群聊网页成员（allow_evict_for_group 且不是切窗口恢复）仍需按需临时开各自 WebView2：
+  /// 仅当用户在设置里显式调到 >0 时才按老规矩封顶/淘汰；默认 0 时允许按当前驻留数 +1（不拦截、不误淘汰群成员）。
+  #[cfg(desktop)]
+  fn prewarm_effective_cap(
+    configured_max_warm: usize,
+    warm_len: usize,
+    allow_evict_for_group: bool,
+    ignore_proxy_conflict: bool,
+  ) -> usize {
+    if allow_evict_for_group && !ignore_proxy_conflict && configured_max_warm == 0 {
+      warm_len.saturating_add(1)
+    } else {
+      configured_max_warm
+    }
+  }
+
   #[cfg(desktop)]
   async fn prewarm_desktop_account_internal(
     self: &Arc<Self>,
@@ -3468,8 +3485,12 @@ impl SessionManager {
       {
         return Ok(None);
       }
-      let max_warm = Self::effective_max_warm_views(&locked.store.settings)
-        .max(min_capacity.unwrap_or(0));
+      let max_warm = Self::prewarm_effective_cap(
+        Self::effective_max_warm_views(&locked.store.settings).max(min_capacity.unwrap_or(0)),
+        locked.warm_pool.len(),
+        allow_evict_for_group,
+        ignore_proxy_conflict,
+      );
       if allow_evict_for_group && locked.warm_pool.len() >= max_warm {
         Self::evict_warm_pool_if_needed(
           app,
@@ -3504,8 +3525,12 @@ impl SessionManager {
       if let Some(entry) = locked.warm_pool.get(&key) {
         return Ok(Some((entry.view_instance_id, entry.readiness.subscribe())));
       }
-      let max_warm = Self::effective_max_warm_views(&locked.store.settings)
-        .max(min_capacity.unwrap_or(0));
+      let max_warm = Self::prewarm_effective_cap(
+        Self::effective_max_warm_views(&locked.store.settings).max(min_capacity.unwrap_or(0)),
+        locked.warm_pool.len(),
+        allow_evict_for_group,
+        ignore_proxy_conflict,
+      );
       if locked.store.pending_cleanup.contains(&key)
         || locked.warm_pool.len() >= max_warm
         || (!allow_evict_for_group
