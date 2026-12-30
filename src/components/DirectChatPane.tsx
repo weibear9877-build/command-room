@@ -615,6 +615,26 @@ export function DirectChatPane({
       ? [...displayMessages, ...visibleOptimistic, ...(visibleThinking ? [visibleThinking] : [])]
       : displayMessages;
 
+  // v39.7.2：乐观上屏后的发送按钮状态——只要「最后一条用户消息之后」已经出现 AI 的 思考中… / 输入中…（带停止）气泡，
+  // 就说明已进入「等对方回复」阶段：右下角发送按钮不再一直转圈/锁死显示「发送中…」，只在实际提交本地 IPC 时转圈；
+  // 只看最后一条用户消息之后的助手消息，避免历史遗留的旧 sending/streaming 气泡把按钮长期锁死。
+  const awaitingReply = useMemo(() => {
+    let lastUserIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    return messages
+      .slice(lastUserIdx + 1)
+      .some(
+        (m) =>
+          m.role !== "user" &&
+          (m.status === "sending" || m.status === "streaming" || m.status === "queued")
+      );
+  }, [messages]);
+
   const body = (
     <>
       {stageError ? (
@@ -671,7 +691,7 @@ export function DirectChatPane({
         draftKey={`${acc.providerId}:${acc.uuid}`}
         providerId={acc.providerId}
         placeholder=""
-        sending={sending}
+        sending={sending && !awaitingReply}
         compact={compact}
         isIos={platform === "ios"}
         quote={quote}

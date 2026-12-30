@@ -76,6 +76,90 @@ function foldLegacyBinaryGarbage(raw: string): string {
   return changed ? out : raw;
 }
 
+// v39.7.2：用户发出的文件附件——发给 AI 的 prompt 仍保留自动拼接的正文（[附件: 文件名] + ```ext ...```），
+// 但蓝色气泡展示层要剥掉这两段、只保留用户自己手打的文字，并为每个文件渲染一张干净的文件卡片
+// （类型徽标 + 原始文件名 + 大小 + 下载按钮，样式复用 MediaView 的 .media-doc-card）。
+export interface InlineAttachmentFile {
+  name: string;
+  ext: string;
+  sizeBytes: number;
+  body: string;
+}
+
+/** 剥离用户气泡里自动拼接的附件内联块，返回用户手打文字 + 解析出的附件列表（不改动消息原内容 / 发送 prompt）。 */
+export function splitUserInlineAttachments(raw: string): { text: string; files: InlineAttachmentFile[] } {
+  if (!raw || !/\[(?:附件|Attachment): /.test(raw)) return { text: raw, files: [] };
+  const files: InlineAttachmentFile[] = [];
+  const blockRe = /(?:^|\n{2,})\[(?:附件|Attachment): ([^\]\n]+)\]\n```([A-Za-z0-9_+-]*)\n([\s\S]*?)\n```(?=\n{2,}\[(?:附件|Attachment): |\s*$)/g;
+  const text = raw
+    .replace(blockRe, (_whole: string, name: string, ext: string, body: string) => {
+      const cleanName = String(name ?? "").trim();
+      const extFromName = cleanName.includes(".") ? cleanName.split(".").pop()!.toLowerCase() : "";
+      const bodyText = body ?? "";
+      const sizeBytes = new TextEncoder().encode(bodyText).length;
+      files.push({
+        name: cleanName || t("附件"),
+        ext: String(ext || extFromName || "txt").toLowerCase(),
+        sizeBytes,
+        body: bodyText,
+      });
+      return "";
+    })
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { text, files };
+}
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function InlineFileCard({ file, providerId, accountUuid }: { file: InlineAttachmentFile; providerId: string; accountUuid: string }) {
+  const [busy, setBusy] = useState(false);
+  const badge = (file.ext || "FILE").toUpperCase().slice(0, 4) || "FILE";
+  const sizeStr = formatFileBytes(file.sizeBytes);
+  const download = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      // 文本附件发送时已内联进 prompt（本地库不单独存文件），下载时按原文重建 data URL 交给后端落盘。
+      const url = `data:text/plain;charset=utf-8;base64,${utf8ToBase64(file.body)}`;
+      await api.downloadMediaUrlToDownloads({
+        url,
+        suggestedName: file.name,
+        providerId: providerId || null,
+        accountUuid: accountUuid || null,
+      });
+    } catch (err) {
+      notifyInlineError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="media-doc-card" title={file.name}>
+      <div className="media-doc-head">
+        <span className="media-ext-badge">{badge}</span>
+        <div className="media-doc-meta">
+          <span className="media-doc-name" title={file.name}>
+            {file.name}
+          </span>
+          {sizeStr ? <span className="media-doc-size">{sizeStr}</span> : null}
+        </div>
+        <button type="button" className="mini-btn" disabled={busy} onClick={() => void download()}>
+          {t("下载")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // v39.2：iOS 长按气泡判定（460ms；手指移动超过 9px 立即取消，不干扰正常上下滚动）
 const LONG_PRESS_MS = 460;
 const LONG_PRESS_MOVE_TOLERANCE = 9;
@@ -636,10 +720,14 @@ const MessageBubble = React.memo(function MessageBubble({
   if (isUser) {
     bubbleSenderRef.current = t("我");
     const media = msg.media ?? [];
-    // v39.2：我方消息状态常显在气泡右下角——发送中…（含乐观气泡）/ 已读（确认送达后）/ 失败时不显已读
-    const isOptimisticUser = msg.id.startsWith("optimistic-");
+    // v39.7.2：仅展示层剥离自动拼接的附件内联块（[附件: 文件名] + ```ext ...```），保留用户手打的文字；
+    // 原消息内容 / 复制引用 / 重发仍用原文，发给 AI 的附件正文不受影响。
+    const userDisplaySource = parsedQuote ? parsedQuote.rest : rawContent;
+    const { text: userDisplayText, files: inlineUserFiles } = splitUserInlineAttachments(userDisplaySource);
+    // v39.2：我方消息状态常显在气泡右下角——发送中… / 已读（确认送达后）。
+    // v39.7.2：乐观上屏的气泡（status=done）不再常挂「发送中…」——消息已上屏即视为已提交，等对方回复由对方气泡的思考/输入态提示表达。
     const statusHtml =
-      msg.status === "sending" || msg.status === "queued" || (isOptimisticUser && msg.status === "done") ? (
+      msg.status === "sending" || msg.status === "queued" ? (
         <span className="msg-user-status sending">{t("发送中…")}</span>
       ) : msg.status === "done" ? (
         <span className={`msg-user-status done${readRevealed ? " revealed" : ""}`}>{t("已读")}</span>
@@ -652,7 +740,7 @@ const MessageBubble = React.memo(function MessageBubble({
         onToast?.(t("已复制"));
       });
     };
-    const hasBubble = Boolean(fullText) || media.length > 0;
+    const hasBubble = Boolean(userDisplayText) || media.length > 0 || inlineUserFiles.length > 0 || Boolean(parsedQuote);
     const showHoverBtns = !ios && (Boolean(fullText) || Boolean(onResend && (fullText || media.length > 0)));
     return (
       <div
@@ -686,10 +774,13 @@ const MessageBubble = React.memo(function MessageBubble({
               onClickCapture={handleClickCapture}
               onClick={handleBubbleClick}
             >
-              {media.length > 0 ? (
+              {media.length > 0 || inlineUserFiles.length > 0 ? (
                 <div className="msg-media">
                   {media.map((m, i) => (
                     <MediaView key={i} item={m} providerId={providerId} accountUuid={accountUuid} />
+                  ))}
+                  {inlineUserFiles.map((f, i) => (
+                    <InlineFileCard key={`inline-${i}`} file={f} providerId={providerId} accountUuid={accountUuid} />
                   ))}
                 </div>
               ) : null}
@@ -699,10 +790,8 @@ const MessageBubble = React.memo(function MessageBubble({
                   <div className="msg-quote-text">{parsedQuote.text}</div>
                 </div>
               ) : null}
-              {parsedQuote ? (
-                parsedQuote.rest.trim() ? <div className="msg-text">{renderMarkdown(foldLegacyBinaryGarbage(parsedQuote.rest))}</div> : null
-              ) : fullText ? (
-                <div className="msg-text">{renderMarkdown(foldLegacyBinaryGarbage(rawContent))}</div>
+              {userDisplayText ? (
+                <div className="msg-text">{renderMarkdown(foldLegacyBinaryGarbage(userDisplayText))}</div>
               ) : null}
             </div>
           ) : null}
