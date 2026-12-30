@@ -143,12 +143,15 @@ name = "alan-slint"
 version = "40.0.0"
 dependencies = [
  "alan-core",
+ "base64 0.22.1",
+ "chrono",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
  "tauri",
  "tokio",
+ "url",
  "windows 0.62.2",
 ]
 
