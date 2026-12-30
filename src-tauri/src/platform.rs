@@ -5591,6 +5591,7 @@ pub fn set_windows_manager_memory_target(webview: &tauri::Webview, low: bool) {
     ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
   };
+  use windows::core::Interface;
   let _ = webview.with_webview(move |pwv| unsafe {
     let Ok(core) = pwv.controller().CoreWebView2() else {
       return;
