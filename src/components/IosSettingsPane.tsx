@@ -268,7 +268,7 @@ function IosAboutSub() {
     <div className="ios-settings-about">
       <img src="/logos/app-logo.png" alt="" draggable={false} />
       <div className="ios-settings-about-name">Alan</div>
-      <div className="ios-settings-about-ver">v39.7.2</div>
+      <div className="ios-settings-about-ver">v39.7.3</div>
       <div>{t("iOS 纯协议版 · 消息 / 通讯录 / 同步 / 设置")}</div>
     </div>
   );
@@ -348,7 +348,7 @@ export function IosSettingsPane({
       <div className="ios-settings-card">
         <button type="button" className="ios-cell" onClick={() => onSub("about")}>
           <span className="ios-cell-label">{t("关于 Alan")}</span>
-          <span className="ios-cell-value">v39.7.2</span>
+          <span className="ios-cell-value">v39.7.3</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
       </div>
