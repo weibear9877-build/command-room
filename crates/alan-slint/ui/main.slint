@@ -1,10 +1,13 @@
-// Alan Slint V1 · 原生桌面壳界面（P1 骨架）
-// 视觉令牌严格对照 v39.7.5 src/styles.css 的 :root / :root[data-theme="dark"] 变量与实拍图 1:1 复刻。
+// Alan Slint V1 · 原生桌面壳界面（第 2 回合：P2+P3 主力）
+// 视觉令牌对照 v39.7.5 src/styles.css 的 :root / [data-theme="dark"] 与实拍图 1:1 复刻。
+// 关键交互：消息视图 / 通讯录视图（批量、测速、置顶、右键、拖拽排序）；舞台单屏 / 2 分屏 / 4 分屏（每格自带小顶栏）；
+// 协议直聊 + 群聊（Markdown 气泡可局部划选复制、右键菜单 选择·复制·引用、悬停已读/重发、多选删除、附件卡片、审批卡）；
+// 网页账号路线 B 状态卡（独立 Moltskin 159 大窗）；Cue 头像点击换头像；同步 / 设置占位页。
 
 import { AboutSlint, ScrollView } from "std-widgets.slint";
 
 // ---------------------------------------------------------------------------
-// 设计令牌（src/styles.css :root 与 :root[data-theme="dark"] 原值；Slint 颜色 #RRGGBBAA）
+// 设计令牌（src/styles.css :root 与 :root[data-theme="dark"] 原值）
 // ---------------------------------------------------------------------------
 export global Theme {
     in-out property <bool> dark: false;
@@ -23,17 +26,20 @@ export global Theme {
     out property <color> green: dark ? #30d158 : #34c759;
     out property <color> orange: dark ? #ff9f0a : #ff9500;
     out property <color> red: dark ? #ff453a : #ff3b30;
-    out property <color> yellow: dark ? #ffd60a : #ffcc00;
     out property <color> input-bg: dark ? #2c2c2e : #ffffff;
     out property <color> input-border: dark ? #48484a : #d1d1d6;
 
-    // 侧栏账号行：已打开（协议舞台）→ 绿底 + 绿色左侧竖条（.sb-row.open.lit-proto）
+    out property <color> bubble-user: dark ? #0a84ff : #007aff;
+    out property <color> bubble-user-text: #ffffff;
+    out property <color> bubble-ai: dark ? #2c2c2e : #f2f2f7;
+    out property <color> bubble-ai-text: dark ? #f5f5f7 : #1d1d1f;
+
     out property <color> row-open-bg: dark ? #30d15829 : #34c7591a;
     out property <color> row-selected-bg: dark ? #ffffff17 : #78788024;
-    // 标签：协议（.tag.proto）
     out property <color> proto-text: dark ? #30d158 : #248a3d;
     out property <color> proto-bg: dark ? #30d1582e : #34c75929;
-    // 延迟徽标（.sb-lat.fast / .mid / .slow）
+    out property <color> web-text: dark ? #64d2ff : #0071a4;
+    out property <color> web-bg: dark ? #64d2ff2b : #32ade61f;
     out property <color> lat-fast-text: #248a3d;
     out property <color> lat-fast-bg: #34c75929;
     out property <color> lat-mid-text: #b26a00;
@@ -42,32 +48,325 @@ export global Theme {
     out property <color> lat-slow-bg: #ff3b3029;
     out property <color> lat-idle-text: #8e8e93;
     out property <color> lat-idle-bg: #788caa1f;
-    // 分段控件（.mac-seg / .mac-seg-btn）
     out property <color> seg-bg: dark ? #ffffff12 : #0000000b;
     out property <color> seg-active-bg: dark ? #2c2c2e : #ffffff;
-}
-
-export struct RowItem {
-    kind: int,          // 0 = 分组头, 1 = 账号行
-    key: string,
-    title: string,
-    meta: string,
-    initial: string,
-    provider: string,
-    provider-label: string,
-    mode-label: string, // "协议" / "网页" / ""
-    latency: string,    // "245ms" / ""
-    latency-tone: int,  // 0=无 1=fast 2=mid 3=slow
-    quota: string,      // "日剩 91% 月剩 15% · 8h29m" / 状态文案
-    selected: bool,
-    online: bool,
-    presence-tone: int, // 0=离线灰 1=在线绿 2=未知橙
-    collapsed: bool,
-    avatar-color: color,
+    out property <color> menu-bg: dark ? #2c2c2e : #ffffff;
+    out property <color> scrim: #00000055;
+    out property <color> unread-bg: #ff3b30;
 }
 
 // ---------------------------------------------------------------------------
-// 顶栏 38px：logo + "Alan" + 拖拽空白 + 主题切换 + 窗控（每键 28x26）
+// 数据模型
+// ---------------------------------------------------------------------------
+export struct RowItem {
+    kind: int,            // 0 = 分组/分区头, 1 = 账号行, 2 = 群聊行, 3 = 会话行(消息视图)
+    key: string,
+    title: string,
+    meta: string,
+    preview: string,
+    initial: string,
+    avatar-glyph: string,
+    provider: string,
+    provider-label: string,
+    mode-label: string,   // "协议" / "网页" / ""
+    latency: string,
+    latency-tone: int,
+    quota: string,
+    selected: bool,
+    opened: bool,
+    online: bool,
+    presence-tone: int,
+    collapsed: bool,
+    avatar-color: color,
+    unread: int,
+    pinned: bool,
+    running: bool,
+    checked: bool,
+    badge: string,
+    removable: bool,
+    is-cue: bool,
+    sub: string,
+}
+
+export struct MsgItem {
+    id: string,
+    slot: int,
+    kind: int,            // 0 = 用户消息, 1 = 助手消息, 2 = 时间分隔线, 3 = 提示行(输入中/加载更早)
+    sender: string,
+    avatar-glyph: string,
+    avatar-color: color,
+    body: styled-text,
+    has-body: bool,
+    raw: string,
+    status-kind: int,     // 0 无 1 sending 2 streaming 3 queued 4 waiting_approval 5 needs_auth 6 error
+    status-text: string,
+    error-text: string,
+    pending-text: string,
+    fallback: bool,
+    is-own: bool,
+    read: bool,
+    checked: bool,
+    multi: bool,
+    show-cancel: bool,
+    show-retry: bool,
+    show-sync: bool,
+    has-approval: bool,
+    approval-summary: string,
+    approval-input-mode: string,
+    approval-placeholder: string,
+    approval-busy: bool,
+    opt-count: int,
+    opt1-label: string, opt1-decision: string, opt1-danger: bool,
+    opt2-label: string, opt2-decision: string, opt2-danger: bool,
+    opt3-label: string, opt3-decision: string, opt3-danger: bool,
+    opt4-label: string, opt4-decision: string, opt4-danger: bool,
+    media-count: int,
+    m1-kind: string, m1-name: string, m1-size: string, m1-local: string, m1-id: string, m1-url: string,
+    m2-kind: string, m2-name: string, m2-size: string, m2-local: string, m2-id: string, m2-url: string,
+    m3-kind: string, m3-name: string, m3-size: string, m3-local: string, m3-id: string, m3-url: string,
+    media-extra: string,
+    has-quote: bool,
+    quote-sender: string,
+    quote-text: string,
+    show-sender: bool,
+    cue-agent-uid: string,
+    cue-agent-name: string,
+    hint: string,
+    tick: int,
+}
+
+export struct SlotItem {
+    slot: int,
+    kind: int,            // 0 = 空, 1 = 协议直聊, 2 = 群聊, 3 = 网页状态卡
+    key: string,
+    title: string,
+    provider: string,
+    initial: string,
+    avatar-glyph: string,
+    avatar-color: color,
+    presence-tone: int,
+    mode: string,
+    supports-mode: bool,
+    quota: string,
+    node: string,
+    fp-seed: string,
+    fp-running: bool,
+    fp-status: string,
+    fp-proxy: string,
+    fp-timezone: string,
+    fp-lang: string,
+    auth-offline: bool,
+    is-cue: bool,
+    is-auth-window-provider: bool,
+    hint: string,
+    hint-ok: bool,
+    busy: bool,
+    has-topic: bool,
+    topic-title: string,
+    cue-agent-uid: string,
+    cue-agent-name: string,
+    cue-agent-count: int,
+    typing-line: string,
+    draft-seed: string,
+    has-quote: bool,
+    quote-sender: string,
+    quote-text: string,
+    multi: bool,
+    multi-count: int,
+    workflow-label: string,
+    members-count: int,
+    att-count: int,
+}
+
+export struct AttItem {
+    id: string,
+    slot: int,
+    name: string,
+    size: string,
+    kind: string,
+    reading: bool,
+}
+
+export struct MenuItem {
+    label: string,
+    value: string,
+    glyph: string,
+    danger: bool,
+    disabled: bool,
+    checked: bool,
+    color: color,
+    sub: string,
+}
+
+export struct DlgItem {
+    id: string,
+    label: string,
+    sub: string,
+    glyph: string,
+    color: color,
+    removable: bool,
+    checked: bool,
+    danger: bool,
+}
+
+// 全局共享状态（由 Rust 直接读写；各子组件直接绑定）
+export global App {
+    in-out property <bool> dark: false;
+    in-out property <[SlotItem]> slots;
+    in-out property <[MsgItem]> messages;
+    in-out property <[AttItem]> attachments;
+    in-out property <int> layout-mode: 1;
+    in-out property <float> split-ratio: 0.5;
+    in-out property <float> grid-ratio: 0.5;
+    in-out property <int> chat-rev: 0;
+    in-out property <string> select-all-msg-id: "";
+    in-out property <int> select-all-tick: 0;
+    in-out property <string> action-msg-id: "";
+    in-out property <int> action-kind: 0;   // 1 = 复制（有选区复制选区，否则由 Rust 复制全文）, 2 = 全选
+    in-out property <int> action-tick: 0;
+    in-out property <int> active-slot: 0;
+    in-out property <bool> about-open: false;
+
+    pure callback to-transfer(string) -> data-transfer;
+    pure callback transfer-key(data-transfer) -> string;
+}
+
+// ---------------------------------------------------------------------------
+// 通用小组件
+// ---------------------------------------------------------------------------
+component Pill inherits Rectangle {
+    in property <string> text;
+    in property <color> fg: Theme.text-2;
+    in property <color> bg: Theme.bg-hover;
+    in property <length> fs: 10px;
+    height: 18px;
+    border-radius: 5px;
+    background: root.bg;
+    HorizontalLayout {
+        padding-left: 5px;
+        padding-right: 5px;
+        Text {
+            text: root.text;
+            font-size: root.fs;
+            font-weight: 600;
+            color: root.fg;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component IconBtn inherits Rectangle {
+    in property <string> glyph;
+    in property <length> fs: 12px;
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 26px;
+    height: 24px;
+    border-radius: 7px;
+    opacity: root.enabled ? 1 : 0.4;
+    background: ta.pressed ? Theme.bg-active : (ta.has-hover && root.enabled ? Theme.bg-hover : (root.active ? Theme.bg-active : transparent));
+    Text {
+        text: root.glyph;
+        font-family: "Segoe MDL2 Assets";
+        font-size: root.fs;
+        color: root.danger ? Theme.red : (root.active ? Theme.accent : Theme.text-2);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component TextBtn inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <length> fs: 11.5px;
+    callback clicked();
+    height: 26px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.danger ? Theme.red : (root.primary ? Theme.accent : Theme.divider);
+    background: root.primary
+        ? (ta.pressed ? Theme.accent.darker(0.15) : Theme.accent)
+        : (ta.pressed ? Theme.bg-active : (ta.has-hover ? Theme.bg-hover : Theme.bg-elevated));
+    opacity: root.enabled ? 1 : 0.45;
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        Text {
+            text: root.text;
+            font-size: root.fs;
+            font-weight: root.primary ? 600 : 500;
+            color: root.primary ? #ffffff : (root.danger ? Theme.red : Theme.text);
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SegButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked();
+    height: 22px;
+    border-radius: 6px;
+    background: ta.pressed
+        ? Theme.bg-active
+        : (root.active ? Theme.seg-active-bg : (ta.has-hover ? Theme.bg-hover : transparent));
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.divider;
+    Text {
+        text: root.text;
+        font-size: 11px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? Theme.text : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Avatar inherits Rectangle {
+    in property <string> glyph;
+    in property <string> initial;
+    in property <color> bg: #8e8e93;
+    in property <length> sz: 28px;
+    in property <length> fs: 12px;
+    width: root.sz;
+    height: root.sz;
+    border-radius: root.sz / 2;
+    background: root.bg;
+    if root.glyph == "@cue" : Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("../assets/logos/cue.png");
+    }
+    if root.glyph != "@cue" : Text {
+        text: root.glyph != "" ? root.glyph : root.initial;
+        font-size: root.fs;
+        font-weight: 700;
+        color: #ffffff;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 顶栏 38px
 // ---------------------------------------------------------------------------
 component TitleBar inherits Rectangle {
     height: 38px;
@@ -82,7 +381,7 @@ component TitleBar inherits Rectangle {
     callback toggle-maximize-window();
     callback close-window();
 
-    // 拖拽兜底（Windows 原生拖动/双击最大化/贴靠由 Win32 WM_NCHITTEST(HTCAPTION) 负责）
+    // 仅此 38px 顶栏可拖拽（Win32 WM_NCHITTEST 负责；右侧正文区始终 HTCLIENT，划选文字绝不误拖窗口）
     WindowMoveArea {
         x: 0;
         y: 0;
@@ -116,23 +415,17 @@ component TitleBar inherits Rectangle {
             }
         }
 
-        Rectangle {
-            horizontal-stretch: 1;
-            background: transparent;
-        }
+        Rectangle { horizontal-stretch: 1; background: transparent; }
 
         HorizontalLayout {
             spacing: 2px;
             height: parent.height;
 
-            // 主题切换（x0 = W-8-28*4-6-8；见 src/win32_frame.rs 常量）
             Rectangle {
                 width: 28px;
                 height: 26px;
                 border-radius: 7px;
-                background: theme-touch.pressed
-                    ? Theme.bg-active
-                    : (theme-touch.has-hover ? Theme.bg-hover : transparent);
+                background: theme-touch.pressed ? Theme.bg-active : (theme-touch.has-hover ? Theme.bg-hover : transparent);
                 Text {
                     text: root.dark ? "\u{E706}" : "\u{E708}";
                     font-family: "Segoe MDL2 Assets";
@@ -149,14 +442,11 @@ component TitleBar inherits Rectangle {
 
             Rectangle { width: 8px; background: transparent; }
 
-            // 最小化
             Rectangle {
                 width: 28px;
                 height: 26px;
                 border-radius: 7px;
-                background: min-touch.pressed
-                    ? Theme.bg-active
-                    : (min-touch.has-hover ? Theme.bg-hover : transparent);
+                background: min-touch.pressed ? Theme.bg-active : (min-touch.has-hover ? Theme.bg-hover : transparent);
                 Text {
                     text: "\u{E921}";
                     font-family: "Segoe MDL2 Assets";
@@ -171,14 +461,11 @@ component TitleBar inherits Rectangle {
                 }
             }
 
-            // 最大化 / 还原
             Rectangle {
                 width: 28px;
                 height: 26px;
                 border-radius: 7px;
-                background: max-touch.pressed
-                    ? Theme.bg-active
-                    : (max-touch.has-hover ? Theme.bg-hover : transparent);
+                background: max-touch.pressed ? Theme.bg-active : (max-touch.has-hover ? Theme.bg-hover : transparent);
                 Text {
                     text: root.is-maximized ? "\u{E923}" : "\u{E922}";
                     font-family: "Segoe MDL2 Assets";
@@ -193,14 +480,11 @@ component TitleBar inherits Rectangle {
                 }
             }
 
-            // 关闭
             Rectangle {
                 width: 28px;
                 height: 26px;
                 border-radius: 7px;
-                background: close-touch.pressed
-                    ? Theme.red
-                    : (close-touch.has-hover ? #e81123 : transparent);
+                background: close-touch.pressed ? Theme.red : (close-touch.has-hover ? #e81123 : transparent);
                 Text {
                     text: "\u{E8BB}";
                     font-family: "Segoe MDL2 Assets";
@@ -219,11 +503,12 @@ component TitleBar inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// 最左侧 52px 竖图标栏 DesktopRail：顶部 Alan 标 + 消息/通讯录 + 底部 同步/设置
+// 最左侧 52px 竖图标栏
 // ---------------------------------------------------------------------------
 component RailButton inherits Rectangle {
     in property <bool> active: false;
     in property <string> glyph;
+    in property <int> badge: 0;
     callback clicked();
 
     width: 38px;
@@ -241,6 +526,26 @@ component RailButton inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
+    if root.badge > 0 : Rectangle {
+        x: 22px;
+        y: 3px;
+        height: 14px;
+        width: max(14px, badge-measure.preferred-width + 8px);
+        border-radius: 7px;
+        background: Theme.unread-bg;
+        Text {
+            x: (parent.width - self.width) / 2;
+            width: self.preferred-width;
+            height: parent.height;
+            text: root.badge > 99 ? "99+" : "\{root.badge}";
+            font-size: 9px;
+            font-weight: 700;
+            color: #ffffff;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+        badge-measure := Text { visible: false; text: root.badge > 99 ? "99+" : "\{root.badge}"; }
+    }
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
@@ -252,7 +557,8 @@ component DesktopRail inherits Rectangle {
     height: 100%;
     background: Theme.bg-chrome;
 
-    in-out property <int> active-index: 1;
+    in property <int> active-index: 1;
+    in property <int> unread: 0;
     callback rail-clicked(int);
 
     VerticalLayout {
@@ -271,6 +577,7 @@ component DesktopRail inherits Rectangle {
         RailButton {
             glyph: "\u{E8BD}";
             active: root.active-index == 0;
+            badge: root.unread;
             clicked => { root.rail-clicked(0); }
         }
         RailButton {
@@ -295,56 +602,328 @@ component DesktopRail inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// 侧栏：搜索框 + ✓/↻/+ 工具行 + 分组（置顶/群聊/平台）与账号行
+// 侧栏
 // ---------------------------------------------------------------------------
-component IconButton inherits Rectangle {
-    in property <string> glyph;
-    in property <bool> active: false;
-    callback clicked();
+component SidebarRow inherits Rectangle {
+    in property <RowItem> it;
+    in property <bool> batch-mode: false;
+    in property <string> query: "";
+    callback row-clicked(string, int);
+    callback row-menu(string, int, length, length);
+    callback avatar-clicked(string);
+    callback group-clicked(string);
+    callback account-dropped(string, string);
 
-    width: 28px;
-    height: 26px;
-    border-radius: 7px;
-    background: ta.pressed
-        ? Theme.bg-active
-        : (ta.has-hover ? Theme.bg-hover : (root.active ? Theme.bg-active : transparent));
-    Text {
-        text: root.glyph;
-        font-family: "Segoe MDL2 Assets";
-        font-size: 12px;
-        color: root.active ? Theme.accent : Theme.text-2;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
+    height: root.it.kind == 0 ? 28px : 52px;
 
-component SegButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> active: false;
-    callback clicked();
-
-    height: 22px;
-    border-radius: 6px;
-    background: ta.pressed
-        ? Theme.bg-active
-        : (root.active ? Theme.seg-active-bg : (ta.has-hover ? Theme.bg-hover : transparent));
-    border-width: root.active ? 1px : 0px;
-    border-color: Theme.divider;
-    Text {
-        text: root.text;
-        font-size: 11.5px;
-        font-weight: root.active ? 600 : 500;
-        color: root.active ? Theme.text : Theme.text-2;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    // 拖拽排序：落点
+    drop-area := DropArea {
+        enabled: root.it.kind == 1 && !root.batch-mode && root.query == "";
+        can-drop(event) => { DragAction.copy }
+        dropped(event) => {
+            root.account-dropped(App.transfer-key(event.data), root.it.key);
+            return event.proposed-action;
+        }
     }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+
+    // 分组 / 分区头
+    if root.it.kind == 0 : Rectangle {
+        background: transparent;
+        border-radius: 8px;
+        HorizontalLayout {
+            x: 8px;
+            width: parent.width - 16px;
+            height: 100%;
+            spacing: 6px;
+            Text {
+                text: root.it.collapsed ? "\u{E76C}" : "\u{E70D}";
+                font-family: "Segoe MDL2 Assets";
+                font-size: 9px;
+                color: Theme.text-3;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.it.title;
+                font-size: 11.5px;
+                font-weight: 600;
+                color: Theme.text-3;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            Text {
+                text: root.it.meta;
+                font-size: 10.5px;
+                color: Theme.text-3;
+                vertical-alignment: center;
+            }
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.group-clicked(root.it.key); }
+        }
+    }
+
+    // 账号行（通讯录）
+    if root.it.kind == 1 : Rectangle {
+        border-radius: 10px;
+        background: root.it.opened
+            ? Theme.row-open-bg
+            : (root.it.selected ? Theme.row-selected-bg : (touch.pressed || touch.has-hover ? Theme.bg-hover : transparent));
+
+        if root.it.opened : Rectangle {
+            x: 0;
+            y: 8px;
+            width: 3px;
+            height: parent.height - 16px;
+            border-radius: 2px;
+            background: Theme.green;
+        }
+
+        HorizontalLayout {
+            x: 10px;
+            y: 0;
+            width: parent.width - 16px;
+            height: parent.height;
+            spacing: 9px;
+
+            if root.batch-mode && root.it.removable : Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                border-width: 1.5px;
+                border-color: root.it.checked ? Theme.accent : Theme.input-border;
+                background: root.it.checked ? Theme.accent : transparent;
+                y: (parent.height - self.height) / 2;
+                Text {
+                    visible: root.it.checked;
+                    text: "\u{E73E}";
+                    font-family: "Segoe MDL2 Assets";
+                    font-size: 9px;
+                    color: #ffffff;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                width: 30px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                background: transparent;
+                Avatar {
+                    sz: 30px;
+                    fs: 12px;
+                    glyph: root.it.avatar-glyph;
+                    initial: root.it.initial;
+                    bg: root.it.avatar-color;
+                }
+                Rectangle {
+                    x: 20px;
+                    y: 20px;
+                    width: 9px;
+                    height: 9px;
+                    border-radius: 4.5px;
+                    border-width: 1.5px;
+                    border-color: Theme.bg-sidebar;
+                    background: root.it.presence-tone == 1
+                        ? Theme.green
+                        : (root.it.presence-tone == 2 ? Theme.orange : Theme.text-3);
+                }
+                cue-touch := TouchArea {
+                    visible: root.it.is-cue && !root.batch-mode;
+                    mouse-cursor: pointer;
+                    clicked => { root.avatar-clicked(root.it.key); }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                height: parent.height;
+                alignment: center;
+                spacing: 2px;
+
+                HorizontalLayout {
+                    spacing: 5px;
+                    height: 18px;
+                    Text {
+                        text: root.it.title;
+                        font-size: 13px;
+                        font-weight: root.it.opened ? 700 : 550;
+                        color: Theme.text;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if root.it.badge != "" : Pill {
+                        text: root.it.badge;
+                        fg: Theme.red;
+                        bg: #ff3b3022;
+                        fs: 9px;
+                    }
+                    if root.it.running : Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 4px;
+                        background: Theme.green;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    if root.it.mode-label != "" : Pill {
+                        text: root.it.mode-label;
+                        fg: root.it.mode-label == "协议" ? Theme.proto-text : Theme.web-text;
+                        bg: root.it.mode-label == "协议" ? Theme.proto-bg : Theme.web-bg;
+                        fs: 9px;
+                    }
+                    if root.it.latency != "" : Pill {
+                        text: root.it.latency;
+                        fg: root.it.latency-tone == 1
+                            ? Theme.lat-fast-text
+                            : (root.it.latency-tone == 2 ? Theme.lat-mid-text : (root.it.latency-tone == 3 ? Theme.lat-slow-text : Theme.lat-idle-text));
+                        bg: root.it.latency-tone == 1
+                            ? Theme.lat-fast-bg
+                            : (root.it.latency-tone == 2 ? Theme.lat-mid-bg : (root.it.latency-tone == 3 ? Theme.lat-slow-bg : Theme.lat-idle-bg));
+                        fs: 9px;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    height: 15px;
+                    Text {
+                        text: root.it.quota != "" ? root.it.quota : root.it.sub;
+                        font-size: 11px;
+                        color: Theme.text-3;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+        }
+
+        // 拖拽手柄（行左侧头像区拖起 → 放到另一行完成排序）
+        if root.it.kind == 1 && !root.batch-mode && root.query == "" : DragArea {
+            x: 0;
+            y: 0;
+            width: 44px;
+            height: 100%;
+            allow-copy: true;
+            data: App.to-transfer(root.it.key);
+        }
+
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.row-clicked(root.it.key, root.it.kind); }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                    root.row-menu(root.it.key, root.it.kind, touch.absolute-position.x + touch.mouse-x, touch.absolute-position.y + touch.mouse-y);
+                }
+            }
+        }
+    }
+
+    // 群聊 / 会话行
+    if root.it.kind == 2 || root.it.kind == 3 : Rectangle {
+        border-radius: 10px;
+        background: root.it.opened
+            ? Theme.row-open-bg
+            : (conv-touch.pressed || conv-touch.has-hover ? Theme.bg-hover : transparent);
+
+        if root.it.opened : Rectangle {
+            x: 0;
+            y: 8px;
+            width: 3px;
+            height: parent.height - 16px;
+            border-radius: 2px;
+            background: Theme.green;
+        }
+
+        HorizontalLayout {
+            x: 10px;
+            y: 0;
+            width: parent.width - 16px;
+            height: parent.height;
+            spacing: 10px;
+
+            Avatar {
+                sz: 32px;
+                fs: 14px;
+                glyph: root.it.avatar-glyph;
+                initial: root.it.initial;
+                bg: root.it.avatar-color;
+                y: (parent.height - self.height) / 2;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                height: parent.height;
+                alignment: center;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 5px;
+                    height: 18px;
+                    if root.it.pinned : Text {
+                        text: "\u{E840}";
+                        font-family: "Segoe MDL2 Assets";
+                        font-size: 9px;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.it.title;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.it.meta;
+                        font-size: 10px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    height: 16px;
+                    Text {
+                        text: root.it.preview;
+                        font-size: 11.5px;
+                        color: Theme.text-3;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if root.it.unread > 0 : Rectangle {
+                        height: 16px;
+                        width: max(16px, ubadge.preferred-width + 8px);
+                        border-radius: 8px;
+                        background: Theme.unread-bg;
+                        Text {
+                            x: (parent.width - self.width) / 2;
+                            width: self.preferred-width;
+                            height: parent.height;
+                            text: root.it.unread > 99 ? "99+" : "\{root.it.unread}";
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            color: #ffffff;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                        ubadge := Text { visible: false; text: root.it.unread > 99 ? "99+" : "\{root.it.unread}"; }
+                    }
+                }
+            }
+        }
+
+        conv-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.row-clicked(root.it.key, root.it.kind); }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                    root.row-menu(root.it.key, root.it.kind, conv-touch.absolute-position.x + conv-touch.mouse-x, conv-touch.absolute-position.y + conv-touch.mouse-y);
+                }
+            }
+        }
     }
 }
 
@@ -354,38 +933,46 @@ component Sidebar inherits Rectangle {
     background: Theme.bg-sidebar;
 
     in property <[RowItem]> rows;
+    in property <int> mode: 0;  // 0 消息 / 1 通讯录
     in property <string> search-text;
-    in property <string> search-placeholder: "搜索会话、AI 或账号";
-    in property <string> empty-text;
+    in property <bool> batch-mode: false;
+    in property <int> batch-count: 0;
+    in property <bool> loading: false;
 
     callback search-edited(string);
+    callback row-clicked(string, int);
+    callback row-menu(string, int, length, length);
     callback group-clicked(string);
-    callback account-clicked(string);
+    callback avatar-clicked(string);
+    callback tool-check();
+    callback tool-refresh();
+    callback tool-add(length, length);
+    callback batch-all();
+    callback batch-cancel();
+    callback batch-action(string);
+    callback account-dropped(string, string);
 
     VerticalLayout {
         spacing: 0;
 
-        // 搜索框（高 30，圆角 8，白底描边，见 .sb-search）
+        // 搜索框
         Rectangle {
-            height: 46px;
+            height: 44px;
             background: transparent;
-
             Rectangle {
                 x: 10px;
-                y: 10px;
+                y: 9px;
                 width: parent.width - 20px;
                 height: 30px;
                 border-radius: 8px;
                 background: Theme.input-bg;
                 border-width: 1px;
                 border-color: Theme.input-border;
-
                 HorizontalLayout {
                     x: 8px;
                     width: parent.width - 16px;
                     height: parent.height;
                     spacing: 6px;
-
                     Text {
                         text: "\u{E721}";
                         font-family: "Segoe MDL2 Assets";
@@ -398,14 +985,13 @@ component Sidebar inherits Rectangle {
                         height: 100%;
                         background: transparent;
                         Text {
-                            visible: root.search-text == "";
-                            text: root.search-placeholder;
+                            visible: root.search-text == "" && !search-input.has-focus;
+                            text: root.mode == 0 ? "搜索会话、AI 或群聊…" : "搜索会话、AI 或账号";
                             font-size: 12.5px;
                             color: Theme.text-3;
                             vertical-alignment: center;
                         }
-                        TextInput {
-                            visible: root.search-text != "" || self.has-focus;
+                        search-input := TextInput {
                             text: root.search-text;
                             font-size: 12.5px;
                             color: Theme.text;
@@ -418,7 +1004,7 @@ component Sidebar inherits Rectangle {
             }
         }
 
-        // 工具行 ✓ / ↻ / +
+        // 工具行
         Rectangle {
             height: 32px;
             background: transparent;
@@ -427,14 +1013,67 @@ component Sidebar inherits Rectangle {
                 width: parent.width - 20px;
                 height: parent.height;
                 spacing: 4px;
-                IconButton { glyph: "\u{E73E}"; clicked => { } }
-                IconButton { glyph: "\u{E72C}"; clicked => { } }
-                IconButton { glyph: "\u{E710}"; clicked => { } }
+                if root.mode == 1 : IconBtn {
+                    glyph: root.batch-mode ? "\u{E711}" : "\u{E73E}";
+                    active: root.batch-mode;
+                    fs: 12px;
+                    clicked => { root.tool-check(); }
+                }
+                IconBtn {
+                    glyph: "\u{E72C}";
+                    active: root.loading;
+                    fs: 12px;
+                    clicked => { root.tool-refresh(); }
+                }
+                add-btn := IconBtn {
+                    glyph: "\u{E710}";
+                    fs: 12px;
+                    clicked => { root.tool-add(self.absolute-position.x, self.absolute-position.y + self.height); }
+                }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
+                if root.loading : Text {
+                    text: "测速中…";
+                    font-size: 10.5px;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                }
             }
         }
 
-        // 账号分组与账号行列表
+        // 批量操作条
+        if root.mode == 1 && root.batch-mode : Rectangle {
+            height: 72px;
+            background: transparent;
+            VerticalLayout {
+                x: 10px;
+                width: parent.width - 20px;
+                spacing: 4px;
+                HorizontalLayout {
+                    height: 24px;
+                    spacing: 6px;
+                    Text {
+                        text: "已选 \{root.batch-count} 个";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-2;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    TextBtn { text: "全选"; fs: 10.5px; height: 22px; clicked => { root.batch-all(); } }
+                    TextBtn { text: "取消"; fs: 10.5px; height: 22px; clicked => { root.batch-cancel(); } }
+                }
+                HorizontalLayout {
+                    height: 26px;
+                    spacing: 4px;
+                    TextBtn { text: "置顶"; fs: 10.5px; height: 24px; clicked => { root.batch-action("pin"); } }
+                    TextBtn { text: "转协议"; fs: 10.5px; height: 24px; clicked => { root.batch-action("proto"); } }
+                    TextBtn { text: "休眠"; fs: 10.5px; height: 24px; clicked => { root.batch-action("sleep"); } }
+                    TextBtn { text: "移除"; fs: 10.5px; height: 24px; danger: true; clicked => { root.batch-action("remove"); } }
+                }
+            }
+        }
+
+        // 列表
         if root.rows.length == 0 : Rectangle {
             vertical-stretch: 1;
             background: transparent;
@@ -445,7 +1084,9 @@ component Sidebar inherits Rectangle {
                     padding-right: 18px;
                     Text {
                         horizontal-stretch: 1;
-                        text: root.empty-text;
+                        text: root.mode == 0
+                            ? (root.search-text != "" ? "未找到匹配的会话" : "暂无聊天会话\n去「通讯录」看看账号或群聊")
+                            : (root.search-text != "" ? "未找到匹配的账号" : "暂无账号");
                         font-size: 12px;
                         color: Theme.text-3;
                         wrap: word-wrap;
@@ -458,187 +1099,683 @@ component Sidebar inherits Rectangle {
         if root.rows.length > 0 : ScrollView {
             vertical-stretch: 1;
             content-width: self.width;
-
             VerticalLayout {
                 padding-left: 6px;
                 padding-right: 6px;
-                padding-bottom: 6px;
+                padding-bottom: 8px;
                 spacing: 2px;
+                for r in root.rows : SidebarRow {
+                    it: r;
+                    batch-mode: root.batch-mode;
+                    query: root.search-text;
+                    row-clicked(k, kind) => { root.row-clicked(k, kind); }
+                    row-menu(k, kind, x, y) => { root.row-menu(k, kind, x, y); }
+                    group-clicked(k) => { root.group-clicked(k); }
+                    avatar-clicked(k) => { root.avatar-clicked(k); }
+                    account-dropped(from, to) => { root.account-dropped(from, to); }
+                }
+            }
+        }
+    }
+}
 
-                for row in root.rows : Rectangle {
-                    height: row.kind == 0 ? 26px : 50px;
+// ---------------------------------------------------------------------------
+// 消息气泡
+// ---------------------------------------------------------------------------
+component MediaCard inherits Rectangle {
+    in property <string> kind;
+    in property <string> name;
+    in property <string> size;
+    in property <bool> own: false;
+    callback download();
+    callback open();
 
-                    if row.kind == 0 : Rectangle {
-                        background: transparent;
-                        border-radius: 8px;
+    height: 40px;
+    border-radius: 10px;
+    background: root.own ? #ffffff26 : Theme.bg-hover;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 4px;
+        spacing: 8px;
+        Text {
+            text: root.kind == "image" ? "\u{EB9F}" : (root.kind == "video" ? "\u{E714}" : (root.kind == "audio" ? "\u{E8D6}" : "\u{E8A5}"));
+            font-family: "Segoe MDL2 Assets";
+            font-size: 15px;
+            color: root.own ? #ffffff : Theme.text-2;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text {
+                text: root.name;
+                font-size: 12px;
+                font-weight: 600;
+                color: root.own ? #ffffff : Theme.text;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.size;
+                font-size: 10px;
+                color: root.own ? #ffffffcc : Theme.text-3;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            width: 26px;
+            height: 24px;
+            border-radius: 7px;
+            background: download-touch.has-hover ? Theme.bg-hover : transparent;
+            y: (parent.height - self.height) / 2;
+            Text {
+                text: "\u{E896}";
+                font-family: "Segoe MDL2 Assets";
+                font-size: 12px;
+                color: root.own ? #ffffff : Theme.accent;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            download-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.download(); }
+            }
+        }
+    }
+}
 
-                        HorizontalLayout {
-                            x: 8px;
-                            width: parent.width - 16px;
-                            height: 100%;
-                            spacing: 6px;
-                            Text {
-                                text: row.collapsed ? "\u{E76C}" : "\u{E70D}";
-                                font-family: "Segoe MDL2 Assets";
-                                font-size: 9px;
-                                color: Theme.text-3;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: row.title;
-                                font-size: 11.5px;
-                                font-weight: 600;
-                                color: Theme.text-3;
-                                vertical-alignment: center;
-                            }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            Text {
-                                text: row.meta;
-                                font-size: 10.5px;
-                                color: Theme.text-3;
-                                vertical-alignment: center;
+component ApprovalCard inherits Rectangle {
+    in property <string> summary;
+    in property <string> input-mode;
+    in property <string> placeholder;
+    in property <bool> busy;
+    in property <int> opt-count;
+    in property <string> o1-label; in property <string> o1-decision; in property <bool> o1-danger;
+    in property <string> o2-label; in property <string> o2-decision; in property <bool> o2-danger;
+    in property <string> o3-label; in property <string> o3-decision; in property <bool> o3-danger;
+    in property <string> o4-label; in property <string> o4-decision; in property <bool> o4-danger;
+
+    in-out property <string> input-text;
+
+    callback option-clicked(string, string);
+
+    background: transparent;
+    VerticalLayout {
+        spacing: 6px;
+        Text {
+            text: "需要授权确认";
+            font-size: 12px;
+            font-weight: 700;
+            color: Theme.orange;
+        }
+        Text {
+            text: root.summary;
+            font-size: 12.5px;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+        if root.input-mode == "text" || root.input-mode == "password" : Rectangle {
+            height: 30px;
+            border-radius: 8px;
+            background: Theme.input-bg;
+            border-width: 1px;
+            border-color: Theme.input-border;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                ac-input := TextInput {
+                    text: root.input-text;
+                    font-size: 12px;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    single-line: true;
+                    input-type: root.input-mode == "password" ? InputType.password : InputType.text;
+                    edited => { root.input-text = self.text; }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            height: 26px;
+            if root.opt-count > 0 : TextBtn {
+                text: root.o1-label;
+                primary: !root.o1-danger;
+                danger: root.o1-danger;
+                enabled: !root.busy;
+                clicked => { root.option-clicked(root.o1-decision, root.input-text); }
+            }
+            if root.opt-count > 1 : TextBtn {
+                text: root.o2-label;
+                primary: !root.o2-danger;
+                danger: root.o2-danger;
+                enabled: !root.busy;
+                clicked => { root.option-clicked(root.o2-decision, root.input-text); }
+            }
+            if root.opt-count > 2 : TextBtn {
+                text: root.o3-label;
+                primary: !root.o3-danger;
+                danger: root.o3-danger;
+                enabled: !root.busy;
+                clicked => { root.option-clicked(root.o3-decision, root.input-text); }
+            }
+            if root.opt-count > 3 : TextBtn {
+                text: root.o4-label;
+                primary: !root.o4-danger;
+                danger: root.o4-danger;
+                enabled: !root.busy;
+                clicked => { root.option-clicked(root.o4-decision, root.input-text); }
+            }
+        }
+    }
+}
+
+// 气泡容器（底色 + 圆角由 own 决定）
+component FluentBubble inherits Rectangle {
+    in property <bool> own: false;
+    in property <length> pad-l: 12px;
+    in property <length> pad-r: 12px;
+    in property <length> pad-t: 8px;
+    in property <length> pad-b: 8px;
+    in property <length> gap: 6px;
+    background: root.own ? Theme.bubble-user : Theme.bubble-ai;
+    border-radius: 16px;
+    border-top-left-radius: root.own ? 16px : 6px;
+    border-bottom-right-radius: root.own ? 6px : 16px;
+    VerticalLayout {
+        padding-left: root.pad-l;
+        padding-right: root.pad-r;
+        padding-top: root.pad-t;
+        padding-bottom: root.pad-b;
+        spacing: root.gap;
+        @children
+    }
+}
+
+// Markdown 气泡文本：可局部划选（拖选 / 双击词 / 三击段）+ Ctrl+C / Ctrl+A + 右键菜单 选择·复制
+component StyledText2 inherits StyledText {
+    in property <string> in-msg-id;
+    in property <bool> in-own: false;
+    in property <color> sel-bg: #007aff59;
+    in property <color> tc: root.in-own ? #ffffff : Theme.bubble-ai-text;
+
+    default-color: root.tc;
+    default-font-size: 14px;
+    default-font-family: "Microsoft YaHei UI";
+    selection-background-color: root.sel-bg;
+    link-color: root.in-own ? #ffffff : Theme.accent;
+
+    callback copy-fallback();
+
+    property <int> act-tick: App.action-tick;
+    changed act-tick => {
+        if (App.action-msg-id == root.in-msg-id) {
+            if (App.action-kind == 1) {
+                if (self.has-selection) { self.copy(); } else { root.copy-fallback(); }
+            }
+            if (App.action-kind == 2) {
+                self.select-all();
+            }
+        }
+    }
+    property <int> sel-tick: App.select-all-tick;
+    changed sel-tick => {
+        if (App.select-all-msg-id == root.in-msg-id) {
+            self.select-all();
+        }
+    }
+}
+
+component MsgRow inherits Rectangle {
+    in property <MsgItem> m;
+    in property <int> slot-index: 0;
+
+    callback bubble-menu(string, length, length);
+    callback toggle-check(string);
+    callback retry(string);
+    callback cancel(string);
+    callback sync-msg(string);
+    callback approval(string, string, string);
+    callback quote-msg(string);
+    callback copy-msg(string);
+    callback media-download(string, string, string, string);
+    callback avatar-clicked(string);
+    callback load-older();
+
+    background: transparent;
+
+    // 整行悬停 / 右键 / 多选点击（最底层：不抢 StyledText 的划选与交互）
+    row-hover := TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.bubble-menu(root.m.id, row-hover.absolute-position.x + row-hover.mouse-x, row-hover.absolute-position.y + row-hover.mouse-y);
+            }
+        }
+        clicked => { if (root.m.multi) { root.toggle-check(root.m.id); } }
+    }
+
+    // 内容层（单布局 → 根 Rectangle 自适应该行高度）
+    VerticalLayout {
+        spacing: 0;
+
+        // 时间分隔线
+        if root.m.kind == 2 : Rectangle {
+            height: 26px;
+            background: transparent;
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 4px;
+                height: 18px;
+                width: div-txt.preferred-width + 18px;
+                border-radius: 9px;
+                background: Theme.bg-hover;
+                div-txt := Text {
+                    x: (parent.width - self.width) / 2;
+                    height: parent.height;
+                    text: root.m.hint;
+                    font-size: 10.5px;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                    width: self.preferred-width;
+                }
+            }
+        }
+
+        // 提示行（加载更早消息）
+        if root.m.kind == 3 : Rectangle {
+            height: 26px;
+            background: transparent;
+            Text {
+                text: root.m.hint;
+                font-size: 11px;
+                color: root.m.id == "load-older" ? Theme.accent : Theme.text-3;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.m.id == "load-older" : TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.load-older(); }
+            }
+        }
+
+        // 用户消息（右对齐）
+        if root.m.kind == 0 : Rectangle {
+            background: transparent;
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                padding-left: 48px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+
+                if root.m.multi : Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 9px;
+                    border-width: 1.5px;
+                    border-color: root.m.checked ? Theme.accent : Theme.input-border;
+                    background: root.m.checked ? Theme.accent : transparent;
+                    y: 10px;
+                    Text {
+                        visible: root.m.checked;
+                        text: "\u{E73E}";
+                        font-family: "Segoe MDL2 Assets";
+                        font-size: 9px;
+                        color: #ffffff;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                VerticalLayout {
+                    spacing: 3px;
+                    alignment: end;
+                    max-width: root.width * 0.74;
+
+                    FluentBubble {
+                        own: true;
+                        pad-l: 14px;
+                        pad-r: 14px;
+                        pad-t: 9px;
+                        pad-b: 9px;
+
+                        if root.m.media-count > 0 : MediaCard {
+                            kind: root.m.m1-kind;
+                            name: root.m.m1-name;
+                            size: root.m.m1-size;
+                            own: true;
+                            width: 220px;
+                            download => { root.media-download(root.m.m1-kind, root.m.m1-name, root.m.m1-local, root.m.m1-url); }
+                        }
+                        if root.m.media-count > 1 : MediaCard {
+                            kind: root.m.m2-kind;
+                            name: root.m.m2-name;
+                            size: root.m.m2-size;
+                            own: true;
+                            width: 220px;
+                            download => { root.media-download(root.m.m2-kind, root.m.m2-name, root.m.m2-local, root.m.m2-url); }
+                        }
+                        if root.m.media-count > 2 : MediaCard {
+                            kind: root.m.m3-kind;
+                            name: root.m.m3-name;
+                            size: root.m.m3-size;
+                            own: true;
+                            width: 220px;
+                            download => { root.media-download(root.m.m3-kind, root.m.m3-name, root.m.m3-local, root.m.m3-url); }
+                        }
+                        if root.m.media-extra != "" : Text {
+                            text: root.m.media-extra;
+                            font-size: 10.5px;
+                            color: #ffffffcc;
+                        }
+                        if root.m.has-quote : Rectangle {
+                            border-radius: 8px;
+                            background: #ffffff26;
+                            border-width: 2px;
+                            border-color: #ffffff66;
+                            VerticalLayout {
+                                padding: 5px;
+                                spacing: 1px;
+                                Text {
+                                    text: root.m.quote-sender;
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    color: #ffffffcc;
+                                }
+                                Text {
+                                    text: root.m.quote-text;
+                                    font-size: 11px;
+                                    color: #ffffffdd;
+                                    wrap: word-wrap;
+                                    max-lines: 2;
+                                    overflow: elide;
+                                }
                             }
                         }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.group-clicked(row.key); }
+                        if root.m.has-body : StyledText2 {
+                            text: root.m.body;
+                            in-own: true;
+                            selectable: !root.m.multi;
+                            sel-bg: #ffffff66;
+                            in-msg-id: root.m.id;
+                            copy-fallback => { root.copy-msg(root.m.id); }
                         }
                     }
 
-                    if row.kind == 1 : Rectangle {
-                        border-radius: 10px;
-                        background: row.selected ? Theme.row-open-bg : (row-touch.pressed ? Theme.bg-hover : transparent);
+                    // 悬停操作：引用 / 复制 / 重发
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        height: 15px;
+                        opacity: row-hover.has-hover ? 1 : 0;
+                        animate opacity { duration: 150ms; }
+                        Text {
+                            text: "引用";
+                            font-size: 11px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                            TouchArea { mouse-cursor: pointer; clicked => { root.quote-msg(root.m.id); } }
+                        }
+                        Text {
+                            text: "复制";
+                            font-size: 11px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                            TouchArea { mouse-cursor: pointer; clicked => { root.copy-msg(root.m.id); } }
+                        }
+                        if root.m.raw != "" || root.m.media-count > 0 : Text {
+                            text: "重发";
+                            font-size: 11px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                            TouchArea { mouse-cursor: pointer; clicked => { root.retry(root.m.id); } }
+                        }
+                        if root.m.read : Text {
+                            text: "已读";
+                            font-size: 10.5px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                        }
+                    }
 
-                        // 左侧竖条（.sb-row.open::before，3px 绿色）
-                        if row.selected : Rectangle {
-                            x: 0;
-                            y: 8px;
-                            width: 3px;
-                            height: parent.height - 16px;
-                            border-radius: 2px;
-                            background: Theme.green;
+                    if root.m.status-text != "" : Text {
+                        text: root.m.status-text;
+                        font-size: 10.5px;
+                        color: root.m.status-kind == 6 ? Theme.red : Theme.text-3;
+                        horizontal-alignment: right;
+                    }
+                }
+
+                Avatar {
+                    sz: 26px;
+                    fs: 11px;
+                    initial: "我";
+                    bg: Theme.accent;
+                }
+            }
+        }
+
+        // 助手消息（左对齐）
+        if root.m.kind == 1 : Rectangle {
+            background: transparent;
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                padding-right: 48px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+
+                if root.m.multi : Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 9px;
+                    border-width: 1.5px;
+                    border-color: root.m.checked ? Theme.accent : Theme.input-border;
+                    background: root.m.checked ? Theme.accent : transparent;
+                    y: 10px;
+                    Text {
+                        visible: root.m.checked;
+                        text: "\u{E73E}";
+                        font-family: "Segoe MDL2 Assets";
+                        font-size: 9px;
+                        color: #ffffff;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    background: transparent;
+                    Avatar {
+                        sz: 28px;
+                        fs: 12px;
+                        glyph: root.m.avatar-glyph;
+                        initial: root.m.sender != "" ? root.m.sender : "AI";
+                        bg: root.m.avatar-color;
+                    }
+                    if root.m.avatar-glyph == "@cue" || root.m.avatar-glyph != "" : TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.avatar-clicked(root.m.id); }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+                    max-width: root.width * 0.78;
+
+                    // 发送者 + 状态胶囊 + 停止 / 同步结果
+                    HorizontalLayout {
+                        spacing: 6px;
+                        height: 16px;
+                        Text {
+                            text: root.m.sender;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+                        if root.m.status-text != "" : Rectangle {
+                            height: 16px;
+                            width: pill-txt.preferred-width + 12px;
+                            border-radius: 5px;
+                            background: root.m.status-kind == 2
+                                ? Theme.bg-active
+                                : (root.m.status-kind == 6 ? #ff3b3024 : (root.m.status-kind == 4 || root.m.status-kind == 5 ? #ff950029 : Theme.bg-hover));
+                            pill-txt := Text {
+                                x: 6px;
+                                text: root.m.status-text;
+                                font-size: 10px;
+                                font-weight: 600;
+                                color: root.m.status-kind == 2
+                                    ? Theme.accent
+                                    : (root.m.status-kind == 6 ? Theme.red : (root.m.status-kind == 4 || root.m.status-kind == 5 ? Theme.orange : Theme.text-3));
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.m.show-cancel : Text {
+                            text: "停止";
+                            font-size: 11px;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                            TouchArea { mouse-cursor: pointer; clicked => { root.cancel(root.m.id); } }
+                        }
+                        if root.m.show-sync : Text {
+                            text: "同步结果";
+                            font-size: 11px;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                            TouchArea { mouse-cursor: pointer; clicked => { root.sync-msg(root.m.id); } }
+                        }
+                    }
+
+                    // 气泡（浅灰）
+                    FluentBubble {
+                        own: false;
+                        border-width: root.m.status-kind == 6 || root.m.status-kind == 5 ? 1px : 0px;
+                        border-color: #ff3b3066;
+
+                        if root.m.has-body : StyledText2 {
+                            text: root.m.body;
+                            in-own: false;
+                            selectable: !root.m.multi;
+                            sel-bg: Theme.accent.with-alpha(0.35);
+                            in-msg-id: root.m.id;
+                            copy-fallback => { root.copy-msg(root.m.id); }
+                        }
+                        if !root.m.has-body && root.m.pending-text != "" : Text {
+                            text: root.m.pending-text;
+                            font-size: 12.5px;
+                            color: Theme.text-3;
+                            wrap: word-wrap;
+                        }
+                        if root.m.fallback && !root.m.has-body && root.m.pending-text == "" : Text {
+                            text: "收到，主人";
+                            font-size: 14px;
+                            color: Theme.bubble-ai-text;
                         }
 
-                        HorizontalLayout {
-                            x: 10px;
-                            y: 0;
-                            width: parent.width - 18px;
-                            height: parent.height;
-                            spacing: 10px;
+                        // 附件卡片（只留徽标 + 文件名 + 大小 + 下载按钮）
+                        if root.m.media-count > 0 : MediaCard {
+                            kind: root.m.m1-kind;
+                            name: root.m.m1-name;
+                            size: root.m.m1-size;
+                            width: 220px;
+                            download => { root.media-download(root.m.m1-kind, root.m.m1-name, root.m.m1-local, root.m.m1-url); }
+                        }
+                        if root.m.media-count > 1 : MediaCard {
+                            kind: root.m.m2-kind;
+                            name: root.m.m2-name;
+                            size: root.m.m2-size;
+                            width: 220px;
+                            download => { root.media-download(root.m.m2-kind, root.m.m2-name, root.m.m2-local, root.m.m2-url); }
+                        }
+                        if root.m.media-count > 2 : MediaCard {
+                            kind: root.m.m3-kind;
+                            name: root.m.m3-name;
+                            size: root.m.m3-size;
+                            width: 220px;
+                            download => { root.media-download(root.m.m3-kind, root.m.m3-name, root.m.m3-local, root.m.m3-url); }
+                        }
+                        if root.m.media-extra != "" : Text {
+                            text: root.m.media-extra;
+                            font-size: 10.5px;
+                            color: Theme.text-3;
+                        }
 
-                            // 头像 + 在线小圆点
-                            Rectangle {
-                                width: 28px;
-                                height: 28px;
-                                border-radius: 14px;
-                                background: row.avatar-color;
-                                y: (parent.height - self.height) / 2;
+                        if root.m.has-approval : ApprovalCard {
+                            summary: root.m.approval-summary;
+                            input-mode: root.m.approval-input-mode;
+                            placeholder: root.m.approval-placeholder;
+                            busy: root.m.approval-busy;
+                            opt-count: root.m.opt-count;
+                            o1-label: root.m.opt1-label;
+                            o1-decision: root.m.opt1-decision;
+                            o1-danger: root.m.opt1-danger;
+                            o2-label: root.m.opt2-label;
+                            o2-decision: root.m.opt2-decision;
+                            o2-danger: root.m.opt2-danger;
+                            o3-label: root.m.opt3-label;
+                            o3-decision: root.m.opt3-decision;
+                            o3-danger: root.m.opt3-danger;
+                            o4-label: root.m.opt4-label;
+                            o4-decision: root.m.opt4-decision;
+                            o4-danger: root.m.opt4-danger;
+                            option-clicked(decision, input) => { root.approval(root.m.id, decision, input); }
+                        }
 
-                                Text {
-                                    text: row.initial;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                    color: #ffffff;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle {
-                                    x: 19px;
-                                    y: 19px;
-                                    width: 9px;
-                                    height: 9px;
-                                    border-radius: 4.5px;
-                                    border-width: 1.5px;
-                                    border-color: Theme.bg-sidebar;
-                                    background: row.presence-tone == 1
-                                        ? Theme.green
-                                        : (row.presence-tone == 2 ? Theme.orange : Theme.text-3);
-                                }
-                            }
-
-                            // 两行文字：别名 + 协议/延迟；额度/状态行
-                            VerticalLayout {
+                        // 错误框
+                        if root.m.status-kind == 6 || root.m.status-kind == 5 : HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: root.m.error-text;
+                                font-size: 11.5px;
+                                color: Theme.red;
+                                wrap: word-wrap;
                                 horizontal-stretch: 1;
-                                y: 0;
-                                height: parent.height;
-                                alignment: center;
-                                spacing: 1px;
-
-                                HorizontalLayout {
-                                    spacing: 5px;
-                                    height: 18px;
-
-                                    Text {
-                                        text: row.title;
-                                        font-size: 13px;
-                                        font-weight: row.selected ? 700 : 550;
-                                        color: Theme.text;
-                                        overflow: elide;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-
-                                    if row.mode-label != "" : Rectangle {
-                                        height: 15px;
-                                        border-radius: 4px;
-                                        background: Theme.proto-bg;
-                                        HorizontalLayout {
-                                            padding-left: 4px;
-                                            padding-right: 4px;
-                                            Text {
-                                                text: row.mode-label;
-                                                font-size: 9.5px;
-                                                font-weight: 600;
-                                                color: Theme.proto-text;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-
-                                    if row.latency != "" : Rectangle {
-                                        height: 15px;
-                                        border-radius: 4px;
-                                        background: row.latency-tone == 1
-                                            ? Theme.lat-fast-bg
-                                            : (row.latency-tone == 2
-                                                ? Theme.lat-mid-bg
-                                                : (row.latency-tone == 3 ? Theme.lat-slow-bg : Theme.lat-idle-bg));
-                                        HorizontalLayout {
-                                            padding-left: 4px;
-                                            padding-right: 4px;
-                                            Text {
-                                                text: row.latency;
-                                                font-size: 9.5px;
-                                                font-weight: 650;
-                                                color: row.latency-tone == 1
-                                                    ? Theme.lat-fast-text
-                                                    : (row.latency-tone == 2
-                                                        ? Theme.lat-mid-text
-                                                        : (row.latency-tone == 3 ? Theme.lat-slow-text : Theme.lat-idle-text));
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    height: 16px;
-                                    Text {
-                                        text: row.quota;
-                                        font-size: 11px;
-                                        color: Theme.text-3;
-                                        overflow: elide;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-                                }
+                            }
+                            if root.m.show-retry : TextBtn {
+                                text: "重试";
+                                fs: 10.5px;
+                                height: 22px;
+                                clicked => { root.retry(root.m.id); }
                             }
                         }
+                    }
 
-                        row-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.account-clicked(row.key); }
+                    // 悬停操作 + 已读淡入
+                    HorizontalLayout {
+                        spacing: 8px;
+                        height: 15px;
+                        opacity: row-hover.has-hover ? 1 : 0;
+                        animate opacity { duration: 150ms; }
+                        if root.m.raw != "" : Text {
+                            text: "引用";
+                            font-size: 11px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                            TouchArea { mouse-cursor: pointer; clicked => { root.quote-msg(root.m.id); } }
+                        }
+                        if root.m.raw != "" : Text {
+                            text: "复制";
+                            font-size: 11px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                            TouchArea { mouse-cursor: pointer; clicked => { root.copy-msg(root.m.id); } }
+                        }
+                        if root.m.read : Text {
+                            text: "已读";
+                            font-size: 10.5px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
                         }
                     }
                 }
@@ -648,70 +1785,146 @@ component Sidebar inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// 右侧舞台（P1 占位）：顶栏（状态点+账号名+平台+协议/网页+配额/节点/新对话+单屏/2分屏/4分屏）
+// 单个舞台格
 // ---------------------------------------------------------------------------
-component Stage inherits Rectangle {
+component Pane inherits Rectangle {
+    in property <int> slot-index: 0;
+    in property <SlotItem> s: App.slots[root.slot-index];
+    in property <bool> active: App.active-slot == root.slot-index;
+
+    callback slot-activated(int);
+    callback slot-close(int);
+    callback slot-maximize(int);
+    callback mode-clicked(int, string);
+    callback web-open(int);
+    callback web-sleep(int);
+    callback web-rotate(int);
+    callback web-sync-login(int);
+    callback web-new-node(int);
+    callback web-switch-proto(int);
+    callback new-chat(int);
+    callback cue-agent-menu(int, length, length);
+    callback topic-menu(int, length, length);
+    callback detail-open(int);
+    callback avatar-clicked(int, string);
+    callback agent-avatar-clicked(string);
+    callback layout-mode-clicked(int);
+
+    in-out property <string> draft-text: "";
+    property <string> last-seed: "";
+    in-out property <bool> stick: true;
+
+    callback draft-changed(int, string);
+    callback composer-send(int, string);
+    callback composer-attach-pick(int);
+    callback composer-attach-remove(string);
+    callback composer-quote-clear(int);
+    callback composer-paste(int) -> bool;
+    callback composer-dropped(int, data-transfer) -> bool;
+    callback composer-drop-action(data-transfer) -> bool;
+    callback bubble-menu(string, length, length);
+    callback toggle-check(string);
+    callback retry(string);
+    callback cancel(string);
+    callback sync-msg(string);
+    callback approval(string, string, string);
+    callback quote-msg(string);
+    callback copy-msg(string);
+    callback media-download(string, string, string, string);
+    callback multi-toggle(int);
+    callback delete-selected(int);
+    callback load-older(int);
+    callback msg-avatar-clicked(string);
+
     background: Theme.bg-canvas;
-    height: 100%;
-    horizontal-stretch: 1;
+    border-width: root.active && App.layout-mode > 1 ? 1px : 0px;
+    border-color: root.active && App.layout-mode > 1 ? Theme.accent.with-alpha(0.55) : transparent;
 
-    in property <string> active-title: "";
-    in property <string> active-provider: "";
-    in property <string> active-quota-text: "";
-    in property <string> active-node-text: "";
-    in property <string> active-mode: "协议";
-    in property <string> active-initial: "";
-    in property <color> active-avatar-color: #8e8e93;
-    in property <int> active-presence: 0;
-    in property <string> body-text: "";
-    in property <bool> has-active: false;
-    in property <int> layout-mode: 1; // 1 单屏 / 2 二分屏 / 4 四分屏
+    property <string> last-key: "";
+    property <bool> pin-pending: false;
+    changed s => {
+        if (root.s.key != root.last-key) {
+            root.last-key = root.s.key;
+            root.stick = true;
+        }
+        if (root.s.draft-seed != root.last-seed) {
+            root.last-seed = root.s.draft-seed;
+            root.draft-text = root.s.draft-seed;
+        }
+    }
+    init => {
+        root.last-seed = root.s.draft-seed;
+        root.draft-text = root.s.draft-seed;
+        root.last-key = root.s.key;
+    }
 
-    callback tab-clicked(string);
+    // 点击空白处激活该格
+    blank-touch := TouchArea {
+        x: 0;
+        y: 44px;
+        width: parent.width;
+        height: parent.height - 44px;
+        z: -1;
+        clicked => { root.slot-activated(root.slot-index); }
+    }
 
     VerticalLayout {
         spacing: 0;
 
-        // 顶栏（对齐旧版 DirectChatPane 头部：圆点 + 账号名 + 平台 + 协议/网页 + 配额 + 节点 + 新对话）
+        // 每格小顶栏
         Rectangle {
             height: 44px;
             background: Theme.bg-canvas;
 
             HorizontalLayout {
-                x: 16px;
-                width: parent.width - 24px;
+                x: 12px;
+                width: parent.width - 18px;
                 height: parent.height;
-                spacing: 8px;
+                spacing: 6px;
 
-                Rectangle {
+                if root.s.kind != 0 : Rectangle {
                     width: 8px;
                     height: 8px;
                     border-radius: 4px;
-                    background: root.active-presence == 1
-                        ? Theme.green
-                        : (root.active-presence == 2 ? Theme.orange : Theme.text-3);
+                    background: root.s.presence-tone == 1 ? Theme.green : (root.s.presence-tone == 2 ? Theme.orange : Theme.text-3);
                     y: (parent.height - self.height) / 2;
                 }
-                Text {
-                    text: root.active-title;
+                if root.s.kind != 0 : Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    y: (parent.height - self.height) / 2;
+                    background: transparent;
+                    Avatar {
+                        sz: 24px;
+                        fs: 10px;
+                        glyph: root.s.avatar-glyph;
+                        initial: root.s.initial;
+                        bg: root.s.avatar-color;
+                    }
+                    if root.s.is-cue : TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.avatar-clicked(root.slot-index, ""); }
+                    }
+                }
+                if root.s.kind != 0 : Text {
+                    text: root.s.title;
                     font-size: 13.5px;
                     font-weight: 600;
                     color: Theme.text;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
-                if root.active-provider != "" : Text {
-                    text: root.active-provider;
-                    font-size: 11.5px;
-                    color: Theme.text-3;
-                    vertical-alignment: center;
+                if root.s.kind != 0 && root.s.provider != "" : Pill {
+                    text: root.s.provider;
+                    fs: 10px;
                 }
 
-                // 协议 / 网页 分段
-                Rectangle {
+                if root.s.kind != 0 && root.s.supports-mode : Rectangle {
                     height: 26px;
                     width: 78px;
                     border-radius: 8px;
                     background: Theme.seg-bg;
+                    y: (parent.height - self.height) / 2;
                     HorizontalLayout {
                         x: 2px;
                         y: 2px;
@@ -721,28 +1934,36 @@ component Stage inherits Rectangle {
                         SegButton {
                             text: "协议";
                             horizontal-stretch: 1;
-                            active: root.active-mode == "协议";
-                            clicked => { root.tab-clicked("协议"); }
+                            active: root.s.mode == "协议";
+                            clicked => { root.mode-clicked(root.slot-index, "协议"); }
                         }
                         SegButton {
                             text: "网页";
                             horizontal-stretch: 1;
-                            active: root.active-mode == "网页";
-                            clicked => { root.tab-clicked("网页"); }
+                            active: root.s.mode == "网页";
+                            clicked => { root.mode-clicked(root.slot-index, "网页"); }
                         }
                     }
                 }
 
-                if root.active-quota-text != "" : Rectangle {
+                if root.s.kind == 3 && root.s.fp-seed != "" : Pill {
+                    text: root.s.fp-seed;
+                    fs: 10px;
+                    fg: Theme.accent;
+                    bg: Theme.bg-active;
+                }
+
+                if root.s.kind != 0 && root.s.quota != "" : Rectangle {
                     height: 22px;
                     border-radius: 11px;
                     border-width: 1px;
                     border-color: Theme.divider;
+                    y: (parent.height - self.height) / 2;
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
                         Text {
-                            text: root.active-quota-text;
+                            text: root.s.quota;
                             font-size: 10.5px;
                             font-weight: 600;
                             color: Theme.text-2;
@@ -751,45 +1972,130 @@ component Stage inherits Rectangle {
                     }
                 }
 
-                if root.active-node-text != "" : Rectangle {
-                    height: 22px;
-                    border-radius: 11px;
-                    border-width: 1px;
-                    border-color: Theme.divider;
+                if root.s.kind == 1 && root.s.is-cue : Rectangle {
+                    height: 24px;
+                    width: cue-agent-txt.preferred-width + 30px;
+                    border-radius: 8px;
+                    background: Theme.bg-hover;
+                    y: (parent.height - self.height) / 2;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 4px;
+                        cue-agent-txt := Text {
+                            text: root.s.cue-agent-name != "" ? root.s.cue-agent-name : "选择 Agent";
+                            font-size: 11px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "\u{E70D}";
+                            font-family: "Segoe MDL2 Assets";
+                            font-size: 7px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.cue-agent-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
+                    }
+                }
+                if root.s.kind == 1 && root.s.has-topic : Rectangle {
+                    height: 24px;
+                    width: topic-txt.preferred-width + 30px;
+                    border-radius: 8px;
+                    background: Theme.bg-hover;
+                    y: (parent.height - self.height) / 2;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 4px;
+                        topic-txt := Text {
+                            text: root.s.topic-title != "" ? root.s.topic-title : "话题";
+                            font-size: 11px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "\u{E70D}";
+                            font-family: "Segoe MDL2 Assets";
+                            font-size: 7px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.topic-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
+                    }
+                }
+                if root.s.kind == 2 : Rectangle {
+                    height: 24px;
+                    border-radius: 8px;
+                    background: Theme.bg-hover;
+                    y: (parent.height - self.height) / 2;
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
                         Text {
-                            text: root.active-node-text;
-                            font-size: 10.5px;
+                            text: "详情 · \{root.s.members-count} 人";
+                            font-size: 11px;
                             color: Theme.text-2;
                             vertical-alignment: center;
                         }
                     }
-                }
-
-                if root.has-active : Rectangle {
-                    height: 24px;
-                    width: 62px;
-                    border-radius: 8px;
-                    background: Theme.bg-hover;
-                    Text {
-                        text: "新对话";
-                        font-size: 11.5px;
-                        color: Theme.text-2;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.detail-open(root.slot-index); }
                     }
                 }
 
                 Rectangle { horizontal-stretch: 1; background: transparent; }
 
-                // 单屏 / 2分屏 / 4分屏
+                if root.s.kind == 1 || root.s.kind == 2 : TextBtn {
+                    text: "新对话";
+                    fs: 10.5px;
+                    height: 24px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.new-chat(root.slot-index); }
+                }
+
+                if root.s.kind == 1 || root.s.kind == 2 : Rectangle {
+                    height: 24px;
+                    width: root.s.multi ? 82px : 42px;
+                    border-radius: 8px;
+                    background: root.s.multi ? Theme.bg-active : Theme.bg-hover;
+                    y: (parent.height - self.height) / 2;
+                    Text {
+                        text: root.s.multi
+                            ? (root.s.multi-count > 0 ? "删除(\{root.s.multi-count})" : "取消多选")
+                            : "多选";
+                        font-size: 10.5px;
+                        color: root.s.multi ? Theme.accent : Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (root.s.multi && root.s.multi-count > 0) {
+                                root.delete-selected(root.slot-index);
+                            } else {
+                                root.multi-toggle(root.slot-index);
+                            }
+                        }
+                    }
+                }
+
                 Rectangle {
                     height: 26px;
-                    width: 128px;
+                    width: 116px;
                     border-radius: 8px;
                     background: Theme.seg-bg;
+                    y: (parent.height - self.height) / 2;
                     HorizontalLayout {
                         x: 2px;
                         y: 2px;
@@ -799,84 +2105,638 @@ component Stage inherits Rectangle {
                         SegButton {
                             text: "单屏";
                             horizontal-stretch: 1;
-                            active: root.layout-mode == 1;
-                            clicked => { }
+                            active: App.layout-mode == 1;
+                            clicked => { root.layout-mode-clicked(1); }
                         }
                         SegButton {
                             text: "2分屏";
                             horizontal-stretch: 1;
-                            active: root.layout-mode == 2;
-                            clicked => { }
+                            active: App.layout-mode == 2;
+                            clicked => { root.layout-mode-clicked(2); }
                         }
                         SegButton {
                             text: "4分屏";
                             horizontal-stretch: 1;
-                            active: root.layout-mode == 4;
-                            clicked => { }
+                            active: App.layout-mode == 4;
+                            clicked => { root.layout-mode-clicked(4); }
                         }
                     }
+                }
+
+                if App.layout-mode > 1 && root.s.kind != 0 : IconBtn {
+                    glyph: "\u{E740}";
+                    fs: 11px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.slot-maximize(root.slot-index); }
+                }
+                if root.s.kind != 0 : IconBtn {
+                    glyph: "\u{E8BB}";
+                    fs: 10px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.slot-close(root.slot-index); }
                 }
             }
         }
 
         Rectangle { height: 1px; background: Theme.divider; }
 
-        // 舞台正文（P1：空态 / 选中账号占位卡）
-        Rectangle {
+        // 空态
+        if root.s.kind == 0 : Rectangle {
             vertical-stretch: 1;
             background: Theme.bg-canvas;
-
-            if root.has-active : VerticalLayout {
+            VerticalLayout {
                 alignment: center;
-                spacing: 10px;
-                Rectangle {
-                    width: 56px;
-                    height: 56px;
-                    border-radius: 28px;
-                    background: root.active-avatar-color;
-                    Text {
-                        text: root.active-initial;
-                        font-size: 22px;
-                        font-weight: 600;
-                        color: #ffffff;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
+                spacing: 8px;
                 Text {
-                    text: root.active-title;
-                    font-size: 15px;
-                    font-weight: 600;
-                    color: Theme.text;
+                    text: App.layout-mode == 1 ? "从左侧选择一个账号或群聊开始" : "空分屏格";
+                    font-size: 13px;
+                    color: Theme.text-3;
                     horizontal-alignment: center;
                 }
-                HorizontalLayout {
-                    padding-left: 40px;
-                    padding-right: 40px;
+                Text {
+                    text: App.layout-mode == 1 ? "网页账号会直接弹出独立原生指纹浏览器（Moltskin 159）大窗" : "点击左侧账号即可放入当前格";
+                    font-size: 11.5px;
+                    color: Theme.text-3;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        // 网页账号状态卡（路线 B）
+        if root.s.kind == 3 : Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-canvas;
+            ScrollView {
+                VerticalLayout {
+                    alignment: center;
+                    padding: 20px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        Avatar {
+                            sz: 52px;
+                            fs: 20px;
+                            glyph: root.s.avatar-glyph;
+                            initial: root.s.initial;
+                            bg: root.s.avatar-color;
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            alignment: center;
+                            Text {
+                                text: root.s.title;
+                                font-size: 17px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Pill { text: root.s.provider; fs: 10px; }
+                                Text {
+                                    text: root.s.fp-status;
+                                    font-size: 11.5px;
+                                    color: root.s.fp-running ? Theme.green : Theme.text-3;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 520px;
+                        border-radius: 14px;
+                        background: Theme.bg-hover;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "代理"; font-size: 11.5px; color: Theme.text-3; width: 44px; }
+                                Text { text: root.s.fp-proxy != "" ? root.s.fp-proxy : "跟随代理池 / 直连"; font-size: 12px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; overflow: elide; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "指纹"; font-size: 11.5px; color: Theme.text-3; width: 44px; }
+                                Text { text: root.s.fp-seed != "" ? root.s.fp-seed : "—"; font-size: 12px; font-weight: 600; color: Theme.accent; horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "时区"; font-size: 11.5px; color: Theme.text-3; width: 44px; }
+                                Text { text: root.s.fp-timezone != "" ? root.s.fp-timezone : "跟随系统 / 代理"; font-size: 12px; color: Theme.text; horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "语言"; font-size: 11.5px; color: Theme.text-3; width: 44px; }
+                                Text { text: root.s.fp-lang != "" ? root.s.fp-lang : "跟随系统 / 代理"; font-size: 12px; color: Theme.text; horizontal-stretch: 1; }
+                            }
+                            if root.s.quota != "" : HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "额度"; font-size: 11.5px; color: Theme.text-3; width: 44px; }
+                                Text { text: root.s.quota; font-size: 12px; color: Theme.text; horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        TextBtn {
+                            text: root.s.is-auth-window-provider ? "打开登录授权窗口" : "打开 / 置顶浏览器窗口";
+                            primary: true;
+                            fs: 12.5px;
+                            height: 32px;
+                            enabled: !root.s.busy;
+                            clicked => { root.web-open(root.slot-index); }
+                        }
+                        if !root.s.is-auth-window-provider && root.s.fp-running : TextBtn {
+                            text: "休眠释放内存";
+                            enabled: !root.s.busy;
+                            clicked => { root.web-sleep(root.slot-index); }
+                        }
+                        TextBtn {
+                            text: "换新指纹";
+                            enabled: !root.s.busy;
+                            clicked => { root.web-rotate(root.slot-index); }
+                        }
+                        if !root.s.is-auth-window-provider : TextBtn {
+                            text: "换节点";
+                            enabled: !root.s.busy;
+                            clicked => { root.web-new-node(root.slot-index); }
+                        }
+                        if root.s.supports-mode : TextBtn {
+                            text: "切到协议模式";
+                            enabled: !root.s.busy;
+                            clicked => { root.web-switch-proto(root.slot-index); }
+                        }
+                        if root.s.supports-mode && !root.s.auth-offline : TextBtn {
+                            text: "同步登录 Cookie";
+                            enabled: !root.s.busy;
+                            clicked => { root.web-sync-login(root.slot-index); }
+                        }
+                    }
+
+                    if root.s.hint != "" : Rectangle {
+                        width: 520px;
+                        height: hint-txt.preferred-height + 16px;
+                        border-radius: 10px;
+                        background: root.s.hint-ok ? #34c75922 : #ff3b3022;
+                        hint-txt := Text {
+                            x: 8px;
+                            y: 8px;
+                            width: parent.width - 16px;
+                            text: root.s.hint;
+                            font-size: 11.5px;
+                            color: root.s.hint-ok ? Theme.proto-text : Theme.red;
+                            wrap: word-wrap;
+                        }
+                    }
+
                     Text {
-                        horizontal-stretch: 1;
-                        text: root.body-text;
-                        font-size: 12px;
+                        width: 520px;
+                        text: "独立原生浏览器窗口（Moltskin 159）：同一资料目录、FP # 种子、代理、时区完全隔离；分屏请用 Win11 自带贴靠（鼠标悬停窗口右上角 □ 或 Win + ← / →）。";
+                        font-size: 11px;
                         color: Theme.text-3;
                         horizontal-alignment: center;
                         wrap: word-wrap;
                     }
                 }
             }
+        }
 
-            if !root.has-active : VerticalLayout {
-                alignment: center;
-                HorizontalLayout {
-                    padding-left: 40px;
-                    padding-right: 40px;
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.body-text;
-                        font-size: 13px;
-                        color: Theme.text-3;
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
+        // 协议直聊 / 群聊
+        if root.s.kind == 1 || root.s.kind == 2 : Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-canvas;
+
+            VerticalLayout {
+                spacing: 0;
+
+                // 消息列表
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.bg-canvas;
+                    property <int> chat-tick: App.chat-rev;
+                    changed chat-tick => {
+                        if (root.stick) {
+                            flick.scroll-to({ x: 0px, y: Math.max(0px, flick.content-height - flick.height + 12px) }, ScrollBehavior.instant);
+                            root.pin-pending = true;
+                        }
                     }
+
+                    flick := Flickable {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        interactive: true;
+                        mouse-drag-pan-enabled: false;
+
+                        flicked => {
+                            root.stick = flick.content-y <= -(flick.content-height - flick.height) + 56px;
+                        }
+
+                        VerticalLayout {
+                            x: 12px;
+                            width: flick.width - 22px;
+                            padding-top: 10px;
+                            padding-bottom: 14px;
+                            spacing: 8px;
+                            for m in App.messages : MsgRow {
+                                visible: m.slot == root.slot-index;
+                                m: m;
+                                slot-index: root.slot-index;
+                                bubble-menu(id, x, y) => { root.bubble-menu(id, x, y); }
+                                toggle-check(id) => { root.toggle-check(id); }
+                                retry(id) => { root.retry(id); }
+                                cancel(id) => { root.cancel(id); }
+                                sync-msg(id) => { root.sync-msg(id); }
+                                approval(id, decision, input) => { root.approval(id, decision, input); }
+                                quote-msg(id) => { root.quote-msg(id); }
+                                copy-msg(id) => { root.copy-msg(id); }
+                                media-download(kind, name, local, url) => { root.media-download(kind, name, local, url); }
+                                avatar-clicked(id) => { root.msg-avatar-clicked(id); }
+                                load-older => { root.load-older(root.slot-index); }
+                            }
+                        }
+                    }
+
+                    Timer {
+                        interval: 90ms;
+                        running: root.pin-pending;
+                        triggered => {
+                            root.pin-pending = false;
+                            if (root.stick) {
+                                flick.scroll-to({ x: 0px, y: Math.max(0px, flick.content-height - flick.height + 12px) }, ScrollBehavior.instant);
+                            }
+                        }
+                    }
+                }
+
+                // 输入中提示行（Cue 多 Agent / streaming）
+                if root.s.typing-line != "" : Rectangle {
+                    height: 20px;
+                    background: Theme.bg-canvas;
+                    Text {
+                        x: 16px;
+                        text: root.s.typing-line;
+                        font-size: 11px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // 引用预览条
+                if root.s.has-quote : Rectangle {
+                    height: 34px;
+                    background: Theme.bg-canvas;
+                    Rectangle {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: 30px;
+                        border-radius: 8px;
+                        background: Theme.bg-hover;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 6px;
+                            spacing: 6px;
+                            Rectangle { width: 3px; height: 16px; border-radius: 2px; background: Theme.accent; y: (parent.height - self.height) / 2; }
+                            Text {
+                                text: "引用 · \{root.s.quote-sender}: \{root.s.quote-text}";
+                                font-size: 11px;
+                                color: Theme.text-2;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            IconBtn { glyph: "\u{E8BB}"; fs: 9px; clicked => { root.composer-quote-clear(root.slot-index); } }
+                        }
+                    }
+                }
+
+                // 附件条
+                if root.has-attachments : Rectangle {
+                    height: 34px;
+                    background: Theme.bg-canvas;
+                    HorizontalLayout {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: 100%;
+                        spacing: 6px;
+                        for att in App.attachments : Rectangle {
+                            visible: att.slot == root.slot-index;
+                            height: 26px;
+                            border-radius: 8px;
+                            background: Theme.bg-hover;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 2px;
+                                spacing: 4px;
+                                Text {
+                                    text: att.reading ? "读取中… \{att.name}" : att.name;
+                                    font-size: 11px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                IconBtn { glyph: "\u{E8BB}"; fs: 8px; width: 20px; clicked => { root.composer-attach-remove(att.id); } }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                }
+
+                // 输入区（零占位文字）
+                Rectangle {
+                    height: 72px;
+                    background: Theme.bg-canvas;
+
+                    drop-area := DropArea {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        can-drop(event) => { root.composer-drop-action(event.data) ? DragAction.copy : DragAction.none; }
+                        dropped(event) => { root.composer-dropped(root.slot-index, event.data) ? event.proposed-action : DragAction.none; }
+                    }
+                    if drop-area.has-drag : Rectangle {
+                        x: 8px;
+                        y: 2px;
+                        width: parent.width - 16px;
+                        height: parent.height - 6px;
+                        border-radius: 16px;
+                        border-width: 2px;
+                        border-color: Theme.accent;
+                        background: Theme.bg-active;
+                        Text {
+                            text: "松开即可添加附件";
+                            font-size: 12px;
+                            color: Theme.accent;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        x: 12px;
+                        y: 4px;
+                        width: parent.width - 24px;
+                        height: 52px;
+                        border-radius: 16px;
+                        background: Theme.input-bg;
+                        border-width: 1px;
+                        border-color: Theme.input-border;
+
+                        HorizontalLayout {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            spacing: 4px;
+
+                            IconBtn {
+                                glyph: "\u{E710}";
+                                fs: 14px;
+                                width: 30px;
+                                height: 30px;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.composer-attach-pick(root.slot-index); }
+                            }
+
+                            input := TextInput {
+                                horizontal-stretch: 1;
+                                text: root.draft-text;
+                                font-size: 13.5px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                single-line: false;
+                                wrap: word-wrap;
+                                selection-background-color: Theme.accent.with-alpha(0.35);
+
+                                edited => {
+                                    root.draft-text = self.text;
+                                    root.draft-changed(root.slot-index, self.text);
+                                }
+                                key-pressed(e) => {
+                                    if (e.text == "\n" && !e.modifiers.shift) {
+                                        root.composer-send(root.slot-index, self.text);
+                                        return EventResult.accept;
+                                    }
+                                    if ((e.modifiers.control || e.modifiers.meta) && (e.text == "v" || e.text == "V")) {
+                                        if (root.composer-paste(root.slot-index)) {
+                                            return EventResult.accept;
+                                        }
+                                    }
+                                    return EventResult.reject;
+                                }
+                            }
+
+                            Rectangle {
+                                width: 64px;
+                                height: 32px;
+                                border-radius: 16px;
+                                background: send-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
+                                y: (parent.height - self.height) / 2;
+                                Text {
+                                    text: "↑ 发送";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: #ffffff;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                send-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.composer-send(root.slot-index, input.text); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 当前格是否有草稿附件
+    property <bool> has-attachments: root.s.att-count > 0;
+}
+
+// ---------------------------------------------------------------------------
+// 舞台工作区：单屏 / 2 分屏 / 4 分屏 + 可拖拽分隔线
+// ---------------------------------------------------------------------------
+component Workspace inherits Rectangle {
+    background: Theme.bg-canvas;
+    horizontal-stretch: 1;
+    height: 100%;
+
+    callback slot-activated(int);
+    callback slot-close(int);
+    callback slot-maximize(int);
+    callback mode-clicked(int, string);
+    callback web-open(int);
+    callback web-sleep(int);
+    callback web-rotate(int);
+    callback web-sync-login(int);
+    callback web-new-node(int);
+    callback web-switch-proto(int);
+    callback new-chat(int);
+    callback cue-agent-menu(int, length, length);
+    callback topic-menu(int, length, length);
+    callback detail-open(int);
+    callback avatar-clicked(int, string);
+    callback agent-avatar-clicked(string);
+    callback layout-mode-clicked(int);
+    callback draft-changed(int, string);
+    callback composer-send(int, string);
+    callback composer-attach-pick(int);
+    callback composer-attach-remove(string);
+    callback composer-quote-clear(int);
+    callback composer-paste(int) -> bool;
+    callback composer-dropped(int, data-transfer) -> bool;
+    callback composer-drop-action(data-transfer) -> bool;
+    callback bubble-menu(string, length, length);
+    callback toggle-check(string);
+    callback retry(string);
+    callback cancel(string);
+    callback sync-msg(string);
+    callback approval(string, string, string);
+    callback quote-msg(string);
+    callback copy-msg(string);
+    callback media-download(string, string, string, string);
+    callback multi-toggle(int);
+    callback delete-selected(int);
+    callback load-older(int);
+    callback msg-avatar-clicked(string);
+    callback split-ratio-changed(float);
+    callback grid-ratio-changed(float);
+
+    in-out property <bool> drag-v: false;
+    in-out property <bool> drag-h: false;
+
+    // 各格几何
+    function pane-x(i: int) -> length {
+        if (App.layout-mode == 4 && (i == 1 || i == 3)) { return root.width * App.split-ratio + 3px; }
+        return 0px;
+    }
+    function pane-y(i: int) -> length {
+        if (App.layout-mode == 4 && (i == 2 || i == 3)) { return root.height * App.grid-ratio + 3px; }
+        return 0px;
+    }
+    function pane-w(i: int) -> length {
+        if (App.layout-mode == 1) { return root.width; }
+        if (App.layout-mode == 2) {
+            return i == 0 ? root.width * App.split-ratio - 3px : root.width - root.width * App.split-ratio - 3px;
+        }
+        return (i == 0 || i == 2) ? root.width * App.split-ratio - 3px : root.width - root.width * App.split-ratio - 3px;
+    }
+    function pane-h(i: int) -> length {
+        if (App.layout-mode == 4) {
+            return (i == 0 || i == 1) ? root.height * App.grid-ratio - 3px : root.height - root.height * App.grid-ratio - 3px;
+        }
+        return root.height;
+    }
+    function pane-visible(i: int) -> bool {
+        if (App.layout-mode == 1) { return i == 0; }
+        if (App.layout-mode == 2) { return i < 2; }
+        return true;
+    }
+
+    // 4 个分屏格（按 App.slots 模型顺序；固定 4 个）
+    for slot-item in App.slots : Pane {
+        slot-index: slot-item.slot;
+        visible: root.pane-visible(slot-item.slot);
+        x: root.pane-x(slot-item.slot);
+        y: root.pane-y(slot-item.slot);
+        width: root.pane-w(slot-item.slot);
+        height: root.pane-h(slot-item.slot);
+        slot-activated(sl) => { root.slot-activated(sl); }
+        slot-close(sl) => { root.slot-close(sl); }
+        slot-maximize(sl) => { root.slot-maximize(sl); }
+        mode-clicked(sl, m) => { root.mode-clicked(sl, m); }
+        web-open(sl) => { root.web-open(sl); }
+        web-sleep(sl) => { root.web-sleep(sl); }
+        web-rotate(sl) => { root.web-rotate(sl); }
+        web-sync-login(sl) => { root.web-sync-login(sl); }
+        web-new-node(sl) => { root.web-new-node(sl); }
+        web-switch-proto(sl) => { root.web-switch-proto(sl); }
+        new-chat(sl) => { root.new-chat(sl); }
+        cue-agent-menu(sl, mx, my) => { root.cue-agent-menu(sl, mx, my); }
+        topic-menu(sl, mx, my) => { root.topic-menu(sl, mx, my); }
+        detail-open(sl) => { root.detail-open(sl); }
+        avatar-clicked(sl, id) => { root.avatar-clicked(sl, id); }
+        agent-avatar-clicked(id) => { root.agent-avatar-clicked(id); }
+        layout-mode-clicked(m) => { root.layout-mode-clicked(m); }
+        draft-changed(sl, t) => { root.draft-changed(sl, t); }
+        composer-send(sl, t) => { root.composer-send(sl, t); }
+        composer-attach-pick(sl) => { root.composer-attach-pick(sl); }
+        composer-attach-remove(aid) => { root.composer-attach-remove(aid); }
+        composer-quote-clear(sl) => { root.composer-quote-clear(sl); }
+        composer-paste(sl) => { return root.composer-paste(sl); }
+        composer-dropped(sl, data) => { return root.composer-dropped(sl, data); }
+        composer-drop-action(data) => { return root.composer-drop-action(data); }
+        bubble-menu(id, mx, my) => { root.bubble-menu(id, mx, my); }
+        toggle-check(id) => { root.toggle-check(id); }
+        retry(id) => { root.retry(id); }
+        cancel(id) => { root.cancel(id); }
+        sync-msg(id) => { root.sync-msg(id); }
+        approval(id, d, t) => { root.approval(id, d, t); }
+        quote-msg(id) => { root.quote-msg(id); }
+        copy-msg(id) => { root.copy-msg(id); }
+        media-download(k, n, l, u) => { root.media-download(k, n, l, u); }
+        multi-toggle(sl) => { root.multi-toggle(sl); }
+        delete-selected(sl) => { root.delete-selected(sl); }
+        load-older(sl) => { root.load-older(sl); }
+        msg-avatar-clicked(id) => { root.msg-avatar-clicked(id); }
+    }
+
+    // 竖向分隔线（2 分屏 / 4 分屏）
+    if App.layout-mode >= 2 : Rectangle {
+        x: root.width * App.split-ratio - 3px;
+        y: 0;
+        width: 6px;
+        height: root.height;
+        background: v-div-touch.has-hover || root.drag-v ? Theme.accent.with-alpha(0.6) : transparent;
+        v-div-touch := TouchArea {
+            mouse-cursor: ew-resize;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.drag-v = true;
+                    root.drag-h = false;
+                }
+                if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    root.drag-v = false;
+                }
+            }
+            moved => {
+                if (root.drag-v) {
+                    root.split-ratio-changed(Math.clamp((v-div-touch.mouse-x + v-div-touch.absolute-position.x - root.absolute-position.x) / root.width, 0.15, 0.85));
+                }
+            }
+        }
+    }
+    // 横向分隔线（4 分屏）
+    if App.layout-mode == 4 : Rectangle {
+        x: 0;
+        y: root.height * App.grid-ratio - 3px;
+        width: root.width;
+        height: 6px;
+        background: h-div-touch.has-hover || root.drag-h ? Theme.accent.with-alpha(0.6) : transparent;
+        h-div-touch := TouchArea {
+            mouse-cursor: ns-resize;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.drag-h = true;
+                    root.drag-v = false;
+                }
+                if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    root.drag-h = false;
+                }
+            }
+            moved => {
+                if (root.drag-h) {
+                    root.grid-ratio-changed(Math.clamp((h-div-touch.mouse-y + h-div-touch.absolute-position.y - root.absolute-position.y) / root.height, 0.2, 0.8));
                 }
             }
         }
@@ -884,15 +2744,52 @@ component Stage inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// 底部状态栏：进程名 · 版本 · Slint Royalty-free（AboutSlint）
+// 同步 / 设置 占位页（第 3 回合补全）
+// ---------------------------------------------------------------------------
+component PlaceholderPage inherits Rectangle {
+    horizontal-stretch: 1;
+    height: 100%;
+    background: Theme.bg-canvas;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> detail;
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        Text {
+            text: root.title;
+            font-size: 18px;
+            font-weight: 700;
+            color: Theme.text;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.subtitle;
+            font-size: 13px;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.detail;
+            font-size: 11.5px;
+            color: Theme.text-3;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 底部状态栏
 // ---------------------------------------------------------------------------
 component StatusBar inherits Rectangle {
-    height: 26px;
+    height: 24px;
     width: 100%;
     background: Theme.bg-chrome;
 
     in property <string> process-name: "AlanNative.exe";
     in property <string> version-label: "Alan Slint V1";
+    in property <string> toast-text: "";
     callback slint-about();
 
     Rectangle {
@@ -910,12 +2807,19 @@ component StatusBar inherits Rectangle {
         spacing: 8px;
 
         Text {
-            text: "进程 " + root.process-name + " · 版本 " + root.version-label + " · 账号库 %APPDATA%\\com.commandroom.app（只读挂载）";
+            text: "进程 " + root.process-name + " · 版本 " + root.version-label + " · 账号库 %APPDATA%\\com.commandroom.app（与旧版共用）";
             font-size: 10.5px;
             color: Theme.text-3;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
+        }
+        if root.toast-text != "" : Text {
+            text: root.toast-text;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: Theme.accent;
+            vertical-alignment: center;
         }
         Text {
             text: "Slint Royalty-free · 原生渲染（零 WebView2）";
@@ -944,6 +2848,219 @@ component StatusBar inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
+// 浮层：右键菜单 / 对话框 / 头像选择器 / Toast
+// ---------------------------------------------------------------------------
+component ContextMenu inherits Rectangle {
+    in property <[MenuItem]> items;
+    in property <length> menu-x: 200px;
+    in property <length> menu-y: 200px;
+    in property <string> title: "";
+    in property <length> avail-w: 800px;
+    in property <length> avail-h: 600px;
+    callback item-clicked(string);
+    callback close();
+
+    property <length> mh: (root.title != "" ? 30px : 0px) + root.items.length * 30px + 12px;
+
+    x: Math.max(4px, Math.min(root.menu-x, root.avail-w - 210px));
+    y: Math.max(4px, Math.min(root.menu-y, root.avail-h - root.mh - 6px));
+    width: 200px;
+    height: root.mh;
+    background: transparent;
+    z: 40;
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 10px;
+        background: Theme.menu-bg;
+        border-width: 1px;
+        border-color: Theme.divider;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #00000030;
+        drop-shadow-offset-y: 5px;
+
+        VerticalLayout {
+            padding: 6px;
+            spacing: 0;
+            if root.title != "" : Text {
+                height: 26px;
+                text: root.title;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: Theme.text-3;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+            for it in root.items : Rectangle {
+                height: 30px;
+                border-radius: 6px;
+                background: mi-touch.has-hover && !it.disabled ? Theme.bg-hover : transparent;
+                opacity: it.disabled ? 0.4 : 1;
+                HorizontalLayout {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    spacing: 8px;
+                    Text {
+                        visible: it.glyph != "";
+                        text: it.glyph;
+                        font-family: "Segoe MDL2 Assets";
+                        font-size: 12px;
+                        color: it.danger ? Theme.red : Theme.text-2;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: it.checked ? "\u{E73E}" : "";
+                        font-family: "Segoe MDL2 Assets";
+                        font-size: 9px;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: it.label;
+                        font-size: 12px;
+                        color: it.danger ? Theme.red : (it.disabled ? Theme.text-3 : Theme.text);
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Text {
+                        visible: it.sub != "";
+                        text: it.sub;
+                        font-size: 10px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                }
+                mi-touch := TouchArea {
+                    mouse-cursor: it.disabled ? default : pointer;
+                    enabled: !it.disabled;
+                    clicked => {
+                        root.item-clicked(it.value);
+                        root.close();
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ListDialog inherits Rectangle {
+    in property <[DlgItem]> items;
+    in property <string> hint: "";
+    callback item-action(string, string);
+    callback ok();
+    callback cancel();
+
+    VerticalLayout {
+        spacing: 8px;
+        if root.items.length == 0 : Text {
+            text: "（暂无成员）";
+            font-size: 12px;
+            color: Theme.text-3;
+            horizontal-alignment: center;
+        }
+        for it in root.items : Rectangle {
+            height: 36px;
+            border-radius: 8px;
+            background: Theme.bg-hover;
+            HorizontalLayout {
+                x: 8px;
+                width: parent.width - 16px;
+                height: parent.height;
+                spacing: 8px;
+                Avatar { sz: 24px; fs: 10px; glyph: it.glyph; initial: it.label; bg: it.color; y: (parent.height - self.height) / 2; }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 1px;
+                    Text { text: it.label; font-size: 12.5px; font-weight: 600; color: Theme.text; overflow: elide; }
+                    if it.sub != "" : Text { text: it.sub; font-size: 10.5px; color: Theme.text-3; overflow: elide; }
+                }
+                if it.removable : Rectangle {
+                    width: 26px;
+                    height: 24px;
+                    border-radius: 6px;
+                    background: kick-touch.has-hover ? #ff3b3022 : transparent;
+                    y: (parent.height - self.height) / 2;
+                    Text {
+                        text: "\u{E8BB}";
+                        font-family: "Segoe MDL2 Assets";
+                        font-size: 10px;
+                        color: Theme.red;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    kick-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.item-action(it.id, "kick"); }
+                    }
+                }
+            }
+        }
+        if root.hint != "" : Text {
+            text: root.hint;
+            font-size: 11px;
+            color: Theme.text-3;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            TextBtn { text: "关闭"; clicked => { root.cancel(); } }
+        }
+    }
+}
+
+component AvatarPicker inherits Rectangle {
+    in property <[DlgItem]> items;
+    callback pick(string);
+    callback reset();
+    callback custom();
+    callback close();
+
+    VerticalLayout {
+        spacing: 10px;
+        Text { text: "点击选择该 Agent 的新头像（仅影响这一个 Agent）"; font-size: 11px; color: Theme.text-3; }
+        ScrollView {
+            height: 300px;
+            content-width: self.width;
+            FlexboxLayout {
+                spacing: 8px;
+                for it in root.items : Rectangle {
+                    width: 88px;
+                    height: 66px;
+                    border-radius: 10px;
+                    background: pick-touch.has-hover ? Theme.bg-hover : Theme.bg-canvas;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        Avatar { sz: 30px; fs: 15px; glyph: it.glyph; initial: it.label; bg: it.color; }
+                        Text { text: it.label; font-size: 9.5px; color: Theme.text-2; horizontal-alignment: center; overflow: elide; }
+                    }
+                    pick-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.pick(it.id); }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            TextBtn { text: "自定义表情…"; clicked => { root.custom(); } }
+            TextBtn { text: "恢复默认"; clicked => { root.reset(); } }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            TextBtn { text: "关闭"; clicked => { root.close(); } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
@@ -960,25 +3077,39 @@ export component MainWindow inherits Window {
 
     in-out property <[RowItem]> rows;
     in-out property <string> search-text;
-    in property <string> empty-text: "未检测到账号库\n请先打开一次旧版 Alan 登录账号\n（%APPDATA%\\com.commandroom.app）";
+    in-out property <int> rail-index: 1;
+    in-out property <int> sidebar-mode: 0;
+    in property <bool> batch-mode: false;
+    in property <int> batch-count: 0;
+    in property <int> total-unread: 0;
+    in property <bool> latency-loading: false;
+    in property <string> sync-detail: "";
+    in property <string> settings-detail: "";
 
     in property <bool> is-maximized: false;
-    in property <int> rail-index: 1;
-
-    in property <string> active-title: "";
-    in property <string> active-provider: "";
-    in property <string> active-quota-text: "";
-    in property <string> active-node-text: "";
-    in property <string> active-mode: "协议";
-    in property <string> active-initial: "";
-    in property <color> active-avatar-color: #8e8e93;
-    in property <int> active-presence: 0;
-    in property <string> body-text;
-    in property <bool> has-active: false;
-
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1";
+    in property <string> version-label: "Alan Slint V1 · 第2回合";
     in-out property <bool> about-open: false;
+    in property <string> toast-text: "";
+
+    // 右键菜单
+    in-out property <int> menu-kind: 0;
+    in-out property <float> menu-x: 100;
+    in-out property <float> menu-y: 100;
+    in-out property <string> menu-title: "";
+    in-out property <[MenuItem]> menu-items;
+
+    // 对话框
+    in-out property <int> dlg-kind: 0;   // 0 无 1 确认 2 输入 3 列表(群成员/群聊) 4 头像选择器 5 新群成员选择
+    in-out property <string> dlg-title: "";
+    in-out property <string> dlg-text: "";
+    in-out property <string> dlg-hint: "";
+    in-out property <string> dlg-input: "";
+    in-out property <string> dlg-ok-text: "确定";
+    in-out property <bool> dlg-danger: false;
+    in-out property <[DlgItem]> dlg-items;
+    in-out property <[DlgItem]> picker-items;
+    in-out property <string> dlg-busy-text: "";
 
     callback toggle-theme();
     callback minimize-window();
@@ -986,9 +3117,68 @@ export component MainWindow inherits Window {
     callback close-window();
     callback rail-clicked(int);
     callback search-edited(string);
+    callback row-clicked(string, int);
+    callback row-menu(string, int, length, length);
     callback group-clicked(string);
-    callback account-clicked(string);
-    callback stage-tab-clicked(string);
+    callback sidebar-avatar-clicked(string);
+    callback tool-check();
+    callback tool-refresh();
+    callback tool-add(length, length);
+    callback batch-all();
+    callback batch-cancel();
+    callback batch-action(string);
+    callback account-dropped(string, string);
+
+    callback slot-activated(int);
+    callback slot-close(int);
+    callback slot-maximize(int);
+    callback mode-clicked(int, string);
+    callback web-open(int);
+    callback web-sleep(int);
+    callback web-rotate(int);
+    callback web-sync-login(int);
+    callback web-new-node(int);
+    callback web-switch-proto(int);
+    callback new-chat(int);
+    callback cue-agent-menu(int, length, length);
+    callback topic-menu(int, length, length);
+    callback detail-open(int);
+    callback pane-avatar-clicked(int, string);
+    callback agent-avatar-clicked(string);
+    callback layout-mode-clicked(int);
+    callback draft-changed(int, string);
+    callback composer-send(int, string);
+    callback composer-attach-pick(int);
+    callback composer-attach-remove(string);
+    callback composer-quote-clear(int);
+    callback composer-paste(int) -> bool;
+    callback composer-dropped(int, data-transfer) -> bool;
+    callback composer-drop-action(data-transfer) -> bool;
+    callback bubble-menu(string, length, length);
+    callback toggle-check(string);
+    callback retry(string);
+    callback cancel(string);
+    callback sync-msg(string);
+    callback approval(string, string, string);
+    callback quote-msg(string);
+    callback copy-msg(string);
+    callback media-download(string, string, string, string);
+    callback multi-toggle(int);
+    callback delete-selected(int);
+    callback load-older(int);
+    callback msg-avatar-clicked(string);
+    callback split-ratio-changed(float);
+    callback grid-ratio-changed(float);
+
+    callback menu-item-clicked(string);
+    callback menu-close();
+    callback dlg-ok(string);
+    callback dlg-cancel();
+    callback dlg-input-edited(string);
+    callback dlg-item-action(string, string);
+    callback picker-pick(string);
+    callback picker-reset();
+    callback picker-custom();
 
     VerticalLayout {
         spacing: 0;
@@ -1012,30 +3202,83 @@ export component MainWindow inherits Window {
 
             DesktopRail {
                 active-index: root.rail-index;
+                unread: root.total-unread;
                 rail-clicked(idx) => { root.rail-clicked(idx); }
             }
 
-            Sidebar {
+            if root.rail-index == 0 || root.rail-index == 1 : Sidebar {
                 rows: root.rows;
+                mode: root.sidebar-mode;
                 search-text: root.search-text;
-                empty-text: root.empty-text;
+                batch-mode: root.batch-mode;
+                batch-count: root.batch-count;
+                loading: root.latency-loading;
                 search-edited(t) => { root.search-edited(t); }
+                row-clicked(k, kind) => { root.row-clicked(k, kind); }
+                row-menu(k, kind, x, y) => { root.row-menu(k, kind, x, y); }
                 group-clicked(k) => { root.group-clicked(k); }
-                account-clicked(k) => { root.account-clicked(k); }
+                avatar-clicked(k) => { root.sidebar-avatar-clicked(k); }
+                tool-check => { root.tool-check(); }
+                tool-refresh => { root.tool-refresh(); }
+                tool-add(x, y) => { root.tool-add(x, y); }
+                batch-all => { root.batch-all(); }
+                batch-cancel => { root.batch-cancel(); }
+                batch-action(a) => { root.batch-action(a); }
+                account-dropped(f, t) => { root.account-dropped(f, t); }
             }
 
-            Stage {
-                active-title: root.active-title;
-                active-provider: root.active-provider;
-                active-quota-text: root.active-quota-text;
-                active-node-text: root.active-node-text;
-                active-mode: root.active-mode;
-                active-initial: root.active-initial;
-                active-avatar-color: root.active-avatar-color;
-                active-presence: root.active-presence;
-                body-text: root.body-text;
-                has-active: root.has-active;
-                tab-clicked(t) => { root.stage-tab-clicked(t); }
+            if root.rail-index == 2 : PlaceholderPage {
+                title: "同步";
+                subtitle: "第 3 回合补全：Cloudflare 实时同步 / Google Drive / 配置码 / .maam 加密备份 / 允许补回本机已删内容";
+                detail: root.sync-detail;
+            }
+            if root.rail-index == 3 : PlaceholderPage {
+                title: "设置";
+                subtitle: "第 3 回合补全：常规（语言 / 缩放 / 快捷键 / 下载目录 / 提示音）· 外观 · 后台优化 · 协议缓存 · 电脑 / 手机指纹内核 · 代理池";
+                detail: root.settings-detail;
+            }
+
+            if root.rail-index == 0 || root.rail-index == 1 : Workspace {
+                slot-activated(sl) => { root.slot-activated(sl); }
+                slot-close(sl) => { root.slot-close(sl); }
+                slot-maximize(sl) => { root.slot-maximize(sl); }
+                mode-clicked(sl, m) => { root.mode-clicked(sl, m); }
+                web-open(sl) => { root.web-open(sl); }
+                web-sleep(sl) => { root.web-sleep(sl); }
+                web-rotate(sl) => { root.web-rotate(sl); }
+                web-sync-login(sl) => { root.web-sync-login(sl); }
+                web-new-node(sl) => { root.web-new-node(sl); }
+                web-switch-proto(sl) => { root.web-switch-proto(sl); }
+                new-chat(sl) => { root.new-chat(sl); }
+                cue-agent-menu(sl, x, y) => { root.cue-agent-menu(sl, x, y); }
+                topic-menu(sl, x, y) => { root.topic-menu(sl, x, y); }
+                detail-open(sl) => { root.detail-open(sl); }
+                avatar-clicked(sl, id) => { root.pane-avatar-clicked(sl, id); }
+                agent-avatar-clicked(id) => { root.agent-avatar-clicked(id); }
+                layout-mode-clicked(m) => { root.layout-mode-clicked(m); }
+                draft-changed(sl, t) => { root.draft-changed(sl, t); }
+                composer-send(sl, t) => { root.composer-send(sl, t); }
+                composer-attach-pick(sl) => { root.composer-attach-pick(sl); }
+                composer-attach-remove(aid) => { root.composer-attach-remove(aid); }
+                composer-quote-clear(sl) => { root.composer-quote-clear(sl); }
+                composer-paste(sl) => { return root.composer-paste(sl); }
+                composer-dropped(sl, data) => { return root.composer-dropped(sl, data); }
+                composer-drop-action(data) => { return root.composer-drop-action(data); }
+                bubble-menu(id, x, y) => { root.bubble-menu(id, x, y); }
+                toggle-check(id) => { root.toggle-check(id); }
+                retry(id) => { root.retry(id); }
+                cancel(id) => { root.cancel(id); }
+                sync-msg(id) => { root.sync-msg(id); }
+                approval(id, d, t) => { root.approval(id, d, t); }
+                quote-msg(id) => { root.quote-msg(id); }
+                copy-msg(id) => { root.copy-msg(id); }
+                media-download(k, n, l, u) => { root.media-download(k, n, l, u); }
+                multi-toggle(sl) => { root.multi-toggle(sl); }
+                delete-selected(sl) => { root.delete-selected(sl); }
+                load-older(sl) => { root.load-older(sl); }
+                msg-avatar-clicked(id) => { root.msg-avatar-clicked(id); }
+                split-ratio-changed(r) => { root.split-ratio-changed(r); }
+                grid-ratio-changed(r) => { root.grid-ratio-changed(r); }
             }
         }
 
@@ -1043,22 +3286,188 @@ export component MainWindow inherits Window {
             width: 100%;
             process-name: root.process-name;
             version-label: root.version-label;
-            slint-about => { root.about-open = !root.about-open; }
+            toast-text: root.toast-text;
+            slint-about => { root.about-open = !root.about-open; App.about-open = root.about-open; }
         }
     }
 
+    // 右键菜单浮层（点击空白关闭）
+    if root.menu-kind != 0 : Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: transparent;
+        z: 35;
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.menu-close(); }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                    root.menu-close();
+                }
+            }
+        }
+    }
+    if root.menu-kind != 0 : ContextMenu {
+        items: root.menu-items;
+        menu-x: root.menu-x * 1px;
+        menu-y: root.menu-y * 1px;
+        title: root.menu-title;
+        avail-w: root.width;
+        avail-h: root.height;
+        item-clicked(v) => { root.menu-item-clicked(v); }
+        close => { root.menu-close(); }
+    }
+
+    // 对话框浮层
+    if root.dlg-kind != 0 : Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: Theme.scrim;
+        z: 50;
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            clicked => { if (root.dlg-kind == 1 || root.dlg-kind == 2) { root.dlg-cancel(); } }
+        }
+        VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: root.dlg-kind == 4 ? 420px : (root.dlg-kind == 3 ? 420px : 380px);
+                    border-radius: 14px;
+                    background: Theme.menu-bg;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+                    drop-shadow-blur: 24px;
+                    drop-shadow-color: #00000040;
+                    drop-shadow-offset-y: 8px;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                Text {
+                    text: root.dlg-title;
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+
+                if root.dlg-kind == 1 : Text {
+                    text: root.dlg-text;
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    wrap: word-wrap;
+                }
+                if root.dlg-kind == 2 : VerticalLayout {
+                    spacing: 6px;
+                    if root.dlg-text != "" : Text {
+                        text: root.dlg-text;
+                        font-size: 12px;
+                        color: Theme.text-2;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 8px;
+                        background: Theme.input-bg;
+                        border-width: 1px;
+                        border-color: Theme.input-border;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            dlg-in := TextInput {
+                                text: root.dlg-input;
+                                font-size: 12.5px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                single-line: true;
+                                edited => { root.dlg-input = self.text; root.dlg-input-edited(self.text); }
+                                accepted => { root.dlg-ok(root.dlg-input); }
+                            }
+                        }
+                    }
+                }
+                if root.dlg-kind == 3 : ListDialog {
+                    items: root.dlg-items;
+                    hint: root.dlg-hint;
+                    item-action(id, act) => { root.dlg-item-action(id, act); }
+                    ok => { root.dlg-ok(""); }
+                    cancel => { root.dlg-cancel(); }
+                }
+                if root.dlg-kind == 4 : AvatarPicker {
+                    items: root.picker-items;
+                    pick(id) => { root.picker-pick(id); }
+                    reset => { root.picker-reset(); }
+                    custom => { root.picker-custom(); }
+                    close => { root.dlg-cancel(); }
+                }
+                if root.dlg-kind == 5 : ListDialog {
+                    items: root.dlg-items;
+                    hint: root.dlg-hint;
+                    item-action(id, act) => { root.dlg-item-action(id, act); }
+                    ok => { root.dlg-ok(""); }
+                    cancel => { root.dlg-cancel(); }
+                }
+
+                if root.dlg-busy-text != "" : Text {
+                    text: root.dlg-busy-text;
+                    font-size: 11px;
+                    color: Theme.text-3;
+                }
+
+                if root.dlg-kind == 1 || root.dlg-kind == 2 : HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    TextBtn { text: "取消"; clicked => { root.dlg-cancel(); } }
+                    TextBtn {
+                        text: root.dlg-ok-text;
+                        primary: !root.dlg-danger;
+                        danger: root.dlg-danger;
+                        clicked => { root.dlg-ok(root.dlg-input); }
+                    }
+                }
+                if root.dlg-kind == 5 : HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    TextBtn { text: "取消"; clicked => { root.dlg-cancel(); } }
+                    TextBtn { text: root.dlg-ok-text; primary: true; clicked => { root.dlg-ok(""); } }
+                }
+                    }
+                }
+            }
+        }
+    }
+
+    // AboutSlint（Royalty-free 授权要求）
     if root.about-open : Rectangle {
         x: root.width - 320px;
         y: root.height - 264px;
         width: 300px;
         height: 220px;
-        drop-shadow-blur: 24px;
-        drop-shadow-color: #00000038;
-        drop-shadow-offset-y: 6px;
-        z: 10;
+        z: 60;
 
         Rectangle {
             background: Theme.bg-elevated;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000038;
+            drop-shadow-offset-y: 6px;
             border-radius: 12px;
             border-width: 1px;
             border-color: Theme.divider;
@@ -1077,11 +3486,18 @@ export component MainWindow inherits Window {
                 }
             }
         }
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.about-open = false; App.about-open = false; }
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 系统托盘（Slint SystemTrayIcon；Windows 走 Shell_NotifyIcon）
+// 系统托盘
 // ---------------------------------------------------------------------------
 export component AlanTray inherits SystemTrayIcon {
     in property <string> tooltip-text: "Alan · AI 助手账号切换器";
