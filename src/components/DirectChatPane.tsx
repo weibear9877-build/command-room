@@ -835,7 +835,9 @@ export function DirectChatPane({
                       <button type="button" className="topic-pick" onClick={() => void switchTopic(tp.id)}>
                         <div className="topic-title">{tp.title}</div>
                         <div className="topic-meta">
-                          {t("{0} · {1} 条消息", formatChatDividerTime(tp.updatedAtMs), tp.messages.length)}
+                          {tp.messages.length > 0
+                            ? t("{0} · {1} 条消息", formatChatDividerTime(tp.updatedAtMs), tp.messages.length)
+                            : formatChatDividerTime(tp.updatedAtMs)}
                         </div>
                       </button>
                       <button type="button" className="mini-link danger" title={t("删除话题")} onClick={() => clearOrDeleteTopic(tp.id)}>
