@@ -480,6 +480,68 @@ impl WindowOps for MainWindowOps {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// 剪贴板：写文本（复制消息 / 已复制提示）与读“复制的文件”列表（Ctrl+V 任意文件）
+// ---------------------------------------------------------------------------
+pub fn clipboard_text_set(text: &str) {
+  use windows::Win32::Foundation::HANDLE;
+  use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+  use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+  unsafe {
+    if OpenClipboard(None).is_err() {
+      return;
+    }
+    let _ = EmptyClipboard();
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    if let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+      let ptr = GlobalLock(hglobal);
+      if !ptr.is_null() {
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
+        let _ = GlobalUnlock(hglobal);
+        // CF_UNICODETEXT = 13
+        let _ = SetClipboardData(13, Some(HANDLE(hglobal.0)));
+      }
+    }
+    let _ = CloseClipboard();
+  }
+}
+
+pub fn clipboard_file_paths() -> Vec<std::path::PathBuf> {
+  use windows::Win32::Foundation::HANDLE;
+  use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
+  use windows::Win32::System::Ole::CF_HDROP;
+  use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+  let mut out: Vec<std::path::PathBuf> = Vec::new();
+  unsafe {
+    if OpenClipboard(None).is_err() {
+      return out;
+    }
+    if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+      if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
+        let hdrop = HDROP(handle.0 as *mut core::ffi::c_void);
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        for i in 0..count.min(64) {
+          let len = DragQueryFileW(hdrop, i, None);
+          if len == 0 {
+            continue;
+          }
+          let mut buf = vec![0u16; (len + 1) as usize];
+          let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+          if got > 0 {
+            let path = String::from_utf16_lossy(&buf[..got as usize]);
+            out.push(std::path::PathBuf::from(path));
+          }
+        }
+        let _ = HANDLE(handle.0);
+      }
+    }
+    let _ = CloseClipboard();
+  }
+  out
+}
+
 #[allow(dead_code)]
 fn _consts() {
   let _ = (SC_MAXIMIZE, SC_RESTORE, WM_SYSCOMMAND, MINMAXINFO::default());
