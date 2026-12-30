@@ -198,6 +198,8 @@ export function ProviderLogo({ provider, size = 18, className = "" }: { provider
         alt={provider.shortName}
         className={`provider-logo ${cfg.fullBleed ? "full-bleed" : ""} ${className}`}
         style={{ width: size, height: size }}
+        loading="lazy"
+        decoding="async"
         draggable={false}
       />
     );
@@ -239,7 +241,7 @@ export function AccountAvatar({
   const inner = (
     <>
       {av ? (
-        <img src={av} alt="" className="avatar-img" draggable={false} />
+        <img src={av} alt="" className="avatar-img" loading="lazy" decoding="async" draggable={false} />
       ) : (
         <span className="avatar-text">{avatarText(acc)}</span>
       )}
@@ -379,7 +381,7 @@ export const GroupAvatarCells = React.memo(function GroupAvatarCells({
           }}
         >
           {c.avatarUrl ? (
-            <img src={c.avatarUrl} alt="" className="avatar-img" draggable={false} />
+            <img src={c.avatarUrl} alt="" className="avatar-img" loading="lazy" decoding="async" draggable={false} />
           ) : c.initial ? (
             <span className="group-avatar-initial">{c.initial}</span>
           ) : (

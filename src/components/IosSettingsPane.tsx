@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, getReplyNotifyHideDetail, getState, notifyInlineError, setReplyNotifyHideDetail, setState, useStore } from "../lib/store";
+import { acceptSnapshot, getReplyNotifyHideDetail, getState, notifyInlineError, setReplyNotifyHideDetail, setState, useStore, bumpLangEpoch } from "../lib/store";
 import { applyTheme } from "../lib/theme";
 import { requestLocalNotifyPermission } from "../lib/localNotify";
 import { getLanguage, setLanguage, t } from "../i18n";
@@ -201,10 +201,13 @@ function IosGeneralSub() {
             value={language}
             onChange={(ev) => {
               const next = ev.target.value === "en" ? "en" : "zh-CN";
-              setLanguage(next);
               setLang(next);
               void api.setAppLanguage(next).catch(() => {});
-              setState({});
+              // v39.7.5：英文词典按需加载——加载就绪后再整树刷新
+              void setLanguage(next).then(() => {
+                setLang(getLanguage());
+                bumpLangEpoch();
+              });
             }}
           >
             <option value="zh-CN">简体中文</option>
@@ -266,9 +269,9 @@ function IosAppearanceSub() {
 function IosAboutSub() {
   return (
     <div className="ios-settings-about">
-      <img src="/logos/app-logo.png" alt="" draggable={false} />
+      <img src="/logos/app-logo.png" alt="" loading="lazy" decoding="async" draggable={false} />
       <div className="ios-settings-about-name">Alan</div>
-      <div className="ios-settings-about-ver">v39.7.4</div>
+      <div className="ios-settings-about-ver">v39.7.5</div>
       <div>{t("iOS 纯协议版 · 消息 / 通讯录 / 同步 / 设置")}</div>
     </div>
   );
@@ -348,7 +351,7 @@ export function IosSettingsPane({
       <div className="ios-settings-card">
         <button type="button" className="ios-cell" onClick={() => onSub("about")}>
           <span className="ios-cell-label">{t("关于 Alan")}</span>
-          <span className="ios-cell-value">v39.7.4</span>
+          <span className="ios-cell-value">v39.7.5</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
       </div>

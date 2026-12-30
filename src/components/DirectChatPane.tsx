@@ -526,7 +526,7 @@ export function DirectChatPane({
           );
         })()
       ) : acc.avatarUrl ? (
-        <img src={acc.avatarUrl} alt="" className="msg-avatar-img" />
+        <img src={acc.avatarUrl} alt="" className="msg-avatar-img" loading="lazy" decoding="async" />
       ) : (
         <ProviderLogo provider={provider} size={22} />
       ),

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import type { AccountKey, GroupChatRecord } from "../types";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, closeModal, closeConfirm, useStore } from "../lib/store";
+import { acceptSnapshot, closeModal, useStore } from "../lib/store";
 import { localizeAccountAlias } from "../lib/quota";
 import { AccountAvatar, Modal } from "./common";
 import { t, tBackend } from "../i18n";
@@ -22,13 +22,18 @@ export function GroupModal({ group }: { group?: GroupChatRecord }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
+  // v39.7.5：已在群里的老成员（包括已退出 / 掉线的失效账号）仍保留在名单里，允许取消勾选踢出；
+  // 新加入的候选仍只显示已登录可用账号。
   const candidates = useMemo(() => {
     if (!snapshot) return [];
+    const selectedKeys = new Set(selected.map((m) => `${m.providerId}:${m.uuid}`));
     return snapshot.accounts.filter((a) => {
       const prov = snapshot.providers.find((p) => p.id === a.providerId);
-      return prov?.enabled && a.authState === "authenticated" && !(snapshot.accountErrors ?? []).some((e) => e.providerId === a.providerId && e.uuid === a.uuid);
+      if (!prov?.enabled) return false;
+      if (selectedKeys.has(`${a.providerId}:${a.uuid}`)) return true;
+      return a.authState === "authenticated" && !(snapshot.accountErrors ?? []).some((e) => e.providerId === a.providerId && e.uuid === a.uuid);
     });
-  }, [snapshot]);
+  }, [snapshot, selected]);
 
   if (!snapshot || modal.kind !== "group") return null;
   const editing = Boolean(group);
@@ -94,6 +99,9 @@ export function GroupModal({ group }: { group?: GroupChatRecord }) {
                   <AccountAvatar acc={acc} provider={prov} size={24} showLogo={false} />
                   <span className="member-pick-name">{localizeAccountAlias(acc.alias)}</span>
                   <span className="member-pick-tag">{prov?.shortName ?? acc.providerId}</span>
+                  {acc.authState !== "authenticated" ? (
+                    <span className="member-pick-tag logout">{t("已退出")}</span>
+                  ) : null}
                 </button>
               );
             })}
@@ -110,46 +118,5 @@ export function GroupModal({ group }: { group?: GroupChatRecord }) {
         </button>
       </div>
     </Modal>
-  );
-}
-
-export function ConfirmModal() {
-  const confirm = useStore((s) => s.confirm);
-  if (!confirm) return null;
-  const m = confirm;
-  return (
-    <div
-      className="modal-scrim helm-confirm-scrim"
-      role="presentation"
-      onMouseDown={(ev) => {
-        if (ev.target === ev.currentTarget) closeConfirm();
-      }}
-    >
-      <div className="modal-card helm-confirm-card" role="alertdialog" aria-modal="true" aria-label={m.title}>
-        <div className="modal-head">
-          <div className="modal-title">{m.title}</div>
-        </div>
-        <div className="modal-body">
-          <div className="confirm-msg">{m.message}</div>
-        </div>
-        <div className="modal-foot">
-          <button type="button" className="btn" onClick={closeConfirm}>
-            {t("取消")}
-          </button>
-          <button
-            type="button"
-            className={`btn ${m.danger ? "danger" : "primary"}`}
-            onClick={() => {
-              const run = m.onConfirm;
-              // 先关闭确认层（底下的设置 / 管理弹窗原样保留），再执行确认后的操作。
-              closeConfirm();
-              run();
-            }}
-          >
-            {m.confirmLabel}
-          </button>
-        </div>
-      </div>
-    </div>
   );
 }

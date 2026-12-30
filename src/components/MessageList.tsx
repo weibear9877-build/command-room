@@ -17,9 +17,10 @@ import {
   rememberCachedMediaUrl,
   releaseMediaBlobUrl,
   retainMediaBlobUrl,
+  trimMediaCachesForChatSwitch,
   type HelmMediaDragPayload,
 } from "../lib/media";
-import { formatChatDividerTime, formatFileBytes, shouldShowChatTimeDivider } from "../lib/format";
+import { formatChatDividerTime, formatFileBytes, monotonicMessageTimes, shouldShowChatTimeDivider } from "../lib/format";
 import { resolveCueAgentAvatar } from "../lib/cue";
 import { localizeAccountAlias, resolveAccountAvatarUrl } from "../lib/quota";
 import { renderMarkdown, stripInternalWidgetTags } from "../lib/markdown";
@@ -415,7 +416,7 @@ function MediaView({ item, providerId, accountUuid }: { item: GroupMediaAttachme
         </button>
         {lightbox && src ? (
           <div className="media-lightbox" onClick={() => setLightbox(false)}>
-            <img src={src} alt={name} draggable={false} />
+            <img src={src} alt={name} decoding="async" draggable={false} />
             <div className="media-lightbox-bar" onClick={(ev) => ev.stopPropagation()}>
               <span>{name}</span>
               <button type="button" className="btn sm" onClick={() => void download()}>
@@ -857,7 +858,7 @@ const MessageBubble = React.memo(function MessageBubble({
     const av = resolveCueAgentAvatar(cueAvatarPrefs, prof?.agentUid, senderLabel, prof?.isManus, prof);
     bubbleAvatar =
       av.kind === "img" ? (
-        <img src={av.src} alt="" className="msg-avatar-img" />
+        <img src={av.src} alt="" className="msg-avatar-img" loading="lazy" decoding="async" />
       ) : av.kind === "emoji" ? (
         <span className="msg-avatar-emoji" style={{ background: av.bg }}>
           {av.emoji}
@@ -874,7 +875,7 @@ const MessageBubble = React.memo(function MessageBubble({
       bubbleAvatar = (
         <span className="msg-member-avatar">
           {member.avatarUrl ? (
-            <img src={member.avatarUrl} alt="" className="msg-avatar-img" draggable={false} />
+            <img src={member.avatarUrl} alt="" className="msg-avatar-img" loading="lazy" decoding="async" draggable={false} />
           ) : (
             <span className="msg-avatar-initial" style={{ background: "var(--accent)" }}>
               {member.initial}
@@ -1003,7 +1004,7 @@ const MessageBubble = React.memo(function MessageBubble({
           ) : null}
           {!displayContent.trim() && media.length === 0 ? (
             isDeliveredNoReply ? (
-              <div className="msg-text neutral">{t("收到，主人")}</div>
+              <div className="msg-text">{t("收到，主人")}</div>
             ) : isManualStop ? (
               <div className="msg-text neutral">{t("已停止生成")}</div>
             ) : msg.status === "sending" ? (
@@ -1091,6 +1092,8 @@ const MessageBubble = React.memo(function MessageBubble({
 interface MessageRowProps {
   msg: GroupChatMessage;
   showDivider: boolean;
+  /** v39.7.5：展示用单调时间戳（防止回复时间戳早于/等于提问时间时时间分隔线倒挂）。 */
+  dividerMs: number;
   providerId: string;
   accountUuid: string;
   variant: "direct" | "group";
@@ -1207,6 +1210,7 @@ const MessageRow = React.memo(
   function MessageRow({
     msg,
     showDivider,
+    dividerMs,
     providerId,
     accountUuid,
     variant,
@@ -1239,7 +1243,7 @@ const MessageRow = React.memo(
       <React.Fragment>
         {showDivider ? (
           <div className="chat-time-divider">
-            <span>{formatChatDividerTime(msg.createdAtMs)}</span>
+            <span>{formatChatDividerTime(dividerMs)}</span>
           </div>
         ) : null}
         <MessageBubble
@@ -1277,6 +1281,7 @@ const MessageRow = React.memo(
   },
   (prev, next) =>
     prev.showDivider === next.showDivider &&
+    prev.dividerMs === next.dividerMs &&
     prev.providerId === next.providerId &&
     prev.accountUuid === next.accountUuid &&
     prev.variant === next.variant &&
@@ -1369,6 +1374,8 @@ export function MessageList({
   const [olderCursor, setOlderCursor] = useState<number>(historyStart);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const ownerRef = useRef(owner);
+  // v39.7.5：群聊成员头像视图缓存（切会话时清空）
+  const memberCacheRef = useRef(new Map<string, GroupMemberView>());
   const atBottomRef = useRef(true);
   const prevCountRef = useRef(0);
   const prevTailRef = useRef("");
@@ -1550,6 +1557,9 @@ export function MessageList({
       setMultiMode(false);
       setMultiIds(new Set());
       setPendingDelete(null);
+      // v39.7.5：切走会话 → 释放旧会话的 older 历史引用与不再需要的媒体预览缓存（引用中的图片不破坏）。
+      memberCacheRef.current.clear();
+      trimMediaCachesForChatSwitch();
     } else {
       setOlderCursor((cur) => (cur > historyStart ? cur : historyStart));
     }
@@ -1565,7 +1575,6 @@ export function MessageList({
 
   // v36.1：群聊里按每条消息的 sender（providerId + uuid）解析实际回复成员；按内容签名缓存稳定引用，
   // 让 React.memo 的历史消息行在流式刷新时跳过重绘。
-  const memberCacheRef = useRef(new Map<string, GroupMemberView>());
   const memberFor = (msg: GroupChatMessage): GroupMemberView | undefined => {
     if (variant !== "group") return undefined;
     const sender = msg.sender;
@@ -1861,6 +1870,9 @@ export function MessageList({
   };
 
   const visible = windowed.visible;
+  // v39.7.5：渲染顺序严格保持消息数组的因果顺序（绝不按时间排序），时间分隔线改用单调时间戳——
+  // 即使某条回复的 createdAtMs 早于或等于它的用户提问，也绝不会跑到提问上方或插入错乱的分隔线。
+  const shownTimes = useMemo(() => monotonicMessageTimes(visible), [visible]);
   let prevMs: number | null = null;
 
   if (messages.length === 0) {
@@ -1907,14 +1919,16 @@ export function MessageList({
           <div className="chat-empty-desc">{t("关键词「{0}」无命中结果。", searchQuery)}</div>
         </div>
       ) : null}
-      {visible.map((msg) => {
-        const showDivider = shouldShowChatTimeDivider(prevMs, msg.createdAtMs);
-        prevMs = msg.createdAtMs;
+      {visible.map((msg, idx) => {
+        const shownMs = shownTimes[idx] ?? msg.createdAtMs;
+        const showDivider = shouldShowChatTimeDivider(prevMs, shownMs);
+        prevMs = shownMs;
         return (
           <MessageRow
             key={msg.id}
             msg={msg}
             showDivider={showDivider}
+            dividerMs={shownMs}
             providerId={providerId}
             accountUuid={accountUuid}
             variant={variant}

@@ -1009,7 +1009,7 @@ export function Stage() {
       <main className="stage">
         <div className="stage-empty helm-rest">
           <div className="helm-rest-inner">
-            <img src="/logos/app-logo.png" alt="" className="helm-rest-logo" draggable={false} />
+            <img src="/logos/app-logo.png" alt="" className="helm-rest-logo" loading="lazy" decoding="async" draggable={false} />
             <div className="helm-rest-name">Alan</div>
           </div>
         </div>

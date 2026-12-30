@@ -18,6 +18,7 @@ import {
   useStore,
   type ReplySoundPresetId,
   type SettingsSection,
+  bumpLangEpoch,
 } from "../lib/store";
 import { applyTheme } from "../lib/theme";
 import { requestLocalNotifyPermission } from "../lib/localNotify";
@@ -368,10 +369,13 @@ function GeneralPane({ onSaved }: { onSaved: () => void }) {
             value={language}
             onChange={(ev) => {
               const next = ev.target.value === "en" ? "en" : "zh-CN";
-              setLanguage(next);
               setLang(next);
               void api.setAppLanguage(next).catch(() => {});
-              setState({});
+              // v39.7.5：英文词典按需加载——加载就绪后再整树刷新，避免首帧闪中文
+              void setLanguage(next).then(() => {
+                setLang(getLanguage());
+                bumpLangEpoch();
+              });
             }}
           >
             <option value="zh-CN">简体中文</option>
@@ -1105,7 +1109,7 @@ export function MediaCachePane({ hideDirectory = false }: { hideDirectory?: bool
               ? (() => {
                   const kind = previewKindOf(previewFile);
                   const dataUrl = `data:${previewPayload.mimeType || "application/octet-stream"};base64,${previewPayload.dataBase64}`;
-                  if (kind === "image") return <img className="mc-preview-image" src={dataUrl} alt={previewFile.filename} />;
+                  if (kind === "image") return <img className="mc-preview-image" src={dataUrl} alt={previewFile.filename} decoding="async" />;
                   if (kind === "video") return <video className="mc-preview-video" src={dataUrl} controls playsInline preload="metadata" />;
                   if (kind === "audio") return <audio className="mc-preview-audio" src={dataUrl} controls preload="metadata" />;
                   if (kind === "pdf") return <iframe className="mc-preview-frame" src={dataUrl} title={previewFile.filename} />;
@@ -1299,7 +1303,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Alan v39.7.4</div>
+          <div className="settings-nav-footer">Alan v39.7.5</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

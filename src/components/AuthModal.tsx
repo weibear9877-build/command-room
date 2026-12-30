@@ -89,7 +89,7 @@ function XiaodouLogin({ acc, onError, isIos }: { acc: AccountRecord; onError: (m
       />
       {tab === "qr" ? (
         <div className="xd-qr-box">
-          {qr?.qrDataUrl ? <img src={qr.qrDataUrl} alt="" className="xd-qr-img" /> : <div className="xd-qr-ph">{qrLoading ? <Spinner /> : null}</div>}
+          {qr?.qrDataUrl ? <img src={qr.qrDataUrl} alt="" className="xd-qr-img" decoding="async" /> : <div className="xd-qr-ph">{qrLoading ? <Spinner /> : null}</div>}
           <div className="auth-hint">{qrState || t("请使用小豆 App 扫码登录")}</div>
           <button type="button" className="btn sm" onClick={() => void startQr()}>
             {t("刷新二维码")}
@@ -530,7 +530,7 @@ export function AuthModal() {
       <div className="modal-head">
         <div className="modal-title">
           <span className="modal-title-avatar">
-            {acc.avatarUrl ? <img src={acc.avatarUrl} alt="" /> : <span>{Array.from(acc.alias || "A")[0]?.toUpperCase()}</span>}
+            {acc.avatarUrl ? <img src={acc.avatarUrl} alt="" loading="lazy" decoding="async" /> : <span>{Array.from(acc.alias || "A")[0]?.toUpperCase()}</span>}
           </span>
           <span>{title}</span>
         </div>

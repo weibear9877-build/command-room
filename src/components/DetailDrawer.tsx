@@ -20,6 +20,7 @@ import {
 import { formatLocalDateTime } from "../lib/format";
 import { formatAccountLaunchLangLabel } from "../lib/launchLang";
 import { forceResyncCurrentFp } from "../lib/fp";
+import { kickGroupMember } from "../lib/groupMembers";
 import { QuotaCard, PresenceDot } from "./common";
 import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
@@ -100,11 +101,22 @@ export function DetailDrawer({
             {group.members.map((m) => {
               const acc = snapshot.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid);
               const prov = snapshot.providers.find((p) => p.id === m.providerId);
+              const offline = acc ? acc.authState !== "authenticated" : false;
               return (
                 <div key={`${m.providerId}:${m.uuid}`} className="drawer-member-row">
                   <span className="drawer-member-avatar">{acc ? Array.from(localizeAccountAlias(acc.alias))[0]?.toUpperCase() : "?"}</span>
-                  <span className="drawer-member-name">{acc ? localizeAccountAlias(acc.alias) : m.uuid}</span>
+                  <span className={`drawer-member-name${offline ? " offline" : ""}`}>{acc ? localizeAccountAlias(acc.alias) : m.uuid}</span>
+                  {offline ? <span className="drawer-member-tag logout">{t("已退出")}</span> : null}
                   <span className="drawer-member-tag">{prov?.shortName ?? m.providerId}</span>
+                  <button
+                    type="button"
+                    className="drawer-member-kick"
+                    title={group.members.length <= 1 ? t("群聊至少需要保留 1 个成员") : t("移出该成员")}
+                    aria-label={t("移出该成员")}
+                    onClick={() => kickGroupMember(snapshot, group, m)}
+                  >
+                    ×
+                  </button>
                 </div>
               );
             })}

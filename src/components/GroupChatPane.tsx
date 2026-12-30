@@ -6,6 +6,7 @@ import { useIosEdgeSwipe } from "../lib/ios";
 import { formatChatDividerTime } from "../lib/format";
 import { localizeAccountAlias } from "../lib/quota";
 import { buildQuotedContent, type QuotedMessage } from "../lib/replyQuote";
+import { kickGroupMember } from "../lib/groupMembers";
 import { MessageList } from "./MessageList";
 import { Composer } from "./Composer";
 import { AccountAvatar, GroupAvatar, IconButton, ProviderLogo, Segmented } from "./common";
@@ -362,6 +363,21 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
               <ProviderLogo provider={prov} size={14} />
             )}
             <span>{acc ? localizeAccountAlias(acc.alias) : m.uuid}</span>
+            {snapshot.platform === "ios" ? (
+              // v39.7.5：iOS 群详情对应位置（顶部成员条）——每位成员一个轻量 × 一键移出（至少保留 1 人保护）。
+              <button
+                type="button"
+                className="member-chip-kick"
+                title={group.members.length <= 1 ? t("群聊至少需要保留 1 个成员") : t("移出该成员")}
+                aria-label={t("移出该成员")}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  kickGroupMember(snapshot, group, m);
+                }}
+              >
+                ×
+              </button>
+            ) : null}
           </span>
         );
       })}

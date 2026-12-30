@@ -39,7 +39,7 @@ export function CueAgentAvatar({
   size?: number;
 }) {
   const av = resolveCueAgentAvatar(prefs, uid, name, isManus, official);
-  if (av.kind === "img") return <img src={av.src} alt="" className="cue-agent-avatar-img" style={{ width: size, height: size }} draggable={false} />;
+  if (av.kind === "img") return <img src={av.src} alt="" className="cue-agent-avatar-img" style={{ width: size, height: size }} loading="lazy" decoding="async" draggable={false} />;
   if (av.kind === "emoji")
     return (
       <span className="cue-avatar-emoji" style={{ background: av.bg, width: size, height: size, fontSize: size * 0.55 }}>
@@ -98,7 +98,7 @@ export function CueAvatarPicker({
             >
               <span className="cue-avatar-preset-img">
                 {p.img ? (
-                  <img src={p.img} alt="" draggable={false} />
+                  <img src={p.img} alt="" loading="lazy" decoding="async" draggable={false} />
                 ) : (
                   <span className="cue-avatar-emoji" style={{ background: p.bg ?? "#3b82f6" }}>
                     {p.emoji}
@@ -114,7 +114,7 @@ export function CueAvatarPicker({
         <div className="cue-mascot-combo-head">
           <span className="cue-mascot-combo-title">{t("官方吉祥物 DIY · 底色 / 身形 / 表情")}</span>
           <span className="cue-mascot-combo-preview">
-            <img src={buildCueMascotDataUrl(mascot.color, mascot.shape, mascot.face)} alt="" draggable={false} />
+            <img src={buildCueMascotDataUrl(mascot.color, mascot.shape, mascot.face)} alt="" loading="lazy" decoding="async" draggable={false} />
           </span>
           <button
             type="button"
@@ -150,7 +150,7 @@ export function CueAvatarPicker({
                 title={sp.label}
                 onClick={() => setMascot((m) => ({ ...m, shape: sp.idx }))}
               >
-                <img src={buildCueMascotDataUrl(mascot.color, sp.idx, mascot.face)} alt="" draggable={false} />
+                <img src={buildCueMascotDataUrl(mascot.color, sp.idx, mascot.face)} alt="" loading="lazy" decoding="async" draggable={false} />
               </button>
             ))}
           </div>
@@ -166,7 +166,7 @@ export function CueAvatarPicker({
                 title={fc.label}
                 onClick={() => setMascot((m) => ({ ...m, face: fc.idx }))}
               >
-                <img src={buildCueMascotDataUrl(mascot.color, mascot.shape, fc.idx)} alt="" draggable={false} />
+                <img src={buildCueMascotDataUrl(mascot.color, mascot.shape, fc.idx)} alt="" loading="lazy" decoding="async" draggable={false} />
               </button>
             ))}
           </div>
