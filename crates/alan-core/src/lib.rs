@@ -11,6 +11,7 @@ mod group_transport;
 mod im_channel;
 #[cfg(desktop)]
 mod mcp_bridge;
+pub mod mailbox;
 mod native_drag;
 mod note_agent;
 mod observability;
