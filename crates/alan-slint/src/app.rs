@@ -76,6 +76,8 @@ pub struct NativeUiPrefs {
   pub sound_preset: Option<String>,
   #[serde(default)]
   pub sidebar_collapsed: Option<bool>,
+  #[serde(default)]
+  pub show_dock: Option<bool>,
 }
 
 fn prefs_path(dir: &Path) -> PathBuf {
@@ -295,6 +297,9 @@ pub struct AppState {
   pub setup_section: String,
   pub setup_collapsed: HashSet<String>,
   pub prev_rail: i32,
+  pub drawer_open: bool,
+  pub drawer_slot: usize,
+  pub platform_filter: Option<String>,
   pub boot_loading: bool,
   pub boot_error: String,
   pub app_toast: Option<(String, Instant)>,
@@ -417,6 +422,9 @@ impl AppState {
       setup_section: String::new(),
       setup_collapsed: HashSet::new(),
       prev_rail: 0,
+      drawer_open: false,
+      drawer_slot: 0,
+      platform_filter: None,
       boot_loading: true,
       boot_error: String::new(),
       app_toast: None,
@@ -483,6 +491,7 @@ struct UiHandles {
   menu_sig: String,
   dlg_sig: String,
   setup_rows_sig: String,
+  drawer_sig: String,
   media_imgs: HashMap<String, slint::Image>,
 }
 
@@ -506,6 +515,7 @@ pub fn boot(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       menu_sig: String::new(),
       dlg_sig: String::new(),
       setup_rows_sig: String::new(),
+      drawer_sig: String::new(),
       media_imgs: HashMap::new(),
     });
   });
@@ -1872,10 +1882,12 @@ fn route_label(snap: &Value, acc: &Value) -> String {
         .and_then(|arr| arr.iter().find(|n| jstr(n, "id") == node_id))
         .map(|n| jstr(n, "name").to_string());
       if let Some(n) = node_name {
-        return format!("{pool_name} · {n}");
+        let short_n: String = n.split('|').next().unwrap_or(&n).chars().take(10).collect();
+        return format!("{pool_name} · {short_n}");
       }
     }
-    return pool_name;
+    // TL-01 短标签：池名截 8 字
+    return pool_name.chars().take(8).collect();
   }
   let _ = (uuid, pid);
   let proxy = jstr(acc, "proxyUrl").trim();
@@ -2282,6 +2294,12 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
         });
       }
     }
+    if let Some(pf) = &g.state.platform_filter {
+      if !q.is_empty() || true {
+        let pf2 = pf.clone();
+        convs.retain(|c| c.is_group || c.provider == pf2);
+      }
+    }
     convs.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.last_ts.cmp(&a.last_ts)));
     for c in &convs {
       let parsed = split_slot_key(&c.key);
@@ -2326,7 +2344,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
         checked: false,
         badge: SharedString::default(),
         removable: false,
-        is_cue: false,
+        is_cue: !c.is_group && parsed.1 == "cue",
         sub: SharedString::default(),
         time: SharedString::from(c.time.clone()),
         quota_bar: -1,
@@ -2519,6 +2537,11 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
           provider_label(pid).to_string()
         }
       };
+      if let Some(pf) = &g.state.platform_filter {
+        if pf != pid {
+          continue;
+        }
+      }
       let group_accounts: Vec<&Value> = accounts
         .iter()
         .filter(|a| jstr(a, "providerId") == pid)
@@ -3226,6 +3249,155 @@ fn sig_nav(items: &[NavItem]) -> u64 {
   h
 }
 
+/// TL-02 Cookie 到期文案（对齐 quota.ts formatCookieExpiry）
+fn cookie_expiry_text(acc: &Value) -> String {
+  let pid = jstr(acc, "providerId");
+  if pid == "pickle" || jstr(acc, "authState") == "logged_out" {
+    return "—".to_string();
+  }
+  if jb(acc, "cookieSessionOnly") {
+    return "仅本次会话有效".to_string();
+  }
+  let exp = acc.get("cookieExpiresAtMs").and_then(Value::as_u64).unwrap_or(0);
+  if exp == 0 {
+    return "未知".to_string();
+  }
+  let now = now_ms();
+  if exp <= now {
+    return "Cookie 已过期".to_string();
+  }
+  let ms = exp - now;
+  let days = ms / 86_400_000;
+  if days >= 365 {
+    format!("约 {} 年", days / 365)
+  } else if days >= 1 {
+    format!("剩 {days} 天")
+  } else {
+    let hrs = ms / 3_600_000;
+    if hrs >= 1 {
+      format!("剩 {hrs} 小时")
+    } else {
+      format!("剩 {} 分钟", (ms / 60_000).max(1))
+    }
+  }
+}
+
+/// DetailDrawer（298px）模型：账号 / 群聊详情与操作（对齐 v39.7.5 DetailDrawer.tsx）
+fn build_drawer(st: &AppState, snap: &Value) -> (String, String, Vec<SetupRow>) {
+  let mut rows: Vec<SetupRow> = Vec::new();
+  let slot = st.drawer_slot.clamp(0, 3);
+  let Some(key) = st.slots[slot].clone() else {
+    return ("详情".to_string(), String::new(), rows);
+  };
+  let (kind, a, b) = split_slot_key(&key);
+  match kind {
+    'g' => {
+      let Some(g) = snap_group(snap, &a) else {
+        return ("群聊详情".to_string(), String::new(), rows);
+      };
+      let name = {
+        let n = jstr(g, "name");
+        if n.is_empty() { "群聊".to_string() } else { n.to_string() }
+      };
+      let members = g.get("members").and_then(Value::as_array).cloned().unwrap_or_default();
+      let hs = snap
+        .get("historyStarts")
+        .and_then(|h| h.get(format!("group:{a}")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+      let msgs = g.get("messages").and_then(Value::as_array).map(|x| x.len()).unwrap_or(0) + hs;
+      let wf = match jstr(g, "workflowMode") {
+        "review" => "串行交叉评审",
+        "a2a_relay" => "接力协同 (A2A)",
+        "commander" => "指挥官派活",
+        _ => "并行广播",
+      };
+      let skills = g
+        .get("sharedSkills")
+        .and_then(Value::as_array)
+        .map(|x| x.len())
+        .or_else(|| g.get("skills").and_then(Value::as_array).map(|x| x.len()))
+        .unwrap_or(0);
+      rows.push(srow(0, "sec_info", "会话信息", "", "", false, false));
+      rows.push(srow(3, "g_name", "群聊名称", "", &name, false, false));
+      rows.push(srow(3, "g_wf", "工作流", "", wf, false, false));
+      rows.push(srow(3, "g_members", "成员数量", "", &format!("{} 人", members.len()), false, false));
+      rows.push(srow(3, "g_msgs", "消息数量", "", &format!("{msgs} 条"), false, false));
+      rows.push(srow(3, "g_skills", "共享技能", "", &format!("已启用 {skills} 个"), false, false));
+      rows.push(srow(0, "sec_members", "群成员", "", "", false, false));
+      for m in &members {
+        let pid = jstr(m, "providerId");
+        let uuid = jstr(m, "uuid");
+        let acc = snap_account(snap, &pid, &uuid);
+        let nm = acc.map(alias_of).unwrap_or_else(|| format!("{pid}:{}", uuid.chars().take(6).collect::<String>()));
+        let off = acc.map(|x| jstr(x, "authState") == "logged_out").unwrap_or(true);
+        let sub = format!("{} · {}", provider_short(snap, &pid), if off { "已退出" } else { "在线" });
+        rows.push(srow(2, &format!("m:{pid}:{uuid}"), &nm, &sub, "", false, false));
+      }
+      rows.push(srow(0, "sec_gops", "群操作", "", "", false, false));
+      rows.push(srow(4, &format!("grp:rename:{a}"), "编辑群名与成员…", "", "", false, false));
+      rows.push(srow(4, &format!("grp:workflow:{a}"), "切换工作流…", "", "", false, false));
+      rows.push(srow(6, &format!("grp:clear:{a}"), "清空群聊记录…", "", "", false, false));
+      rows.push(srow(6, &format!("grp:delete:{a}"), "删除群聊…", "", "", false, false));
+      (name, "群聊详情".to_string(), rows)
+    }
+    'a' => {
+      let Some(acc) = snap_account(snap, &a, &b) else {
+        return ("账号详情".to_string(), String::new(), rows);
+      };
+      let alias = alias_of(acc);
+      let auth = jstr(acc, "authState");
+      let platform = jstr(snap, "platform");
+      let native = uses_native_direct_stage(acc, platform);
+      let presence = resolve_presence(snap, acc);
+      let pres_lbl = match presence {
+        1 => "在线",
+        2 => "额度偏低",
+        3 => "已限额",
+        4 => "离线 / 异常",
+        _ => "待检测",
+      };
+      let (qlabel, _) = quota_line(acc, auth);
+      rows.push(srow(0, "sec_acc", "账号", "", "", false, false));
+      rows.push(srow(3, "a_name", "备注名称", "", &alias, false, false));
+      rows.push(srow(3, "a_mode", "运行模式", "", if native { "协议会话" } else { "网页隔离" }, false, false));
+      rows.push(srow(3, "a_state", "账号状态", "", pres_lbl, false, false));
+      if !qlabel.is_empty() {
+        rows.push(srow(3, "a_quota", "额度", "", &qlabel, false, false));
+      }
+      rows.push(srow(3, "a_cookie", "Cookie 到期", "", &cookie_expiry_text(acc), false, false));
+      let added = acc.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0);
+      if added > 0 {
+        rows.push(srow(3, "a_added", "添加时间", "", &format_conv_time(added), false, false));
+      }
+      rows.push(srow(0, "sec_net", "网络与环境", "", "", false, false));
+      rows.push(srow(3, "a_route", "代理路由", "", &route_label(snap, acc), false, false));
+      let tz0 = acc.get("timezone").and_then(Value::as_str).unwrap_or("");
+      rows.push(srow(3, "a_tz", "时区", "", if tz0.is_empty() { "跟随代理 / 系统" } else { tz0 }, false, false));
+      rows.push(srow(3, "a_lang", "语言", "", &lang_label(acc), false, false));
+      let seed = st.fp_states.get(&b).and_then(|v| v.get("seed")).and_then(Value::as_u64).unwrap_or(0);
+      let fp_text = if seed > 0 { format!("FP #{seed}") } else { "—".to_string() };
+      rows.push(srow(3, "a_fp", "指纹种子", "", &fp_text, false, false));
+      rows.push(srow(0, "sec_aops", "账号操作", "", "", false, false));
+      rows.push(srow(4, &format!("acct:edit:{key}"), "编辑账号（备注 / 代理 / 时区 / 语言）…", "", "", false, false));
+      if supports_lightweight_mode(acc, platform) {
+        rows.push(srow(4, &format!("acct:mode:{key}"), if native { "切回网页模式" } else { "切到协议模式" }, "", "", false, false));
+      }
+      rows.push(srow(4, &format!("acct:auth:{key}"), "登录 / 重新授权…", "", "", false, false));
+      rows.push(srow(4, &format!("acct:reload:{key}"), "刷新网页 / 重新检测状态", "", "", false, false));
+      if is_web_capable_provider(&a) {
+        rows.push(srow(4, &format!("acct:open-win:{key}"), "打开 / 置顶浏览器窗口", "", "", false, false));
+        rows.push(srow(4, &format!("acct:sleep:{key}"), "休眠释放内存", "", "", false, false));
+        rows.push(srow(4, &format!("acct:rotate:{key}"), "换新指纹", "", "", false, false));
+      }
+      rows.push(srow(4, &format!("acct:cookie:{key}"), "复制 Cookie", "", "", false, false));
+      rows.push(srow(6, &format!("acct:remove:{key}"), "清除该账号数据…", "", "", false, false));
+      (alias, provider_short(snap, &a), rows)
+    }
+    _ => ("详情".to_string(), String::new(), rows),
+  }
+}
+
 fn setup_sections_for(st: &AppState, is_sync: bool) -> (Vec<NavItem>, String) {
   let cur = st.setup_section.as_str();
   let defs: &[(&str, &str)] = if is_sync {
@@ -3415,6 +3587,15 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
     };
     let sbw = st.prefs.sidebar_width.unwrap_or(278.0).clamp(120.0, 420.0);
     let sb_collapsed = st.prefs.sidebar_collapsed.unwrap_or(false);
+    let drawer_open = st.drawer_open;
+    let drawer_sig = format!("{}:{}", drawer_open, st.drawer_slot);
+    let (drawer_title, drawer_sub, drawer_rows) = if drawer_open {
+      build_drawer(&st, &snap)
+    } else {
+      (String::new(), String::new(), Vec::new())
+    };
+    let drawer_rows_sig = sig_setup(&drawer_rows);
+    let show_dock = st.prefs.show_dock.unwrap_or(true);
     let boot_loading = st.boot_loading;
     let boot_error = st.boot_error.clone();
     let app_toast_text = match &st.app_toast {
@@ -3448,6 +3629,49 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
 
     ui.set_sidebar_width(sbw);
     ui.set_sidebar_collapsed(sb_collapsed);
+    ui.set_show_dock(show_dock);
+    // Dock 平台过滤按钮（日常平台 muse/hark/cue 优先，最多 4 个有账号的平台）
+    let dock_items: Vec<NavItem> = {
+      let mut v: Vec<String> = Vec::new();
+      if let Some(accs) = snap.get("accounts").and_then(Value::as_array) {
+        for a in accs {
+          let pid = jstr(a, "providerId").to_string();
+          if !pid.is_empty() && !v.contains(&pid) {
+            v.push(pid);
+          }
+        }
+      }
+      let mut ordered: Vec<String> = Vec::new();
+      for fav in ["muse", "hark", "cue"] {
+        if v.iter().any(|x| x == fav) {
+          ordered.push(fav.to_string());
+        }
+      }
+      for p in v {
+        if !ordered.contains(&p) {
+          ordered.push(p);
+        }
+      }
+      ordered.truncate(4);
+      ordered
+        .iter()
+        .map(|pid| NavItem {
+          id: SharedString::from(pid.clone()),
+          label: SharedString::from(provider_short(&snap, pid)),
+          active: st.platform_filter.as_deref() == Some(pid.as_str()),
+        })
+        .collect()
+    };
+    let dock_all_active = st.platform_filter.is_none();
+    ui.set_dock_items(ModelRc::new(VecModel::from(dock_items)));
+    ui.set_dock_all_active(dock_all_active);
+    ui.set_drawer_open(drawer_open);
+    ui.set_drawer_title(SharedString::from(drawer_title));
+    ui.set_drawer_sub(SharedString::from(drawer_sub));
+    if h.drawer_sig != format!("{drawer_sig}:{:x}", drawer_rows_sig) {
+      h.drawer_sig = format!("{drawer_sig}:{:x}", drawer_rows_sig);
+      ui.set_drawer_rows(ModelRc::new(VecModel::from(drawer_rows)));
+    }
     ui.set_boot_loading(boot_loading);
     ui.set_boot_error(SharedString::from(boot_error));
     ui.set_app_toast_text(SharedString::from(app_toast_text));
@@ -3881,25 +4105,8 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if kind != 'a' || pid != "cue" {
         return;
       }
-      let agent = {
-        let st = ctx.state.lock().unwrap();
-        let Some(snap) = st.snapshot.as_ref() else { return };
-        let Some(acc) = snap_account(snap, &pid, &uuid) else { return };
-        let agents = acc.get("cueAgents").and_then(Value::as_array).cloned().unwrap_or_default();
-        let active_uid = acc.get("activeCueAgentUid").and_then(Value::as_str).unwrap_or("");
-        let active = agents
-          .iter()
-          .find(|a| jstr(a, "agentUid") == active_uid && !active_uid.is_empty())
-          .or_else(|| agents.iter().find(|a| !jb(a, "isChannel")))
-          .or_else(|| agents.first())
-          .cloned();
-        active.map(|a| (jstr(&a, "agentUid").to_string(), jstr(&a, "name").to_string()))
-      };
-      if let Some((agent_uid, agent_name)) = agent {
-        open_avatar_picker(&ctx, &agent_uid, &agent_name);
-      } else {
-        toast(&ctx, "该 Cue 账号还没有可用 Agent，先点「新对话 / 同步」");
-      }
+      // IX-29：Cue 头像点击 → 先列该账号所有 Agent（当前头像 + 换头像 ›），再进头像选择器
+      handle_menu_item(&ctx, &format!("cue:avatar:{pid}:{uuid}"));
     });
   }
   {
@@ -4634,13 +4841,13 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_detail_open(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
-      let Some(key) = key else { return };
-      let (kind, gid, _) = split_slot_key(&key);
-      if kind != 'g' {
-        return;
+      {
+        let mut st = ctx.state.lock().unwrap();
+        let same = st.drawer_open && st.drawer_slot == s;
+        st.drawer_open = !same;
+        st.drawer_slot = s;
       }
-      open_group_detail(&ctx, &gid);
+      refresh_now(&ctx);
     });
   }
   {
@@ -6182,6 +6389,63 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         st.prefs_dirty = true;
       }
       refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_dock_click(move |id| {
+      let id_s = id.to_string();
+      match id_s.as_str() {
+        "settings" => {
+          let mut st = ctx.state.lock().unwrap();
+          if st.rail != 2 && st.rail != 3 {
+            st.prev_rail = st.rail;
+          }
+          st.rail = 3;
+        }
+        "all" => {
+          ctx.state.lock().unwrap().platform_filter = None;
+        }
+        other => {
+          let mut st = ctx.state.lock().unwrap();
+          if st.platform_filter.as_deref() == Some(other) {
+            st.platform_filter = None;
+          } else {
+            st.platform_filter = Some(other.to_string());
+          }
+          if st.rail == 2 || st.rail == 3 {
+            st.rail = 0;
+          }
+        }
+      }
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_dock_more(move |x, y| {
+      open_quick_add_menu(&ctx, x, y);
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_drawer_close(move || {
+      {
+        let mut st = ctx.state.lock().unwrap();
+        st.drawer_open = false;
+      }
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_drawer_action(move |val| {
+      let v = val.to_string();
+      if v.starts_with("grp:") || v.starts_with("acct:") {
+        handle_menu_item(&ctx, &v);
+        refresh_now(&ctx);
+      }
     });
   }
   {
@@ -8816,6 +9080,7 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   let dark_now = st.prefs.theme.as_deref() == Some("dark");
   r.push(srow_g("appearance", 4, "set_theme_light", "浅色主题", "", if !dark_now { "当前" } else { "" }, false, false));
   r.push(srow_g("appearance", 4, "set_theme_dark", "深色主题", "", if dark_now { "当前" } else { "" }, false, false));
+  r.push(srow_g("appearance", 2, "set_show_dock", "显示底部 Dock 栏", "底部 72px 浮动 Dock：全部 / 平台过滤 / 更多 / 设置", "", st.prefs.show_dock.unwrap_or(true), false));
   r.push(srow_g("appearance", 4, "proto_font_pick", "协议聊天字体", "作用于协议聊天 / 群聊所有气泡正文（对齐 v39.7.5 15 种预设 + 自定义字体）", &proto_font_family_label(st), false, false));
   r.push(srow_g("appearance", 4, "proto_size_pick", "协议聊天字号", "12 – 24px（默认 14px）", &format!("{}px", proto_font_size_clamped(st)), false, false));
 
@@ -9301,6 +9566,10 @@ fn handle_setup_toggle(ctx: &Arc<AppCtx>, id: &str, on: bool) {
   st.setup_toggles.insert(id.to_string(), on);
   if id == "set_notify_hide" {
     st.prefs.notify_hide_detail = Some(on);
+    st.prefs_dirty = true;
+  }
+  if id == "set_show_dock" {
+    st.prefs.show_dock = Some(on);
     st.prefs_dirty = true;
   }
   drop(st);
