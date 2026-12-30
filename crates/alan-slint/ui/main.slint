@@ -310,6 +310,14 @@ export global App {
     in-out property <image> cue-img-6;
     in-out property <image> cue-img-7;
 
+    // 会话内搜索条（Ctrl+F / 顶栏放大镜；仅当前格过滤消息气泡正文）
+    in-out property <bool> chat-search-open: false;
+    in-out property <string> chat-search-text: "";
+    in-out property <int> chat-search-count: 0;
+    callback chat-search-input(string);
+    callback chat-search-toggle();
+    callback chat-search-close();
+
     pure callback to-transfer(string) -> data-transfer;
     pure callback transfer-key(data-transfer) -> string;
 }
@@ -2901,6 +2909,23 @@ component Pane inherits Rectangle {
 
                 Rectangle { horizontal-stretch: 1; background: transparent; }
 
+                // 会话内搜索按钮（对齐 v39.7.5 hdr-sec2 搜索图标）
+                if (root.s.kind == 1 || root.s.kind == 2) && (root.active || App.layout-mode > 1) : Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 7px;
+                    background: App.chat-search-open ? Theme.bg-active : (sbtn.has-hover ? Theme.bg-hover : transparent);
+                    GlyphIcon {
+                        x: (parent.width - 13px) / 2;
+                        y: (parent.height - 13px) / 2;
+                        d: "M11 4a7 7 0 100 14 7 7 0 000-14zM16 16l4.5 4.5";
+                        tint: App.chat-search-open ? Theme.accent : Theme.text-2;
+                        sz: 13px;
+                        sw: 1.9px;
+                    }
+                    sbtn := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { App.chat-search-toggle(); } }
+                }
+
                 // 空位：右上 + 选号 胶囊
                 if root.s.kind == 0 && root.show-pick-dot : Rectangle {
                     height: 24px;
@@ -3285,6 +3310,57 @@ component Pane inherits Rectangle {
 
             VerticalLayout {
                 spacing: 0;
+
+                // 会话内搜索条（v39.7.5 聊天搜索条）
+                if App.chat-search-open && (root.s.kind == 1 || root.s.kind == 2) : Rectangle {
+                    height: 44px;
+                    background: Theme.bg-canvas;
+                    Rectangle {
+                        x: 12px;
+                        y: 4px;
+                        width: parent.width - 24px;
+                        height: 36px;
+                        border-radius: 10px;
+                        background: Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        HorizontalLayout {
+                            x: 10px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            spacing: 6px;
+                            alignment: center;
+                            GlyphIcon {
+                                d: "M11 4a7 7 0 100 14 7 7 0 000-14zM16 16l4.5 4.5";
+                                tint: Theme.text-3;
+                                sz: 13px;
+                                sw: 1.9px;
+                            }
+                            TextInput {
+                                horizontal-stretch: 1;
+                                height: 28px;
+                                font-size: 12.5px;
+                                color: Theme.text;
+                                placeholder-text: "搜索本条对话…";
+                                text: App.chat-search-text;
+                                edited(t) => { App.chat-search-input(t); }
+                            }
+                            if App.chat-search-text != "" : Text {
+                                text: "\{App.chat-search-count} 条";
+                                font-size: 10.5px;
+                                color: Theme.text-3;
+                                vertical-alignment: center;
+                            }
+                            IconBtn {
+                                glyph: "\u{E8BB}";
+                                fs: 10px;
+                                width: 24px;
+                                height: 24px;
+                                clicked => { App.chat-search-close(); }
+                            }
+                        }
+                    }
+                }
 
                 // 多选模式顶部 sticky 操作条（v39.7.5 .msg-multi-bar）
                 if root.s.multi : Rectangle {
