@@ -863,7 +863,7 @@ component DesktopRail inherits Rectangle {
         Rectangle { height: 6px; background: transparent; }
         RailButton {
             kind: 2;
-            active: root.active-index == 2 || root.active-index == 4 && false;
+            active: root.active-index == 2;
             clicked => { root.rail-clicked(2); }
         }
         RailButton {
@@ -2255,13 +2255,14 @@ component MsgRow inherits Rectangle {
                         }
                     }
 
-                    // 我方消息：已读 / 发送中… 常显（扫码即可看到）
+                    // 我方消息：已读 / 发送中… 常显（扫一眼即可看到）
                     if root.m.status-text != "" : Text {
                         text: root.m.status-text;
                         font-size: 10.5px;
                         color: root.m.status-kind == 6 ? Theme.red : Theme.text-3;
                         horizontal-alignment: right;
-                    } else if root.m.read : Text {
+                    }
+                    if root.m.status-text == "" && root.m.read : Text {
                         text: "已读";
                         font-size: 10px;
                         color: Theme.text-3;
@@ -3306,7 +3307,8 @@ component Pane inherits Rectangle {
                             padding-top: 10px;
                             padding-bottom: 30px;
                             spacing: 8px;
-                            for m in App.messages : if m.slot == root.slot-index : MsgRow {
+                            for m in App.messages : MsgRow {
+                                visible: m.slot == root.slot-index;
                                 m: m;
                                 slot-index: root.slot-index;
                                 bubble-menu(id, x, y) => { root.bubble-menu(id, x, y); }
@@ -3430,7 +3432,8 @@ component Pane inherits Rectangle {
                         height: 100%;
                         spacing: 6px;
                         alignment: center;
-                        for att in App.attachments : if att.slot == root.slot-index : Rectangle {
+                        for att in App.attachments : Rectangle {
+                            visible: att.slot == root.slot-index;
                             height: 26px;
                             border-radius: 8px;
                             background: Theme.bg-hover;
