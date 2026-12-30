@@ -1,0 +1,13 @@
+[package]
+name = "tauri-plugin-global-shortcut"
+version = "2.3.2"
+edition = "2021"
+license = "Apache-2.0"
+description = "Alan Slint compat: global-shortcut plugin facade backed by global-hotkey"
+
+[dependencies]
+tauri = "=2.12.6"
+global-hotkey = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
