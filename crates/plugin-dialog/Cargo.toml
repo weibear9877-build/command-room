@@ -1,0 +1,11 @@
+[package]
+name = "tauri-plugin-dialog"
+version = "2.8.4"
+edition = "2021"
+license = "Apache-2.0"
+description = "Alan Slint compat: dialog plugin facade backed by rfd (native Windows common dialogs)"
+
+[dependencies]
+tauri = "=2.12.6"
+rfd = { version = "0.17", default-features = false }
+tokio = { version = "1", features = ["rt"] }
