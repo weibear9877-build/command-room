@@ -849,28 +849,45 @@ export function selectGroup(groupId: string): void {
 
 export async function switchToAccount(providerId: string, uuid: string): Promise<void> {
   clearUnread("acc", providerId, uuid);
-  // v37：iOS 端点选会话 / 通讯录账号 → 直接进入全屏聊天页。
-  if (state.snapshot?.platform === "ios" && !state.iosChatOpen) setState({ iosChatOpen: true });
-  // v33.0：选中账号一定重新显示右侧舞台（清除「× 关闭屏幕」的空白画布）。
-  if (state.stageCleared) setState({ stageCleared: false });
   const snapNow = state.snapshot;
+  // v39.7.1：切会话提速——原先 iOS 进聊天页、清空画布、switchingKey/stageFocus 会连刷 3～4 次整树；
+  // 现在合并为一次 setState（下面），成功/失败路径也各自只 emit 一次。
+  const isIos = snapNow?.platform === "ios";
   if (snapNow?.platform === "windows" && state.splitMode > 1) {
+    if (state.stageCleared) setState({ stageCleared: false });
     await activateFpSplitAccount(providerId, uuid);
     return;
   }
   // v35.3：点选侧栏任意账号 → 右侧舞台必定切到该账号（不等后端快照确认，先立即显示它的状态卡/页面，不留空舞台）。
-  setState({ switchingKey: { providerId, uuid }, stageFocus: { providerId, uuid } });
+  // v37：iOS 端点选会话 / 通讯录账号 → 直接进入全屏聊天页。
+  // v33.0：选中账号一定重新显示右侧舞台（清除「× 关闭屏幕」的空白画布）。
+  const nextKey = { providerId, uuid };
+  const initialPatch: Partial<AppState> = { switchingKey: nextKey, stageFocus: nextKey };
+  if (isIos && !state.iosChatOpen) initialPatch.iosChatOpen = true;
+  if (state.stageCleared) initialPatch.stageCleared = false;
+  setState(initialPatch);
   try {
     const snap = await api.switchAccount(providerId, uuid);
+    // 成功：清 switchingKey 与 acceptSnapshot 合并在同一次 emit 里（不再单独在 finally 里再刷一次整树）。
+    const sk = state.switchingKey;
+    if (sk && sk.providerId === providerId && sk.uuid === uuid) state = { ...state, switchingKey: null };
     acceptSnapshot(snap);
   } catch (err) {
-    // v35.4（M1）：切换失败 / 被拒时清理 stageFocus，避免舞台停在新号而侧栏仍高亮旧号。
+    // v35.4（M1）：切换失败 / 被拒时清理 stageFocus，避免舞台停在新号而侧栏仍高亮旧号；
+    // switchingKey 与错误提示合并为一次 setState。
     const f = state.stageFocus;
-    if (f && f.providerId === providerId && f.uuid === uuid) setState({ stageFocus: null });
-    notifyInlineError(err);
-  } finally {
+    const sameFocus = Boolean(f && f.providerId === providerId && f.uuid === uuid);
     const sk = state.switchingKey;
-    if (sk && sk.providerId === providerId && sk.uuid === uuid) setState({ switchingKey: null });
+    const sameSwitch = Boolean(sk && sk.providerId === providerId && sk.uuid === uuid);
+    const message = tBackend(String(err));
+    setState({
+      ...(sameFocus ? { stageFocus: null } : null),
+      ...(sameSwitch ? { switchingKey: null } : null),
+      authNotice: message,
+    });
+    window.setTimeout(() => {
+      if (state.authNotice === message) setState({ authNotice: null });
+    }, 6000);
   }
   // v33.0 路线B：切换到网页账号只显示右侧状态卡，绝不自动拉起独立浏览器窗口 ——
   // 只有显式点「打开 / 置顶浏览器窗口」、侧栏网页图标、右键菜单或「协议 → 网页」切换才拉起。
