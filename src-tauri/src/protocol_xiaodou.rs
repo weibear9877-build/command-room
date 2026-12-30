@@ -1244,6 +1244,64 @@ fn find_assistant_reply_in_recent(
   None
 }
 
+/// v39.7.5：发消息后 +30s / +90s 静默补拉——轻量拉最近会话列表，挑出该会话里 since_sec 之后的新助手消息
+/// (remote_id, text, media)。只读、不发任何消息；失败由调用方静默忽略。
+pub async fn fetch_followup_assistant_messages(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  conv_id: &str,
+  since_sec: i64,
+) -> ProtocolOutcome<Vec<(String, String, Vec<GroupMediaAttachment>)>> {
+  if extract_xiaodou_session(cookie_header).is_none() {
+    return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let snap = match pull_recent_conv(&client, proxy_url, cookie_header, 10).await {
+    ProtocolOutcome::Ok(s) => s,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return ProtocolOutcome::FallbackWebView("意外的审批状态".to_string())
+    }
+  };
+  let target = conv_id.trim();
+  let mut out: Vec<(String, String, Vec<GroupMediaAttachment>)> = Vec::new();
+  for msg in &snap.messages {
+    if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
+      continue;
+    }
+    let msg_cid = msg
+      .get("conversation_id")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .unwrap_or("");
+    if !target.is_empty() && !msg_cid.is_empty() && msg_cid != target {
+      continue;
+    }
+    let create_time = msg.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0);
+    if create_time < since_sec {
+      continue;
+    }
+    let txt = extract_text_from_message_obj(msg);
+    let mut media = Vec::new();
+    collect_xiaodou_media_from_value(msg, &mut media, 0);
+    if txt.trim().is_empty() && media.is_empty() {
+      continue;
+    }
+    let reply_id = msg.get("reply_id").and_then(|v| v.as_str()).unwrap_or("");
+    let id = if !reply_id.trim().is_empty() {
+      format!("xd-{}", reply_id.trim())
+    } else {
+      format!("xd-{create_time}")
+    };
+    out.push((id, txt.trim().to_string(), media));
+  }
+  ProtocolOutcome::Ok(out)
+}
+
 pub fn parse_xiaodou_conv_id_from_thread_url(raw: &str) -> Option<String> {
   let trimmed = raw.trim();
   if trimmed.is_empty() {

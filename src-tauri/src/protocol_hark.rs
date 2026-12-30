@@ -1870,6 +1870,83 @@ async fn poll_hark_reply(
   crate::protocol_client::delivered_no_reply(Some(format!("https://app.hark.com/chat/{cid}")))
 }
 
+/// v39.7.5：发消息后 +30s / +90s 静默补拉用的轻量回拉——单次 poll 主会话帧，返回当前所有非空助手消息
+/// (remote_id, text)。只读、不发送任何内容、不打扰会话；失败一律返回默认空结果由调用方静默忽略。
+pub async fn fetch_recent_assistant_messages(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  thread_url: Option<&str>,
+  timezone: Option<&str>,
+) -> ProtocolOutcome<Vec<(String, String)>> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
+  }
+  let mut client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let tz: Option<&str> = timezone.map(str::trim).filter(|s| !s.is_empty());
+  let cid = if let Some(c) = thread_url.and_then(parse_hark_cid_from_thread_url) {
+    c
+  } else {
+    match fetch_main_hark_conversation(&mut client, proxy_url, cookie_header, tz).await {
+      ProtocolOutcome::Ok(c) => c,
+      ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+      ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+      ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+    }
+  };
+  let manager_id = Uuid::new_v4().hyphenated().to_string();
+  let ignored_ids: HashSet<String> = HashSet::new();
+  let mut messages: HashMap<String, HarkMsgState> = HashMap::new();
+  for attempt in 0..2 {
+    if attempt > 0 {
+      tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    match poll_hark_once_with_retry(&mut client, proxy_url, cookie_header, &cid, &manager_id).await {
+      Ok(Some(poll_json)) => {
+        if let Some(frames) = poll_json.get("frames").and_then(|v| v.as_array()) {
+          for fr in frames {
+            if let Some(raw_str) = fr.as_str() {
+              apply_hark_frame_with_ctx(raw_str, &cid, &ignored_ids, &mut messages);
+            } else if fr.is_object() {
+              apply_hark_frame_val_with_ctx(fr, &cid, &ignored_ids, &mut messages);
+            }
+          }
+        }
+        break;
+      }
+      Ok(None) => {
+        if attempt == 1 {
+          break;
+        }
+      }
+      Err(err) => {
+        if let Some(msg) = err.strip_prefix("NEEDS_AUTH:") {
+          return ProtocolOutcome::NeedsAuth(msg.to_string());
+        }
+        if attempt == 1 {
+          return ProtocolOutcome::FallbackWebView(err);
+        }
+      }
+    }
+  }
+  let mut out: Vec<(String, String)> = messages
+    .values()
+    .filter(|m| m.role.eq_ignore_ascii_case("assistant"))
+    .filter_map(|m| {
+      let t = m.content.trim();
+      if t.is_empty() {
+        None
+      } else {
+        Some((m.id.clone(), t.to_string()))
+      }
+    })
+    .collect();
+  out.sort_by_key(|(id, _)| id.clone());
+  ProtocolOutcome::Ok(out)
+}
+
 pub async fn send_and_poll_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,

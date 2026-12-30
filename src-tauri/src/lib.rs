@@ -5480,6 +5480,11 @@ pub fn run() {
           }
           tauri::WindowEvent::Focused(focused) => {
             mgr_for_resize.set_main_window_focused(*focused);
+            // v39.7.5：Windows WebView2 省内存目标——失焦切 LOW（主动剪工作集），回前台立即 NORMAL（不损前台流畅度）。
+            #[cfg(windows)]
+            if let Some(wv) = app_for_resize.get_webview("manager") {
+              platform::set_windows_manager_memory_target(&wv, !*focused);
+            }
             #[cfg(target_os = "macos")]
             if let Some(win) = app_for_resize.get_window("main") {
               let z = mgr_for_resize.ui_zoom_factor();
@@ -5505,6 +5510,11 @@ pub fn run() {
             if !QUIT_REQUESTED.load(Ordering::SeqCst) && mgr_for_resize.minimize_to_tray_enabled() {
               api.prevent_close();
               mgr_for_resize.set_main_window_focused(false);
+              // v39.7.5：隐到托盘后立即切 LOW 内存目标（收后台消息依然正常，不丢推送）。
+              #[cfg(windows)]
+              if let Some(wv) = app_for_resize.get_webview("manager") {
+                platform::set_windows_manager_memory_target(&wv, true);
+              }
               if let Some(win) = app_for_resize.get_window("main") {
                 let _ = win.hide();
               }

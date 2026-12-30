@@ -5566,11 +5566,45 @@ pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool 
 
 #[cfg(windows)]
 pub fn windows_manager_webview_args(software_render: bool) -> String {
+  // v39.7.5：极限压内存——在原有参数基础上加 V8 堆上限（--js-flags=--max-old-space-size=768）：
+  // V8 接近 768 MB 老生代就会提前激进 GC 并回收内存，绝不放任渲染进程一忽儿飙到 500–600 MB；
+  // 正常聊天 / 图片 / 长文档远低于此上限，不会影响流畅度，也不动任何硬件 GPU 加速。
+  // 注：CalculateNativeWinOcclusion 维持原样禁用（原生独立窗不贴靠覆盖管理页，保持后台流式渲染不被遮挡节流）。
+  const JS_HEAP_FLAG: &str = " --js-flags=--max-old-space-size=768";
   if software_render {
-    "--disable-gpu --disable-gpu-compositing --disable-renderer-accessibility --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
+    format!(
+      "--disable-gpu --disable-gpu-compositing --disable-renderer-accessibility --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion{JS_HEAP_FLAG}"
+    )
   } else {
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
+    format!(
+      "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion{JS_HEAP_FLAG}"
+    )
   }
+}
+
+/// v39.7.5：Windows WebView2 省内存目标（ICoreWebView2_19::put_MemoryUsageTargetLevel）。
+/// 窗口失焦 / 隐到托盘时切到 LOW（WebView2 主动修剪工作集与缓存，内存可降 10–50%）；
+/// 重新聚焦时立刻切回 NORMAL，保证前台交互 / 流式响应的流畅度与硬件 GPU 不受任何影响。
+#[cfg(windows)]
+pub fn set_windows_manager_memory_target(webview: &tauri::Webview, low: bool) {
+  use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+  };
+  let _ = webview.with_webview(move |pwv| unsafe {
+    let Ok(core) = pwv.controller().CoreWebView2() else {
+      return;
+    };
+    let Ok(core19) = core.cast::<ICoreWebView2_19>() else {
+      return;
+    };
+    let level = if low {
+      COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+      COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    let _ = core19.SetMemoryUsageTargetLevel(level);
+  });
 }
 
 #[cfg(windows)]
@@ -6040,8 +6074,9 @@ where
 }
 
 const PROXY_LATENCY_PROBE_URLS: [&str; 3] = [
-  "http://www.gstatic.com/generate_204",
+  // v39.7.5：首选 Cloudflare generate_204（国内/海外普遍快而稳），gstatic 退居第 2 位兜底。
   "http://cp.cloudflare.com/generate_204",
+  "http://www.gstatic.com/generate_204",
   "http://connectivitycheck.gstatic.com/generate_204",
 ];
 
@@ -6916,8 +6951,8 @@ Set-Cookie: hostonly=2; Expires=Wed, 15-Nov-23 00:13:20 GMT; Path=/";
 
   #[test]
   fn proxy_latency_probe_urls_start_with_http_generate_204() {
-    assert_eq!(PROXY_LATENCY_PROBE_URLS[0], "http://www.gstatic.com/generate_204");
-    assert_eq!(PROXY_LATENCY_PROBE_URLS[1], "http://cp.cloudflare.com/generate_204");
+    assert_eq!(PROXY_LATENCY_PROBE_URLS[0], "http://cp.cloudflare.com/generate_204");
+    assert_eq!(PROXY_LATENCY_PROBE_URLS[1], "http://www.gstatic.com/generate_204");
     assert_eq!(PROXY_LATENCY_PROBE_URLS[2], "http://connectivitycheck.gstatic.com/generate_204");
   }
 }
