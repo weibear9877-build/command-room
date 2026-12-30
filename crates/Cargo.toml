@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+  "tauri-macros",
+  "tauri-compat",
+  "plugin-dialog",
+  "plugin-notification",
+  "plugin-global-shortcut",
+  "alan-core",
+  "alan-slint",
+]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+
+# Alan Slint 原生桌面版：内部 tauri 兼容外观层（不是真 tauri 运行时，不引入 WebView2）
+[patch.crates-io]
+tauri = { path = "tauri-compat" }
+tauri-plugin-dialog = { path = "plugin-dialog" }
+tauri-plugin-notification = { path = "plugin-notification" }
+tauri-plugin-global-shortcut = { path = "plugin-global-shortcut" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# 仅本地沙箱（2GB 数据段限制）验证链接用：低内存、不优化；CI 正式包仍用 release profile。
+[profile.local]
+inherits = "release"
+opt-level = 0
+lto = false
+codegen-units = 256
+strip = "none"
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
