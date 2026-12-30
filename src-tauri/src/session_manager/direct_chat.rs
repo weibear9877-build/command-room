@@ -14,6 +14,51 @@ fn protocol_turn_timeout_outcome(
   ))
 }
 
+/// v39.7.4：直聊本轮流式正文的「静默收尾」跟踪状态（由 prog_rx 转发任务写入，主 select 读取）。
+#[derive(Default)]
+struct DirectStreamSilence {
+  /// 本轮收到的最新一份非空累计正文。
+  text: Option<String>,
+  /// 最近一次「文本长度增长」的时间（还没吐出任何字时为 None）。
+  last_growth_at: Option<std::time::Instant>,
+  /// 已见过的最大字符数，用于判定是否有新字符增长。
+  max_chars: usize,
+}
+
+/// v39.7.4：全部 7 个协议的公用静默兜底：已吐出非空回复正文后连续 8 秒无新字符增长 → 返回当前累计正文，
+/// 主 select 直接按正常 ProtocolOutcome::Ok(reply) 收尾落 Done（不再挂「输入中… 停止」）；
+/// 还没吐出任何字时永远不触发，让正常思考 / 工具调用继续等到原有超时。
+const DIRECT_STREAM_SILENCE_SECS: u64 = 8;
+
+async fn wait_direct_stream_silence(
+  state: std::sync::Arc<std::sync::Mutex<DirectStreamSilence>>,
+  idle: std::time::Duration,
+) -> String {
+  loop {
+    let wait = {
+      let st = match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+      };
+      match (&st.text, st.last_growth_at) {
+        (Some(text), Some(at)) => {
+          let elapsed = at.elapsed();
+          if elapsed >= idle {
+            return text.clone();
+          }
+          Some(idle - elapsed)
+        }
+        _ => None,
+      }
+    };
+    match wait {
+      Some(remaining) => tokio::time::sleep(remaining).await,
+      // 尚未收到任何非空文本：小步轮询等待 fwd 任务写入（不持锁、不阻塞）。
+      None => tokio::time::sleep(std::time::Duration::from_millis(150)).await,
+    }
+  }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedBrainTarget {
   Protocol {
@@ -3326,6 +3371,9 @@ impl SessionManager {
       }
 
       let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+      // v39.7.4：本轮流式正文静默跟踪（主 select 与 prog_rx 转发任务共享）。
+      let stream_silence = std::sync::Arc::new(std::sync::Mutex::new(DirectStreamSilence::default()));
+      let silence_prog = std::sync::Arc::clone(&stream_silence);
       let mgr_prog = Arc::clone(&mgr);
       let app_prog = app_handle.clone();
       let pid_prog = key.provider_id.clone();
@@ -3337,6 +3385,17 @@ impl SessionManager {
           .unwrap_or_else(std::time::Instant::now);
         let mut latest_text: Option<String> = None;
         while let Some(partial) = prog_rx.recv().await {
+          // v39.7.4：只把非空文本计入静默跟踪；字符数变长才算「有新字符增长」并刷新时间戳。
+          let chars = partial.chars().count();
+          if chars > 0 {
+            if let Ok(mut st) = silence_prog.lock() {
+              if chars > st.max_chars || st.text.is_none() {
+                st.max_chars = st.max_chars.max(chars);
+                st.text = Some(partial.clone());
+                st.last_growth_at = Some(std::time::Instant::now());
+              }
+            }
+          }
           latest_text = Some(partial);
           if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
             if let Some(txt) = latest_text.take() {
@@ -3479,8 +3538,31 @@ impl SessionManager {
       let outcome_opt = loop {
         cue_meta = None;
         dot_followup_meta = None;
+        // v39.7.4：每次尝试（含代理自愈重试）都从干净的静默状态开始计时。
+        if let Ok(mut st) = stream_silence.lock() {
+          *st = DirectStreamSilence::default();
+        }
         let attempt_outcome = tokio::select! {
         _ = &mut cancel_rx => None,
+        // v39.7.4：已吐出非空回复正文后连续 8 秒无任何新字符增长 → 直接按正常回复收尾，
+        // drop 掉仍在死等的协议 Future（不再让用户点「停止」）。未吐字前该分支永不完成。
+        silent_text = wait_direct_stream_silence(
+          std::sync::Arc::clone(&stream_silence),
+          std::time::Duration::from_secs(DIRECT_STREAM_SILENCE_SECS),
+        ) => {
+          eprintln!(
+            "[direct] protocol stream silent {}s after non-empty text ({} chars), finalize early",
+            DIRECT_STREAM_SILENCE_SECS,
+            silent_text.chars().count()
+          );
+          Some(crate::protocol_client::ProtocolOutcome::Ok(
+            crate::protocol_client::ProtocolReply {
+              text: silent_text,
+              media: Vec::new(),
+              thread_url: bound_thread_url.clone(),
+            },
+          ))
+        }
         res = async {
           let _channel_guard = mgr.acquire_account_protocol_channel(&key).await;
           let initial_outcome = if key.provider_id.is_hark() {
@@ -3739,6 +3821,9 @@ impl SessionManager {
         map.remove(&cancel_key);
       }
       // v31.9：关闭流式通道并等流式拆泡任务收尾（cancel 分支同样会结束）。
+      // v39.7.4：暂停下发本轮进度后必须显式 drop(prog_tx)——否则 fwd_handle.await 永远等不到 recv() 返回 None，
+      // 全部 7 个协议吐完字都会卡在「输入中… 停止」（这是此前通用挂起的根因）。
+      drop(prog_tx);
       drop(cue_tx);
       if outcome_opt.is_none() {
         fwd_handle.abort();

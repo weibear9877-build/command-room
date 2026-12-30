@@ -1359,6 +1359,15 @@ pub(crate) fn enforce_ios_protocol_only(store: &mut crate::storage::AccountsStor
   }
 }
 
+/// v39.7.4：快照 emit 合并队列——200ms 单飞定时窗口内只保留最新一份快照，
+/// 且与上次实际发出的 state_version 相同时直接跳过（不再向所有窗口广播巨型快照）。
+#[derive(Default)]
+struct SnapshotEmitQueue {
+  pending: Option<ManagerSnapshot>,
+  timer_running: bool,
+  last_emitted_version: u64,
+}
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -1417,6 +1426,8 @@ pub struct SessionManager {
   cf_sync_rt: Arc<cf_sync::CfSyncRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
   in_flight_protocol_muse: std::sync::Mutex<HashMap<AccountKey, usize>>,
+  /// v39.7.4：manager-state-changed 快照发送合并队列（200ms 单飞节流 + state_version 去重）。
+  snapshot_emit_queue: Arc<std::sync::Mutex<SnapshotEmitQueue>>,
   pub(crate) inner: Mutex<InnerState>,
 }
 
@@ -1722,6 +1733,7 @@ impl SessionManager {
       cf_sync_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
+      snapshot_emit_queue: Arc::new(std::sync::Mutex::new(SnapshotEmitQueue::default())),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
         app_data_dir,
@@ -2809,6 +2821,57 @@ impl SessionManager {
     }
   }
 
+  /// v39.7.4：快照瘦身——每个会话（群聊 / 直聊当前话题）在 IPC 快照里只携带最近 60 条消息；
+  /// 被裁掉的前段消息 100% 仍完整保存在 SQLite（accounts.db）里，前端向上滚动时通过
+  /// load_chat_history(owner, before) 按 cursor 从数据库回读；为保持分页游标正确，
+  /// 同步把 historyStarts[owner] 抬高「真实已落库起点 + 本次快照裁掉条数」。
+  fn slim_snapshot_conversations(
+    groups: &mut [GroupChatRecord],
+    chats: &mut [CueDirectChatRecord],
+    history_starts: &mut HashMap<String, usize>,
+  ) {
+    const SNAPSHOT_TAIL_MESSAGE_LIMIT: usize = 60;
+    fn trim_tail(
+      owner: String,
+      messages: &mut Vec<GroupChatMessage>,
+      history_starts: &mut HashMap<String, usize>,
+      limit: usize,
+    ) {
+      if messages.len() <= limit {
+        return;
+      }
+      let dropped = messages.len() - limit;
+      messages.drain(..dropped);
+      let base = history_starts.get(&owner).copied().unwrap_or(0);
+      history_starts.insert(owner, base.saturating_add(dropped));
+    }
+    for group in groups.iter_mut() {
+      let owner = format!("group:{}", group.id);
+      trim_tail(owner, &mut group.messages, history_starts, SNAPSHOT_TAIL_MESSAGE_LIMIT);
+    }
+    for chat in chats.iter_mut() {
+      let pid = chat.provider_id.clone().unwrap_or_else(ProviderId::cue);
+      let account_id = format!("{}:{}", pid.as_str(), chat.account_uuid);
+      let active_owner = format!(
+        "direct:{account_id}:{}",
+        chat.active_topic_id.as_deref().unwrap_or("")
+      );
+      trim_tail(
+        active_owner,
+        &mut chat.messages,
+        history_starts,
+        SNAPSHOT_TAIL_MESSAGE_LIMIT,
+      );
+      // 归档历史话题：快照只保留元信息（id / title / 时间 / thread_url），不再携带消息正文；
+      // 切到该话题时（switch_direct_chat_topic）后端会把 store 里完整的 topic.messages 换回当前对话再回传。
+      for topic in chat.archived_topics.iter_mut() {
+        if !topic.messages.is_empty() {
+          topic.messages.clear();
+        }
+      }
+    }
+  }
+
   pub(crate) fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
@@ -2853,8 +2916,11 @@ impl SessionManager {
       std::sync::atomic::AtomicU64::new(1);
 
     // v38（H2）：直接用 InnerState 里缓存的协议缓存目录 + 文件存在性缓存，避免快照路径同步读盘 / 逐张 stat。
+    // v39.7.4：先做快照瘦身（归档话题正文置空 + 当前会话只带最近 60 条），再做内联媒体剥离。
+    let mut history_starts = locked.storage.history_starts();
     let mut group_chats = locked.store.group_chats.clone();
     let mut cue_direct_chats = locked.store.cue_direct_chats.clone();
+    Self::slim_snapshot_conversations(&mut group_chats, &mut cue_direct_chats, &mut history_starts);
     Self::strip_cached_inline_media_from_chats(
       &locked.media_cache_dir_cache,
       &locked.media_cache_exists_cache,
@@ -2880,7 +2946,7 @@ impl SessionManager {
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
       group_chats,
-      history_starts: locked.storage.history_starts(),
+      history_starts,
       active_group_id: locked.active_group_id.clone(),
       external_agents: locked.store.external_agents.clone(),
       cue_direct_chats,
@@ -3333,8 +3399,55 @@ impl SessionManager {
     Some(next)
   }
 
+  /// v39.7.4：快照广播收敛——只发给 `manager` 主窗口（不再向所有 WebView 窗口广播），
+  /// 并用 200ms 单飞定时窗口合并节流：窗口内多次调用只保留 state_version 最新的一份，
+  /// 窗口结束由后台任务统一 emit；与上次实际发出 state_version 相同的重复快照直接跳过。
+  /// 注意：不在任何锁内 sleep / emit，调用方持锁路径只做一次 O(1) 槽位替换。
   pub(crate) fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
-    let _ = app.emit("manager-state-changed", snap);
+    const SNAPSHOT_EMIT_COALESCE_MS: u64 = 200;
+    let start_timer = {
+      let mut queue = match self.snapshot_emit_queue.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+      };
+      let replace = queue
+        .pending
+        .as_ref()
+        .is_none_or(|prev| snap.state_version >= prev.state_version);
+      if replace {
+        queue.pending = Some(snap.clone());
+      }
+      if queue.timer_running || queue.pending.is_none() {
+        false
+      } else {
+        queue.timer_running = true;
+        true
+      }
+    };
+    if !start_timer {
+      return;
+    }
+    let queue = Arc::clone(&self.snapshot_emit_queue);
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(std::time::Duration::from_millis(SNAPSHOT_EMIT_COALESCE_MS)).await;
+      let next = {
+        let mut queue = match queue.lock() {
+          Ok(guard) => guard,
+          Err(poisoned) => poisoned.into_inner(),
+        };
+        queue.timer_running = false;
+        let Some(snap) = queue.pending.take() else {
+          return;
+        };
+        if snap.state_version <= queue.last_emitted_version {
+          return;
+        }
+        queue.last_emitted_version = snap.state_version;
+        snap
+      };
+      let _ = app_handle.emit_to("manager", "manager-state-changed", next);
+    });
   }
 
   fn emit_stream_text(app: &AppHandle, key: &str, id: &str, content: &str) -> bool {
