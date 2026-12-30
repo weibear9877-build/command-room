@@ -41,7 +41,7 @@ fn finish<T: serde::Serialize, E: std::fmt::Display>(
 }
 
 /// 命令总数（与蓝图附录 B / 旧版 `generate_handler!` 的 228 条一致）。
-pub const COMMAND_COUNT: usize = 228;
+pub const COMMAND_COUNT: usize = 240;
 
 /// 228 条命令名清单（便于静态核对）。
 pub const COMMAND_NAMES: &[&str] = &[
@@ -72,6 +72,18 @@ pub const COMMAND_NAMES: &[&str] = &[
   "add_cue_group_members",
   "remove_cue_group_member",
   "rename_cue_agent_group",
+  "start_pickle_browser_login",
+  "cancel_pickle_browser_waiting",
+  "send_pickle_sms_code",
+  "login_pickle_sms_code",
+  "import_pickle_callback_or_token",
+  "logout_pickle_account",
+  "refresh_pickle_account_status",
+  "set_pickle_account_settings",
+  "get_pickle_effective_headers",
+  "sync_pickle_latest_build",
+  "open_pickle_invite_window",
+  "verify_pickle_invite",
   "logout_cue_account",
   "start_xiaodou_qr_login",
   "poll_xiaodou_qr_login",
@@ -508,6 +520,101 @@ async fn dispatch_chunk_0(cmd: &str, __args: &serde_json::Value) -> Result<serde
     let group_id: String = take::<String>(&__args, "group_id")?;
     let name: String = take::<String>(&__args, "name")?;
       finish(super::rename_cue_agent_group(app, mgr, uuid, group_id, name).await)
+    }
+    "start_pickle_browser_login" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+      finish(super::start_pickle_browser_login(app, mgr, webview, uuid).await)
+    }
+    "cancel_pickle_browser_waiting" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+      finish(super::cancel_pickle_browser_waiting(app, mgr, webview, uuid).await)
+    }
+    "send_pickle_sms_code" => {
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+    let phone: String = take::<String>(&__args, "phone")?;
+    let region = take_opt::<String>(&__args, "region")?;
+      finish(super::send_pickle_sms_code(mgr, webview, uuid, phone, region).await)
+    }
+    "login_pickle_sms_code" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+    let phone: String = take::<String>(&__args, "phone")?;
+    let code: String = take::<String>(&__args, "code")?;
+      finish(super::login_pickle_sms_code(app, mgr, webview, uuid, phone, code).await)
+    }
+    "import_pickle_callback_or_token" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+    let raw_input: String = take::<String>(&__args, "raw_input")?;
+      finish(super::import_pickle_callback_or_token(app, mgr, webview, uuid, raw_input).await)
+    }
+    "logout_pickle_account" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+      finish(super::logout_pickle_account(app, mgr, webview, uuid).await)
+    }
+    "refresh_pickle_account_status" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+      finish(super::refresh_pickle_account_status(app, mgr, webview, uuid).await)
+    }
+    "set_pickle_account_settings" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+    let profile = take_opt::<String>(&__args, "profile")?;
+    let headers_json = take_opt::<String>(&__args, "headers_json")?;
+    let invite = take_opt::<String>(&__args, "invite")?;
+    let invite_clear = take_opt::<bool>(&__args, "invite_clear")?;
+    let browser_env = take_opt::<String>(&__args, "browser_env")?;
+    let browser_env_clear = take_opt::<bool>(&__args, "browser_env_clear")?;
+      finish(super::set_pickle_account_settings(app, mgr, webview, uuid, profile, headers_json, invite, invite_clear, browser_env, browser_env_clear).await)
+    }
+    "get_pickle_effective_headers" => {
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+      finish(super::get_pickle_effective_headers(mgr, webview, uuid).await)
+    }
+    "sync_pickle_latest_build" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+      finish(super::sync_pickle_latest_build(app, mgr, webview, uuid).await)
+    }
+    "open_pickle_invite_window" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+    let url = take_opt::<String>(&__args, "url")?;
+    let mobile = take_opt::<bool>(&__args, "mobile")?;
+      finish(super::open_pickle_invite_window(app, mgr, webview, uuid, url, mobile).await)
+    }
+    "verify_pickle_invite" => {
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let uuid: String = take::<String>(&__args, "uuid")?;
+    let input: String = take::<String>(&__args, "input")?;
+      finish(super::verify_pickle_invite(mgr, webview, uuid, input).await)
     }
     "logout_cue_account" => {
     let app: tauri::AppHandle = app_handle.clone();
