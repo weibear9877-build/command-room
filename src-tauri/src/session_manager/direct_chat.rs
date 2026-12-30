@@ -4080,6 +4080,7 @@ impl SessionManager {
             }
           }
           let final_reply_copy = reply.text.clone();
+          let reply_thread_for_followup = reply.thread_url.clone();
           mgr
             .update_direct_reply(
               &app_handle,
@@ -4097,7 +4098,7 @@ impl SessionManager {
             .await;
           let has_desktop_actions =
             !crate::desktop_tools::parse_desktop_action_blocks(&final_reply_copy).is_empty();
-          if let Some(dmeta) = dot_followup_meta {
+          if let Some(dmeta) = dot_followup_meta.clone() {
             if !has_desktop_actions {
               mgr.spawn_direct_dot_followup_watcher(
                 &app_handle,
@@ -4111,6 +4112,22 @@ impl SessionManager {
                 dmeta,
               );
             }
+          }
+          // v39.7.5：全协议 +30s / +90s 静默补拉——仅在已收到第 1 条正常回复后触发（“收到，主人”零回复兜底 / 桌面操作回合不触发）。
+          let is_normal_reply = !final_reply_copy.trim().is_empty()
+            && final_reply_copy.trim() != crate::protocol_client::DELIVERED_NO_REPLY_TEXT;
+          if is_normal_reply && !has_desktop_actions {
+            mgr.spawn_direct_silent_followup(
+              &app_handle,
+              key.clone(),
+              assistant_msg_id.clone(),
+              proxy_url.clone(),
+              cookie_header.clone(),
+              timezone.clone(),
+              reply_thread_for_followup.or_else(|| bound_thread_url.clone()),
+              dot_profile_dir.clone(),
+              dot_followup_meta.clone(),
+            );
           }
           mgr
             .handle_direct_reply_note_actions(
@@ -4230,6 +4247,319 @@ impl SessionManager {
         }
       }
     });
+  }
+
+  /// v39.7.5：发消息后 +30s / +90s 两次低开销静默补拉历史/回复（Muse / Hark / Cue / Dot / 小豆）。
+  /// - 触发条件：仅在已收到第 1 条正常回复之后（调用方已判断）；与「收到，主人」零回复兜底互不冲突；
+  /// - 若拉到新的后续消息 → 静默追加到该会话并按 remote_id / 内容去重；若两次都没拉到 → 什么都不做；
+  /// - 会话已删除 / 账号已退出 / 用户又新发了消息 / 窗口隐到托盘 → 安全跳过或取消，不泄漏不卡顿。
+  /// - Gemini 目前没有可用的历史回读 RPC（StreamGenerate 一次流式结束即落定），回拉为无操作。
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn spawn_direct_silent_followup(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    assistant_msg_id: String,
+    proxy_url: Option<Url>,
+    cookie_header: String,
+    timezone: Option<String>,
+    thread_url: Option<String>,
+    dot_profile_dir: PathBuf,
+    dot_meta: Option<crate::protocol_dot::DotFollowupMeta>,
+  ) {
+    let mgr = Arc::clone(self);
+    let app_h = app.clone();
+    tauri::async_runtime::spawn(async move {
+      for round in 0..2u8 {
+        // 第 1 次在发送完成后约 +30s，第 2 次在约 +90s（间隔 60s）。
+        let delay_secs = if round == 0 { 30 } else { 60 };
+        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+        // 窗口隐到托盘时本轮直接跳过（不打扰、不空拉）。
+        #[cfg(desktop)]
+        if let Some(win) = app_h.get_window("main") {
+          if !win.is_visible().unwrap_or(true) {
+            continue;
+          }
+        }
+        // —— 安全检查：账号还在 & 未退出；会话还在；锚点消息还在；用户没有在它之后又新发消息 ——
+        let (anchor_ts, alias, live_thread_url) = {
+          let locked = mgr.inner.lock().await;
+          let Some(acc) = locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          else {
+            break;
+          };
+          if acc.auth_state == AuthState::LoggedOut {
+            break;
+          }
+          let Some(chat) = locked.store.cue_direct_chats.iter().find(|c| {
+            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+              && c.account_uuid == key.uuid
+          }) else {
+            break;
+          };
+          let find_anchor_pos = |msgs: &Vec<GroupChatMessage>| msgs.iter().position(|m| m.id == assistant_msg_id);
+          let mut anchor_info: Option<(usize, u64, bool)> = None;
+          for msgs in std::iter::once(&chat.messages).chain(chat.archived_topics.iter().map(|t| &t.messages)) {
+            if let Some(pos) = find_anchor_pos(msgs) {
+              let newer_user_after = msgs[pos + 1..].iter().any(|m| m.role == "user");
+              anchor_info = Some((pos, msgs[pos].created_at_ms, newer_user_after));
+              break;
+            }
+          }
+          let Some((_pos, ts, newer_user_after)) = anchor_info else {
+            // 会话已删除 / 被清空 / 消息已被删 → 取消
+            break;
+          };
+          if newer_user_after {
+            // 用户已经又新发了消息（正在新对话）→ 不再补拉
+            break;
+          }
+          (ts, acc.alias.clone(), chat.thread_url.clone().or_else(|| thread_url.clone()))
+        };
+        let cookie_header = if cookie_header.trim().is_empty() {
+          mgr.read_protocol_cookie_header_for_key(&app_h, &key)
+            .await
+            .unwrap_or_default()
+        } else {
+          cookie_header.clone()
+        };
+        if cookie_header.trim().is_empty() && !key.provider_id.is_dot() {
+          continue;
+        }
+        let candidates = mgr
+          .silent_followup_pull(
+            &key,
+            proxy_url.as_ref(),
+            &cookie_header,
+            timezone.as_deref(),
+            live_thread_url.as_deref(),
+            &dot_profile_dir,
+            dot_meta.as_ref(),
+            anchor_ts,
+          )
+          .await;
+        if candidates.is_empty() {
+          continue;
+        }
+        // 文本/媒体清洗与缓存（会读盘 / 走网络，不持锁）。
+        let mut prepared: Vec<(Option<String>, String, Vec<GroupMediaAttachment>, u64)> = Vec::new();
+        for (remote_id, text, media, created_ms) in candidates {
+          let (clean_text, cached_media) = mgr
+            .process_reply_text_and_media(text, media, &key.provider_id, proxy_url.as_ref(), &cookie_header)
+            .await;
+          if clean_text.trim().is_empty() && cached_media.is_empty() {
+            continue;
+          }
+          prepared.push((remote_id, clean_text, cached_media, created_ms));
+        }
+        if prepared.is_empty() {
+          continue;
+        }
+        // —— 再次持锁：复核会话状态 + 去重后静默追加 ——
+        let mut to_emit: Option<ManagerSnapshot> = None;
+        {
+          let mut locked = mgr.inner.lock().await;
+          let app_data_dir = locked.app_data_dir.clone();
+          let webdav_cfg = locked.store.settings.webdav.clone();
+          let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+              && c.account_uuid == key.uuid
+          }) else {
+            break;
+          };
+          let thread_url_for_sync = chat.thread_url.clone();
+          let live_msgs: &mut Vec<GroupChatMessage> =
+            if chat.messages.iter().any(|m| m.id == assistant_msg_id) {
+              &mut chat.messages
+            } else if let Some(topic) = chat
+              .archived_topics
+              .iter_mut()
+              .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
+            {
+              &mut topic.messages
+            } else {
+              break;
+            };
+          if let Some(pos) = live_msgs.iter().position(|m| m.id == assistant_msg_id) {
+            if live_msgs[pos + 1..].iter().any(|m| m.role == "user") {
+              break;
+            }
+          }
+          let mut appended = false;
+          let mut push_events: Vec<(String, crate::self_hosted_sync::SyncEventPayload)> = Vec::new();
+          for (remote_id, clean_text, cached_media, created_ms) in prepared {
+            // 去重 1：remote_id 已存在（绝不重复插入）
+            if let Some(rid) = remote_id.as_deref() {
+              if live_msgs.iter().any(|m| m.remote_id.as_deref() == Some(rid)) {
+                continue;
+              }
+            }
+            // 去重 2：正文与已有任一助手消息相同（或互相包含）视为同一条，绝不重复插入
+            let norm_new: String = clean_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !norm_new.is_empty()
+              && live_msgs.iter().any(|m| {
+                if m.role != "assistant" {
+                  return false;
+                }
+                let norm_old: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                !norm_old.is_empty() && (norm_old == norm_new || norm_old.contains(&norm_new) || norm_new.contains(&norm_old))
+              })
+            {
+              continue;
+            }
+            let msg_id = match remote_id.as_deref() {
+              Some(rid) => format!("{}-fu-{rid}", key.provider_id.as_str()),
+              None => format!("{}-fu-{}", key.provider_id.as_str(), Uuid::new_v4().hyphenated()),
+            };
+            if live_msgs.iter().any(|m| m.id == msg_id) {
+              continue;
+            }
+            // 因果保护：追加的回复时间戳必须晚于会话里最后一条消息（尤其用户提问）。
+            let last_ts = live_msgs.iter().map(|m| m.created_at_ms).max().unwrap_or(0);
+            let created_at_ms = if created_ms > 0 { created_ms.max(last_ts.saturating_add(1)) } else { last_ts.saturating_add(1).max(now_ms()) };
+            let new_msg = GroupChatMessage {
+              id: msg_id.clone(),
+              role: "assistant".to_string(),
+              sender: Some(key.clone()),
+              sender_name: alias.clone(),
+              content: clean_text,
+              created_at_ms,
+              status: GroupReplyStatus::Done,
+              targets: Vec::new(),
+              error: None,
+              stage_label: None,
+              hop_depth: 0,
+              auto_routed_channel: None,
+              media: cached_media,
+              pending_approval: None,
+              remote_id,
+              note_actions: Vec::new(),
+              reply_to_id: None,
+              task: None,
+            };
+            push_events.push((
+              msg_id,
+              crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert {
+                provider_id: key.provider_id.clone(),
+                account_uuid: key.uuid.clone(),
+                thread_url: thread_url_for_sync.clone(),
+                message: Self::sanitize_sync_message_for_event(&new_msg),
+              },
+            ));
+            live_msgs.push(new_msg);
+            appended = true;
+          }
+          if appended && locked.persist().is_ok() {
+            mgr.mark_store_dirty();
+            for (mid, payload) in push_events {
+              Self::spawn_self_hosted_event_push_with_media(
+                &app_h,
+                &webdav_cfg,
+                &mgr.self_hosted_rt,
+                Some(app_data_dir.clone()),
+                "direct_message_upsert",
+                format!("{}:{}:{}", key.provider_id.as_str(), key.uuid, mid),
+                payload,
+              );
+            }
+            to_emit = Some(Self::snapshot_from_locked(&locked));
+          }
+        }
+        if let Some(snap) = to_emit {
+          mgr.emit_snapshot(&app_h, &snap);
+        }
+      }
+    });
+  }
+
+  /// v39.7.5：静默补拉的协议适配层——按平台拉取“可能的后续助手消息”候选列表 (remote_id, text, media, created_ms)。
+  #[allow(clippy::too_many_arguments)]
+  async fn silent_followup_pull(
+    &self,
+    key: &AccountKey,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    timezone: Option<&str>,
+    thread_url: Option<&str>,
+    dot_profile_dir: &Path,
+    dot_meta: Option<&crate::protocol_dot::DotFollowupMeta>,
+    since_ms: u64,
+  ) -> Vec<(Option<String>, String, Vec<GroupMediaAttachment>, u64)> {
+    use crate::protocol_client::ProtocolOutcome;
+    let mut out: Vec<(Option<String>, String, Vec<GroupMediaAttachment>, u64)> = Vec::new();
+    if key.provider_id.is_cue() {
+      if let ProtocolOutcome::Ok((_, _, msgs, _)) =
+        crate::protocol_cue::fetch_session_messages(proxy_url, cookie_header, thread_url).await
+      {
+        for m in msgs {
+          if m.role != "assistant" || m.content.trim().is_empty() {
+            continue;
+          }
+          if m.created_at_ms > 0 && m.created_at_ms.saturating_add(3_000) < since_ms {
+            continue;
+          }
+          out.push((Some(m.id), m.content, Vec::new(), m.created_at_ms));
+        }
+      }
+    } else if key.provider_id.is_muse() {
+      let sid = thread_url.and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
+      if let ProtocolOutcome::Ok(reply) =
+        crate::protocol_muse::sync_session_reply_or_approval(proxy_url, cookie_header, sid.as_deref()).await
+      {
+        if !reply.text.trim().is_empty() || !reply.media.is_empty() {
+          out.push((None, reply.text, reply.media, 0));
+        }
+      }
+    } else if key.provider_id.is_hark() {
+      if let ProtocolOutcome::Ok(list) = crate::protocol_hark::fetch_recent_assistant_messages(
+        proxy_url, cookie_header, thread_url, timezone,
+      )
+      .await
+      {
+        for (id, text) in list {
+          out.push((Some(id), text, Vec::new(), 0));
+        }
+      }
+    } else if key.provider_id.is_dot() {
+      if let Some(meta) = dot_meta {
+        if let ProtocolOutcome::Ok(snap) =
+          crate::protocol_dot::poll_room_dot_messages(dot_profile_dir, proxy_url, cookie_header, meta, false).await
+        {
+          for m in snap.messages {
+            if m.text.trim().is_empty() {
+              continue;
+            }
+            if m.created_at_ms > 0 && m.created_at_ms.saturating_add(3_000) < since_ms {
+              continue;
+            }
+            out.push((Some(m.id), m.text, m.media, m.created_at_ms));
+          }
+        }
+      }
+    } else if key.provider_id.is_xiaodou() {
+      let cid = thread_url
+        .and_then(crate::protocol_xiaodou::parse_xiaodou_conv_id_from_thread_url)
+        .unwrap_or_default();
+      let since_sec = ((since_ms / 1000) as i64) - 3;
+      if let ProtocolOutcome::Ok(list) = crate::protocol_xiaodou::fetch_followup_assistant_messages(
+        proxy_url,
+        cookie_header,
+        &cid,
+        since_sec,
+      )
+      .await
+      {
+        for (id, text, media) in list {
+          out.push((Some(id), text, media, 0));
+        }
+      }
+    }
+    // Gemini：目前没有可用的历史回读 RPC（StreamGenerate 一次流式结束即落定），这里安全地返回空。
+    out
   }
 
   pub(super) async fn finalize_cancelled_direct_reply(

@@ -89,10 +89,13 @@ impl SessionManager {
       let Some(acc) = Self::find_group_member_account_locked(locked, &key) else {
         return Err("所选账号不存在或已被移除".to_string());
       };
-      if acc.auth_state == AuthState::LoggedOut {
+      let already_member = allowed_existing.is_some_and(|ex| ex.contains(&key));
+      // v39.7.5：老成员掉线（LoggedOut）不再卡死群聊——仅新加入的成员才要求已登录；
+      // 已在群里的失效老成员允许继续保留在名单里（前端标灰「已退出」，可取消勾选踢出），
+      // 修掉“一个旧成员掉线后改群名 / 加人 / 踢人都报错”的死锁。
+      if !already_member && acc.auth_state == AuthState::LoggedOut {
         return Err(format!("账号「{}」已退出登录，不能加入群聊", acc.alias));
       }
-      let already_member = allowed_existing.is_some_and(|ex| ex.contains(&key));
       if !already_member && !Self::is_account_group_eligible(acc, now) {
         return Err(format!(
           "账号「{}」尚未完成有效登录（或登录态已过期）",

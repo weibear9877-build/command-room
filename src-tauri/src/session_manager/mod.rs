@@ -2705,10 +2705,19 @@ impl SessionManager {
     let focused = win.is_focused().unwrap_or(false);
     if visible && focused {
       let _ = win.hide();
+      // v39.7.5：隐到托盘后把 WebView2 切到 LOW 内存目标。
+      #[cfg(windows)]
+      if let Some(wv) = app.get_webview("manager") {
+        crate::platform::set_windows_manager_memory_target(&wv, true);
+      }
     } else {
       let _ = win.unminimize();
       let _ = win.show();
       let _ = win.set_focus();
+      #[cfg(windows)]
+      if let Some(wv) = app.get_webview("manager") {
+        crate::platform::set_windows_manager_memory_target(&wv, false);
+      }
     }
   }
 

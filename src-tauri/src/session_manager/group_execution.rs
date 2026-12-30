@@ -3183,7 +3183,8 @@ impl SessionManager {
                 })
             })
             .collect();
-          chain_done.sort_by_key(|m| m.created_at_ms);
+          // v39.7.5：不再按 created_at_ms 重排接力链——messages 数组本身就是因果落库顺序，
+          // 按时间重排会因时钟偏差把后一条回复排到前一条前面。
           let chain_done_refs: Vec<(&AccountKey, &str, usize)> = chain_done
             .iter()
             .filter_map(|m| Some((m.sender.as_ref()?, m.content.as_str(), m.media.len())))

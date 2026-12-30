@@ -2124,7 +2124,9 @@ impl SessionManager {
                 if chat.messages.iter().any(|lm| lm.id == msg_id) {
                   continue;
                 }
-                let created_at_ms = if created_ms > 0 { created_ms } else { now_ms() };
+                // v39.7.5：因果保护——后续追加的回复时间戳必须晚于会话里最后一条消息（尤其用户提问）。
+                let last_ts = chat.messages.iter().map(|m| m.created_at_ms).max().unwrap_or(0);
+                let created_at_ms = created_ms.max(last_ts.saturating_add(1));
                 let new_msg = GroupChatMessage {
                   id: msg_id.clone(),
                   role: "assistant".to_string(),
@@ -2481,7 +2483,8 @@ impl SessionManager {
                 if g.messages.iter().any(|gm| gm.id == msg_id) {
                   continue;
                 }
-                let created_at_ms = if created_ms > 0 { created_ms } else { now_ms() };
+                let last_ts = g.messages.iter().map(|m| m.created_at_ms).max().unwrap_or(0);
+                let created_at_ms = created_ms.max(last_ts.saturating_add(1));
                 let new_msg = GroupChatMessage {
                   id: msg_id.clone(),
                   role: "assistant".to_string(),
@@ -2844,7 +2847,9 @@ impl SessionManager {
                           }
                         }
                       } else {
-                        let created_at_ms = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
+                        // v39.7.5：因果保护——群聊后续追加的回复必须晚于会话里最后一条消息（尤其用户提问）。
+                        let last_ts = g.messages.iter().map(|lm| lm.created_at_ms).max().unwrap_or(0);
+                        let created_at_ms = m.created_at_ms.max(last_ts.saturating_add(1));
                         g.messages.push(GroupChatMessage {
                           id: format!("cue-grp-{}", m.id),
                           role: "assistant".to_string(),

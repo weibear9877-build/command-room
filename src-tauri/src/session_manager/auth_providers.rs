@@ -1471,7 +1471,11 @@ impl SessionManager {
         let history_offset_ms: i64 = if only_assistant_push || msgs.is_empty() {
           0
         } else {
+          // v39.7.5：时钟偏移估算优先只拿 user 消息的匹配对：
+          // user 消息的本地时间就是真实发送时间；而 assistant 本地时间多是「发送占位时刻」，
+          // 比真实回复时间早一个生成时长，拿它算偏移会系统性偏负，把后续回复换算到提问之前。
           let mut offsets: Vec<i64> = Vec::new();
+          let mut assistant_offsets: Vec<i64> = Vec::new();
           for (m, _) in prepared.iter().skip(start_idx) {
             if m.created_at_ms == 0 {
               continue;
@@ -1501,9 +1505,16 @@ impl SessionManager {
             if let Some(local_ts) = matched_ts {
               let offset = local_ts as i64 - remote_ts;
               if offset.abs() <= 86_400_000 {
-                offsets.push(offset);
+                if m.role == "user" {
+                  offsets.push(offset);
+                } else {
+                  assistant_offsets.push(offset);
+                }
               }
             }
+          }
+          if offsets.is_empty() {
+            offsets = assistant_offsets;
           }
           if offsets.is_empty() {
             0
@@ -1669,7 +1680,7 @@ impl SessionManager {
           // v31.16：实时推送 / 本轮回复直接追加到对话末尾并保证时间单调递增（绝不再倒插到更早消息上面）；
           // 历史同步按校正偏移落位，按顺序插入到已有消息之间，绝不重排现有对话。
           let raw_ts = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
-          let created_at_ms = if only_assistant_push {
+          let mut created_at_ms = if only_assistant_push {
             let last_ts = msgs.iter().map(|lm| lm.created_at_ms).max().unwrap_or(0);
             raw_ts.max(last_ts.saturating_add(1))
           } else if msgs.is_empty() {
@@ -1724,10 +1735,27 @@ impl SessionManager {
           if only_assistant_push {
             msgs.push(new_msg);
           } else {
-            let insert_pos = msgs
+            // v39.7.5：因果顺序保护——历史同步的 assistant 回复不得落到本地最后一条用户提问之前/之上：
+            // 时间戳至少 = 该提问时间+1，插入位也至少在该提问之后（修“对方回复跑到提问上方 / 时间错乱”）。
+            if m.role == "assistant" {
+              if let Some(ui) = msgs.iter().rposition(|lm| lm.role == "user") {
+                let floor = msgs[ui].created_at_ms.saturating_add(1);
+                if created_at_ms < floor {
+                  created_at_ms = floor;
+                }
+              }
+            }
+            let mut insert_pos = msgs
               .iter()
               .position(|lm| lm.created_at_ms > created_at_ms)
               .unwrap_or(msgs.len());
+            if m.role == "assistant" {
+              if let Some(ui) = msgs.iter().rposition(|lm| lm.role == "user") {
+                insert_pos = insert_pos.max(ui + 1);
+              }
+            }
+            let mut new_msg = new_msg;
+            new_msg.created_at_ms = created_at_ms;
             msgs.insert(insert_pos, new_msg);
           }
           dirty = true;

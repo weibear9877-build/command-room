@@ -485,30 +485,47 @@ impl SessionManager {
     if !incoming.media.is_empty() && (incoming.media.len() >= existing.media.len() || existing.media.is_empty()) {
       existing.media = incoming.media.clone();
     }
-    if incoming.created_at_ms > 0 {
+    if incoming.created_at_ms > 0 && incoming.created_at_ms > existing.created_at_ms {
+      // v39.7.5：同 ID 合并只允许时间戳变大（不倒退）——避免另一台设备时钟偏早把本地气泡的时间改早，
+      // 进而被按时间排序时倒置到提问上方。
       existing.created_at_ms = incoming.created_at_ms;
     }
     true
   }
 
-  fn merge_chat_messages(local: &mut Vec<GroupChatMessage>, incoming: Vec<GroupChatMessage>) {
-    let mut positions: HashMap<_, _> = local.iter().enumerate()
-      .map(|(index, message)| (message.id.clone(), index)).collect();
-    let mut changed = false;
-    for message in incoming {
-      if let Some(&index) = positions.get(&message.id) {
-        if Self::merge_same_id_message(&mut local[index], &message) {
-          changed = true;
-        }
-      } else {
-        positions.insert(message.id.clone(), local.len());
-        local.push(message);
-        changed = true;
+  /// v39.7.5：因果顺序插入——绝不重排已有消息，只把新消息放到不破坏「提问 → 回复」因果关系的位置：
+  /// - assistant 回复不得落到时间更晚（含相同）的用户提问之前（跨过那个 user 消息往后插）；
+  /// - user 提问不得落到时间更晚（含相同）的对方回复之后（向前越过它）。
+  fn insert_message_causal(local: &mut Vec<GroupChatMessage>, message: GroupChatMessage) {
+    let ts = message.created_at_ms;
+    let mut pos = local
+      .iter()
+      .position(|m| m.created_at_ms > ts)
+      .unwrap_or(local.len());
+    if message.role == "assistant" {
+      while pos < local.len() && local[pos].role == "user" && local[pos].created_at_ms >= ts {
+        pos += 1;
+      }
+    } else {
+      while pos > 0
+        && local[pos - 1].role == "assistant"
+        && local[pos - 1].created_at_ms >= ts
+      {
+        pos -= 1;
       }
     }
-    // v35.2：新增或同 ID 更新后都按 created_at_ms 重排，保持时间顺序稳定。
-    if changed {
-      local.sort_by_key(|message| message.created_at_ms);
+    local.insert(pos, message);
+  }
+
+  fn merge_chat_messages(local: &mut Vec<GroupChatMessage>, incoming: Vec<GroupChatMessage>) {
+    for message in incoming {
+      if let Some(index) = local.iter().position(|m| m.id == message.id) {
+        let _ = Self::merge_same_id_message(&mut local[index], &message);
+      } else {
+        // v39.7.5：新消息按因果顺序插入，并彻底去掉整段 sort_by_key(created_at_ms)——整段重排会在
+        // 两端时钟差哪怕 1ms 时把对方的回复用 created_at 拍到自己提问上面（时间错乱）。
+        Self::insert_message_causal(local, message);
+      }
     }
   }
 
@@ -3880,7 +3897,7 @@ impl SessionManager {
               Self::merge_chat_messages(&mut existing.messages, group.messages);
               changed = true;
             } else {
-              group.messages.sort_by_key(|m| m.created_at_ms);
+              // v39.7.5：新群聊保留发端已排好的因果顺序（不再整段按 created_at_ms 重排）。
               locked.store.group_chats.push(group);
               changed = true;
             }
@@ -3926,8 +3943,8 @@ impl SessionManager {
                   changed = true;
                 }
               } else {
-                existing_grp.messages.push(message);
-                existing_grp.messages.sort_by_key(|m| m.created_at_ms);
+                // v39.7.5：因果顺序插入（不整段按时间重排）。
+                Self::insert_message_causal(&mut existing_grp.messages, message);
                 changed = true;
               }
             }
@@ -4046,8 +4063,8 @@ impl SessionManager {
                 changed = true;
               }
             } else {
-              chat.messages.push(message);
-              chat.messages.sort_by_key(|m| m.created_at_ms);
+              // v39.7.5：因果顺序插入（不整段按时间重排）。
+              Self::insert_message_causal(&mut chat.messages, message);
               changed = true;
             }
           }
