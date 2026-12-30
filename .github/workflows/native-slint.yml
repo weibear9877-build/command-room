@@ -48,12 +48,23 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p alan-slint --target x86_64-pc-windows-msvc
 
-      - name: Collect portable exe
+      - name: Collect exe
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p out
-          cp crates/target/x86_64-pc-windows-msvc/release/AlanNative.exe out/Alan_Slint_V1_x64-portable.exe
+          cp crates/target/x86_64-pc-windows-msvc/release/AlanNative.exe out/AlanNative.exe
+          ls -la out
+
+      - name: Package NSIS installer (Alan_Slint_V1.1_x64-setup.exe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe"
+          if [ ! -f "$MAKENSIS" ]; then
+            choco install nsis -y --no-progress
+          fi
+          "$MAKENSIS" /V2 crates/alan-slint/installer.nsi
           ls -la out
 
       - name: Verify PE import table (no WebView2Loader.dll / no Tauri runtime)
@@ -62,7 +73,7 @@ jobs:
           set -euo pipefail
           python3 - <<'PYEOF'
           import struct, hashlib, sys
-          path = "out/Alan_Slint_V1_x64-portable.exe"
+          path = "out/AlanNative.exe"
           data = open(path, "rb").read()
           pe = struct.unpack_from("<I", data, 0x3C)[0]
           assert data[pe:pe+4] == b"PE\0\0", "not a PE file"
@@ -111,6 +122,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: windows-x64-slint
-          path: out/Alan_Slint_V1_x64-portable.exe
+          path: out/Alan_Slint_V1.1_x64-setup.exe
           if-no-files-found: error
           retention-days: 14
