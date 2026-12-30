@@ -426,7 +426,7 @@ impl SessionManager {
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
         if let Some((cached, ts)) = cache.get(&base_key) {
-          if now.saturating_sub(*ts) < 900_000 && !cached.trim().is_empty() {
+          if now.saturating_sub(*ts) < PROTOCOL_COOKIE_CACHE_TTL_MS && !cached.trim().is_empty() {
             return Ok(cached.clone());
           }
         }
@@ -461,43 +461,9 @@ impl SessionManager {
       if !key.provider_id.is_cue() && !key.provider_id.is_xiaodou() {
         fresh =
           crate::fp_browser::protocol_cookie_header(&key.uuid, &provider_str, &entry_url_str).await;
-        let fresh_has_auth = fresh
-          .as_deref()
-          .map(crate::protocol_client::cookie_header_has_auth)
-          .unwrap_or(false);
-        if !fresh_has_auth && (key.provider_id.is_hark() || key.provider_id.is_muse()) {
-          // 仅当该账号处于协议模式（lightweight_chat=true）且当前活跃或内核已在运行时，
-          // 才允许用隐藏 CDP 内核兜底读取，绝不打断正在网页模式显示的窗口。
-          let allow_rescue = {
-            let locked = self.inner.lock().await;
-            let lightweight = locked
-              .store
-              .accounts
-              .iter()
-              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-              .map(|a| a.lightweight_chat)
-              .unwrap_or(false);
-            let active = locked
-              .active_slot
-              .as_ref()
-              .is_some_and(|s| &s.account_key == key);
-            lightweight && (active || crate::fp_browser::is_external(&key.uuid))
-          };
-          if allow_rescue {
-            if let Some(h) = crate::fp_browser::rescue_protocol_cookie_header(
-              app,
-              &key.uuid,
-              &provider_str,
-              &entry_url_str,
-            )
-            .await
-            {
-              if !h.trim().is_empty() {
-                fresh = Some(h);
-              }
-            }
-          }
-        }
+        // v39.7.3：关闭自动拉起隐藏 chrome.exe 兜底（原 rescue_protocol_cookie_header）——
+        // 未运行的账号由 protocol_cookie_header 直接走 app_data_dir/profiles/{uuid} 的磁盘解密读 Cookie，
+        // 不再为了抓 Cookie 偷偷起 chrome.exe 打断用户浏览器会话。
       }
       if let Some(header) = fresh.filter(|h| {
         !h.trim().is_empty() && crate::protocol_client::cookie_header_has_auth(h)
@@ -516,27 +482,19 @@ impl SessionManager {
         let now = now_ms();
         if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
           if let Some((header, ts)) = cache.get(key) {
-            if now.saturating_sub(*ts) < 300_000 && !header.trim().is_empty() {
+            if now.saturating_sub(*ts) < PROTOCOL_COOKIE_CACHE_TTL_MS && !header.trim().is_empty() {
               crate::protocol_client::register_protocol_cookie_owner(header, &key.uuid);
               return Ok(header.clone());
             }
           }
         }
       }
-      let mut res = self
-        .read_windows_cookies_for_url(app, key, url.clone())
+      // v39.7.3：只保留一次临时 WebView2 读 Cookie（信号量并发=1，读完立刻 close），
+      // 已删除原来「空结果 250ms 后再拉一次 read_windows_cookies_for_url」的二次起重试。
+      let res = self
+        .read_windows_cookies_for_url(app, key, url)
         .await
         .map(|(header, _)| header);
-      if res.as_ref().map_or(true, |h| h.trim().is_empty()) {
-        tokio::time::sleep(std::time::Duration::from_millis(
-          crate::protocol_client::jitter_around_ms(250, 90),
-        ))
-        .await;
-        res = self
-          .read_windows_cookies_for_url(app, key, url)
-          .await
-          .map(|(header, _)| header);
-      }
       if let Ok(ref header) = res {
         if !header.trim().is_empty() {
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
@@ -549,13 +507,22 @@ impl SessionManager {
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
         if let Some((cached, ts)) = cache.get(key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
+          if now.saturating_sub(*ts) < PROTOCOL_COOKIE_CACHE_TTL_MS && !cached.trim().is_empty() {
             crate::protocol_client::register_protocol_cookie_owner(cached, &key.uuid);
             return Ok(cached.clone());
           }
         }
       }
-      return res;
+      if let Err(ref err) = res {
+        crate::observability::log_event(
+          "WARN",
+          "cookie",
+          &format!("read_protocol_cookie({}): {err}", key.provider_id.as_str()),
+        );
+      }
+      // v39.7.3：磁盘解密与临时 WebView2 都没有拿到有效登录态 Cookie 时，给出清晰引导提示，
+      // 而不是返回空串让上层只看到模糊的「请先完成登录」。
+      return Err("未读取到该账号的有效登录 Cookie：请打开该账号网页窗口点「我已登录，同步 Cookie / 切协议」，或重新登录后再试".to_string());
     }
     #[cfg(mobile)]
     {
@@ -611,7 +578,7 @@ impl SessionManager {
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
         if let Some((cached, ts)) = cache.get(key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
+          if now.saturating_sub(*ts) < PROTOCOL_COOKIE_CACHE_TTL_MS && !cached.trim().is_empty() {
             return Ok(cached.clone());
           }
         }

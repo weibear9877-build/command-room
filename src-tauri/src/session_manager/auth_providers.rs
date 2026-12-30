@@ -53,7 +53,7 @@ impl SessionManager {
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
         if let Some((cached, ts)) = cache.get(&base_key) {
-          if now.saturating_sub(*ts) < 900_000 && !cached.trim().is_empty() {
+          if now.saturating_sub(*ts) < PROTOCOL_COOKIE_CACHE_TTL_MS && !cached.trim().is_empty() {
             return Ok(cached.clone());
           }
         }
@@ -376,49 +376,16 @@ impl SessionManager {
       .query_pairs()
       .find(|(key, _)| key == "nonce")
       .map(|(_, v)| v.into_owned());
+    // v39.7.3：关闭 Cue 登录回调的模糊兜底——不再吃「唯一一条 nonce」、不再用 cue_browser_waiting_uuid、
+    // 也不再猜「全库仅 1 个未登录 Cue 账号」；必须精确匹配回调里的 nonce，匹配不到就提示并直接 return。
     let (pending, expected_nonce) = {
       let mut state = self.cue_login_state.lock().unwrap();
       let now = std::time::Instant::now();
       state.nonces.retain(|_, p| p.expires_at > now);
-      if let Some(ref n) = nonce {
-        if let Some(p) = state.nonces.remove(n.as_str()) {
-          (Some(p), Some(n.clone()))
-        } else if state.nonces.len() == 1 {
-          let only_key = state.nonces.keys().next().cloned();
-          let p = only_key.and_then(|k| state.nonces.remove(&k));
-          (p, None)
-        } else {
-          (None, None)
-        }
-      } else if state.nonces.len() == 1 {
-        let only_key = state.nonces.keys().next().cloned();
-        let p = only_key.and_then(|k| state.nonces.remove(&k));
-        (p, None)
-      } else {
-        (None, None)
+      match nonce.as_ref().and_then(|n| state.nonces.remove(n.as_str())) {
+        Some(p) => (Some(p), nonce.clone()),
+        None => (None, None),
       }
-    };
-
-    let fallback_uuid = if pending.is_none() {
-      let locked = self.inner.lock().await;
-      if let Some(w) = locked.cue_browser_waiting_uuid.clone() {
-        Some(w)
-      } else {
-        let pending_cues: Vec<String> = locked
-          .store
-          .accounts
-          .iter()
-          .filter(|a| a.provider_id.is_cue() && a.auth_state != AuthState::Authenticated)
-          .map(|a| a.uuid.clone())
-          .collect();
-        if pending_cues.len() == 1 {
-          pending_cues.into_iter().next()
-        } else {
-          None
-        }
-      }
-    } else {
-      None
     };
 
     let (target_uuid, expired, waiter) = if let Some(p) = pending {
@@ -427,8 +394,6 @@ impl SessionManager {
         p.expires_at <= std::time::Instant::now(),
         Some(p.waiter),
       )
-    } else if let Some(uuid) = fallback_uuid {
-      (uuid, false, None)
     } else {
       let snap = {
         let mut locked = self.inner.lock().await;

@@ -58,6 +58,9 @@ const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
 const MAX_CONCURRENT_PREWARMS: usize = 3;
+/// v39.7.3：协议 Cookie 内存缓存有效期 30 分钟（原 5 分钟）。仍严格按 AccountKey { provider_id, uuid } 分槽；
+/// 遇到 401 / 鉴权失效（NeedsAuth）/ 手动同步 / 重新登录时仍会立即清除对应账号缓存。
+const PROTOCOL_COOKIE_CACHE_TTL_MS: u64 = 1_800_000;
 
 
 mod webview_scripts;
@@ -1693,7 +1696,8 @@ impl SessionManager {
       #[cfg(desktop)]
       group_worker_semaphore: Arc::new(tokio::sync::Semaphore::new(GROUP_MAX_CONCURRENT_WORKERS)),
       #[cfg(windows)]
-      windows_cookie_read_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+      // v39.7.3：最多同时只允许 1 个「临时读 Cookie」隐藏 WebView2（读完立刻 close 并释放 permit）。
+      windows_cookie_read_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
       protocol_cookie_read_lock: tokio::sync::Mutex::new(()),
       windows_protocol_cookie_cache: std::sync::Mutex::new(HashMap::new()),
       #[cfg(any(desktop, target_os = "android"))]
