@@ -140,13 +140,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .thread_name("alan-core-rt")
     .build()?;
   tauri::async_runtime::set(rt.handle().clone());
+  app::set_runtime(rt.handle().clone());
 
   let app_data_dir = host::host().app_data_dir.clone();
 
   // 5) Slint 主窗
   let ui = MainWindow::new()?;
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1 · 第2回合"));
+  ui.set_version_label(SharedString::from("Alan Slint V1"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]
@@ -208,8 +209,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app_global.on_transfer_key(|data| data.plain_text().unwrap_or_default());
   }
 
-  // 10) 首帧：get_manager_state + 运行中指纹窗口 + 延迟缓存
+  // 10) 首帧：get_manager_state + 运行中指纹窗口 + 延迟缓存 + 邮箱账号刷新
   {
+    let ctx_mail = Arc::clone(&ctx);
+    rt.spawn(async move {
+      let _ = slint::invoke_from_event_loop(move || {
+        app::boot_mail_refresh(&ctx_mail);
+      });
+    });
     let ctx2 = Arc::clone(&ctx);
     rt.spawn(async move {
       match alan_core::dispatch("get_manager_state", serde_json::json!({})).await {
