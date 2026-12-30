@@ -11,6 +11,10 @@ use uuid::Uuid;
 mod database;
 pub use database::{AccountStorage, MessageWrites};
 pub const STORE_VERSION: u32 = 3;
+/// v39.7.2 hotfix：兼容读取的最旧账号数据版本（v39.7.1 及更早写出的 version=2）。
+/// database 层读到旧版本时在内存里做一次性迁移（旧默认 maxWarmDesktopViews 10 → 0）并升级到 STORE_VERSION；
+/// v39.7.2 初版（cbdd9fd）全新安装写出的 version=3 数据原样读取，不重置任何设置。
+pub const MIN_COMPATIBLE_STORE_VERSION: u32 = 2;
 
 fn default_true() -> bool {
   true
