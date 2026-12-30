@@ -3530,9 +3530,10 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
               dirty = true;
               if let Some(task) = task.as_mut() {
                 task.submission_unconfirmed |= raw_status == GroupReplyStatus::Streaming;
-                error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
-                GroupReplyStatus::Error
-              } else if content.trim().is_empty() {
+              }
+              // v39.7.3：只有正文真的为空才落 Error；已有回复正文（如「你好，哥们」）保留正文并落 Done，
+              // 绝不因为带 task 就把已收到的回复抹成红色「上次应用退出时未完成生成」。
+              if content.trim().is_empty() {
                 error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
                 GroupReplyStatus::Error
               } else {

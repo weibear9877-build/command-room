@@ -5371,6 +5371,13 @@ fn muse_can_arm_settle(state: &MuseStreamState) -> bool {
   muse_state_has_output(state) && !muse_awaiting_expected_media(state)
 }
 
+/// v39.7.3：Muse 已收到非空回复后的静默收尾上限——不再因为 active_subagent_count / last_activity_code
+/// 没清零而把 idle_deadline 无限续期到 45s~180s。
+/// - 无活跃子代理 / 非等待类活动：连续 6 秒既无新文本也无新进度事件即收尾；
+/// - active_subagent_count>0 或 last_activity_code 仍是等待类活动（running_tool 等）：保守放宽到 10 秒。
+const MUSE_SILENT_SETTLE_IDLE_CAP_SECS: u64 = 6;
+const MUSE_SILENT_SETTLE_ACTIVE_CAP_SECS: u64 = 10;
+
 fn muse_text_promises_async_media(text: &str) -> bool {
   let lower = text.trim().to_ascii_lowercase();
   if lower.is_empty() {
@@ -6703,6 +6710,85 @@ async fn stream_muse_reply_core_ext(
           );
         }
         state.settle_deadline = None;
+      }
+    }
+
+    // v39.7.3：Muse 已收到非空回复正文、且不欠预期媒体时，若连续静默（既没有新字符也没有新进度事件）
+    // 达到静默上限，直接收尾返回 Ok(reply) 落定 Done——即使 active_subagent_count / last_activity_code
+    // 没有清零，也不再每轮把 idle_deadline 续期到 45s~180s。只要还在连续吐字或刚发完工具调用有新进度
+    // 事件，last_text_at / last_meaningful_event_at 会被刷新，不会误杀仍在进行的长回复。
+    {
+      let quiet_from = state.last_text_at.max(state.last_meaningful_event_at);
+      let quiet_cap_secs = if state.active_subagent_count > 0
+        || is_muse_waiting_activity(&state.last_activity_code)
+      {
+        MUSE_SILENT_SETTLE_ACTIVE_CAP_SECS
+      } else {
+        MUSE_SILENT_SETTLE_IDLE_CAP_SECS
+      };
+      if muse_can_arm_settle(&state) && quiet_from.elapsed() >= Duration::from_secs(quiet_cap_secs) {
+        if let Some(approval) = fetch_matching_pending_approval(
+          conn,
+          &ignored_approval_ids,
+          &state.baseline_other_approval_ids,
+          state.session_id.as_deref(),
+        )
+        .await
+        {
+          if let Some(res) = try_handle_muse_approval(
+            conn,
+            proxy_url,
+            cookie_header,
+            &mut state,
+            &mut ignored_approval_ids,
+            auto_approve,
+            &mut auto_rounds,
+            &mut idle_deadline,
+            hard_deadline,
+            approval,
+          )
+          .await
+          {
+            return (res, state.captured_candidates);
+          }
+          continue;
+        }
+        if let Some(res) = drain_muse_queued_sub_lines(
+          conn,
+          proxy_url,
+          cookie_header,
+          &mut state,
+          &progress_tx,
+          &mut ignored_approval_ids,
+          auto_approve,
+          &mut auto_rounds,
+          &mut idle_deadline,
+          hard_deadline,
+          chat_stream_id,
+        )
+        .await
+        {
+          return (res, state.captured_candidates);
+        }
+        if muse_can_arm_settle(&state) {
+          finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
+          eprintln!(
+            "[muse-stream] exit reason=silent_cap elapsed={}s text_len={} media={} active_sub={} act={}",
+            started_at.elapsed().as_secs(),
+            state.reply_text.len(),
+            state.media.len(),
+            state.active_subagent_count,
+            state.last_activity_code
+          );
+          return (
+            ProtocolOutcome::Ok(ProtocolReply {
+              text: state.reply_text,
+              media: state.media,
+              thread_url: None,
+            }),
+            state.captured_candidates,
+          );
+        }
       }
     }
 

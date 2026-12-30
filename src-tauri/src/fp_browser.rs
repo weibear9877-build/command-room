@@ -11986,76 +11986,27 @@ mod imp {
     (ok, new_id)
   }
 
-  /// v27（问题 #1）：CDP 引导失败/导航后仍白板的兜底——仅当该账号实例仍是本次启动的进程时，
-  /// 干净结束并以 `entry_url` 直接重新拉起（cookies=&[]、不启用 CDP、不注入自动审批），绝不停在白板。
+  /// v39.7.3：关闭白板兜底的「自动结束 chrome.exe + 等 120ms + 重新拉起内核窗口」。
+  /// 旧行为会在用户正在网页窗口登录 / 过人机验证时被悄悄重启，直接把会话与登录流程打断。
+  /// 现在仅记录 WARN 日志，提示用户手动刷新或重新打开该账号窗口，不再自动重启 chrome.exe。
   #[allow(clippy::too_many_arguments)]
   fn restart_account_direct_after_bootstrap(
-    app: &AppHandle,
-    expected_pid: u32,
+    _app: &AppHandle,
+    _expected_pid: u32,
     uuid: &str,
-    provider_id: &str,
-    account_profile_dir: &Path,
-    chrome: &Path,
-    proxy_url: Option<&url::Url>,
-    entry_url: &str,
+    _provider_id: &str,
+    _account_profile_dir: &Path,
+    _chrome: &Path,
+    _proxy_url: Option<&url::Url>,
+    _entry_url: &str,
   ) {
-    let same_instance = {
-      let st = lock_state();
-      match st.accounts.get(uuid) {
-        Some(inst) if inst.pid == expected_pid => {
-          (true, inst.timezone.clone(), inst.launch_lang.clone())
-        }
-        _ => (false, None, None),
-      }
-    };
-    if !same_instance.0 {
-      return;
-    }
-    let relaunch_timezone = same_instance.1;
-    let relaunch_launch_lang = same_instance.2;
-    let _ = sleep_account_sync(uuid);
-    std::thread::sleep(Duration::from_millis(120));
-    // v27：直接调用同步内核启动函数（不 await 自身异步包装），避开异步 future 递归导致的 !Send。
-    match launch_account_page_sync(
-      app,
-      uuid,
-      provider_id,
-      account_profile_dir,
-      proxy_url,
-      entry_url,
-      &[],
-      chrome,
-      false,
-      false,
-      false,
-      relaunch_timezone.as_deref(),
-      relaunch_launch_lang.as_deref(),
-    ) {
-      Ok(()) => {
-        crate::observability::log_event(
-          "INFO",
-          "fp",
-          &format!("白板兜底：已干净重启并直接以入口地址加载（{uuid}）"),
-        );
-        if let Some(mgr) =
-          app.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
-        {
-          let mgr = mgr.inner().clone();
-          let app_c = app.clone();
-          tauri::async_runtime::spawn(async move {
-            mgr.recompute_desktop_bounds(&app_c).await;
-          });
-        }
-        let _ = app.emit("fp-layout-resync", serde_json::json!({ "uuid": uuid }));
-      }
-      Err(err) => {
-        crate::observability::log_event(
-          "WARN",
-          "fp",
-          &format!("白板兜底重启失败（{uuid}）：{err}"),
-        );
-      }
-    }
+    crate::observability::log_event(
+      "WARN",
+      "fp",
+      &format!(
+        "白板兜底已关闭：CDP 引导后页面仍为空白（{uuid}），未自动重启 chrome.exe，请在网页窗口手动刷新或重新打开该账号窗口"
+      ),
+    );
   }
 
   /// v16：只在确实需要时做一次短连接 CDP 引导（写入待同步 Cookie / 开启自动审批）；
@@ -14026,25 +13977,53 @@ mod imp {
     provider_id: &str,
     entry_url: &str,
   ) -> Option<String> {
-    let (port, pid, target_id, profile_dir) = {
+    // v39.7.3：账号指纹内核未在运行时不再直接 `?` 返回 None——改为由 `app_data_dir/profiles/{uuid}`
+    // 定位资料目录，直接走下面现成的零 CDP 磁盘解密读 Cookie 逻辑；只有实例正在运行且满足条件时才走 CDP。
+    let inst_info = {
       let st = lock_state();
-      let inst = st.accounts.get(uuid)?;
-      (
-        inst.cdp_port,
-        inst.pid,
-        inst.target_id.clone(),
-        inst.profile_dir.clone(),
-      )
+      st.accounts.get(uuid).map(|inst| {
+        (
+          inst.cdp_port,
+          inst.pid,
+          inst.target_id.clone(),
+          inst.profile_dir.clone(),
+        )
+      })
     };
-    let lightweight = account_lightweight_flag(uuid).await.unwrap_or(false);
-    let fp_profile = profile_dir.join("fp-chromium");
-    if port != 0 && pid != 0 && lightweight && !account_visibly_displayed(uuid) {
-      let actual_port = effective_cdp_port(port, &fp_profile);
-      if let Ok(specs) =
-        cdp_fetch_cookies(pid, actual_port, &fp_profile, target_id.as_deref()).await
+    let profile_dir = match inst_info.as_ref() {
+      Some((_, _, _, dir)) => dir.clone(),
+      None => {
+        let app = {
+          let st = lock_state();
+          st.app.clone().or_else(|| APP_HANDLE.get().cloned())
+        }?;
+        let app_data_dir = app.path().app_data_dir().ok()?;
+        app_data_dir.join("profiles").join(uuid)
+      }
+    };
+    if let Some((port, pid, target_id, _)) = inst_info.as_ref() {
+      let (port, pid) = (*port, *pid);
+      let lightweight = account_lightweight_flag(uuid).await.unwrap_or(false);
+      let fp_profile = profile_dir.join("fp-chromium");
+      if port != 0 && pid != 0 && lightweight && !account_visibly_displayed(uuid) {
+        let actual_port = effective_cdp_port(port, &fp_profile);
+        if let Ok(specs) =
+          cdp_fetch_cookies(pid, actual_port, &fp_profile, target_id.as_deref()).await
+        {
+          let filtered = filter_cookies_for_provider(&specs, provider_id);
+          let header = cookie_header_from_specs(&filtered, entry_url);
+          if !header.trim().is_empty() {
+            return Some(header);
+          }
+        }
+      }
+    }
+    if inst_info.is_none() {
+      // v39.7.3：账号未运行——复用「我已登录，同步 Cookie / 切协议」同款零 CDP 磁盘解密读取（含认证 Cookie 校验），
+      // 同时覆盖协议授权窗口（fingerprint-chromium-external/account-<uuid>）与独立浏览器窗口（profiles/<uuid>/fp-chromium）。
+      if let Ok((header, _specs, _source)) =
+        read_login_cookies_from_disk(&profile_dir, uuid, provider_id, entry_url)
       {
-        let filtered = filter_cookies_for_provider(&specs, provider_id);
-        let header = cookie_header_from_specs(&filtered, entry_url);
         if !header.trim().is_empty() {
           return Some(header);
         }

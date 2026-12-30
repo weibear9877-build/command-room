@@ -1584,6 +1584,33 @@ async fn upload_hark_attachments(
   Ok(out)
 }
 
+/// v39.7.3：Hark 本轮已收到非空回复正文后，若连续静默（既无新文本增长、也无任何状态变化）达到该秒数，
+/// 即使 job_status 仍挂着 running / streaming，也直接按「回复已完成」正常收尾落 Done，
+/// 不再把 idle_deadline 每轮续期 60s~75s 拖到 120s 硬超时。
+const HARK_SILENT_COMPLETE_SECS: u64 = 7;
+
+/// v39.7.3：用于判断 Hark 本轮消息是否有新文本增长 / 新状态变化的轻量签名（内容长度、job_status、
+/// 流式标记、附件数、待审批、错误任一变化都算「有新进展」）。
+fn hark_messages_progress_sig(messages: &HashMap<String, HarkMsgState>) -> String {
+  let mut parts: Vec<String> = messages
+    .values()
+    .map(|m| {
+      format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        m.id,
+        m.content.chars().count(),
+        m.job_status,
+        if m.is_streaming { 1 } else { 0 },
+        m.artifacts.len() + m.attachments.len(),
+        if m.pending_approval.is_some() { 1 } else { 0 },
+        m.error.as_deref().map(str::len).unwrap_or(0)
+      )
+    })
+    .collect();
+  parts.sort();
+  parts.join("|")
+}
+
 async fn poll_hark_reply(
   client: &mut reqwest::Client,
   proxy_url: Option<&url::Url>,
@@ -1611,6 +1638,9 @@ async fn poll_hark_reply(
   let mut dynamic_before_ids: HashSet<String> = before_ids.clone();
   let mut captured_fallback_baseline = pre_poll_ok;
   let mut fallback_allowed_ids: HashSet<String> = HashSet::new();
+  // v39.7.3：Hark 静默收尾跟踪——最后一次「有新文本增长 / 新状态变化」的时间与消息签名。
+  let mut last_progress_at = Instant::now();
+  let mut last_progress_sig = String::new();
 
   while Instant::now() < idle_deadline && Instant::now() < hard_deadline {
     let mut got_poll_snapshot = false;
@@ -1668,6 +1698,13 @@ async fn poll_hark_reply(
           return ProtocolOutcome::FallbackWebView(hint);
         }
       }
+    }
+
+    // v39.7.3：记录本轮消息快照签名——只要有新字符 / 新状态 / 新附件 / 新审批变化就重置静默计时。
+    let progress_sig = hark_messages_progress_sig(&messages);
+    if progress_sig != last_progress_sig {
+      last_progress_sig = progress_sig;
+      last_progress_at = Instant::now();
     }
 
     // v39.7.2：若发送前 pre_poll 失败（没有历史基线），首帧把所有「发送前就已在会话里的旧消息」统一记入排除集
@@ -1745,6 +1782,47 @@ async fn poll_hark_reply(
     } else {
       settled_polls = 0;
       prev_media_len = 0;
+    }
+
+    // v39.7.3：本轮已收到非空回复正文（审批恢复时旧正文不算），且连续静默无新文本 / 无状态变化
+    // 达到 HARK_SILENT_COMPLETE_SECS → 正常完成并返回 Ok(reply) 落定 Done，不再无限续期 idle_deadline。
+    if last_progress_at.elapsed() >= Duration::from_secs(HARK_SILENT_COMPLETE_SECS) {
+      let mut fresh_parts: Vec<&str> = Vec::new();
+      let mut all_media_items: Vec<Value> = Vec::new();
+      for m in messages.values() {
+        if before_ids.contains(&m.id) || dynamic_before_ids.contains(&m.id) {
+          continue;
+        }
+        if !m.role.eq_ignore_ascii_case("assistant") {
+          continue;
+        }
+        let t = m.content.trim();
+        if !t.is_empty() && !fresh_parts.iter().any(|existing| *existing == t) {
+          if let Some(pt) = pre_texts.as_ref() {
+            if pt.get(&m.id).is_some_and(|old| old.trim() == t) {
+              continue;
+            }
+          }
+          fresh_parts.push(t);
+          all_media_items.extend(m.artifacts.iter().cloned());
+          all_media_items.extend(m.attachments.iter().cloned());
+        }
+      }
+      let fresh_text = fresh_parts.join("\n\n");
+      if !fresh_text.trim().is_empty() {
+        let media = resolve_hark_media_items(client, proxy_url, cookie_header, &all_media_items).await;
+        eprintln!(
+          "[hark] silent-complete after reply settled cid={cid} quiet={}s text_len={} media={}",
+          last_progress_at.elapsed().as_secs(),
+          fresh_text.chars().count(),
+          media.len()
+        );
+        return ProtocolOutcome::Ok(ProtocolReply {
+          text: fresh_text,
+          media,
+          thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+        });
+      }
     }
 
     // v39.6.3：轮询降频（流式约 500ms，无输出 800–1200ms），减少 429 压力
