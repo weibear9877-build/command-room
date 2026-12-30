@@ -2822,7 +2822,7 @@ body.sb-resizing * {
   max-width: 160px;
 }
 
-.member-chip > span:last-child {
+.member-chip > span:not(.member-chip-kick):last-of-type {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -9523,4 +9523,59 @@ html[data-ios-kb="1"] .platform-ios .composer.compact { padding-bottom: 6px; }
 .direct-pane.is-drag-over .msg-list,
 .group-pane.is-drag-over .msg-list {
   background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+
+/* v39.7.5：iOS 群成员条上的轻量「移出」× 按钮 + 群成员「已退出」状态标签 + 详情面板行内移出按钮 */
+.member-chip-kick {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 50%;
+  padding: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.member-chip-kick:hover,
+.member-chip-kick:active {
+  background: rgba(255, 59, 48, 0.14);
+  color: #ff3b30;
+}
+.member-pick-tag.logout,
+.drawer-member-tag.logout {
+  color: var(--text-3);
+  background: var(--bg-hover);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 16px;
+  font-size: 10px;
+}
+.drawer-member-name.offline {
+  color: var(--text-3);
+}
+.drawer-member-kick {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 50%;
+  padding: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.drawer-member-kick:hover {
+  background: rgba(255, 59, 48, 0.14);
+  color: #ff3b30;
 }
