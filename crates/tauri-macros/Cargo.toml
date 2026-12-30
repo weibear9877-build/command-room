@@ -1,0 +1,9 @@
+[package]
+name = "tauri-macros"
+version = "2.7.6"
+edition = "2021"
+license = "Apache-2.0"
+description = "Alan Slint compat: #[tauri::command] is a no-op marker; all commands are dispatched from alan-core::dispatch"
+
+[lib]
+proc-macro = true
