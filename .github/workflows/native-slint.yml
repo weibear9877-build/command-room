@@ -4,7 +4,15 @@ name: Native Slint (Windows)
 # 与 release.yml 互不影响：只在本分支手动触发，不抢 dev 的构建，也不触碰 iPhone 版。
 
 on:
+  # 注：workflow_dispatch 入口只有工作流位于默认分支时才会出现在 Actions 界面；
+  # 本工作流只存在于 native-slint-win 分支，因此用 push 触发（只监听本分支的 crates/ 与工作流本身）。
   workflow_dispatch:
+  push:
+    branches:
+      - native-slint-win
+    paths:
+      - 'crates/**'
+      - '.github/workflows/native-slint.yml'
 
 permissions:
   contents: read
