@@ -4320,7 +4320,14 @@ pub async fn send_and_stream_reply_with_meta_attachments(
       }
       Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
       Ok(Some(Ok(_))) => continue,
-      Ok(Some(Err(_))) => break,
+      Ok(Some(Err(e))) => {
+        // v39.7.1：WS 接收错误（真实断连 / 网络报错）→ 写入 error_msg，空正文时走 FallbackWebView 如实报错；
+        // 仅正常关闭 / 安静超时且全程无报错、无正文时才落「收到，主人」。
+        if acc.error_msg.is_none() {
+          acc.error_msg = Some(format!("Cue 实时连接中断: {e}"));
+        }
+        break;
+      }
       Err(_) => {
         if settle_grace_deadline.is_some() {
           break;

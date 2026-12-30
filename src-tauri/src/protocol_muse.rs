@@ -6552,6 +6552,9 @@ async fn stream_muse_reply_core_ext(
   let mut last_studio_hist_poll_at = Instant::now();
   let mut last_reply_hist_poll_at = Instant::now();
   let mut fatal_reconnects = 0u32;
+  // v39.7.1：记录「流读取致命错误 / 断连」标记——用于区分真断网报错与对方静默无回复。
+  let mut saw_stream_error = false;
+  let mut last_stream_error = String::new();
   let mut auto_rounds = 0usize;
   let baseline_other_approval_ids: HashSet<String> =
     if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -7031,7 +7034,12 @@ async fn stream_muse_reply_core_ext(
         }
         continue;
       }
-      Err(MuseReadErr::Fatal(_)) => {
+      Err(MuseReadErr::Fatal(err)) => {
+        // v39.7.1：WS 断开 / 接收致命错误——打上错误标记，最终即使重连无果也不会被当作「对方静默」。
+        saw_stream_error = true;
+        if last_stream_error.trim().is_empty() {
+          last_stream_error = err;
+        }
         if muse_awaiting_expected_media(&state)
           && tokio::time::Instant::now() < hard_deadline
           && fatal_reconnects < 6
@@ -7416,6 +7424,20 @@ async fn stream_muse_reply_core_ext(
       ),
       state.captured_candidates,
     )
+  } else if fatal_reconnects > 0 || saw_stream_error {
+    // v39.7.1：发消息后 WS 断开 / 接收报错且重连未拿到回复 → 如实返回 FallbackWebView，不能回「收到，主人」。
+    eprintln!(
+      "[muse-stream] exit reason=stream_error elapsed={}s fatal_reconnects={}",
+      started_at.elapsed().as_secs(),
+      fatal_reconnects
+    );
+    let detail: String = last_stream_error.trim().chars().take(120).collect();
+    let msg = if detail.is_empty() {
+      "Muse 原生协议连接中断（WS 断开或接收错误），请稍后重试或点击「同步回复」".to_string()
+    } else {
+      format!("Muse 原生协议连接中断（WS 断开或接收错误：{detail}），请稍后重试或点击「同步回复」")
+    };
+    (ProtocolOutcome::FallbackWebView(msg), state.captured_candidates)
   } else {
     eprintln!(
       "[muse-stream] exit reason=fallback_empty elapsed={}s (delivered-no-reply)",

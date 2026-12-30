@@ -1508,6 +1508,8 @@ pub async fn send_and_stream_reply_in_channel(
   };
 
   let mut stream_errored = false;
+  // v39.7.1：记录流式读取错误详情——空正文时返回 FallbackWebView 如实报错，不当作「对方静默」。
+  let mut stream_err_msg = String::new();
 
   loop {
     match resp.chunk().await {
@@ -1537,8 +1539,9 @@ pub async fn send_and_stream_reply_in_channel(
         }
       }
       Ok(None) => break,
-      Err(_e) => {
+      Err(e) => {
         stream_errored = true;
+        stream_err_msg = crate::protocol_client::format_reqwest_error(&e);
         crate::protocol_client::evict_protocol_http_client(proxy_url);
         break;
       }
@@ -1623,6 +1626,15 @@ pub async fn send_and_stream_reply_in_channel(
   };
 
   if final_text.is_empty() && collected_media.is_empty() {
+    if stream_errored {
+      // v39.7.1：SSE 流式读取中途报错（网络断开 / 接收错误）且兜底也没拿到回复 → 如实返回 FallbackWebView。
+      let detail = if stream_err_msg.trim().is_empty() {
+        String::new()
+      } else {
+        format!(": {}", stream_err_msg)
+      };
+      return ProtocolOutcome::FallbackWebView(format!("接收小豆流式响应中断{detail}"));
+    }
     // v39.7：POST /chat/completion 已成功（2xx 已接收消息）但 SSE 与兜底拉取均为空/超时 → 落「收到，主人」。
     return crate::protocol_client::delivered_no_reply(thread_url);
   }

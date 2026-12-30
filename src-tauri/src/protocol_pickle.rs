@@ -3044,6 +3044,11 @@ enum PicklePumpOutcome {
     partial: String,
     message: String,
   },
+  /// v39.7.1：实时流被对端断开 / 收到后正常关闭（Ok(None)）——与 Error(网络报错) 一样属于真实的流中断，不是「对方静默」。
+  Disconnected {
+    partial: String,
+    message: String,
+  },
   Error(String),
 }
 
@@ -3088,7 +3093,8 @@ async fn pump_pickle_reply(
     let chunk = match chunk_res {
       Ok(Some(c)) => c,
       Ok(None) => {
-        return PicklePumpOutcome::Timeout {
+        // v39.7.1：实时流提前结束 / 被断开 —— 与超时区分开，空正文时返回 FallbackWebView 如实报错。
+        return PicklePumpOutcome::Disconnected {
           partial: partial.clone(),
           message: if partial.is_empty() {
             "Pickle 实时流已断开".to_string()
@@ -3201,9 +3207,27 @@ fn pump_outcome_to_protocol(
           thread_url: Some(pickle_thread_url(room)),
         })
       } else {
-        // v39.7：send_message 已成功（消息已送达）但实时流超时/断开且无正文 → 落「收到，主人」，不标红发送失败。
+        // v39.7.1：真超时（全程无报错、无正文、无断开）→ 才落「已送达无回复」（收到，主人）。
         eprintln!("[pickle] pump timeout after send (delivered-no-reply): {message}");
         crate::protocol_client::delivered_no_reply(Some(pickle_thread_url(room)))
+      }
+    }
+    PicklePumpOutcome::Disconnected { partial, message } => {
+      if !partial.trim().is_empty() {
+        ProtocolOutcome::Ok(ProtocolReply {
+          text: partial,
+          media: Vec::new(),
+          thread_url: Some(pickle_thread_url(room)),
+        })
+      } else {
+        // v39.7.1：实时流中途断开（Ok(None)）是真实的流中断，如实返回 FallbackWebView 报错，不回「收到，主人」。
+        let msg = if message.trim().is_empty() {
+          "Pickle 实时流已断开".to_string()
+        } else {
+          message
+        };
+        eprintln!("[pickle] pump disconnected after send: {msg}");
+        ProtocolOutcome::FallbackWebView(msg)
       }
     }
     PicklePumpOutcome::Error(e) => {

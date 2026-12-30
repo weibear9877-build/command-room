@@ -1562,9 +1562,9 @@ async fn poll_hark_reply(
           } else {
             format!("Hark 轮询连续 5 次网络失败（{last_poll_err}），请检查代理节点或稍后重试")
           };
-          // v39.7：发送已成功，后续轮询连续失败同样属于「已送达但拉取不到回复」→ 不标红发送失败。
-          eprintln!("[hark] poll failed after send cid={cid}: {hint}");
-          return crate::protocol_client::delivered_no_reply(Some(format!("https://app.hark.com/chat/{cid}")));
+          // v39.7.1：连续 5 次网络失败 / HTTP 429 属于真断网 / 报错，如实返回 FallbackWebView（不能当作「对方静默」回「收到，主人」）。
+          eprintln!("[hark] poll failed 5 times after send cid={cid}: {hint}");
+          return ProtocolOutcome::FallbackWebView(hint);
         }
       }
     }
@@ -1660,6 +1660,25 @@ async fn poll_hark_reply(
     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
   }
 
+  // v39.7.1：严格区分「真断网 / 报错」与「对方静默无回复」——
+  // 只要期间出现过轮询错误（consecutive_poll_errors > 0），或仍有消息处于流式 / running|pending|queued|generating|searching|processing
+  // → 返回 FallbackWebView；仅在全程无轮询报错 + 没吐字 + 无运行中任务时才落「已送达无回复」（收到，主人）。
+  let still_running = messages.values().any(|m| {
+    let low = m.job_status.to_ascii_lowercase();
+    m.is_streaming
+      || matches!(
+        low.as_str(),
+        "running" | "pending" | "queued" | "generating" | "searching" | "processing"
+      )
+  });
+  if consecutive_poll_errors > 0 || still_running {
+    eprintln!(
+      "[hark] poll timeout after send cid={cid} poll_errors={consecutive_poll_errors} still_running={still_running} -> fallback"
+    );
+    return ProtocolOutcome::FallbackWebView(
+      "Hark 协议拉取回复超时，请稍后重试或切回网页会话".to_string(),
+    );
+  }
   // v39.7：发送已成功（send_ok=true 后才进入本函数）但等待/拉取回复超时或为空 → 已送达无回复，落「收到，主人」。
   eprintln!("[hark] poll timeout after send cid={cid}; marking delivered-no-reply");
   crate::protocol_client::delivered_no_reply(Some(format!("https://app.hark.com/chat/{cid}")))

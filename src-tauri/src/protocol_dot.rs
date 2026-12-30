@@ -1976,6 +1976,9 @@ async fn send_and_receive_via_messaging_room(
   let mut poll_iter: u32 = 0;
   let mut dispatch_deadline = None;
   let mut media_deadline: Option<Instant> = None;
+  // v39.7.1：轮询错误计数——用于区分真断网/报错与对方静默无回复。
+  let mut consecutive_poll_errors: u32 = 0;
+  let mut last_poll_err = String::new();
 
   let build_result = |text: String, media: Vec<GroupMediaAttachment>, remote_ids: Vec<String>, complete| {
     let mut meta = receipt.clone();
@@ -2025,13 +2028,28 @@ async fn send_and_receive_via_messaging_room(
     )
     ).await;
     let mut items = match reply {
-      Ok(ProtocolOutcome::Ok(v)) => v
-        .get("items")
-        .and_then(|a| a.as_array())
-        .cloned()
-        .unwrap_or_default(),
+      Ok(ProtocolOutcome::Ok(v)) => {
+        consecutive_poll_errors = 0;
+        v.get("items")
+          .and_then(|a| a.as_array())
+          .cloned()
+          .unwrap_or_default()
+      }
       Ok(ProtocolOutcome::NeedsAuth(m)) => return ProtocolOutcome::NeedsAuth(m),
-      Ok(ProtocolOutcome::FallbackWebView(_)) => continue,
+      Ok(ProtocolOutcome::FallbackWebView(err)) => {
+        // v39.7.1：轮询本身失败（网络 / 限流 / 5xx）——记录错误；连续 5 次直接如实报错。
+        consecutive_poll_errors += 1;
+        last_poll_err = err;
+        if consecutive_poll_errors >= 5 {
+          let hint = if last_poll_err.contains("429") {
+            "Dot 轮询连续 5 次触发限流（HTTP 429），请稍后或更换代理节点后重试".to_string()
+          } else {
+            format!("Dot 轮询连续 5 次网络失败（{last_poll_err}），请检查代理节点或稍后重试")
+          };
+          return ProtocolOutcome::FallbackWebView(hint);
+        }
+        continue;
+      }
       Ok(ProtocolOutcome::NeedsApproval { .. }) => unreachable!(),
       Err(_) => break,
     };
@@ -2193,6 +2211,22 @@ async fn send_and_receive_via_messaging_room(
     return ProtocolOutcome::Ok(build_result(last_pushed, Vec::new(), last_remote_ids, false));
   }
 
+  // v39.7.1：严格区分——只要超时退出时最后一次轮询仍处于报错状态（consecutive_poll_errors > 0），
+  // 就如实返回 FallbackWebView 报错；仅在全程无报错、真静默无回复时才落「收到，主人」。
+  if consecutive_poll_errors > 0 {
+    eprintln!(
+      "[dot] poll timeout with poll_errors={} after send: {}",
+      consecutive_poll_errors, last_poll_err
+    );
+    let detail = if last_poll_err.trim().is_empty() {
+      String::new()
+    } else {
+      format!("（{last_poll_err}）")
+    };
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Dot 协议拉取回复超时{detail}，请稍后重试或切回网页会话"
+    ));
+  }
   // v39.7：POST /messaging/rooms/{id}/messages 已成功（消息已送达）但轮询为空或超时 → 落「收到，主人」。
   ProtocolOutcome::Ok(build_result(
     crate::protocol_client::DELIVERED_NO_REPLY_TEXT.to_string(),
@@ -3913,6 +3947,8 @@ async fn send_and_stream_via_asb(
   let started = Instant::now();
   let total_limit = Duration::from_secs(240);
   let idle_limit = Duration::from_secs(90);
+  // v39.7.1：流式读取错误标记——真实接收错误时返回 FallbackWebView，不当作「对方静默」。
+  let mut stream_err: Option<String> = None;
 
   let ok_result = |text: String, complete| DotSendResult {
     reply: ProtocolReply {
@@ -3935,7 +3971,11 @@ async fn send_and_stream_via_asb(
     let wait_dur = idle_limit.min(total_limit - elapsed);
     let next_chunk = match tokio::time::timeout(wait_dur, attach_resp.chunk()).await {
       Ok(Ok(item)) => item,
-      _ => break,
+      Ok(Err(err)) => {
+        stream_err = Some(crate::protocol_client::format_reqwest_error(&err));
+        break;
+      }
+      Err(_) => break,
     };
     let Some(bytes) = next_chunk else {
       break;
@@ -4028,6 +4068,10 @@ async fn send_and_stream_via_asb(
   }
 
   if accumulated.trim().is_empty() {
+    if let Some(err) = stream_err {
+      // v39.7.1：流式接收中途报错（网络断开 / 读取失败）→ 如实返回 FallbackWebView。
+      return ProtocolOutcome::FallbackWebView(format!("接收 Dot 流式响应中断: {err}"));
+    }
     // v39.7：AddUserMessage 已成功（消息已送达）但流式/兜底读取为空或超时 → 落「收到，主人」，不标红发送失败。
     return ProtocolOutcome::Ok(ok_result(crate::protocol_client::DELIVERED_NO_REPLY_TEXT.to_string(), true));
   }

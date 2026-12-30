@@ -1306,12 +1306,16 @@ pub async fn send_and_stream_reply(
       Ok(Some(c)) => c,
       Ok(None) => break,
       Err(err) => {
-        // v39.7：generate 请求已返回 2xx（服务端已接收消息），流式读取中途中断属于「已送达但拉取不到回复」→ 落「收到，主人」。
+        // v39.7.1：流式读取中途 Err 是真实的网络 / 接收错误，必须如实报错（FallbackWebView），
+        // 不能当作「对方静默无回复」回「收到，主人」。正常 2xx 读完为空仍在下方落 delivered_no_reply。
         eprintln!(
-          "[gemini] stream interrupted after 200 (delivered-no-reply): {}",
+          "[gemini] stream interrupted after 200: {}",
           format_reqwest_error(&err)
         );
-        return crate::protocol_client::delivered_no_reply(format_thread_state(&cid, &rid, &rcid));
+        return ProtocolOutcome::FallbackWebView(format!(
+          "接收 Gemini 流式响应中断: {}",
+          format_reqwest_error(&err)
+        ));
       }
     };
     full_raw.push_str(&String::from_utf8_lossy(&chunk));
