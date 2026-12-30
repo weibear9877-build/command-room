@@ -337,7 +337,10 @@ impl Reader<'_> {
       CloudAccountSession::default()
     };
     let (version, last_committed, pending_cleanup) = serde_json::from_value(state.remove(1))?;
-    if version != STORE_VERSION {
+    // v39.7.2 hotfix：v39.7.2 初版把 STORE_VERSION 从 2 提到 3 却没有迁移逻辑，导致 v39.7.1 的 version=2 数据一打开就报
+    // 「不支持此账号数据版本」。这里同时接受旧版 v2（MIN_COMPATIBLE_STORE_VERSION）与当前 STORE_VERSION（v3，
+    // 含 v39.7.2 初版全新安装写出的数据）；v2 由 Database::open 做一次性迁移并升级到 STORE_VERSION。
+    if version < MIN_COMPATIBLE_STORE_VERSION || version > STORE_VERSION {
       return Err("不支持此账号数据版本".into());
     }
     let mut store = AccountsStoreFile {
@@ -513,9 +516,20 @@ impl Database {
       }
       trim_cache(&mut store);
     }
+    // v39.7.2 hotfix：旧版账号数据（store version 2 = v39.7.1）在内存里一次性迁移到当前 STORE_VERSION 并立即落盘：
+    // maxWarmDesktopViews 在旧版只是旧默认值（10，旧版没有设置入口），统一置 0（默认开机不预热隐藏 WebView2）；
+    // 升级后 version 记为 STORE_VERSION，之后用户显式设置的值照常保留。version=3 的数据原样读取，不重置任何设置。
+    let mut upgraded = false;
+    if store.version < STORE_VERSION {
+      store.version = STORE_VERSION;
+      store.settings.max_warm_desktop_views = 0;
+      upgraded = true;
+    }
     let mut database = Self { connection, index };
     if recover_interrupted(&mut store) {
       database.save(&mut store, MessageWrites::All)?;
+    } else if upgraded {
+      database.save(&mut store, MessageWrites::Unchanged)?;
     }
     Ok((database, store))
   }
@@ -906,5 +920,76 @@ mod tests {
     assert!(notice.is_some());
     assert!(storage.error().is_some());
     assert!(storage.save(&mut store, MessageWrites::All).is_err());
+  }
+
+  #[test]
+  fn legacy_v2_store_migrates_to_current_version_and_resets_old_warm_default() {
+    let dir = TempDir::new("v2-upgrade");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_none());
+
+    // 模拟 v39.7.1 写出的账号数据：version=2，旧的默认 maxWarmDesktopViews=10。
+    store.version = 2;
+    store.settings.max_warm_desktop_views = 10;
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    drop(storage);
+
+    let (reopened, restored, notice2) = AccountStorage::open(&legacy);
+    assert!(notice2.is_none());
+    assert!(reopened.error().is_none());
+    assert_eq!(restored.version, STORE_VERSION);
+    assert_eq!(restored.settings.max_warm_desktop_views, 0);
+
+    // 迁移已立即落盘：再次打开不会重复迁移，用户之后显式设置的值照常保留。
+    drop(reopened);
+    let (mut reopened2, mut restored2, notice3) = AccountStorage::open(&legacy);
+    assert!(notice3.is_none());
+    assert_eq!(restored2.version, STORE_VERSION);
+    assert_eq!(restored2.settings.max_warm_desktop_views, 0);
+    restored2.settings.max_warm_desktop_views = 3;
+    reopened2.save(&mut restored2, MessageWrites::All).unwrap();
+    drop(reopened2);
+
+    let (reopened3, restored3, notice4) = AccountStorage::open(&legacy);
+    assert!(notice4.is_none());
+    assert_eq!(restored3.version, STORE_VERSION);
+    assert_eq!(restored3.settings.max_warm_desktop_views, 3);
+    drop(reopened3);
+  }
+
+  #[test]
+  fn current_version_store_opens_without_resetting_warm_views() {
+    let dir = TempDir::new("v3-open");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_none());
+    store.settings.max_warm_desktop_views = 4;
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    drop(storage);
+
+    let (reopened, restored, notice2) = AccountStorage::open(&legacy);
+    assert!(notice2.is_none());
+    assert!(reopened.error().is_none());
+    assert_eq!(restored.version, STORE_VERSION);
+    assert_eq!(restored.settings.max_warm_desktop_views, 4);
+    drop(reopened);
+  }
+
+  #[test]
+  fn unsupported_store_version_is_still_rejected() {
+    for bad in [1u32, STORE_VERSION + 1, 99] {
+      let dir = TempDir::new("bad-version");
+      let legacy = dir.0.join("accounts.json");
+      let (mut storage, mut store, notice) = AccountStorage::open(&legacy);
+      assert!(notice.is_none());
+      store.version = bad;
+      storage.save(&mut store, MessageWrites::All).unwrap();
+      drop(storage);
+
+      let (reopened, _, notice2) = AccountStorage::open(&legacy);
+      assert!(notice2.is_some(), "version {bad} 应被拒绝");
+      assert!(reopened.error().is_some());
+    }
   }
 }
