@@ -419,7 +419,9 @@ fn recover_interrupted(store: &mut AccountsStoreFile) -> bool {
       if let Some(task) = &mut message.task {
         task.submission_unconfirmed |= message.status == GroupReplyStatus::Streaming;
       }
-      if message.task.is_some() || message.content.trim().is_empty() {
+      // v39.7.3：只有正文真的为空才落 Error；已经有回复正文时保留正文并落 Done（task 仅记录 submission_unconfirmed），
+      // 绝不把已收到的「你好，哥们」抹成红色报错「上次应用退出时未完成生成」。
+      if message.content.trim().is_empty() {
         message.status = GroupReplyStatus::Error;
         message.error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
       } else {
