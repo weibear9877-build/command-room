@@ -4113,10 +4113,13 @@ impl SessionManager {
               );
             }
           }
-          // v39.7.5：全协议 +30s / +90s 静默补拉——仅在已收到第 1 条正常回复后触发（“收到，主人”零回复兜底 / 桌面操作回合不触发）。
-          let is_normal_reply = !final_reply_copy.trim().is_empty()
-            && final_reply_copy.trim() != crate::protocol_client::DELIVERED_NO_REPLY_TEXT;
-          if is_normal_reply && !has_desktop_actions {
+          // v39.7.5：全协议 +30s / +90s 静默补拉——收到第 1 条正常回复后触发。
+          // v40（第 2 回合放宽）：本轮落回「收到，主人」零回复兜底时也照样补拉 2 次；
+          // 抓到真回复就原地替换兜底气泡，抓不到则保持原样不动（桌面操作回合一概不触发）。
+          let is_fallback_no_reply =
+            final_reply_copy.trim() == crate::protocol_client::DELIVERED_NO_REPLY_TEXT;
+          let is_normal_reply = !final_reply_copy.trim().is_empty() && !is_fallback_no_reply;
+          if (is_normal_reply || is_fallback_no_reply) && !has_desktop_actions {
             mgr.spawn_direct_silent_followup(
               &app_handle,
               key.clone(),
@@ -4391,7 +4394,44 @@ impl SessionManager {
           }
           let mut appended = false;
           let mut push_events: Vec<(String, crate::self_hosted_sync::SyncEventPayload)> = Vec::new();
+          // v40（第 2 回合）：若锚点气泡是「收到，主人」零回复兜底 → 抓到真回复时原地替换该兜底气泡（而不是另起一条），
+          // 保持气泡顺序与因果位置不变；只替换第一条，其余候选照常追加。
+          let anchor_is_fallback = live_msgs
+            .iter()
+            .find(|m| m.id == assistant_msg_id)
+            .is_some_and(|m| m.content.trim() == crate::protocol_client::DELIVERED_NO_REPLY_TEXT);
+          let mut anchor_replaced = false;
           for (remote_id, clean_text, cached_media, created_ms) in prepared {
+            if anchor_is_fallback && !anchor_replaced && !clean_text.trim().is_empty() {
+              if let Some(am) = live_msgs.iter_mut().find(|m| m.id == assistant_msg_id) {
+                am.content = clean_text;
+                if !cached_media.is_empty() {
+                  am.media = cached_media;
+                }
+                if remote_id.is_some() {
+                  am.remote_id = remote_id;
+                }
+                am.status = GroupReplyStatus::Done;
+                am.error = None;
+                am.stage_label = None;
+                if created_ms > am.created_at_ms {
+                  am.created_at_ms = created_ms;
+                }
+                let updated = am.clone();
+                anchor_replaced = true;
+                appended = true;
+                push_events.push((
+                  assistant_msg_id.clone(),
+                  crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert {
+                    provider_id: key.provider_id.clone(),
+                    account_uuid: key.uuid.clone(),
+                    thread_url: thread_url_for_sync.clone(),
+                    message: Self::sanitize_sync_message_for_event(&updated),
+                  },
+                ));
+              }
+              continue;
+            }
             // 去重 1：remote_id 已存在（绝不重复插入）
             if let Some(rid) = remote_id.as_deref() {
               if live_msgs.iter().any(|m| m.remote_id.as_deref() == Some(rid)) {
