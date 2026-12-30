@@ -24,6 +24,16 @@ pub fn set_runtime(handle: tokio::runtime::Handle) {
 // 偏好（%APPDATA%\com.commandroom.app\native-ui-prefs.json）
 // ---------------------------------------------------------------------------
 #[derive(Default, Serialize, Deserialize, Clone)]
+pub struct CueTab {
+  #[serde(default)]
+  pub uid: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub channel: bool,
+}
+
+#[derive(Default, Serialize, Deserialize, Clone)]
 pub struct NativeUiPrefs {
   #[serde(default)]
   pub theme: Option<String>,
@@ -78,6 +88,9 @@ pub struct NativeUiPrefs {
   pub sidebar_collapsed: Option<bool>,
   #[serde(default)]
   pub show_dock: Option<bool>,
+  // C-12 / TL-18：Cue 标签页（按 "pid:uuid" 持久化 {uid,name,channel}）
+  #[serde(default)]
+  pub cue_tabs: HashMap<String, Vec<CueTab>>,
 }
 
 fn prefs_path(dir: &Path) -> PathBuf {
@@ -109,6 +122,14 @@ pub struct Quote {
 }
 
 #[derive(Clone)]
+pub struct Optimistic {
+  pub id: String,
+  pub content: String,
+  pub created: u64,
+  pub att_names: Vec<String>,
+}
+
+#[derive(Clone)]
 pub struct PendingAtt {
   pub id: String,
   pub name: String,
@@ -128,6 +149,7 @@ pub struct MenuState {
   pub target_key: String,
   pub msg_id: String,
   pub slot: usize,
+  pub wide: bool,
 }
 
 #[derive(Clone)]
@@ -209,6 +231,14 @@ pub enum DlgAction {
   PickleHeadersJson(String),
   PickleHeadersView(String),
   PoolRename(String),
+  // ---- V1.1 收尾 ----
+  PoolEditor(String),
+  CueAgentRename(String, String), // uuid, agent_uid
+  CueAgentDelete(String, String), // uuid, agent_uid
+  CueTabAdd(String),              // uuid
+  XiaodouAuth(String, String),    // uuid, tab
+  KernelWinLayoutSave,
+  KernelUiTemplatePick(String),
 }
 
 pub struct AppState {
@@ -302,9 +332,44 @@ pub struct AppState {
   pub platform_filter: Option<String>,
   pub chat_search: String,
   pub chat_search_open: bool,
+  pub stage_cleared: bool,
+  pub optimistic: HashMap<String, Vec<Optimistic>>,
+  pub mention_open: bool,
+  pub mention_items: Vec<(String, String, String)>,
+  pub mention_index: usize,
+  pub mention_start: usize,
+  pub switching: Option<(String, std::time::Instant)>,
   pub boot_loading: bool,
   pub boot_error: String,
   pub app_toast: Option<(String, Instant)>,
+  // ---- V1.1 收尾：等待授权阶段 / 小豆三 Tab / 附件异步读取 / 悬停卡缓存 ----
+  pub wait_input: String,
+  pub xd_uuid: String,
+  pub xd_tab: String,
+  pub xd_status: String,
+  pub xd_mobile: String,
+  pub xd_code: String,
+  pub xd_busy: bool,
+  pub xd_token: String,
+  pub xd_qr_bytes: Vec<u8>,
+  pub xd_qr_path: Option<PathBuf>,
+  pub xd_poll_gen: u64,
+  pub att_reading: [usize; 4],
+  pub pending_send: [Option<String>; 4],
+  pub pool_edit_id: String,
+  pub mascot_shape: i32,
+  pub mascot_face: i32,
+  pub mascot_color: String,
+  pub pool_edit_fields: HashMap<String, String>,
+  pub pool_edit_toggles: HashMap<String, bool>,
+  pub pool_edit_nodes: Vec<Value>,
+  pub win_layout: Option<Value>,
+  pub ui_prefs_json: String,
+  pub ui_prefs_loaded: bool,
+  // IX-17 本地通知聚合
+  pub notify_batch: Vec<(String, String)>,
+  pub notify_last: Option<Instant>,
+  pub notify_armed: bool,
 }
 
 impl AppState {
@@ -428,9 +493,42 @@ impl AppState {
       platform_filter: None,
       chat_search: String::new(),
       chat_search_open: false,
+      stage_cleared: false,
+      optimistic: HashMap::new(),
+      mention_open: false,
+      mention_items: Vec::new(),
+      mention_index: 0,
+      mention_start: 0,
+      switching: None,
       boot_loading: true,
       boot_error: String::new(),
       app_toast: None,
+      wait_input: String::new(),
+      xd_uuid: String::new(),
+      xd_tab: "qr".into(),
+      xd_status: String::new(),
+      xd_mobile: String::new(),
+      xd_code: String::new(),
+      xd_busy: false,
+      xd_token: String::new(),
+      xd_qr_bytes: Vec::new(),
+      xd_qr_path: None,
+      xd_poll_gen: 0,
+      att_reading: [0; 4],
+      pending_send: [None, None, None, None],
+      pool_edit_id: String::new(),
+      mascot_shape: 1,
+      mascot_face: 1,
+      mascot_color: "#5f9fe8".into(),
+      pool_edit_fields: HashMap::new(),
+      pool_edit_toggles: HashMap::new(),
+      pool_edit_nodes: Vec::new(),
+      win_layout: None,
+      ui_prefs_json: String::new(),
+      ui_prefs_loaded: false,
+      notify_batch: Vec::new(),
+      notify_last: None,
+      notify_armed: false,
     }
   }
 
@@ -480,6 +578,7 @@ pub struct AppCtx {
 // 线程本地 UI 句柄（只在 UI 线程访问）
 // ---------------------------------------------------------------------------
 struct UiHandles {
+  mention_sig: String,
   ui: slint::Weak<MainWindow>,
   msg_model: Option<ModelRc<MsgItem>>,
   msg_ids: Vec<String>,
@@ -505,6 +604,7 @@ thread_local! {
 pub fn boot(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   UI.with(|c| {
     *c.borrow_mut() = Some(UiHandles {
+      mention_sig: String::new(),
       ui: ui.as_weak(),
       msg_model: None,
       msg_ids: Vec::new(),
@@ -553,6 +653,27 @@ fn jstr<'a>(v: &'a Value, k: &str) -> &'a str {
 
 fn jb(v: &Value, k: &str) -> bool {
   v.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// TL-19 群工作流中文标签映射（DetailDrawer.tsx:69-76）
+fn workflow_label_zh(mode: &str) -> &'static str {
+  match mode {
+    "commander" => "指挥官派活",
+    "review" => "串行交叉评审",
+    "a2a_relay" => "接力协同 (A2A)",
+    "parallel" | "" => "并行广播",
+    _ => "并行广播",
+  }
+}
+
+fn workflow_short_zh(mode: &str) -> &'static str {
+  match mode {
+    "commander" => "指挥官",
+    "review" => "评审",
+    "a2a_relay" => "接力",
+    "parallel" | "" => "并行",
+    _ => "并行",
+  }
 }
 
 fn provider_label(id: &str) -> &'static str {
@@ -621,26 +742,36 @@ fn avatar_text(acc: &Value) -> String {
 }
 
 /// 群聊拼图头像（v39.7.5 GroupAvatarCells）：取前 4 个成员的账号头像首字母
-fn group_cells(grp: &Value) -> (String, String, String, String) {
+/// TL-11 GroupAvatarCells：最多 9 格，成员账号优先取备注名首字母，无账号用平台短名首字母
+fn group_cells(grp: &Value) -> Vec<String> {
   let members = grp.get("members").and_then(Value::as_array).cloned().unwrap_or_default();
   let mut out: Vec<String> = Vec::new();
-  for m in members.iter().take(4) {
+  for m in members.iter().take(9) {
     let pid = jstr(m, "providerId");
     let uuid = jstr(m, "uuid");
-    let name = {
-      let n = jstr(m, "name");
-      if !n.is_empty() { n.to_string() } else { jstr(m, "alias").to_string() }
+    let alias = jstr(m, "alias");
+    let name = jstr(m, "name");
+    let ch = if !alias.is_empty() {
+      initial_of(alias)
+    } else if !name.is_empty() {
+      initial_of(name)
+    } else if !pid.is_empty() {
+      provider_label(pid).chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_else(|| "A".to_string())
+    } else {
+      "A".to_string()
     };
-    let _ = (pid, uuid);
-    let ch = if !name.is_empty() { initial_of(&name) } else { "A".to_string() };
+    let _ = uuid;
     out.push(ch);
   }
-  (
-    out.first().cloned().unwrap_or_default(),
-    out.get(1).cloned().unwrap_or_default(),
-    out.get(2).cloned().unwrap_or_default(),
-    out.get(3).cloned().unwrap_or_default(),
-  )
+  out
+}
+
+fn group_cells9(cells: &[String]) -> [String; 9] {
+  let mut a: [String; 9] = Default::default();
+  for (i, c) in cells.iter().take(9).enumerate() {
+    a[i] = c.clone();
+  }
+  a
 }
 
 fn alias_of(acc: &Value) -> String {
@@ -770,17 +901,264 @@ fn reset_span_hours(subtext: &str) -> Option<f64> {
 }
 
 fn remaining_label(used: Option<f64>, label: &str, subtext: &str) -> String {
-  match used.map(|u| (100.0 - u).round().clamp(0.0, 100.0) as i64) {
-    None => String::new(),
-    Some(rem) => {
-      let prefix = quota_cycle_prefix(label, subtext);
-      if prefix.is_empty() {
-        format!("剩余 {rem}%")
-      } else {
-        format!("{prefix} {rem}%")
+  remaining_label_fb(used, label, subtext, "")
+}
+
+/// TL-03 quotaRemainingLabel（含 fallbackText：已使用/已用 N% 反推；余 x → 剩余 x）
+fn remaining_label_fb(used: Option<f64>, label: &str, subtext: &str, fallback: &str) -> String {
+  if let Some(rem) = used.map(|u| (100.0 - u).round().clamp(0.0, 100.0) as i64) {
+    let prefix = quota_cycle_prefix(label, subtext);
+    if prefix.is_empty() {
+      return format!("剩余 {rem}%");
+    }
+    return format!("{prefix} {rem}%");
+  }
+  let fb_raw = fallback.trim();
+  if !fb_raw.is_empty() {
+    // 匹配「已(使用|用) N%」反推
+    let bytes = fb_raw.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+      if fb_raw[i..].starts_with("已使用") || fb_raw[i..].starts_with("已用") {
+        let adv = if fb_raw[i..].starts_with("已使用") { "已使用".len() } else { "已用".len() };
+        let rest = fb_raw[i + adv..].trim_start();
+        let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Ok(n) = num.parse::<f64>() {
+          return remaining_label_fb(Some(n), label, subtext, "");
+        }
+      }
+      i += fb_raw[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    if let Some(r) = fb_raw.strip_prefix("余 ") {
+      if !r.trim().is_empty() {
+        return format!("剩余 {}", r.trim());
+      }
+    }
+    if !fb_raw.is_empty() {
+      return fb_raw.to_string();
+    }
+  }
+  String::new()
+}
+
+/// TL-03 quotaValueNumbers：从「剩余 x%（…）」提取括号内容附加（返回 " (xxx)"）
+fn quota_value_numbers(raw: &str) -> String {
+  let s = raw.trim();
+  let open = s.find(|c| c == '（' || c == '(');
+  let close = s.rfind(|c| c == '）' || c == ')');
+  if let (Some(o), Some(c)) = (open, close) {
+    if c > o {
+      let head = s[..o].trim();
+      let inner = s[o + 1..c].trim();
+      let is_pct = {
+        let mut t = head;
+        if let Some(x) = t.strip_prefix("剩余").or_else(|| t.strip_prefix("余")) {
+          t = x.trim_start();
+        }
+        t.ends_with('%') && t[..t.len().saturating_sub(1)].chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+      };
+      if is_pct && !inner.is_empty() {
+        return format!(" ({inner})");
       }
     }
   }
+  String::new()
+}
+
+/// TL-03 isMuseQuotaPlanLabel：匹配「（免费版/专业版/…）· （每周/每月/每日）」时隐藏 plan 标签
+fn is_muse_quota_plan_label(label: &str) -> bool {
+  let s = label.trim();
+  if s.is_empty() {
+    return false;
+  }
+  let parts: Vec<&str> = s.split("·").map(|x| x.trim()).collect();
+  if parts.len() != 2 {
+    return false;
+  }
+  let left_ok = matches!(parts[0], "免费版" | "专业版" | "高级版" | "基础版" | "标准版" | "团队版" | "旗舰版" | "订阅版" | "赠送版" | "基础额度");
+  let right_ok = matches!(parts[1], "每周" | "每月" | "每日");
+  left_ok && right_ok
+}
+
+/// TL-03 quotaResetLineText：带「重置：」/「有效期：」前缀规则
+fn quota_reset_line_text(raw: &str, kind: &str) -> String {
+  let clean = raw.trim();
+  if clean.is_empty() {
+    return String::new();
+  }
+  let short = if kind == "plan" { compact_reset(clean) } else { clean.to_string() };
+  if short.is_empty() {
+    return String::new();
+  }
+  if short.contains("重置") || short.to_lowercase().contains("reset") {
+    return format!("重置：{short}");
+  }
+  // 形如「1月2日 …」也按重置换算
+  let b = short.as_bytes();
+  if b.first().map(|c| c.is_ascii_digit()).unwrap_or(false) && short.contains('月') && short.contains('日') {
+    return format!("重置：{short}");
+  }
+  if short.contains("有效期至") {
+    return short;
+  }
+  if short.contains("过期") || short.contains("有效") || short.to_lowercase().contains("expire") || short.to_lowercase().contains("valid") {
+    return format!("有效期：{short}");
+  }
+  short
+}
+
+#[derive(Default, Clone)]
+struct HoverQuota {
+  status: String,
+  tip: String,
+  plan_show: bool,
+  plan_label: String,
+  plan_value: String,
+  plan_bar: i32,
+  plan_tone: i32,
+  plan_reset: String,
+  extra_show: bool,
+  extra_label: String,
+  extra_value: String,
+  extra_bar: i32,
+  extra_tone: i32,
+  extra_reset: String,
+}
+
+fn hover_status_label(presence: i32, acc: &Value) -> String {
+  match presence {
+    1 => "在线可聊".to_string(),
+    2 => "偏低".to_string(),
+    3 => {
+      let d = acc.get("quotaDetail").filter(|v| !v.is_null());
+      let lbl = d.map(|x| jstr(x, "planLabel").to_string()).unwrap_or_default();
+      if lbl.contains("5小时") || lbl.contains("5h") { "已限额".to_string() } else { "已限额".to_string() }
+    }
+    4 => "需重登".to_string(),
+    _ => "待检测".to_string(),
+  }
+}
+
+/// TL-03 + UI-21：额度块模型（plan / extra: showLabel, label, barPct, value, resetLine, tone）
+fn build_hover_quota(acc: &Value, presence: i32) -> HoverQuota {
+  let mut hq = HoverQuota::default();
+  hq.status = hover_status_label(presence, acc);
+  if presence == 4 {
+    return hq;
+  }
+  let auth = jstr(acc, "authState");
+  let quota_text = jstr(acc, "quotaText").trim().to_string();
+  let quota_pct = acc.get("quotaPercent").and_then(Value::as_f64);
+  let detail = acc.get("quotaDetail").filter(|v| !v.is_null());
+  let tone_of = |p: i32| -> i32 { if p == 3 { 2 } else if p == 2 { 1 } else { 0 } };
+  if let Some(d) = detail {
+    let plan_used = d.get("planUsedPercent").and_then(Value::as_f64);
+    let plan_label = jstr(d, "planLabel").to_string();
+    let plan_sub = jstr(d, "planSubtext").to_string();
+    let plan_val = jstr(d, "planValue").to_string();
+    let extra_label = jstr(d, "extraLabel").to_string();
+    let extra_sub = jstr(d, "extraSubtext").to_string();
+    let extra_val = jstr(d, "extraValue").to_string();
+    let extra_used = d.get("extraUsedPercent").and_then(Value::as_f64);
+    let plan_rem = match plan_used {
+      Some(u) => Some((100.0 - u).round().clamp(0.0, 100.0) as i64),
+      None => quota_pct.map(|p| p.round().clamp(0.0, 100.0) as i64),
+    };
+    let fb_main = {
+      let v = plan_val.trim();
+      match v.find(|c| c == '（' || c == '(') {
+        Some(i) if i > 0 => v[..i].trim().to_string(),
+        _ => v.to_string(),
+      }
+    };
+    let fb_main = if fb_main.is_empty() { quota_text.clone() } else { fb_main };
+    let used_for = plan_used.or_else(|| quota_pct.map(|p| 100.0 - p));
+    let plan_text = remaining_label_fb(used_for, &plan_label, &plan_sub, &fb_main);
+    let plan_right = if plan_rem.is_some() {
+      format!("{plan_text}{}", quota_value_numbers(&plan_val))
+    } else {
+      plan_text
+    };
+    let hide_muse = is_muse_quota_plan_label(&plan_label);
+    hq.plan_show = !hide_muse && !plan_label.trim().is_empty();
+    hq.plan_label = plan_label.clone();
+    hq.plan_value = if presence == 3 && plan_rem == Some(0) { if plan_right.trim().is_empty() { "已限额".to_string() } else { plan_right.clone() } } else { plan_right.clone() };
+    hq.plan_bar = plan_rem.map(|r| r as i32).unwrap_or(-1);
+    hq.plan_tone = tone_of(presence);
+    hq.plan_reset = quota_reset_line_text(&plan_sub, "plan");
+
+    let has_extra = !extra_label.is_empty()
+      || !extra_val.is_empty()
+      || d.get("extraUsedPercent").map(|v| !v.is_null()).unwrap_or(false)
+      || !extra_sub.is_empty();
+    if has_extra {
+      let extra_rem = extra_used.map(|u| (100.0 - u).round().clamp(0.0, 100.0) as i64);
+      let extra_depleted = extra_rem == Some(0);
+      let extra_text = {
+        if let Some(rem) = extra_rem {
+          let is_extra_term = {
+            let l = extra_label.to_lowercase();
+            l.contains("额外的使用额度") || l.contains("额外额度") || l.contains("额外") || l.contains("additional") || l.contains("top-up") || l.contains("extra")
+          };
+          if is_extra_term {
+            let fb = extra_val.trim().trim_start_matches("余 ").trim();
+            if fb.starts_with("剩余") && fb.chars().nth(2).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+              fb.to_string()
+            } else {
+              format!("额外剩余 {rem}%")
+            }
+          } else {
+            let prefix = quota_cycle_prefix(&extra_label, &extra_sub);
+            if prefix.is_empty() { format!("剩余 {rem}%") } else { format!("{prefix} {rem}%") }
+          }
+        } else {
+          extra_val.trim().trim_start_matches("余 ").to_string()
+        }
+      };
+      hq.extra_show = true;
+      hq.extra_label = if extra_label.trim().is_empty() { "额外额度".to_string() } else { extra_label.clone() };
+      hq.extra_value = extra_text;
+      hq.extra_bar = extra_rem.map(|r| r as i32).unwrap_or(-1);
+      hq.extra_tone = if extra_depleted { 2 } else if extra_rem.map(|r| r <= 15).unwrap_or(false) { 1 } else { 0 };
+      hq.extra_reset = quota_reset_line_text(&extra_sub, "extra");
+    }
+    let parts: Vec<String> = [quota_text.clone(), plan_sub.clone(), extra_label.clone(), extra_sub.clone()]
+      .into_iter()
+      .filter(|x| !x.trim().is_empty())
+      .collect();
+    hq.tip = if parts.is_empty() { hq.plan_value.clone() } else { parts.join(" · ") };
+    return hq;
+  }
+  // 无 quotaDetail：回退 quotaText / quotaPercent
+  let mut value = String::new();
+  if !quota_text.is_empty() {
+    value = if let Some(r) = quota_text.trim_start_matches("余 ").strip_prefix("余 ") {
+      format!("剩余 {r}")
+    } else if quota_text.starts_with("余 ") {
+      format!("剩余 {}", quota_text.trim_start_matches("余 ").trim())
+    } else {
+      quota_text.clone()
+    };
+  }
+  if let Some(p) = quota_pct {
+    let rem = p.round().clamp(0.0, 100.0) as i64;
+    if value.is_empty() || value.contains("已用") || value.starts_with("余 ") {
+      value = format!("剩余 {rem}%");
+    }
+    hq.plan_bar = rem as i32;
+  } else {
+    hq.plan_bar = -1;
+  }
+  if value.is_empty() && auth == "authenticated" {
+    value = "在线可聊".to_string();
+  }
+  hq.plan_label = "额度".to_string();
+  hq.plan_show = false;
+  hq.plan_value = value.clone();
+  hq.plan_tone = tone_of(presence);
+  hq.plan_reset = String::new();
+  hq.tip = value;
+  hq
 }
 
 fn compact_reset(raw: &str) -> String {
@@ -1422,10 +1800,83 @@ pub const CUE_AVATAR_PRESETS: &[(&str, &str, &str, (u8, u8, u8))] = &[
   ("mascot-whale", "小鲸鱼", "🐳", (72, 165, 232)),
 ];
 
-fn resolve_cue_avatar(
+/// C-12 / TL-09：吉祥物 10 身形（Slint 无运行时 SVG 栅格化 → 用对应身形符号 + 自选色呈现）
+fn mascot_shape_glyph(shape: i32) -> &'static str {
+  match shape {
+    1 => "●",
+    2 => "🐱",
+    3 => "🐻",
+    4 => "❤️",
+    5 => "🌸",
+    6 => "☁️",
+    7 => "⭐",
+    8 => "💧",
+    9 => "☀️",
+    10 => "👑",
+    _ => "●",
+  }
+}
+
+fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+  let h = s.trim().strip_prefix('#')?;
+  let full = if h.len() == 3 {
+    h.chars().flat_map(|c| [c, c]).collect::<String>()
+  } else if h.len() >= 6 {
+    h[..6].to_string()
+  } else {
+    return None;
+  };
+  let r = u8::from_str_radix(&full[0..2], 16).ok()?;
+  let g = u8::from_str_radix(&full[2..4], 16).ok()?;
+  let b = u8::from_str_radix(&full[4..6], 16).ok()?;
+  Some((r, g, b))
+}
+
+/// TL-09 parseCueCharacterIcon：解析 Cue 官方 ICON_TYPE_CHARACTER 的 URLSearchParams（background/bg、shape、face）
+fn parse_cue_character_icon(icon: &str) -> Option<(String, i32, i32)> {
+  let raw = icon.trim();
+  if raw.is_empty() || raw.starts_with("http://") || raw.starts_with("https://") {
+    return None;
+  }
+  let query = if raw.contains('=') { raw } else { "" };
+  let mut bg = String::new();
+  let mut shape = 0i32;
+  let mut face = 0i32;
+  let mut has_shape = false;
+  let mut has_face = false;
+  for kv in query.split('&') {
+    if let Some((k, v)) = kv.split_once('=') {
+      let val = v.trim();
+      match k.trim() {
+        "background" | "bg" => if bg.is_empty() { bg = val.to_string(); },
+        "shape" => {
+          has_shape = true;
+          let digits: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
+          shape = digits.parse::<i32>().unwrap_or(1);
+        }
+        "face" => {
+          has_face = true;
+          let digits: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
+          face = digits.parse::<i32>().unwrap_or(1);
+        }
+        _ => {}
+      }
+    }
+  }
+  if bg.is_empty() && !has_shape && !has_face {
+    return None;
+  }
+  let color = if parse_hex_color(&bg).is_some() { bg } else { "#8c8c8c".to_string() };
+  let shape = if (1..=10).contains(&shape) { shape } else { 1 };
+  let face = if (1..=10).contains(&face) { face } else { 1 };
+  Some((color, shape, face))
+}
+
+fn resolve_cue_avatar_full(
   avatars: &HashMap<String, String>,
   agent_uid: &str,
   agent_name: &str,
+  official: Option<&Value>,
 ) -> (String, slint::Color) {
   let mut pref = String::new();
   let uid = agent_uid.trim();
@@ -1440,8 +1891,24 @@ fn resolve_cue_avatar(
       pref = v.clone();
     }
   }
+  // TL-09 mascot:color:shape:face（DIY 吉祥物组合）
+  if let Some(rest) = pref.strip_prefix("mascot:") {
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() == 3 {
+      if let Some((r, g, b)) = parse_hex_color(parts[0]) {
+        if let (Ok(sh), Ok(_fa)) = (parts[1].parse::<i32>(), parts[2].parse::<i32>()) {
+          if (1..=10).contains(&sh) {
+            return (mascot_shape_glyph(sh).to_string(), slint::Color::from_rgb_u8(r, g, b));
+          }
+        }
+      }
+    }
+  }
   if let Some(rest) = pref.strip_prefix("img:") {
-    if let Some(slot) = cue_img_slot_for(rest.trim()) {
+    let raw = rest.trim();
+    if raw.starts_with("data:image/svg+xml") || raw.starts_with("data:image/svg") {
+      // 无法运行时栅格化 SVG：回退首字母，不阻塞
+    } else if let Some(slot) = cue_img_slot_for(raw) {
       return (format!("@img{slot}"), slint::Color::from_rgb_u8(96, 96, 110));
     }
   }
@@ -1452,6 +1919,30 @@ fn resolve_cue_avatar(
   }
   if let Some((_, _, glyph, (r, g, b))) = CUE_AVATAR_PRESETS.iter().find(|(id, ..)| *id == pref) {
     return ((*glyph).to_string(), slint::Color::from_rgb_u8(*r, *g, *b));
+  }
+  // TL-09 官方图标：ICON_TYPE_CHARACTER（解析 background/shape/face） / ICON_TYPE_URL / avatarUrl
+  if let Some(ag) = official {
+    let icon_type = jstr(ag, "iconType").trim().to_uppercase();
+    let icon_raw = ag.get("icon").and_then(Value::as_str).unwrap_or("").trim();
+    if icon_type == "ICON_TYPE_CHARACTER" {
+      if let Some((bg, shape, _face)) = parse_cue_character_icon(icon_raw) {
+        let (r, g, b) = parse_hex_color(&bg).unwrap_or((140, 140, 140));
+        return (mascot_shape_glyph(shape).to_string(), slint::Color::from_rgb_u8(r, g, b));
+      }
+    }
+    if icon_type == "ICON_TYPE_URL" && (icon_raw.starts_with("http://") || icon_raw.starts_with("https://")) {
+      if let Some(slot) = cue_img_slot_for(icon_raw) {
+        return (format!("@img{slot}"), slint::Color::from_rgb_u8(96, 96, 110));
+      }
+    }
+    let avatar_url = ag.get("avatarUrl").and_then(Value::as_str).unwrap_or("").trim();
+    if (avatar_url.starts_with("http://") || avatar_url.starts_with("https://") || avatar_url.starts_with("data:image/"))
+      && !avatar_url.starts_with("data:image/svg")
+    {
+      if let Some(slot) = cue_img_slot_for(avatar_url) {
+        return (format!("@img{slot}"), slint::Color::from_rgb_u8(96, 96, 110));
+      }
+    }
   }
   // 默认：名字含 cue / Manus → Cue 官方 logo
   if name.eq_ignore_ascii_case("cue") || name.eq_ignore_ascii_case("manus") {
@@ -1472,6 +1963,14 @@ fn resolve_cue_avatar(
   ];
   let (r, g, b) = palette[(hash as usize) % palette.len()];
   (String::new(), slint::Color::from_rgb_u8(r, g, b))
+}
+
+fn resolve_cue_avatar(
+  avatars: &HashMap<String, String>,
+  agent_uid: &str,
+  agent_name: &str,
+) -> (String, slint::Color) {
+  resolve_cue_avatar_full(avatars, agent_uid, agent_name, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1797,9 +2296,62 @@ pub fn apply_snapshot(ctx: &Arc<AppCtx>, snap: Value) {
     }
   }
   st.unread = unread;
+  // C-12 / TL-18：Cue 标签页同步（过滤不存在的 uid、同步 name/isChannel、确保 active 在 tabs 中并写回）
+  if let Some(accounts) = snap.get("accounts").and_then(Value::as_array) {
+    for acc in accounts {
+      if jstr(acc, "providerId") != "cue" {
+        continue;
+      }
+      let uuid = jstr(acc, "uuid").to_string();
+      let key = format!("cue:{uuid}");
+      let agents = acc.get("cueAgents").and_then(Value::as_array).cloned().unwrap_or_default();
+      let active_uid = acc.get("activeCueAgentUid").and_then(Value::as_str).unwrap_or("").to_string();
+      let active_prof = agents
+        .iter()
+        .find(|a| jstr(a, "agentUid") == active_uid)
+        .or_else(|| agents.iter().find(|a| !jb(a, "isChannel")))
+        .or_else(|| agents.first())
+        .cloned();
+      let prev = st.prefs.cue_tabs.get(&key).cloned().unwrap_or_default();
+      let mut next: Vec<CueTab> = Vec::new();
+      for t in prev {
+        if let Some(live) = agents.iter().find(|a| jstr(a, "agentUid") == t.uid) {
+          let nm = jstr(live, "name").to_string();
+          let ch = jb(live, "isChannel");
+          if !next.iter().any(|x| x.uid == t.uid) {
+            next.push(CueTab { uid: t.uid.clone(), name: if nm.is_empty() { t.name.clone() } else { nm }, channel: ch });
+          }
+        }
+      }
+      if let Some(ap) = active_prof {
+        let auid = jstr(&ap, "agentUid").to_string();
+        if !auid.is_empty() && !next.iter().any(|x| x.uid == auid) {
+          next.push(CueTab { uid: auid, name: jstr(&ap, "name").to_string(), channel: jb(&ap, "isChannel") });
+        }
+      }
+      let old = st.prefs.cue_tabs.get(&key);
+      let changed = old.map(|v| v.len()).unwrap_or(0) != next.len()
+        || next.iter().enumerate().any(|(i, t)| {
+          old.and_then(|v| v.get(i)).map(|o| o.uid != t.uid || o.name != t.name || o.channel != t.channel).unwrap_or(true)
+        });
+      if changed {
+        st.prefs.cue_tabs.insert(key, next);
+        st.prefs_dirty = true;
+      }
+    }
+  }
   st.snapshot = Some(snap);
   let _ = platform;
   st.prefs_dirty = true;
+}
+
+fn conv_key_of_slot_key(slot_key: &str) -> String {
+  let (kind, a, b) = split_slot_key(slot_key);
+  match kind {
+    'a' => format!("direct:{a}:{b}"),
+    'g' => format!("group:{a}"),
+    _ => slot_key.to_string(),
+  }
 }
 
 fn slot_to_conv_key(st: &AppState, snap: &Value, slot_key: &str) -> Option<String> {
@@ -1862,6 +2414,135 @@ fn slot_item_default(slot: i32) -> SlotItem {
     att_count: 0,
     selected: false,
     can_pick: false,
+    wait_state: SharedString::default(),
+  }
+}
+
+/// TL-01 detectProxyCountry：31 条国家/地区匹配（对齐 lib/format.ts:112-155）
+fn detect_proxy_country(text: &str) -> &'static str {
+  let up = text.to_uppercase();
+  let has = |kw: &str| up.contains(kw);
+  let code = |c: &str| -> bool {
+    let b = up.as_bytes();
+    let cb = c.as_bytes();
+    let mut i = 0;
+    while i + cb.len() <= b.len() {
+      if &b[i..i + cb.len()] == cb {
+        let prev_ok = i == 0 || !b[i - 1].is_ascii_uppercase();
+        let next_ok = i + cb.len() == b.len() || !b[i + cb.len()].is_ascii_uppercase();
+        if prev_ok && next_ok {
+          return true;
+        }
+      }
+      i += 1;
+    }
+    false
+  };
+  let rules: &[(&str, &dyn Fn() -> bool)] = &[
+    ("香港", &|| has("香港") || has("HONGKONG") || has("HONG KONG") || code("HK")),
+    ("台湾", &|| has("台湾") || has("台灣") || has("TAIWAN") || code("TW") || has("台北")),
+    ("澳门", &|| has("澳门") || has("澳門") || has("MACAU") || code("MO")),
+    ("日本", &|| has("日本") || has("JAPAN") || code("JP") || has("东京") || has("大阪") || has("TOKYO") || has("OSAKA")),
+    ("新加坡", &|| has("新加坡") || has("狮城") || has("SINGAPORE") || code("SG")),
+    ("韩国", &|| has("韩国") || has("韓國") || has("KOREA") || code("KR") || has("首尔") || has("SEOUL")),
+    ("美国", &|| has("美国") || has("美國") || has("UNITEDSTATES") || has("UNITED STATES") || code("US") || has("USA") || has("洛杉矶") || has("圣何塞") || has("硅谷") || has("纽约") || has("西雅图") || has("达拉斯") || has("芝加哥") || has("LOSANGELES") || has("LOS ANGELES") || has("SANJOSE") || has("SAN JOSE") || has("SEATTLE") || has("NEWYORK") || has("NEW YORK") || has("DALLAS") || has("CHICAGO")),
+    ("英国", &|| has("英国") || has("英國") || has("BRITAIN") || has("ENGLAND") || code("UK") || code("GB") || has("伦敦") || has("LONDON")),
+    ("德国", &|| has("德国") || has("德國") || has("GERMANY") || code("DE") || has("法兰克福") || has("FRANKFURT")),
+    ("法国", &|| has("法国") || has("法國") || has("FRANCE") || code("FR") || has("巴黎") || has("PARIS")),
+    ("荷兰", &|| has("荷兰") || has("荷蘭") || has("NETHERLANDS") || code("NL") || has("阿姆斯特丹")),
+    ("加拿大", &|| has("加拿大") || has("CANADA") || code("CA") || has("多伦多") || has("温哥华") || has("TORONTO") || has("VANCOUVER")),
+    ("澳大利亚", &|| has("澳大利亚") || has("澳洲") || has("AUSTRALIA") || code("AU") || has("悉尼") || has("SYDNEY")),
+    ("俄罗斯", &|| has("俄罗斯") || has("俄羅斯") || has("RUSSIA") || code("RU") || has("莫斯科")),
+    ("印度", &|| has("印度") || has("INDIA") || code("IN") || has("孟买") || has("MUMBAI")),
+    ("土耳其", &|| has("土耳其") || has("TURKEY") || code("TR") || has("伊斯坦布尔")),
+    ("迪拜", &|| has("迪拜") || has("DUBAI") || code("AE") || has("阿联酋")),
+    ("马来西亚", &|| has("马来西亚") || has("馬來西亞") || has("MALAYSIA") || code("MY")),
+    ("泰国", &|| has("泰国") || has("泰國") || has("THAILAND") || code("TH") || has("曼谷")),
+    ("越南", &|| has("越南") || has("VIETNAM") || code("VN")),
+    ("菲律宾", &|| has("菲律宾") || has("PHILIPPINES") || code("PH")),
+    ("印尼", &|| has("印尼") || has("印度尼西亚") || has("INDONESIA") || code("ID")),
+    ("巴西", &|| has("巴西") || has("BRAZIL") || code("BR")),
+    ("阿根廷", &|| has("阿根廷") || has("ARGENTINA") || code("AR")),
+    ("南非", &|| has("南非") || has("SOUTHAFRICA") || has("SOUTH AFRICA") || code("ZA")),
+    ("瑞士", &|| has("瑞士") || has("SWITZERLAND") || code("CH")),
+    ("瑞典", &|| has("瑞典") || has("SWEDEN") || code("SE")),
+    ("波兰", &|| has("波兰") || has("POLAND") || code("PL")),
+    ("意大利", &|| has("意大利") || has("ITALY") || code("IT")),
+    ("西班牙", &|| has("西班牙") || has("SPAIN") || code("ES")),
+    ("新西兰", &|| has("新西兰") || has("NEWZEALAND") || has("NEW ZEALAND") || code("NZ")),
+    ("墨西哥", &|| has("墨西哥") || has("MEXICO") || code("MX")),
+    ("中国", &|| has("中国") || has("中國") || has("CHINA") || has("回国") || code("CN")),
+  ];
+  for (name, f) in rules {
+    if f() {
+      return name;
+    }
+  }
+  ""
+}
+
+/// TL-01 shortRoutePillLabel：顶栏路由短标签（对齐 lib/format.ts:157-177）
+fn short_route_pill_label(label: &str, index_fallback: Option<usize>) -> String {
+  let raw = label.trim();
+  if raw.is_empty() {
+    return String::new();
+  }
+  if raw == "独立代理" || raw == "直连" {
+    return raw.to_string();
+  }
+  let mut node_name = String::new();
+  if let Some(pos) = raw.rfind(" · ") {
+    node_name = raw[pos + " · ".len()..].trim().to_string();
+  }
+  node_name = node_name.split('|').next().unwrap_or("").trim().to_string();
+  if node_name.is_empty() {
+    let pool = raw.trim_start_matches("代理池:").trim_start_matches("代理池：").trim();
+    if pool.is_empty() {
+      return "直连".to_string();
+    }
+    let cut: String = pool.chars().take(8).collect();
+    return if pool.chars().count() > 8 { format!("{cut}…") } else { cut };
+  }
+  let country = detect_proxy_country(&node_name);
+  let mut num_str = String::new();
+  // 取节点名中最后一段 1-3 位数字
+  let bytes: Vec<char> = node_name.chars().collect();
+  let mut end = bytes.len();
+  while end > 0 && !bytes[end - 1].is_ascii_digit() {
+    end -= 1;
+  }
+  if end > 0 {
+    let mut start = end;
+    while start > 0 && bytes[start - 1].is_ascii_digit() && end - start < 6 {
+      start -= 1;
+    }
+    if end - start >= 1 && end - start <= 3 {
+      let digits: String = bytes[start..end].iter().collect();
+      if let Ok(n) = digits.parse::<u32>() {
+        if n > 0 {
+          num_str = if n < 100 { format!("{n:02}") } else { format!("{n}") };
+        }
+      }
+    }
+  }
+  if num_str.is_empty() {
+    if let Some(idx) = index_fallback {
+      if idx > 0 {
+        num_str = if idx < 100 { format!("{idx:02}") } else { format!("{idx}") };
+      }
+    }
+  }
+  if !country.is_empty() {
+    return if num_str.is_empty() { country.to_string() } else { format!("{country} {num_str}") };
+  }
+  if !num_str.is_empty() {
+    return num_str;
+  }
+  let cut: String = node_name.chars().take(10).collect();
+  if node_name.chars().count() > 10 {
+    format!("{cut}…")
+  } else {
+    cut
   }
 }
 
@@ -1954,7 +2635,7 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
       item.avatar_color = group_color(&gid);
       item.presence_tone = 1;
       item.members_count = group.get("members").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0) as i32;
-      item.workflow_label = SharedString::from(jstr(group, "workflowMode").to_string());
+      item.workflow_label = SharedString::from(workflow_label_zh(jstr(group, "workflowMode")));
       item.cue_agent_uid = SharedString::from(gid.clone());
     }
     'a' => {
@@ -1975,10 +2656,36 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
       };
       let native = base_native && !show_wsc;
       item.kind = if native { 1 } else { 3 };
+      // IX-12 / IX-13：等待授权阶段（AuthWaitStage）与 Pickle 等待邀请卡（PickleWaitCard）
+      if platform == "windows" {
+        let wait_key = match pid.as_str() {
+          "cue" => "cueBrowserWaitingUuid",
+          "hark" => "harkBrowserWaitingUuid",
+          "dot" => "dotBrowserWaitingUuid",
+          "gemini" => "geminiBrowserWaitingUuid",
+          "pickle" => "pickleBrowserWaitingUuid",
+          _ => "",
+        };
+        if !wait_key.is_empty() && jstr(g.snap, wait_key) == uuid {
+          item.kind = 4;
+        }
+      }
+      if pid == "pickle" {
+        let ws = acc.get("pickleWaitState").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if !ws.is_empty() {
+          item.wait_state = SharedString::from(ws.clone());
+          if item.kind != 4 {
+            item.kind = 5;
+          }
+        }
+      }
       item.title = SharedString::from(alias_of(acc));
       item.provider = SharedString::from(provider_short(g.snap, &pid));
       item.initial = SharedString::from(initial_of(&alias_of(acc)));
       item.avatar_color = avatar_color(&pid);
+      if pid == "dot" {
+        item.avatar_glyph = SharedString::from("@dot");
+      }
       item.presence_tone = presence_of(acc);
       item.supports_mode = supports_lightweight_mode(acc, platform);
       item.mode = SharedString::from(if native { "协议" } else { "网页" });
@@ -1986,8 +2693,9 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
       item.auth_offline = jstr(acc, "authState") == "logged_out";
       item.is_auth_window_provider = matches!(pid.as_str(), "cue" | "dot" | "gemini" | "pickle");
       let (_, pill) = quota_line(acc, jstr(acc, "authState"));
-      item.quota = SharedString::from(pill);
-      item.node = SharedString::from(route_label(g.snap, acc));
+      // IX-33：已限额（presence=3）时顶栏胶囊改为可点的「已限额 · 智能切号」
+      item.quota = SharedString::from(if presence_here == 3 && pill != "" { format!("已限额 · 智能切号") } else { pill });
+      item.node = SharedString::from(short_route_pill_label(&route_label(g.snap, acc), None));
       if native {
         // Cue 当前 Agent
         if let Some(agents) = acc.get("cueAgents").and_then(Value::as_array) {
@@ -2000,7 +2708,7 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
           if let Some(a) = active {
             item.cue_agent_uid = SharedString::from(jstr(a, "agentUid").to_string());
             item.cue_agent_name = SharedString::from(jstr(a, "name").to_string());
-            let (glyph, color) = resolve_cue_avatar(&g.state.prefs.cue_avatars, jstr(a, "agentUid"), jstr(a, "name"));
+            let (glyph, color) = resolve_cue_avatar_full(&g.state.prefs.cue_avatars, jstr(a, "agentUid"), jstr(a, "name"), Some(a));
             item.avatar_glyph = SharedString::from(glyph);
             item.avatar_color = color;
           }
@@ -2062,6 +2770,25 @@ struct BuildCtx<'a> {
   collapsed: &'a HashSet<String>,
 }
 
+/// IX-03 账号搜索匹配范围：alias / provider.name / shortName / proxyUrl（小写包含）
+fn account_matches_query(snap: &Value, acc: &Value, q: &str) -> bool {
+  if q.is_empty() {
+    return true;
+  }
+  let alias = alias_of(acc).to_lowercase();
+  let pid = jstr(acc, "providerId");
+  let mut pname = String::new();
+  let mut pshort = String::new();
+  if let Some(provs) = snap.get("providers").and_then(Value::as_array) {
+    if let Some(p) = provs.iter().find(|p| jstr(p, "id") == pid) {
+      pname = jstr(p, "name").to_lowercase();
+      pshort = jstr(p, "shortName").to_lowercase();
+    }
+  }
+  let proxy = jstr(acc, "proxyUrl").to_lowercase();
+  alias.contains(q) || pname.contains(q) || pshort.contains(q) || proxy.contains(q)
+}
+
 fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
   let snap = g.snap;
   let mut rows: Vec<RowItem> = Vec::new();
@@ -2092,7 +2819,10 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
       },
       None => (String::new(), 0),
     };
-    let (glyph, color) = if pid == "cue" {
+    let switching = g.state.switching.as_ref().map(|(k, at)| k == &key && at.elapsed() < Duration::from_millis(1500)).unwrap_or(false);
+    let (glyph, color) = if pid == "dot" {
+      ("@dot".to_string(), avatar_color(pid))
+    } else if pid == "cue" {
       if let Some(agents) = acc.get("cueAgents").and_then(Value::as_array) {
         let active_uid = acc.get("activeCueAgentUid").and_then(Value::as_str).unwrap_or("");
         let active = agents
@@ -2101,7 +2831,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
           .or_else(|| agents.iter().find(|a| !jb(a, "isChannel")))
           .or_else(|| agents.first());
         if let Some(a) = active {
-          resolve_cue_avatar(&g.state.prefs.cue_avatars, jstr(a, "agentUid"), jstr(a, "name"))
+          resolve_cue_avatar_full(&g.state.prefs.cue_avatars, jstr(a, "agentUid"), jstr(a, "name"), Some(a))
         } else {
           (String::new(), avatar_color(pid))
         }
@@ -2123,6 +2853,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
       Some(st) => (st.bar, st.tone, st.wide.clone(), st.reset.clone()),
       None => (-1, 0, String::new(), String::new()),
     };
+    let hq = build_hover_quota(acc, presence);
     RowItem {
       kind: 1,
       key: SharedString::from(key.clone()),
@@ -2170,6 +2901,26 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
       ga2: SharedString::default(),
       ga3: SharedString::default(),
       ga4: SharedString::default(),
+      ga5: SharedString::default(),
+      ga6: SharedString::default(),
+      ga7: SharedString::default(),
+      ga8: SharedString::default(),
+      ga9: SharedString::default(),
+      switching,
+      hover_status: SharedString::from(hq.status.clone()),
+      hover_tip: SharedString::from(hq.tip.clone()),
+      h_plan_show: hq.plan_show,
+      h_plan_label: SharedString::from(hq.plan_label.clone()),
+      h_plan_value: SharedString::from(hq.plan_value.clone()),
+      h_plan_bar: hq.plan_bar,
+      h_plan_tone: hq.plan_tone,
+      h_plan_reset: SharedString::from(hq.plan_reset.clone()),
+      h_extra_show: hq.extra_show,
+      h_extra_label: SharedString::from(hq.extra_label.clone()),
+      h_extra_value: SharedString::from(hq.extra_value.clone()),
+      h_extra_bar: hq.extra_bar,
+      h_extra_tone: hq.extra_tone,
+      h_extra_reset: SharedString::from(hq.extra_reset.clone()),
     }
   };
 
@@ -2187,7 +2938,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
       initial: String,
       color: slint::Color,
       provider: String,
-      ga: (String, String, String, String),
+      ga: [String; 9],
     }
     let mut convs: Vec<Conv> = Vec::new();
     // 群聊
@@ -2243,7 +2994,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
           initial: initial_of(&title),
           color: group_color(gid),
           provider: "群聊".to_string(),
-          ga: group_cells(grp),
+          ga: { let v = group_cells(grp); let mut a: [String; 9] = Default::default(); for (i, x) in v.iter().take(9).enumerate() { a[i] = x.clone(); } a },
         });
       }
     }
@@ -2293,7 +3044,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
           initial: avatar_text(acc),
           color: color_pref,
           provider: pid.to_string(),
-          ga: (String::new(), String::new(), String::new(), String::new()),
+          ga: Default::default(),
         });
       }
     }
@@ -2357,10 +3108,30 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
         can_web: false,
         preview_warn: false,
         group_avatar: c.is_group,
-        ga1: SharedString::from(c.ga.0.clone()),
-        ga2: SharedString::from(c.ga.1.clone()),
-        ga3: SharedString::from(c.ga.2.clone()),
-        ga4: SharedString::from(c.ga.3.clone()),
+        ga1: SharedString::from(c.ga[0].clone()),
+        ga2: SharedString::from(c.ga[1].clone()),
+        ga3: SharedString::from(c.ga[2].clone()),
+        ga4: SharedString::from(c.ga[3].clone()),
+        ga5: SharedString::from(c.ga[4].clone()),
+        ga6: SharedString::from(c.ga[5].clone()),
+        ga7: SharedString::from(c.ga[6].clone()),
+        ga8: SharedString::from(c.ga[7].clone()),
+        ga9: SharedString::from(c.ga[8].clone()),
+        switching: false,
+        hover_status: SharedString::default(),
+        hover_tip: SharedString::default(),
+        h_plan_show: false,
+        h_plan_label: SharedString::default(),
+        h_plan_value: SharedString::default(),
+        h_plan_bar: -1,
+        h_plan_tone: 0,
+        h_plan_reset: SharedString::default(),
+        h_extra_show: false,
+        h_extra_label: SharedString::default(),
+        h_extra_value: SharedString::default(),
+        h_extra_bar: -1,
+        h_extra_tone: 0,
+        h_extra_reset: SharedString::default(),
       });
     }
   } else {
@@ -2374,9 +3145,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
     let pinned_accounts: Vec<&&Value> = accounts
       .iter()
       .filter(|a| g.state.prefs.pinned.contains(&account_key(jstr(a, "providerId"), jstr(a, "uuid"))))
-      .filter(|a| {
-        q.is_empty() || alias_of(a).to_lowercase().contains(&q)
-      })
+      .filter(|a| account_matches_query(snap, a, &q))
       .collect();
     let make_group_header = |key: &str, title: &str, count: usize, collapsed: bool| -> RowItem {
       RowItem {
@@ -2420,9 +3189,29 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
         ga2: SharedString::default(),
         ga3: SharedString::default(),
         ga4: SharedString::default(),
+        ga5: SharedString::default(),
+        ga6: SharedString::default(),
+        ga7: SharedString::default(),
+        ga8: SharedString::default(),
+        ga9: SharedString::default(),
+        switching: false,
+        hover_status: SharedString::default(),
+        hover_tip: SharedString::default(),
+        h_plan_show: false,
+        h_plan_label: SharedString::default(),
+        h_plan_value: SharedString::default(),
+        h_plan_bar: -1,
+        h_plan_tone: 0,
+        h_plan_reset: SharedString::default(),
+        h_extra_show: false,
+        h_extra_label: SharedString::default(),
+        h_extra_value: SharedString::default(),
+        h_extra_bar: -1,
+        h_extra_tone: 0,
+        h_extra_reset: SharedString::default(),
       }
     };
-    if !pinned_accounts.is_empty() {
+    if !pinned_accounts.is_empty() && g.state.platform_filter.is_none() && q.is_empty() {
       let collapsed = g.collapsed.contains("__pinned__") && q.is_empty();
       rows.push(make_group_header("__pinned__", "置顶", pinned_accounts.len(), collapsed));
       if !collapsed {
@@ -2509,11 +3298,31 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
             can_proto: false,
             can_web: false,
             preview_warn: false,
-            group_avatar: !cells.0.is_empty(),
-            ga1: SharedString::from(cells.0.clone()),
-            ga2: SharedString::from(cells.1.clone()),
-            ga3: SharedString::from(cells.2.clone()),
-            ga4: SharedString::from(cells.3.clone()),
+            group_avatar: !cells[0].is_empty(),
+            ga1: SharedString::from(cells[0].clone()),
+            ga2: SharedString::from(cells[1].clone()),
+            ga3: SharedString::from(cells[2].clone()),
+            ga4: SharedString::from(cells[3].clone()),
+            ga5: SharedString::from(cells[4].clone()),
+            ga6: SharedString::from(cells[5].clone()),
+            ga7: SharedString::from(cells[6].clone()),
+            ga8: SharedString::from(cells[7].clone()),
+            ga9: SharedString::from(cells[8].clone()),
+            switching: false,
+            hover_status: SharedString::default(),
+            hover_tip: SharedString::default(),
+            h_plan_show: false,
+            h_plan_label: SharedString::default(),
+            h_plan_value: SharedString::default(),
+            h_plan_bar: -1,
+            h_plan_tone: 0,
+            h_plan_reset: SharedString::default(),
+            h_extra_show: false,
+            h_extra_label: SharedString::default(),
+            h_extra_value: SharedString::default(),
+            h_extra_bar: -1,
+            h_extra_tone: 0,
+            h_extra_reset: SharedString::default(),
           });
         }
       }
@@ -2549,7 +3358,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
         .iter()
         .filter(|a| jstr(a, "providerId") == pid)
         .copied()
-        .filter(|a| q.is_empty() || alias_of(a).to_lowercase().contains(&q))
+        .filter(|a| account_matches_query(snap, a, &q))
         .collect();
       if group_accounts.is_empty() {
         continue;
@@ -2568,20 +3377,28 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
   rows
 }
 
+/// TL-07 Markdown 渲染映射与缓存：keyPrefix "md:"，LRU 最多 120 条；
+/// 正文 > 16384 UTF-16 字符不缓存（每次直接解析，避免占内存）
 fn styled_for(h: &mut UiHandles, id: &str, content: &str) -> slint::StyledText {
-  if let Some((cached, st)) = h.styled.get(id) {
-    if cached == content {
-      return st.clone();
+  let key = format!("md:{id}");
+  let cacheable = content.encode_utf16().count() <= 16384;
+  if cacheable {
+    if let Some((cached, st)) = h.styled.get(&key) {
+      if cached == content {
+        return st.clone();
+      }
     }
   }
   let parsed = slint::StyledText::from_markdown(content)
     .unwrap_or_else(|_| slint::StyledText::from_plain_text(content));
-  h.styled.insert(id.to_string(), (content.to_string(), parsed.clone()));
-  // 控制缓存大小
-  if h.styled.len() > 400 {
-    let keys: Vec<String> = h.styled.keys().take(100).cloned().collect();
-    for k in keys {
-      h.styled.remove(&k);
+  if cacheable {
+    h.styled.insert(key.clone(), (content.to_string(), parsed.clone()));
+    // LRU / 容量上限 120：超过时淘汰最旧的一批
+    if h.styled.len() > 120 {
+      let keys: Vec<String> = h.styled.keys().filter(|k| k.starts_with("md:")).take(20).cloned().collect();
+      for k in keys {
+        h.styled.remove(&k);
+      }
     }
   }
   parsed
@@ -2715,7 +3532,7 @@ fn build_slot_messages(
   }
   let mut all: Vec<Value> = Vec::new();
   all.extend(older);
-  all.extend(msgs);
+  all.extend(msgs.iter().cloned());
   let mut last_divider_ts: u64 = 0;
   let mut prev_ts: u64 = 0;
   let cue_agents: Vec<Value> = match kind {
@@ -2790,13 +3607,27 @@ fn build_slot_messages(
     let media: Vec<Value> = m.get("media").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut media_count = media.len();
     let mut media_fields: Vec<(String, String, String, String, String, String)> = Vec::new();
+    let mut media_ext: [String; 3] = Default::default();
+    let mut media_snip: [String; 3] = Default::default();
     for md in media.iter().take(3) {
       let local = md.get("localPath").and_then(Value::as_str).unwrap_or("").to_string();
       let url = md.get("url").and_then(Value::as_str).unwrap_or("").to_string();
       let thumb_src = if !local.is_empty() { local.clone() } else { url.clone() };
+      let nm = human_media_name(md);
+      let ext = {
+        let e = nm.rsplit('.').next().unwrap_or("").to_uppercase();
+        if e.len() >= 1 && e.len() <= 4 && e != nm.to_uppercase() { e } else { String::new() }
+      };
+      let raw_snip = md.get("snippet").and_then(Value::as_str)
+        .or_else(|| md.get("text").and_then(Value::as_str))
+        .or_else(|| md.get("content").and_then(Value::as_str))
+        .unwrap_or("");
+      let snip = sanitize_doc_snippet(raw_snip);
+      let idx = media_fields.len();
+      if idx < 3 { media_ext[idx] = ext; media_snip[idx] = snip; }
       media_fields.push((
         jstr(md, "kind").to_string(),
-        human_media_name(md),
+        nm,
         format_bytes(md.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0)),
         local,
         jstr(md, "kind").to_string(),
@@ -2839,21 +3670,23 @@ fn build_slot_messages(
         for (nm, ibody) in inline_atts {
           // 找到空的 media 槽位（最多 3 个）
           let mut placed = false;
-          for slot_m in media_fields.iter_mut() {
-            if slot_m.0.is_empty() {
-              use base64::Engine as _;
-              let b64 = base64::engine::general_purpose::STANDARD.encode(ibody.as_bytes());
-              *slot_m = (
-                "file".to_string(),
-                nm.clone(),
-                format_bytes(ibody.len() as u64),
-                String::new(),
-                "inline".to_string(),
-                format!("inline-doc:{b64}\u{1}"),
-              );
-              placed = true;
-              break;
-            }
+          if let Some(idx_pl) = media_fields.iter().position(|x| x.0.is_empty()) {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(ibody.as_bytes());
+            media_fields[idx_pl] = (
+              "file".to_string(),
+              nm.clone(),
+              format_bytes(ibody.len() as u64),
+              String::new(),
+              "inline".to_string(),
+              format!("inline-doc:{b64}\u{1}"),
+            );
+            media_ext[idx_pl] = {
+              let e = nm.rsplit('.').next().unwrap_or("").to_uppercase();
+              if e.len() >= 1 && e.len() <= 4 && e != nm.to_uppercase() { e } else { "TXT".to_string() }
+            };
+            media_snip[idx_pl] = sanitize_doc_snippet(&ibody);
+            placed = true;
           }
           if placed {
             media_count += 1;
@@ -2888,7 +3721,7 @@ fn build_slot_messages(
       if let Some(p) = prof {
         cue_agent_uid = jstr(p, "agentUid").to_string();
         cue_agent_name = jstr(p, "name").to_string();
-        let (glyph, col) = resolve_cue_avatar(&g.state.prefs.cue_avatars, &cue_agent_uid, &cue_agent_name);
+        let (glyph, col) = resolve_cue_avatar_full(&g.state.prefs.cue_avatars, &cue_agent_uid, &cue_agent_name, Some(p));
         avatar_glyph = glyph;
         avatar_col = col;
       } else if sender.trim().eq_ignore_ascii_case("cue") {
@@ -3016,6 +3849,12 @@ fn build_slot_messages(
       m1_img: media_img_list[0].clone(),
       m2_img: media_img_list[1].clone(),
       m3_img: media_img_list[2].clone(),
+      m1_ext: SharedString::from(media_ext[0].clone()),
+      m1_snip: SharedString::from(media_snip[0].clone()),
+      m2_ext: SharedString::from(media_ext[1].clone()),
+      m2_snip: SharedString::from(media_snip[1].clone()),
+      m3_ext: SharedString::from(media_ext[2].clone()),
+      m3_snip: SharedString::from(media_snip[2].clone()),
       media_extra: SharedString::from(media_extra),
       has_quote,
       quote_sender: SharedString::from(quote_sender),
@@ -3027,10 +3866,57 @@ fn build_slot_messages(
       tick,
     });
   }
+  // IX-23 乐观上屏：已发送但正式快照尚未回显的我方气泡 + 「思考中…」占位（对齐 DirectChatPane.tsx:180-260）
+  if let Some(list) = g.state.optimistic.get(key) {
+    for o in list.iter() {
+      let echoed = msgs.iter().any(|m| {
+        jstr(m, "role") == "user"
+          && jstr(m, "content").trim() == o.content.trim()
+          && m.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0) + 2000 >= o.created
+      });
+      if echoed {
+        continue;
+      }
+      out.push(MsgItem {
+        id: SharedString::from(o.id.clone()),
+        slot: slot_i as i32,
+        kind: 0,
+        sender: SharedString::from("我"),
+        avatar_glyph: SharedString::from("我"),
+        avatar_color: slint::Color::from_rgb_u8(0, 122, 255),
+        body: styled_for(h, &o.id, &o.content),
+        has_body: !o.content.trim().is_empty(),
+        raw: SharedString::from(o.content.clone()),
+        status_kind: 1,
+        status_text: SharedString::from("发送中…"),
+        is_own: true,
+        tick: 1,
+        ..msg_default(slot_i as i32)
+      });
+      let replied = msgs.iter().any(|m| {
+        jstr(m, "role") != "user" && m.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0) >= o.created
+      });
+      if !replied {
+        out.push(MsgItem {
+          id: SharedString::from(format!("optim-think-{}", o.id)),
+          slot: slot_i as i32,
+          kind: 1,
+          sender: SharedString::from("AI"),
+          avatar_glyph: SharedString::from("A"),
+          avatar_color: avatar_color(if kind == 'a' { &a } else { "" }),
+          status_kind: 2,
+          status_text: SharedString::from("思考中…"),
+          pending_text: SharedString::from("已建立连接，正在思考…"),
+          tick: 2,
+          ..msg_default(slot_i as i32)
+        });
+      }
+    }
+  }
   // 会话内搜索：仅当前激活格且搜索词非空时过滤（气泡正文包含匹配，大小写不敏感）
   let cq = g.state.chat_search.trim().to_lowercase();
-  if !cq.is_empty() && slot == g.state.active_slot {
-    out.retain(|m| m.body.to_lowercase().contains(&cq));
+  if !cq.is_empty() && slot_i == g.state.active_slot {
+    out.retain(|m| (m.kind == 0 || m.kind == 1) && (m.raw.to_lowercase().contains(&cq) || m.sender.to_lowercase().contains(&cq)));
   }
   out
 }
@@ -3098,6 +3984,12 @@ fn msg_default(slot: i32) -> MsgItem {
     m1_img: slint::Image::default(),
     m2_img: slint::Image::default(),
     m3_img: slint::Image::default(),
+    m1_ext: SharedString::default(),
+    m1_snip: SharedString::default(),
+    m2_ext: SharedString::default(),
+    m2_snip: SharedString::default(),
+    m3_ext: SharedString::default(),
+    m3_snip: SharedString::default(),
     media_extra: SharedString::default(),
     has_quote: false,
     quote_sender: SharedString::default(),
@@ -3168,6 +4060,20 @@ fn sig_rows(rows: &[RowItem]) -> u64 {
     hash_mix(&mut h, r.ga2.as_str());
     hash_mix(&mut h, r.ga3.as_str());
     hash_mix(&mut h, r.ga4.as_str());
+    hash_mix(&mut h, r.hover_status.as_str());
+    hash_mix(&mut h, r.hover_tip.as_str());
+    hash_b(&mut h, r.h_plan_show);
+    hash_mix(&mut h, r.h_plan_label.as_str());
+    hash_mix(&mut h, r.h_plan_value.as_str());
+    hash_i(&mut h, r.h_plan_bar as i64);
+    hash_i(&mut h, r.h_plan_tone as i64);
+    hash_mix(&mut h, r.h_plan_reset.as_str());
+    hash_b(&mut h, r.h_extra_show);
+    hash_mix(&mut h, r.h_extra_label.as_str());
+    hash_mix(&mut h, r.h_extra_value.as_str());
+    hash_i(&mut h, r.h_extra_bar as i64);
+    hash_i(&mut h, r.h_extra_tone as i64);
+    hash_mix(&mut h, r.h_extra_reset.as_str());
   }
   h
 }
@@ -3216,6 +4122,7 @@ fn sig_slots(slots: &[SlotItem]) -> u64 {
     hash_i(&mut h, r.att_count as i64);
     hash_b(&mut h, r.selected);
     hash_b(&mut h, r.can_pick);
+    hash_mix(&mut h, r.wait_state.as_str());
   }
   h
 }
@@ -3451,11 +4358,47 @@ fn setup_sections_for(st: &AppState, is_sync: bool) -> (Vec<NavItem>, String) {
   (items, title)
 }
 
+/// IX-23：正式快照回显同内容我方消息后清除乐观条目
+fn prune_optimistic(st: &mut AppState) {
+  if st.optimistic.is_empty() {
+    return;
+  }
+  let Some(snap) = st.snapshot.clone() else { return };
+  let keys: Vec<String> = st.optimistic.keys().cloned().collect();
+  for key in keys {
+    let Some(conv_key) = slot_to_conv_key(st, &snap, &key) else { continue };
+    let msgs = conv_messages(&snap, &conv_key);
+    let Some(list) = st.optimistic.get(&key).cloned() else { continue };
+    let before = list.len();
+    let kept: Vec<Optimistic> = list
+      .into_iter()
+      .filter(|o| {
+        !msgs.iter().any(|m| {
+          jstr(m, "role") == "user"
+            && jstr(m, "content").trim() == o.content.trim()
+            && m.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0) + 2000 >= o.created
+        })
+      })
+      .collect();
+    if kept.len() != before {
+      if kept.is_empty() {
+        st.optimistic.remove(&key);
+      } else {
+        st.optimistic.insert(key, kept);
+      }
+    }
+  }
+}
+
 pub fn refresh_now(ctx: &Arc<AppCtx>) {
   UI.with(|cell| {
     let mut borrow = cell.borrow_mut();
     let Some(h) = borrow.as_mut() else { return };
     let Some(ui) = h.ui.upgrade() else { return };
+    {
+      let mut st0 = ctx.state.lock().unwrap();
+      prune_optimistic(&mut st0);
+    }
     let st = ctx.state.lock().unwrap();
     let Some(snap) = st.snapshot.clone() else {
       // 尚无快照：先给出空模型，避免界面空白无响应
@@ -3482,6 +4425,7 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
     ui.set_total_unread(total_unread);
     ui.set_latency_loading(st.latency_loading);
     ui.set_sync_detail(SharedString::from(sync_summary(&snap)));
+    ui.set_sync_on(jb(&snap.get("cfSyncStatus").cloned().unwrap_or(Value::Null), "connected"));
     ui.set_settings_detail(SharedString::from(settings_summary(&snap)));
 
     // 分屏格
@@ -3545,13 +4489,35 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
     let active_search_count = if st.chat_search.trim().is_empty() {
       0
     } else {
-      all_msgs.iter().filter(|m| m.slot == active_slot).count() as i32
+      all_msgs.iter().filter(|m| m.slot == active_slot && (m.kind == 0 || m.kind == 1)).count() as i32
     };
     {
       let app = ui.global::<App>();
       app.set_chat_search_open(st.chat_search_open);
       app.set_chat_search_text(SharedString::from(st.chat_search.clone()));
       app.set_chat_search_count(active_search_count);
+      app.set_stage_cleared(st.stage_cleared);
+      app.set_mention_open(st.mention_open);
+      app.set_mention_index(st.mention_index as i32);
+      let mitems: Vec<DlgItem> = st
+        .mention_items
+        .iter()
+        .enumerate()
+        .map(|(i, (id, label, sub))| DlgItem {
+          id: SharedString::from(id.clone()),
+          label: SharedString::from(label.clone()),
+          sub: SharedString::from(sub.clone()),
+          glyph: SharedString::default(),
+          color: slint::Color::from_rgb_u8(120, 132, 148),
+          removable: false,
+          checked: i == st.mention_index,
+          danger: false,
+        })
+        .collect();
+      if h.mention_sig != format!("{}:{}:{}", st.mention_open, st.mention_index, mitems.len()) {
+        h.mention_sig = format!("{}:{}:{}", st.mention_open, st.mention_index, mitems.len());
+        app.set_mention_items(ModelRc::new(VecModel::from(mitems)));
+      }
     }
     let mut atts: Vec<AttItem> = Vec::new();
     for i in 0..4 {
@@ -3562,7 +4528,7 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
           name: SharedString::from(a.name.clone()),
           size: SharedString::from(format_bytes(a.size)),
           kind: SharedString::from(a.kind.clone()),
-          reading: false,
+          reading: a.kind == "reading",
         });
       }
     }
@@ -3573,7 +4539,7 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
     let menu_y = st.menu.y;
     let menu_title = st.menu.title.clone();
     let menu_items = st.menu.items.clone();
-    let menu_sig = format!("{}:{}:{}:{}:{}", menu_kind, menu_x, menu_y, menu_title, menu_items.len()).to_string();
+    let menu_sig = format!("{}:{}:{}:{}:{}:{}", menu_kind, menu_x, menu_y, menu_title, menu_items.len(), st.menu.wide).to_string();
     let dlg_kind = st.dlg.kind;
     let dlg_title = st.dlg.title.clone();
     let dlg_text = st.dlg.text.clone();
@@ -3654,7 +4620,109 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
         .collect()
     };
     let dock_all_active = st.platform_filter.is_none();
+    // C-12 / TL-18：当前激活 Cue 格的标签页；UI-30：当前激活群聊的成员条
+    let (cue_tabs_items, group_member_items): (Vec<DlgItem>, Vec<DlgItem>) = {
+      let mut ct: Vec<DlgItem> = Vec::new();
+      let mut gm: Vec<DlgItem> = Vec::new();
+      if let Some(key) = st.slots.get(st.active_slot).cloned().flatten() {
+        let (kind, a, b) = split_slot_key(&key);
+        if kind == 'a' && a == "cue" {
+          if let Some(acc) = snap_account(&snap, "cue", &b) {
+            let active_uid = acc.get("activeCueAgentUid").and_then(Value::as_str).unwrap_or("").to_string();
+            let agents = acc.get("cueAgents").and_then(Value::as_array).cloned().unwrap_or_default();
+            let active_prof = agents
+              .iter()
+              .find(|x| jstr(x, "agentUid") == active_uid)
+              .or_else(|| agents.iter().find(|x| !jb(x, "isChannel")))
+              .or_else(|| agents.first());
+            let active_uid2 = active_prof.map(|x| jstr(x, "agentUid").to_string()).unwrap_or(active_uid);
+            let mut tabs = st.prefs.cue_tabs.get(&format!("cue:{b}")).cloned().unwrap_or_default();
+            if tabs.is_empty() {
+              for ag in &agents {
+                tabs.push(CueTab { uid: jstr(ag, "agentUid").to_string(), name: jstr(ag, "name").to_string(), channel: jb(ag, "isChannel") });
+              }
+            }
+            for t in tabs {
+              ct.push(DlgItem {
+                id: SharedString::from(t.uid.clone()),
+                label: SharedString::from(if t.name.is_empty() { t.uid.clone() } else { t.name.clone() }),
+                sub: SharedString::from(if t.channel { "频道".to_string() } else { String::new() }),
+                glyph: SharedString::default(),
+                color: slint::Color::from_rgb_u8(61, 139, 255),
+                removable: true,
+                checked: t.uid == active_uid2,
+                danger: false,
+              });
+            }
+          }
+        }
+        if kind == 'g' {
+          if let Some(grp) = snap_group(&snap, &a) {
+            if let Some(members) = grp.get("members").and_then(Value::as_array) {
+              for m in members {
+                let pid = jstr(m, "providerId").to_string();
+                let uuid = jstr(m, "uuid").to_string();
+                if pid.is_empty() && uuid.is_empty() { continue; }
+                let name = snap_account(&snap, &pid, &uuid).map(alias_of).unwrap_or_else(|| format!("{pid}:{uuid}"));
+                gm.push(DlgItem {
+                  id: SharedString::from(format!("{pid}:{uuid}")),
+                  label: SharedString::from(name),
+                  sub: SharedString::from(provider_short(&snap, &pid)),
+                  glyph: SharedString::default(),
+                  color: avatar_color(&pid),
+                  removable: true,
+                  checked: false,
+                  danger: false,
+                });
+              }
+            }
+          }
+        }
+      }
+      (ct, gm)
+    };
     let r3 = build_round3_models(&st);
+    // V1.1 收尾：弹窗 / 编辑器 / 小豆 / 吉祥物 DIY / 语言
+    let menu_wide = st.menu.wide;
+    let lang_en = snap.pointer("/settings/language").and_then(Value::as_str).map(|l| l.starts_with("en")).unwrap_or(false);
+    let wait_input_s = st.wait_input.clone();
+    let pool_title = if dlg_kind == 7 { st.dlg.title.clone() } else { String::new() };
+    let pf = |k: &str| st.pool_edit_fields.get(k).cloned().unwrap_or_default();
+    let (pool_name, pool_tz, pool_sub, pool_manual, pool_bind) = (pf("name"), pf("timezone"), pf("subUrl"), pf("manual"), pf("bind"));
+    let pt = |k: &str, d: bool| st.pool_edit_toggles.get(k).copied().unwrap_or(d);
+    let (pool_bypass, pool_rotate, pool_ipv6) = (pt("bypassTun", true), pt("dynamicRotating", false), pt("enableIpv6", false));
+    let (xd_tab, xd_status, xd_mobile, xd_code, xd_busy) = (st.xd_tab.clone(), st.xd_status.clone(), st.xd_mobile.clone(), st.xd_code.clone(), st.xd_busy);
+    let xd_qr_bytes = st.xd_qr_bytes.clone();
+    let xd_qr_path = st.xd_qr_path.clone();
+    let (mascot_shape, mascot_face, mascot_color) = (st.mascot_shape, st.mascot_face, st.mascot_color.clone());
+    let mascot_colors: Vec<(String, String)> = vec![
+      ("#8c8c8c".into(), "官方灰".into()),
+      ("#5f9fe8".into(), "官方蓝".into()),
+      ("#db665a".into(), "官方红".into()),
+      ("#efb63c".into(), "官方黄".into()),
+      ("#aa7a64".into(), "官方棕".into()),
+      ("#62d4a8".into(), "薄荷".into()),
+      ("#a78bfa".into(), "薰衣草".into()),
+      ("#ffa25c".into(), "蜜桃".into()),
+      ("#42c9c3".into(), "青碧".into()),
+    ];
+    let mascot_items: Vec<DlgItem> = mascot_colors
+      .iter()
+      .map(|(hex, label)| {
+        let (r, g, b) = parse_hex_color(hex).unwrap_or((140, 140, 140));
+        DlgItem {
+          id: SharedString::from(hex.clone()),
+          label: SharedString::from(label.clone()),
+          sub: SharedString::default(),
+          glyph: SharedString::default(),
+          color: slint::Color::from_rgb_u8(r, g, b),
+          removable: false,
+          checked: *hex == mascot_color,
+          danger: false,
+        }
+      })
+      .collect();
+    let mascot_glyph = mascot_shape_glyph(mascot_shape).to_string();
     drop(st);
 
     // ===== 应用到 UI（带签名 diff，未变化绝不重建 VecModel）=====
@@ -3678,6 +4746,28 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
       app.set_attachments(ModelRc::new(VecModel::from(atts)));
     }
     app.set_chat_rev(app.get_chat_rev().wrapping_add(1));
+    app.set_cue_tabs(ModelRc::new(VecModel::from(cue_tabs_items)));
+    app.set_group_members(ModelRc::new(VecModel::from(group_member_items)));
+    app.set_xd_tab(SharedString::from(xd_tab));
+    app.set_xd_status(SharedString::from(xd_status));
+    app.set_xd_mobile(SharedString::from(xd_mobile));
+    app.set_xd_code(SharedString::from(xd_code));
+    app.set_xd_busy(xd_busy);
+    let _ = &xd_qr_bytes;
+    if let Some(p) = xd_qr_path.as_ref().filter(|p| p.exists()) {
+      if let Ok(img) = slint::Image::load_from_path(p) {
+        app.set_xd_qr_img(img);
+      }
+    }
+    app.set_wait_input(SharedString::from(wait_input_s));
+    app.set_lang(SharedString::from(if lang_en { "en" } else { "zh" }));
+    app.set_mascot_shape(mascot_shape);
+    app.set_mascot_face(mascot_face);
+    let (mr, mg, mb) = parse_hex_color(&mascot_color).unwrap_or((95, 159, 232));
+    app.set_mascot_color_c(slint::Color::from_rgb_u8(mr, mg, mb));
+    app.set_mascot_color(SharedString::from(mascot_color));
+    app.set_mascot_colors(ModelRc::new(VecModel::from(mascot_items)));
+    app.set_mascot_glyph(SharedString::from(mascot_glyph));
 
     ui.set_sidebar_width(sbw);
     ui.set_sidebar_collapsed(sb_collapsed);
@@ -3728,6 +4818,16 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
       h.msg_slot = msg_slot;
     }
 
+    ui.set_menu_wide(menu_wide);
+    ui.set_pool_title(SharedString::from(pool_title));
+    ui.set_pool_name(SharedString::from(pool_name));
+    ui.set_pool_tz(SharedString::from(pool_tz));
+    ui.set_pool_sub(SharedString::from(pool_sub));
+    ui.set_pool_manual(SharedString::from(pool_manual));
+    ui.set_pool_bind(SharedString::from(pool_bind));
+    ui.set_pool_bypass_tun(pool_bypass);
+    ui.set_pool_rotate(pool_rotate);
+    ui.set_pool_ipv6(pool_ipv6);
     if h.menu_sig != menu_sig {
       h.menu_sig = menu_sig;
       ui.set_menu_kind(menu_kind);
@@ -3790,6 +4890,9 @@ fn set_slot_key(ctx: &Arc<AppCtx>, slot: usize, key: Option<String>) {
   st.slot_hint[slot] = None;
   st.quotes[slot] = None;
   st.prefs_dirty = true;
+  if key.is_some() {
+    st.stage_cleared = false;
+  }
   if let Some(k) = &key {
     // 打开会话 → 清未读 / 清除“移出消息列表”
     let conv_key = if let Some(gid) = k.strip_prefix("g:") {
@@ -3886,6 +4989,11 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
       let native = uses_native_direct_stage(acc, &platform);
       if native {
         // 协议舞台：通知 core 激活（写入 active_slot，刷新状态）
+        {
+          let mut st = ctx.state.lock().unwrap();
+          st.switching = Some((key.to_string(), std::time::Instant::now()));
+        }
+        refresh_now(ctx);
         run_cmd_snapshot(ctx, "switch_account", json!({ "providerId": pid, "uuid": uuid }));
       } else {
         // 路线 B（对齐 v39.7.5 Stage.tsx：点侧栏账号只切舞台 / 状态卡，不自动拉起浏览器；
@@ -3985,7 +5093,584 @@ fn find_message_in_state(st: &AppState, slot: usize, msg_id: &str) -> Option<Val
 // ---------------------------------------------------------------------------
 // 回调绑定
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// IX-21 @ 提及（候选来源：普通群聊 group.members；Cue 频道群聊沿用其成员列表）
+// ---------------------------------------------------------------------------
+fn mention_candidates_of(snap: &Value, key: &str) -> Vec<(String, String, String)> {
+  let (kind, a, _b) = split_slot_key(key);
+  let mut out: Vec<(String, String, String)> = Vec::new();
+  if kind == 'g' {
+    if let Some(grp) = snap_group(snap, &a) {
+      if let Some(members) = grp.get("members").and_then(Value::as_array) {
+        for m in members {
+          let pid = jstr(m, "providerId").to_string();
+          let uuid = jstr(m, "uuid").to_string();
+          let label = snap_account(snap, &pid, &uuid)
+            .map(alias_of)
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| uuid.chars().take(6).collect());
+          let short = provider_short(snap, &pid);
+          out.push((format!("{pid}:{uuid}"), label, if short.is_empty() { pid } else { short }));
+        }
+      }
+    }
+  }
+  out
+}
+
+fn mention_match_tail(text: &str) -> Option<(usize, String)> {
+  // (?:^|\s)@([^\s@]{0,24})$ —— 只匹配光标在末尾的常见输入场景
+  let mut i = text.len();
+  loop {
+    if i == 0 {
+      return None;
+    }
+    let ch = text[..i].chars().next_back().unwrap();
+    if ch == '@' {
+      let prev_ok = i == 1 || text[..i - 1].chars().next_back().map(|c| c.is_whitespace()).unwrap_or(true);
+      let q = &text[i..];
+      if prev_ok && q.chars().count() <= 24 {
+        return Some((i - 1, q.to_string()));
+      }
+      return None;
+    }
+    if ch.is_whitespace() {
+      return None;
+    }
+    i -= ch.len_utf8();
+  }
+}
+
+fn mention_update(ctx: &Arc<AppCtx>, text: &str) {
+  let mut st = ctx.state.lock().unwrap();
+  let slot = st.active_slot;
+  let Some(key) = st.slots[slot].clone() else { st.mention_open = false; return };
+  let Some(snap) = st.snapshot.clone() else { st.mention_open = false; return };
+  let cands = mention_candidates_of(&snap, &key);
+  if cands.is_empty() {
+    st.mention_open = false;
+    return;
+  }
+  let Some((pos, q)) = mention_match_tail(text) else {
+    st.mention_open = false;
+    return;
+  };
+  let ql = q.to_lowercase();
+  let mut items: Vec<(String, String, String)> = cands
+    .into_iter()
+    .filter(|(_, label, sub)| label.to_lowercase().contains(&ql) || sub.to_lowercase().contains(&ql))
+    .collect();
+  items.truncate(8);
+  if items.is_empty() {
+    st.mention_open = false;
+    st.mention_items.clear();
+    return;
+  }
+  st.mention_items = items;
+  st.mention_start = pos;
+  if st.mention_index >= st.mention_items.len() {
+    st.mention_index = 0;
+  }
+  st.mention_open = true;
+}
+
+fn mention_accept_label(ctx: &Arc<AppCtx>, label: &str) {
+  let mut st = ctx.state.lock().unwrap();
+  let slot = st.active_slot;
+  let Some(key) = st.slots[slot].clone() else { return };
+  let cur = st.drafts.get(&key).cloned().unwrap_or_default();
+  let start = st.mention_start.min(cur.len());
+  let before = &cur[..start];
+  let after = &cur[start..];
+  // after 形如 @query
+  let after_rest = match after.find(char::is_whitespace) {
+    Some(ws) => &after[ws..],
+    None => "",
+  };
+  let next = format!("{before}@{label} {after_rest}");
+  st.drafts.insert(key, next);
+  st.mention_open = false;
+  st.mention_items.clear();
+  drop(st);
+  refresh_now(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// TL-04 智能切号评分（lib/quota.ts:537-561 scoreAccountAvailability）
+// ---------------------------------------------------------------------------
+fn score_account_availability(snap: &Value, acc: &Value) -> Option<(i32, f64)> {
+  let auth = jstr(acc, "authState");
+  if auth == "logged_out" {
+    return None;
+  }
+  let presence = resolve_presence(snap, acc);
+  if presence == 4 {
+    return None; // 页面错误 / 离线 → tier0 不可用
+  }
+  if presence == 3 {
+    return None; // critical → tier1 不可用（已限额）
+  }
+  if let Some(d) = acc.get("quotaDetail").filter(|v| !v.is_null()) {
+    let plan_used = d.get("planUsedPercent").and_then(Value::as_f64);
+    let plan_rem = plan_used.map(|u| (100.0 - u).clamp(0.0, 100.0));
+    if jstr(d, "planValue").contains("用尽") || jstr(d, "planValue").contains("DEPLETED") {
+      return None;
+    }
+    if let Some(pr) = plan_rem {
+      let extra_label = jstr(d, "extraLabel");
+      let extra_used = d.get("extraUsedPercent").and_then(Value::as_f64);
+      let has_extra = !extra_label.is_empty() || d.get("extraUsedPercent").map(|v| !v.is_null()).unwrap_or(false);
+      if has_extra {
+        if let Some(eu) = extra_used {
+          let er = (100.0 - eu).clamp(0.0, 100.0);
+          let is_cap = extra_label.contains('月') || extra_label.contains('周') || extra_label.to_lowercase().contains("monthly") || extra_label.to_lowercase().contains("weekly");
+          let rem = if is_cap { pr.min(er) } else { er };
+          if rem <= 0.0 {
+            return None;
+          }
+          return Some(if rem <= 15.0 { (3, rem) } else { (5, rem) });
+        }
+      }
+      return Some(if pr <= 15.0 { (3, pr) } else { (5, pr) });
+    }
+  }
+  if let Some(p) = acc.get("quotaPercent").and_then(Value::as_f64) {
+    let rem = (100.0 - p).clamp(0.0, 100.0);
+    return Some(if rem <= 15.0 { (3, rem) } else { (5, rem) });
+  }
+  if auth == "authenticated" {
+    return Some((4, 50.0));
+  }
+  Some((2, 50.0))
+}
+
+/// 在同一个平台里挑出评分最高、且有余额的另一个账号（排除自身）
+fn find_best_available_account(snap: &Value, pid: &str, exclude_uuid: &str) -> Option<String> {
+  let accounts = snap.get("accounts").and_then(Value::as_array)?;
+  let mut best: Option<(i32, f64, String)> = None;
+  for acc in accounts {
+    if jstr(acc, "providerId") != pid {
+      continue;
+    }
+    let uuid = jstr(acc, "uuid");
+    if uuid == exclude_uuid {
+      continue;
+    }
+    let Some((tier, score)) = score_account_availability(snap, acc) else { continue };
+    let better = match &best {
+      None => true,
+      Some((bt, bs, _)) => tier > *bt || (tier == *bt && score > *bs),
+    };
+    if better {
+      best = Some((tier, score, uuid.to_string()));
+    }
+  }
+  best.map(|(_, _, uuid)| account_key(pid, &uuid))
+}
+
+
+// ---------------------------------------------------------------------------
+// V1.1 收尾：小豆三 Tab / 代理池编辑器 / Cue 标签 / 等待授权阶段 / 图片 lightbox
+// ---------------------------------------------------------------------------
+fn decode_data_url(url: &str) -> Vec<u8> {
+  if let Some((_, b64)) = url.split_once("base64,") {
+    use base64::Engine as _;
+    return base64::engine::general_purpose::STANDARD.decode(b64.trim()).unwrap_or_default();
+  }
+  Vec::new()
+}
+
+fn xd_poll_loop(ctx: &Arc<AppCtx>, uuid: String, token: String, mygen: u64) {
+  let ctx2 = Arc::clone(ctx);
+  ctx.rt.spawn(async move {
+    loop {
+      tokio::time::sleep(Duration::from_millis(2000)).await;
+      let (gen_now, open) = {
+        let st = ctx2.state.lock().unwrap();
+        (st.xd_poll_gen, st.dlg.kind == 8)
+      };
+      if gen_now != mygen || !open {
+        break;
+      }
+      let res = alan_core::dispatch("poll_xiaodou_qr_login", json!({ "uuid": uuid, "token": token })).await;
+      match res {
+        Ok(v) => {
+          let status = jstr(&v, "status").to_string();
+          let message = jstr(&v, "message").to_string();
+          let snap = v.get("snapshot").cloned();
+          let ctx3 = Arc::clone(&ctx2);
+          let _ = slint::invoke_from_event_loop(move || {
+            let gen_chk = { ctx3.state.lock().unwrap().xd_poll_gen };
+            if gen_chk != mygen {
+              return;
+            }
+            match status.as_str() {
+              "confirmed" => {
+                if let Some(snap) = snap {
+                  apply_snapshot(&ctx3, snap);
+                }
+                {
+                  let mut st = ctx3.state.lock().unwrap();
+                  st.dlg = DialogState::default();
+                  st.dlg_action = DlgAction::None;
+                  st.xd_poll_gen += 1;
+                  st.xd_status.clear();
+                }
+                toast_on_ui(&ctx3, "小豆登录成功");
+              }
+              "scanned" => {
+                ctx3.state.lock().unwrap().xd_status = "已扫码，请在手机上确认".into();
+              }
+              "expired" => {
+                let mut st = ctx3.state.lock().unwrap();
+                st.xd_status = "二维码已过期，请刷新".into();
+                st.xd_poll_gen += 1;
+              }
+              "refused" => {
+                let mut st = ctx3.state.lock().unwrap();
+                st.xd_status = "已取消登录".into();
+                st.xd_poll_gen += 1;
+              }
+              "error" => {
+                let mut st = ctx3.state.lock().unwrap();
+                st.xd_status = if message.is_empty() { "登录失败".into() } else { message };
+                st.xd_poll_gen += 1;
+              }
+              _ => {
+                ctx3.state.lock().unwrap().xd_status = "请使用小豆 App 扫码登录".into();
+              }
+            }
+            refresh_now(&ctx3);
+          });
+        }
+        Err(e) => {
+          let msg: String = e.chars().take(120).collect();
+          let ctx3 = Arc::clone(&ctx2);
+          let _ = slint::invoke_from_event_loop(move || {
+            {
+              let mut st = ctx3.state.lock().unwrap();
+              if st.xd_poll_gen == mygen {
+                st.xd_status = format!("登录失败：{msg}");
+                st.xd_poll_gen += 1;
+              }
+            }
+            refresh_now(&ctx3);
+          });
+          break;
+        }
+      }
+    }
+  });
+}
+
+fn xd_refresh_qr(ctx: &Arc<AppCtx>) {
+  let (uuid, mygen) = {
+    let mut st = ctx.state.lock().unwrap();
+    st.xd_poll_gen += 1;
+    let mygen = st.xd_poll_gen;
+    st.xd_status = "正在获取二维码…".into();
+    st.xd_busy = true;
+    st.xd_qr_bytes.clear();
+    (st.xd_uuid.clone(), mygen)
+  };
+  refresh_now(ctx);
+  if uuid.is_empty() {
+    return;
+  }
+  let ctx2 = Arc::clone(ctx);
+  run_cmd(&ctx2, "start_xiaodou_qr_login", json!({ "uuid": uuid }), move |ctx, res| {
+    match res {
+      Ok(v) => {
+        let token = jstr(&v, "token").to_string();
+        let data_url = jstr(&v, "qrDataUrl").to_string();
+        let bytes = decode_data_url(&data_url);
+        let qr_path = ctx.app_data_dir.join("xd-login-qr.png");
+        let wrote = !bytes.is_empty() && std::fs::write(&qr_path, &bytes).is_ok();
+        {
+          let mut st = ctx.state.lock().unwrap();
+          if st.xd_poll_gen != mygen {
+            return;
+          }
+          st.xd_token = token.clone();
+          st.xd_qr_bytes = bytes;
+          st.xd_qr_path = if wrote { Some(qr_path.clone()) } else { None };
+          st.xd_status = "请使用小豆 App 扫码登录".into();
+          st.xd_busy = false;
+        }
+        refresh_now(ctx);
+        xd_poll_loop(ctx, uuid.clone(), token, mygen);
+      }
+      Err(e) => {
+        let msg: String = e.chars().take(140).collect();
+        {
+          let mut st = ctx.state.lock().unwrap();
+          if st.xd_poll_gen == mygen {
+            st.xd_status = format!("获取二维码失败：{msg}");
+            st.xd_busy = false;
+          }
+        }
+        refresh_now(ctx);
+      }
+    }
+  });
+}
+
+fn open_xiaodou_dialog(ctx: &Arc<AppCtx>, uuid: &str) {
+  {
+    let mut st = ctx.state.lock().unwrap();
+    st.dlg = DialogState { kind: 8, title: "小豆登录".into(), ..Default::default() };
+    st.dlg_action = DlgAction::XiaodouAuth("xiaodou".into(), uuid.to_string());
+    st.xd_uuid = uuid.to_string();
+    st.xd_tab = "qr".into();
+    st.xd_status = "正在获取二维码…".into();
+    st.xd_mobile.clear();
+    st.xd_code.clear();
+    st.xd_token.clear();
+    st.xd_qr_bytes.clear();
+    st.xd_busy = false;
+    st.xd_poll_gen += 1;
+  }
+  refresh_now(ctx);
+  xd_refresh_qr(ctx);
+}
+
+fn open_pool_editor(ctx: &Arc<AppCtx>, pool_id: &str) {
+  let mut st = ctx.state.lock().unwrap();
+  let snap = st.snapshot.clone().unwrap_or(Value::Null);
+  let pool = snap
+    .get("proxyPools")
+    .and_then(Value::as_array)
+    .and_then(|a| a.iter().find(|p| jstr(p, "id") == pool_id))
+    .cloned()
+    .unwrap_or(Value::Null);
+  st.pool_edit_id = pool_id.to_string();
+  let name0 = jstr(&pool, "name").to_string();
+  {
+    let f = &mut st.pool_edit_fields;
+    f.clear();
+    f.insert("name".into(), name0.clone());
+    f.insert("timezone".into(), pool.get("timezone").and_then(Value::as_str).unwrap_or("").to_string());
+    f.insert("subUrl".into(), pool.get("subscriptionUrl").and_then(Value::as_str).unwrap_or("").to_string());
+    f.insert("nodeFilter".into(), pool.get("nodeFilter").and_then(Value::as_str).unwrap_or("").to_string());
+    let proxies: Vec<String> = pool
+      .get("proxies")
+      .and_then(Value::as_array)
+      .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+      .unwrap_or_default();
+    f.insert("manual".into(), proxies.join("\n"));
+    let mut bound: Vec<String> = Vec::new();
+    if let Some(accs) = snap.get("accounts").and_then(Value::as_array) {
+      for a in accs {
+        if jstr(a, "proxyPoolId") == pool_id {
+          bound.push(format!("{}:{}", jstr(a, "providerId"), jstr(a, "uuid")));
+        }
+      }
+    }
+    f.insert("bind".into(), bound.join(", "));
+  }
+  {
+    let tg = &mut st.pool_edit_toggles;
+    tg.clear();
+    tg.insert("bypassTun".into(), pool.get("bypassTun").and_then(Value::as_bool).unwrap_or(true));
+    tg.insert("dynamicRotating".into(), pool.get("dynamicRotating").and_then(Value::as_bool).unwrap_or(false));
+    tg.insert("enableIpv6".into(), pool.get("enableIpv6").and_then(Value::as_bool).unwrap_or(false));
+  }
+  let nodes: Vec<Value> = pool.get("subscriptionNodes").and_then(Value::as_array).cloned().unwrap_or_default();
+  let items: Vec<DlgItem> = nodes
+    .iter()
+    .take(64)
+    .enumerate()
+    .map(|(i, n)| {
+      let enabled = n.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+      DlgItem {
+        id: SharedString::from(i.to_string()),
+        label: SharedString::from(format!("{}. {}", i + 1, jstr(n, "name"))),
+        sub: SharedString::from(jstr(n, "type").to_string()),
+        glyph: SharedString::default(),
+        color: slint::Color::from_rgb_u8(142, 142, 147),
+        removable: false,
+        checked: enabled,
+        danger: false,
+      }
+    })
+    .collect();
+  let node_count = nodes.len();
+  st.pool_edit_nodes = nodes;
+  st.dlg = DialogState {
+    kind: 7,
+    title: format!("编辑代理池 · {name0}"),
+    hint: format!("共 {node_count} 个节点 · 单池运行时最多同时启用前 64 个节点"),
+    items,
+    ..Default::default()
+  };
+  st.dlg_action = DlgAction::PoolEditor(pool_id.to_string());
+  drop(st);
+  refresh_now(ctx);
+}
+
+fn pool_editor_save(ctx: &Arc<AppCtx>) {
+  let (id, name, manual, tz, sub, filter, bind, mut nodes, bypass, rotate, ipv6) = {
+    let st = ctx.state.lock().unwrap();
+    let g = |k: &str| st.pool_edit_fields.get(k).cloned().unwrap_or_default();
+    let tg = |k: &str, d: bool| st.pool_edit_toggles.get(k).copied().unwrap_or(d);
+    let mut nodes = st.pool_edit_nodes.clone();
+    for (i, n) in nodes.iter_mut().enumerate() {
+      let enabled = st.dlg.items.get(i).map(|x| x.checked).unwrap_or(true);
+      n["enabled"] = Value::Bool(enabled);
+    }
+    (
+      st.pool_edit_id.clone(),
+      g("name"),
+      g("manual"),
+      g("timezone"),
+      g("subUrl"),
+      g("nodeFilter"),
+      g("bind"),
+      nodes,
+      tg("bypassTun", true),
+      tg("dynamicRotating", false),
+      tg("enableIpv6", false),
+    )
+  };
+  if name.trim().is_empty() {
+    toast(ctx, "请填写代理池名称");
+    return;
+  }
+  let proxies: Vec<String> = manual.lines().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+  // 绑定账号：逗号/分号/换行分隔，支持 "pid:uuid" 或备注名
+  let snap = ctx.state.lock().unwrap().snapshot.clone().unwrap_or(Value::Null);
+  let mut keys: Vec<Value> = Vec::new();
+  for tok in bind.split(|c| c == ',' || c == '，' || c == ';' || c == '；' || c == '\n' || c == ' ') {
+    let t = tok.trim();
+    if t.is_empty() {
+      continue;
+    }
+    if let Some(accs) = snap.get("accounts").and_then(Value::as_array) {
+      for a in accs {
+        let pid = jstr(a, "providerId");
+        let uuid = jstr(a, "uuid");
+        if t == format!("{pid}:{uuid}") || t == uuid || t == alias_of(a) {
+          if !keys.iter().any(|k| jstr(k, "uuid") == uuid && jstr(k, "providerId") == pid) {
+            keys.push(json!({ "providerId": pid, "uuid": uuid }));
+          }
+        }
+      }
+    }
+  }
+  let sub_nodes_arg = if nodes.is_empty() { Value::Null } else { Value::Array(std::mem::take(&mut nodes)) };
+  run_cmd_snapshot(
+    ctx,
+    "save_proxy_pool",
+    json!({
+      "id": id,
+      "name": name.trim(),
+      "rawProxies": proxies,
+      "timezone": if tz.trim().is_empty() { Value::Null } else { Value::String(tz.trim().to_string()) },
+      "accountKeys": keys,
+      "subscriptionUrl": if sub.trim().is_empty() { Value::Null } else { Value::String(sub.trim().to_string()) },
+      "nodeFilter": if filter.trim().is_empty() { Value::Null } else { Value::String(filter.trim().to_string()) },
+      "subscriptionNodes": sub_nodes_arg,
+      "bypassTun": bypass,
+      "dynamicRotating": rotate,
+      "enableIpv6": ipv6
+    }),
+  );
+  close_dlg(ctx);
+  toast(ctx, "代理池已保存");
+}
+
 pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
+  // ---- TL-20 外链：仅 http/https 交给系统浏览器 ----
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_open_url(move |link| {
+      let l = link.to_string();
+      if l.starts_with("http://") || l.starts_with("https://") {
+        run_cmd_snapshot(&ctx, "open_external_url", json!({ "url": l }));
+      }
+    });
+  }
+  // ---- IX-33 已限额 · 智能切号 ----
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_smart_switch(move |slot| {
+      let s = slot.clamp(0, 3) as usize;
+      let (pid, uuid) = {
+        let st = ctx.state.lock().unwrap();
+        let Some(key) = st.slots[s].clone() else { return };
+        let (k, pid, uuid) = split_slot_key(&key);
+        if k != 'a' {
+          return;
+        }
+        (pid, uuid)
+      };
+      let best = {
+        let st = ctx.state.lock().unwrap();
+        let Some(snap) = st.snapshot.as_ref() else { return };
+        find_best_available_account(snap, &pid, &uuid)
+      };
+      if let Some(k) = best {
+        open_key_in_slot(&ctx, s, &k);
+      }
+    });
+  }
+  // ---- App 全局：@ 提及 ----
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_mention_update(move |text| {
+      mention_update(&ctx, text.as_str());
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_mention_move(move |delta| {
+      {
+        let mut st = ctx.state.lock().unwrap();
+        if st.mention_open && !st.mention_items.is_empty() {
+          let n = st.mention_items.len() as i32;
+          let mut idx = st.mention_index as i32 + delta;
+          idx = ((idx % n) + n) % n;
+          st.mention_index = idx as usize;
+        }
+      }
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_mention_accept(move || {
+      let label = {
+        let st = ctx.state.lock().unwrap();
+        st.mention_items.get(st.mention_index).map(|x| x.1.clone())
+      };
+      if let Some(l) = label {
+        mention_accept_label(&ctx, &l);
+      }
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_mention_pick(move |id| {
+      let label = {
+        let st = ctx.state.lock().unwrap();
+        st.mention_items.iter().find(|x| x.0 == id.as_str()).map(|x| x.1.clone())
+      };
+      if let Some(l) = label {
+        mention_accept_label(&ctx, &l);
+      }
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_mention_close(move || {
+      {
+        let mut st = ctx.state.lock().unwrap();
+        st.mention_open = false;
+      }
+      refresh_now(&ctx);
+    });
+  }
   // ---- App 全局：会话内搜索 ----
   {
     let ctx = Arc::clone(ctx);
@@ -4423,6 +6108,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let s = slot.clamp(0, 3) as usize;
       let mut st = ctx.state.lock().unwrap();
       st.active_slot = s;
+      st.stage_cleared = false;
       drop(st);
       if let Some(ui) = UI.with(|c| c.borrow().as_ref().and_then(|h| h.ui.upgrade())) {
         ui.global::<App>().set_active_slot(s as i32);
@@ -4439,6 +6125,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         st.slots[s] = None;
         st.slot_hint[s] = None;
         st.prefs_dirty = true;
+        if st.layout_mode == 1 {
+          st.stage_cleared = true;
+        }
       }
       refresh_now(&ctx);
     });
@@ -4708,6 +6397,462 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       }
     });
   }
+  // ===== V1.1 收尾：等待授权阶段（IX-12 / IX-13）=====
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_wait_input_changed(move |t| {
+      ctx.state.lock().unwrap().wait_input = t.to_string();
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_web_verify_invite(move |slot| {
+      let s = slot.clamp(0, 3) as usize;
+      let (kind, _, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      if kind != 'a' { return; }
+      let input = ctx.state.lock().unwrap().wait_input.trim().to_string();
+      if input.is_empty() { toast(&ctx, "请先粘贴邀请链接或邀请码"); return; }
+      run_cmd(&ctx, "verify_pickle_invite", json!({ "uuid": uuid, "input": input }), move |ctx, res| {
+        match res {
+          Ok(v) => {
+            let ok = jb(&v, "ok");
+            let msg = jstr(&v, "message").to_string();
+            ctx.state.lock().unwrap().slot_hint[s] = Some((ok, if msg.is_empty() { if ok { "邀请有效".into() } else { "邀请无效".into() } } else { msg }));
+          }
+          Err(e) => {
+            let m: String = e.chars().take(140).collect();
+            ctx.state.lock().unwrap().slot_hint[s] = Some((false, m));
+          }
+        }
+        refresh_now(ctx);
+      });
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_web_invite_window(move |slot, mobile| {
+      let s = slot.clamp(0, 3) as usize;
+      let (kind, _, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      if kind != 'a' { return; }
+      let input = ctx.state.lock().unwrap().wait_input.trim().to_string();
+      let url_arg = if input.is_empty() { Value::Null } else { Value::String(input) };
+      run_cmd(&ctx, "open_pickle_invite_window", json!({ "uuid": uuid, "url": url_arg, "mobile": mobile }), move |ctx, res| {
+        match res {
+          Ok(v) => {
+            let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
+            let msg = if mobile { "已用「📱 手机环境」临时打开邀请链接（不改平台设置）。" } else { "已在指纹浏览器打开邀请链接：用对应手机号登录并接受邀请。" };
+            ctx.state.lock().unwrap().slot_hint[s] = Some((true, msg.to_string()));
+          }
+          Err(e) => {
+            let m: String = e.chars().take(140).collect();
+            ctx.state.lock().unwrap().slot_hint[s] = Some((false, m));
+          }
+        }
+        refresh_now(ctx);
+      });
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_web_recheck(move |slot| {
+      let s = slot.clamp(0, 3) as usize;
+      let (kind, _, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      if kind != 'a' { return; }
+      run_cmd(&ctx, "refresh_pickle_account_status", json!({ "uuid": uuid }), move |ctx, res| {
+        match res {
+          Ok(v) => {
+            let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
+            let activated = v
+              .get("accounts")
+              .and_then(Value::as_array)
+              .and_then(|a| a.iter().find(|x| jstr(x, "providerId") == "pickle"))
+              .map(|a| jstr(a, "authState") == "authenticated" && a.get("pickleWaitState").and_then(Value::as_str).unwrap_or("").is_empty())
+              .unwrap_or(false);
+            let msg = if activated { "邀请已接受，账号已激活并进入 Pickle 协议聊天" } else { "仍在等待激活，系统会继续自动复查。" };
+            ctx.state.lock().unwrap().slot_hint[s] = Some((true, msg.to_string()));
+          }
+          Err(e) => {
+            let m: String = e.chars().take(140).collect();
+            ctx.state.lock().unwrap().slot_hint[s] = Some((false, m));
+          }
+        }
+        refresh_now(ctx);
+      });
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_web_cancel_wait(move |slot| {
+      let s = slot.clamp(0, 3) as usize;
+      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      if kind != 'a' { return; }
+      let cmd = match pid.as_str() {
+        "cue" => "cancel_cue_browser_waiting",
+        "hark" => "cancel_hark_browser_waiting",
+        "dot" => "cancel_dot_browser_login",
+        "gemini" => "cancel_gemini_browser_login",
+        "pickle" => "cancel_pickle_browser_waiting",
+        _ => "",
+      };
+      if !cmd.is_empty() {
+        run_cmd_snapshot(&ctx, cmd, json!({ "uuid": uuid }));
+      }
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_web_callback_submit(move |slot| {
+      let s = slot.clamp(0, 3) as usize;
+      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      if kind != 'a' { return; }
+      let raw = ctx.state.lock().unwrap().wait_input.trim().to_string();
+      if raw.is_empty() { toast(&ctx, "请粘贴回调 URL / Token"); return; }
+      if pid == "pickle" {
+        run_cmd_snapshot(&ctx, "import_pickle_callback_or_token", json!({ "uuid": uuid, "rawInput": raw }));
+      } else {
+        run_cmd_snapshot(&ctx, "import_account_cookies", json!({ "providerId": pid, "uuid": uuid, "rawCookies": raw }));
+      }
+      ctx.state.lock().unwrap().wait_input.clear();
+    });
+  }
+  // ===== C-15 代理池编辑器 =====
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_pool_field(move |key, val| {
+      let mut st = ctx.state.lock().unwrap();
+      st.pool_edit_fields.insert(key.to_string(), val.to_string());
+      drop(st);
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_pool_toggle(move |key, on| {
+      let mut st = ctx.state.lock().unwrap();
+      st.pool_edit_toggles.insert(key.to_string(), on);
+      drop(st);
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_pool_save(move || {
+      pool_editor_save(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_pool_cancel(move || {
+      let mut st = ctx.state.lock().unwrap();
+      st.pool_edit_id.clear();
+      drop(st);
+      close_dlg(&ctx);
+    });
+  }
+  // ===== UI-28 图片 lightbox =====
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_media_preview(move |kind, name, local, _url| {
+      if kind != "image" && kind != "video" {
+        return;
+      }
+      let path = local.to_string();
+      let Some(ui) = UI.with(|c| c.borrow().as_ref().and_then(|h| h.ui.upgrade())) else { return };
+      let app = ui.global::<App>();
+      if !path.is_empty() && Path::new(&path).exists() {
+        if let Ok(img) = slint::Image::load_from_path(Path::new(&path)) {
+          app.set_lightbox_img(img);
+          app.set_lightbox_name(name);
+          app.set_lightbox_open(true);
+          return;
+        }
+      }
+      toast_on_ui(&ctx, "图片尚未缓存到本机，点下载按钮获取到下载目录");
+      refresh_now(&ctx);
+    });
+  }
+  ui.global::<App>().on_lightbox_close(move || {
+    UI.with(|c| {
+      if let Some(h) = c.borrow().as_ref() {
+        if let Some(ui) = h.ui.upgrade() {
+          ui.global::<App>().set_lightbox_open(false);
+        }
+      }
+    });
+  });
+  // ===== C-12 / TL-18 Cue 标签页 =====
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_cue_tab_pick(move |uid| {
+      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(st.active_slot).cloned().flatten() else { return }; split_slot_key(&k) };
+      if kind == 'a' && pid == "cue" {
+        run_cmd_snapshot(&ctx, "select_cue_agent", json!({ "uuid": uuid, "agentUid": uid.to_string() }));
+      }
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_cue_tab_close(move |uid| {
+      let uid_s = uid.to_string();
+      let (slot_idx, kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let s = st.active_slot; let Some(k) = st.slots.get(s).cloned().flatten() else { return }; let (kd, p, u) = split_slot_key(&k); (s, kd, p, u) };
+      if kind != 'a' || pid != "cue" { return; }
+      let key = format!("cue:{uuid}");
+      let fallback: Option<String> = {
+        let mut st = ctx.state.lock().unwrap();
+        let snap = st.snapshot.clone().unwrap_or(Value::Null);
+        let active_uid = snap_account(&snap, "cue", &uuid).and_then(|a| a.get("activeCueAgentUid")).and_then(Value::as_str).unwrap_or("").to_string();
+        let tabs = st.prefs.cue_tabs.get(&key).cloned().unwrap_or_default();
+        if tabs.len() <= 1 {
+          drop(st);
+          toast(&ctx, "至少保留 1 个标签页");
+          return;
+        }
+        let remaining: Vec<CueTab> = tabs.into_iter().filter(|t| t.uid != uid_s).collect();
+        let was_active = active_uid == uid_s;
+        st.prefs.cue_tabs.insert(key.clone(), remaining.clone());
+        st.prefs_dirty = true;
+        if was_active {
+          remaining.iter().find(|t| !t.channel).map(|t| t.uid.clone()).or_else(|| remaining.first().map(|t| t.uid.clone()))
+        } else {
+          None
+        }
+      };
+      ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+      if let Some(fb) = fallback {
+        let _ = slot_idx;
+        run_cmd_snapshot(&ctx, "select_cue_agent", json!({ "uuid": uuid, "agentUid": fb }));
+      }
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_cue_tab_add(move || {
+      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(st.active_slot).cloned().flatten() else { return }; split_slot_key(&k) };
+      if kind != 'a' || pid != "cue" { return; }
+      let items: Vec<DlgItem> = {
+        let st = ctx.state.lock().unwrap();
+        let snap = st.snapshot.clone().unwrap_or(Value::Null);
+        let Some(acc) = snap_account(&snap, "cue", &uuid) else { return };
+        let existing: HashSet<String> = st.prefs.cue_tabs.get(&format!("cue:{uuid}")).map(|v| v.iter().map(|t| t.uid.clone()).collect()).unwrap_or_default();
+        let agents = acc.get("cueAgents").and_then(Value::as_array).cloned().unwrap_or_default();
+        agents
+          .iter()
+          .filter(|a| !existing.contains(jstr(a, "agentUid")))
+          .map(|a| DlgItem {
+            id: SharedString::from(jstr(a, "agentUid").to_string()),
+            label: SharedString::from(jstr(a, "name").to_string()),
+            sub: SharedString::from(if jb(a, "isChannel") { "频道群聊" } else { "Agent" }),
+            glyph: SharedString::default(),
+            color: slint::Color::from_rgb_u8(61, 139, 255),
+            removable: false,
+            checked: false,
+            danger: false,
+          })
+          .collect()
+      };
+      if items.is_empty() {
+        toast(&ctx, "所有 Agent 都已在标签页中；可用「同步 Agent」拉取新列表");
+        return;
+      }
+      let mut st = ctx.state.lock().unwrap();
+      st.dlg = DialogState { kind: 3, title: "新建 Cue 标签页（选择 Agent / 群聊）".into(), hint: "点选即打开并加入标签页".into(), items, ..Default::default() };
+      st.dlg_action = DlgAction::CueTabAdd(uuid);
+      drop(st);
+      refresh_now(&ctx);
+    });
+  }
+  // ===== C-12 吉祥物 DIY =====
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_mascot_shape_set(move |n| { ctx.state.lock().unwrap().mascot_shape = n.clamp(1, 10); refresh_now(&ctx); });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_mascot_face_set(move |n| { ctx.state.lock().unwrap().mascot_face = n.clamp(1, 10); refresh_now(&ctx); });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_mascot_color_set(move |c| {
+      let cs = c.to_string();
+      if parse_hex_color(&cs).is_some() {
+        ctx.state.lock().unwrap().mascot_color = cs;
+        refresh_now(&ctx);
+      }
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_mascot_apply(move || {
+      let pref = {
+        let st = ctx.state.lock().unwrap();
+        format!("mascot:{}:{}:{}", st.mascot_color, st.mascot_shape, st.mascot_face)
+      };
+      let mut st = ctx.state.lock().unwrap();
+      let Some(agent_key) = st.avatar_ctx.clone() else { return };
+      st.prefs.cue_avatars.insert(agent_key, pref);
+      st.prefs_dirty = true;
+      drop(st);
+      ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+      toast(&ctx, "已应用自定义吉祥物头像");
+      refresh_now(&ctx);
+    });
+  }
+  // ===== UI-30 群成员条移出 =====
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_group_member_kick(move |id| {
+      let id_s = id.to_string();
+      let gid = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(st.active_slot).cloned().flatten() else { return }; let (kd, a, _) = split_slot_key(&k); if kd != 'g' { return; } a };
+      let (count, name) = {
+        let st = ctx.state.lock().unwrap();
+        let snap = st.snapshot.clone().unwrap_or(Value::Null);
+        let Some(g) = snap_group(&snap, &gid) else { return };
+        (g.get("members").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0), jstr(g, "name").to_string())
+      };
+      if count <= 1 {
+        toast(&ctx, "群聊至少需要保留 1 个成员");
+        return;
+      }
+      open_confirm(&ctx, "移出群成员", &format!("确定把该成员移出群聊「{name}」吗？"), "移出", true, DlgAction::GroupKick(gid, id_s));
+    });
+  }
+  // ===== C-16 小豆三 Tab =====
+  {
+    let app = ui.global::<App>();
+    {
+      let ctx = Arc::clone(ctx);
+      app.on_xd_tab_set(move |tab| {
+        let t = tab.to_string();
+        {
+          let mut st = ctx.state.lock().unwrap();
+          st.xd_poll_gen += 1;
+          st.xd_tab = t.clone();
+          if t == "qr" {
+            st.xd_qr_bytes.clear();
+            st.xd_qr_path = None;
+            st.xd_status = "正在获取二维码…".into();
+          } else {
+            st.xd_status.clear();
+          }
+        }
+        refresh_now(&ctx);
+        if t == "qr" {
+          xd_refresh_qr(&ctx);
+        }
+      });
+    }
+    {
+      let ctx = Arc::clone(ctx);
+      app.on_xd_refresh_qr(move || { xd_refresh_qr(&ctx); });
+    }
+    {
+      let ctx = Arc::clone(ctx);
+      app.on_xd_field(move |k, v| {
+        let mut st = ctx.state.lock().unwrap();
+        match k.as_str() {
+          "mobile" => st.xd_mobile = v.to_string(),
+          "code" => st.xd_code = v.to_string(),
+          _ => {}
+        }
+      });
+    }
+    {
+      let ctx = Arc::clone(ctx);
+      app.on_xd_send_sms(move || {
+        let (uuid, mobile) = { let st = ctx.state.lock().unwrap(); (st.xd_uuid.clone(), st.xd_mobile.trim().to_string()) };
+        if mobile.is_empty() { toast(&ctx, "请先输入手机号"); return; }
+        ctx.state.lock().unwrap().xd_busy = true;
+        refresh_now(&ctx);
+        let c2 = Arc::clone(&ctx);
+        run_cmd(&c2, "send_xiaodou_sms_code", json!({ "uuid": uuid, "mobile": mobile }), move |ctx, res| {
+          let mut st = ctx.state.lock().unwrap();
+          st.xd_busy = false;
+          st.xd_status = match res {
+            Ok(v) => {
+              let m = jstr(&v, "message").to_string();
+              if m.is_empty() { "验证码已发送".to_string() } else { m }
+            }
+            Err(e) => format!("发送失败：{}", e.chars().take(120).collect::<String>()),
+          };
+          drop(st);
+          refresh_now(ctx);
+        });
+      });
+    }
+    {
+      let ctx = Arc::clone(ctx);
+      app.on_xd_login_sms(move || {
+        let (uuid, mobile, code) = { let st = ctx.state.lock().unwrap(); (st.xd_uuid.clone(), st.xd_mobile.trim().to_string(), st.xd_code.trim().to_string()) };
+        if mobile.is_empty() || code.is_empty() { toast(&ctx, "请输入手机号和短信验证码"); return; }
+        ctx.state.lock().unwrap().xd_busy = true;
+        refresh_now(&ctx);
+        let c2 = Arc::clone(&ctx);
+        run_cmd(&c2, "login_xiaodou_sms_code", json!({ "uuid": uuid, "mobile": mobile, "code": code }), move |ctx, res| {
+          match res {
+            Ok(v) => {
+              let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
+              let mut st = ctx.state.lock().unwrap();
+              st.xd_busy = false;
+              st.dlg = DialogState::default();
+              st.dlg_action = DlgAction::None;
+              st.xd_poll_gen += 1;
+              toast_on_ui(ctx, "小豆登录成功");
+            }
+            Err(e) => {
+              let mut st = ctx.state.lock().unwrap();
+              st.xd_busy = false;
+              st.xd_status = format!("登录失败：{}", e.chars().take(120).collect::<String>());
+            }
+          }
+          refresh_now(ctx);
+        });
+      });
+    }
+    {
+      let ctx = Arc::clone(ctx);
+      app.on_xd_sso(move || {
+        let uuid = ctx.state.lock().unwrap().xd_uuid.clone();
+        let c2 = Arc::clone(&ctx);
+        run_cmd(&c2, "open_xiaodou_sso_login", json!({ "uuid": uuid }), move |ctx, res| {
+          let mut st = ctx.state.lock().unwrap();
+          match res {
+            Ok(v) => {
+              let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
+              st.xd_status = "已打开小豆 SSO 登录窗口（在独立指纹浏览器中完成登录后自动刷新）".into();
+            }
+            Err(e) => st.xd_status = format!("打开 SSO 失败：{}", e.chars().take(120).collect::<String>()),
+          }
+          drop(st);
+          refresh_now(ctx);
+        });
+      });
+    }
+    {
+      let ctx = Arc::clone(ctx);
+      app.on_xd_cookie_import(move |raw| {
+        let raw_s = raw.to_string();
+        let uuid = { let st = ctx.state.lock().unwrap(); st.xd_uuid.clone() };
+        if raw_s.trim().is_empty() { toast(&ctx, "请粘贴小豆 Cookie"); return; }
+        let c2 = Arc::clone(&ctx);
+        run_cmd(&c2, "import_account_cookies", json!({ "providerId": "xiaodou", "uuid": uuid, "rawCookies": raw_s }), move |ctx, res| {
+          match res {
+            Ok(v) => {
+              let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
+              let mut st = ctx.state.lock().unwrap();
+              st.dlg = DialogState::default();
+              st.dlg_action = DlgAction::None;
+              toast_on_ui(ctx, "小豆 Cookie 已导入并登录");
+            }
+            Err(e) => {
+              ctx.state.lock().unwrap().xd_status = format!("导入失败：{}", e.chars().take(120).collect::<String>());
+            }
+          }
+          refresh_now(ctx);
+        });
+      });
+    }
+  }
   {
     let ctx = Arc::clone(ctx);
     ui.on_new_chat(move |slot| {
@@ -4768,13 +6913,14 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           .unwrap_or_default()
       };
       let mut items = items;
-      let active_channel_uid = {
+      let (active_uid, active_channel_uid) = {
         let st = ctx.state.lock().unwrap();
         let snap = st.snapshot.as_ref();
         let acc = snap.and_then(|sn| snap_account(sn, &pid, &uuid));
         let auid = acc.and_then(|a| a.get("activeCueAgentUid")).and_then(Value::as_str).unwrap_or("").to_string();
         let agents = acc.and_then(|a| a.get("cueAgents")).and_then(Value::as_array).cloned().unwrap_or_default();
-        agents.iter().find(|a| jstr(a, "agentUid") == auid && jb(a, "isChannel")).map(|a| jstr(a, "agentUid").to_string()).unwrap_or_default()
+        let chan = agents.iter().find(|a| jstr(a, "agentUid") == auid && jb(a, "isChannel")).map(|a| jstr(a, "agentUid").to_string()).unwrap_or_default();
+        (auid, chan)
       };
       let mk = |label: &str, value: String, sub: &str, danger: bool| MenuItem {
         label: SharedString::from(label.to_string()),
@@ -4796,6 +6942,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         items.push(mk("修改当前 Agent 群聊名称…", format!("cue:renamegroup:{uuid}:{active_channel_uid}"), "", false));
       }
       items.push(mk("换头像（选择该账号下的 Agent）…", format!("cue:avatar:{pid}:{uuid}"), "", false));
+      if !active_uid.is_empty() {
+        items.push(mk("删除当前自定义 Agent…", format!("cue:delagent:{uuid}:{active_uid}"), "仅删除自定义 Agent（官方内置不可删）", true));
+      }
       items.push(mk("刷新 Cue 账号状态", format!("cue:refresh:{uuid}"), "", false));
       let mut st = ctx.state.lock().unwrap();
       st.menu = MenuState {
@@ -4807,6 +6956,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         target_key: key,
         msg_id: String::new(),
         slot: s,
+        wide: false,
       };
       drop(st);
       refresh_now(&ctx);
@@ -4889,6 +7039,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         target_key: key,
         msg_id: String::new(),
         slot: s,
+        wide: true,
       };
       drop(st);
       refresh_now(&ctx);
@@ -5385,9 +7536,13 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
                   if m.is_empty() { "application/octet-stream".to_string() } else { m.to_string() }
                 };
                 let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+                if size > 50 * 1024 * 1024 {
+                  toast_on_ui(ctx, &format!("「{name}」超过 50MB，已跳过"));
+                  continue;
+                }
                 let b64 = item.get("dataBase64").and_then(Value::as_str).unwrap_or("").to_string();
                 if b64.is_empty() {
-                  toast_on_ui(ctx, &format!("「{name}」超过 50MB 或无法读取，未添加"));
+                  toast_on_ui(ctx, &format!("读取文件「{name}」失败"));
                   continue;
                 }
                 let kind = if mime.starts_with("image/") { "image" } else { "file" };
@@ -5400,7 +7555,68 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
                   kind: kind.to_string(),
                 });
               }
-              add_pending_attachments(ctx, s_idx, pending);
+              // IX-22：先挂「读取中…」占位，逐帧读取（每读完一个基于最新草稿合并，防并发覆盖）
+              let max_take = pending.len().min(6usize.saturating_sub({
+                let st = ctx.state.lock().unwrap();
+                st.attachments[s_idx].iter().filter(|a| a.kind != "reading").count()
+              }));
+              let mut placeholders: Vec<String> = Vec::new();
+              {
+                let mut st = ctx.state.lock().unwrap();
+                for a in pending.iter().take(max_take) {
+                  st.att_seq += 1;
+                  let pid = format!("rd-{}", st.att_seq);
+                  placeholders.push(pid.clone());
+                  st.attachments[s_idx].push(PendingAtt {
+                    id: pid,
+                    name: a.name.clone(),
+                    mime: String::new(),
+                    size: a.size,
+                    data_base64: String::new(),
+                    kind: "reading".to_string(),
+                  });
+                }
+                if pending.len() > max_take && pending.len() > 0 {
+                  toast_on_ui(ctx, "最多附加 6 个文件");
+                }
+              }
+              refresh_now(ctx);
+              let ctx3 = Arc::clone(ctx);
+              ctx.rt.spawn(async move {
+                for (i, a) in pending.into_iter().take(max_take).enumerate() {
+                  tokio::time::sleep(Duration::from_millis(8)).await;
+                  let ctx4 = Arc::clone(&ctx3);
+                  let ph = placeholders[i].clone();
+                  let _ = slint::invoke_from_event_loop(move || {
+                    {
+                      let mut st = ctx4.state.lock().unwrap();
+                      if let Some(pos) = st.attachments[s_idx].iter().position(|x| x.id == ph) {
+                        st.attachments[s_idx].remove(pos);
+                      }
+                      if st.attachments[s_idx].len() < 6 && !st.attachments[s_idx].iter().any(|x| x.name == a.name && x.size == a.size && x.kind != "reading") {
+                        st.att_seq += 1;
+                        let mut real = a;
+                        real.id = format!("att-{}", st.att_seq);
+                        st.attachments[s_idx].push(real);
+                      }
+                    }
+                    refresh_now(&ctx4);
+                    // 全部读取完成且有待发送文本 → 自动继续发送
+                    let ready = {
+                      let mut st = ctx4.state.lock().unwrap();
+                      let still = st.attachments[s_idx].iter().any(|x| x.kind == "reading");
+                      if !still {
+                        st.pending_send[s_idx].take()
+                      } else {
+                        None
+                      }
+                    };
+                    if let Some(t) = ready {
+                      send_message(&ctx4, s_idx, &t);
+                    }
+                  });
+                }
+              });
             }
           }
           Err(e) => {
@@ -6328,6 +8544,20 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           st.prefs_dirty = true;
         }
         refresh_now(&ctx);
+      } else if op_s == "hide" && (kind == 2 || kind == 3) {
+        // IX-02 消息视图「移出消息列表」：写入 hiddenConversations（key → 隐藏时最新 ts；有新消息自动复现）
+        let conv_key = conv_key_of_slot_key(&key_s);
+        let last_ts = {
+          let st = ctx.state.lock().unwrap();
+          st.snapshot.as_ref().map(|snap| conv_last_ts(snap, &conv_key)).unwrap_or(0)
+        };
+        {
+          let mut st = ctx.state.lock().unwrap();
+          st.prefs.hidden_convs.insert(conv_key, last_ts.max(1));
+          st.prefs_dirty = true;
+        }
+        ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+        refresh_now(&ctx);
       }
     });
   }
@@ -6373,6 +8603,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       {
         let mut st = ctx.state.lock().unwrap();
         st.setup_section = id.to_string();
+      }
+      if id.as_str() == "kernel" {
+        load_kernel_extra(&ctx);
       }
       refresh_now(&ctx);
     });
@@ -6729,6 +8962,7 @@ fn open_row_menu(ctx: &Arc<AppCtx>, key: &str, kind: i32, x: f32, y: f32) {
     target_key: key.to_string(),
     msg_id: String::new(),
     slot: st.active_slot,
+    wide: false,
   };
 }
 
@@ -6771,6 +9005,7 @@ fn open_bubble_menu(ctx: &Arc<AppCtx>, msg_id: &str, x: f32, y: f32) {
     target_key: String::new(),
     msg_id: msg_id.to_string(),
     slot,
+    wide: false,
   };
 }
 
@@ -6873,6 +9108,10 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         st.dlg_action = DlgAction::CueNewAgent(a);
         drop(st);
         refresh_now(ctx);
+      }
+      "delagent" => {
+        let (name, uid_s) = (b.clone(), b.clone());
+        open_confirm(ctx, "删除自定义 Agent", &format!("确定删除 Cue 自定义 Agent「{}」吗？官方内置 Agent 不能删除。", if name.is_empty() { uid_s.as_str() } else { name.as_str() }), "删除", true, DlgAction::CueAgentDelete(a, b));
       }
       "renamegroup" => {
         let mut st = ctx.state.lock().unwrap();
@@ -7075,12 +9314,18 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
             checked: false,
             danger: false,
           };
+          let env_now = acc.get("browserEnv").and_then(Value::as_str).unwrap_or("follow").to_string();
+          let fp_now = acc.get("fpSeed").or_else(|| acc.get("fpSeedId")).and_then(Value::as_str).unwrap_or("").to_string();
           vec![
             mk("alias", "备注名称", &alias),
             mk("proxy_url", "代理地址（socks5:// / http:// / 留空=直连）", proxy),
             mk("proxy_pool_id", "代理池 ID（留空=不用代理池）", proxy_pool),
+            mk("proxy_test", "测试代理连通性", "直连 / 代理池 / 独立代理即时测一次"),
             mk("timezone", "时区（如 Asia/Shanghai / 留空=跟随系统）", tz),
-            mk("launch_lang", "启动语言（如 en-US / ja-JP / 留空=跟随系统）", &lang),
+            mk("launch_lang", "启动语言（en-US / ja-JP / ko-KR … 留空=跟随系统）", &lang),
+            mk("browser_env", "浏览器环境（follow / desktop / mobile）", &env_now),
+            mk("fp_copy", "指纹种子（点此复制 FP#）", &fp_now),
+            mk("fp_rotate", "换新指纹（生成新的 FP# 种子）", "不影响登录态与 Cookie"),
           ]
         };
         let title = format!("账号设置 · {}", items.first().map(|i| i.sub.to_string()).unwrap_or_default());
@@ -7487,7 +9732,24 @@ fn open_avatar_picker(ctx: &Arc<AppCtx>, agent_uid: &str, agent_name: &str) {
     format!("name:{}", agent_name.trim())
   };
   let mut st = ctx.state.lock().unwrap();
-  st.avatar_ctx = Some(key);
+  st.avatar_ctx = Some(key.clone());
+  // C-12：读取该 Agent 当前头像偏好，若是 DIY 吉祥物则回填三组选择
+  if let Some(pref) = st.prefs.cue_avatars.get(&key).cloned() {
+    if let Some(rest) = pref.strip_prefix("mascot:") {
+      let parts: Vec<&str> = rest.split(':').collect();
+      if parts.len() == 3 {
+        if parse_hex_color(parts[0]).is_some() {
+          st.mascot_color = parts[0].to_string();
+        }
+        if let Ok(sh) = parts[1].parse::<i32>() {
+          st.mascot_shape = sh.clamp(1, 10);
+        }
+        if let Ok(fa) = parts[2].parse::<i32>() {
+          st.mascot_face = fa.clamp(1, 10);
+        }
+      }
+    }
+  }
   st.dlg = DialogState {
     kind: 4,
     title: format!("更换头像 · {}", if agent_name.trim().is_empty() { "Agent" } else { agent_name.trim() }),
@@ -7541,6 +9803,37 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       let mut st = ctx.state.lock().unwrap();
       st.batch_mode = false;
       st.checked.clear();
+    }
+    DlgAction::GroupKick(gid, who) => {
+      close_dlg(ctx);
+      let (pid, uuid) = match who.split_once(':') {
+        Some(x) => (x.0.to_string(), x.1.to_string()),
+        None => return,
+      };
+      let new_members: Option<Vec<Value>> = {
+        let st = ctx.state.lock().unwrap();
+        let Some(snap) = st.snapshot.as_ref() else { return };
+        let Some(g) = snap_group(snap, &gid) else { return };
+        let members = g.get("members").and_then(Value::as_array).cloned().unwrap_or_default();
+        Some(
+          members
+            .into_iter()
+            .filter(|m| !(jstr(m, "providerId") == pid && jstr(m, "uuid") == uuid))
+            .collect(),
+        )
+      };
+      if let Some(ms) = new_members {
+        let name = {
+          let st = ctx.state.lock().unwrap();
+          st.snapshot.as_ref().and_then(|sn| snap_group(sn, &gid)).map(|g| jstr(g, "name").to_string()).unwrap_or_default()
+        };
+        run_cmd_snapshot(ctx, "update_group_chat", json!({ "groupId": gid, "name": name, "members": ms }));
+      }
+    }
+    DlgAction::CueAgentDelete(uuid, uid) => {
+      close_dlg(ctx);
+      run_cmd_snapshot(ctx, "delete_cue_custom_role", json!({ "uuid": uuid, "roleId": uid }));
+      toast(ctx, "已请求删除该自定义 Agent");
     }
     DlgAction::RemoveGroup(gid) => {
       close_dlg(ctx);
@@ -7741,6 +10034,16 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
         "timezone" => { args["timezone"] = json!(if val == "跟随系统" { "" } else { val.as_str() }); }
         "launch_lang" => { args["launchLang"] = json!(val); }
         _ => {}
+      }
+      if field.as_str() == "browser_env" {
+        let env = match val.to_lowercase().as_str() {
+          "mobile" | "手机" => "mobile",
+          "desktop" | "桌面" => "desktop",
+          _ => "follow",
+        };
+        run_cmd_snapshot(ctx, "set_account_browser_env", json!({ "provider_id": pid, "uuid": uuid, "env": env }));
+        toast(ctx, "已保存浏览器环境");
+        return;
       }
       run_cmd_snapshot(ctx, "rename_account", args);
       toast(ctx, "已保存账号设置");
@@ -8079,8 +10382,8 @@ fn open_auth_menu(ctx: &Arc<AppCtx>, pid: &str, uuid: &str) {
       items.push(mk("pkl_build", "同步 Pickle 最新 Build", "拉取官方最新 App 版本画像", false));
     }
     "xiaodou" => {
+      items.insert(0, mk("xd_modal", "小豆登录（扫码 / 短信 / 导入 Cookie）", "三 Tab：扫码 2 秒轮询 · 短信验证码 · Cookie 导入", false));
       items.push(mk("xd_sso", "打开小豆 SSO 登录窗口", "独立 Moltskin 159 大窗完成 SSO", false));
-      items.push(mk("xd_sms", "短信验证码登录小豆", "向手机发送验证码并登录", false));
     }
     _ => {}
   }
@@ -8104,6 +10407,56 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     (st.dlg.kind, st.dlg_action.clone())
   };
   match &dlg_action {
+    DlgAction::PoolEditor(pid) if action == "toggle" => {
+      let idx = id.parse::<usize>().ok();
+      let mut st = ctx.state.lock().unwrap();
+      let Some(i) = idx else { return };
+      let turning_on = st.dlg.items.get(i).map(|x| !x.checked).unwrap_or(false);
+      if turning_on {
+        let enabled = st.dlg.items.iter().filter(|x| x.checked).count();
+        if enabled >= 64 {
+          drop(st);
+          toast(ctx, "单池运行时最多同时启用前 64 个节点");
+          return;
+        }
+      }
+      if let Some(it) = st.dlg.items.get_mut(i) {
+        it.checked = !it.checked;
+      }
+      if let Some(n) = st.pool_edit_nodes.get_mut(i) {
+        n["enabled"] = Value::Bool(turning_on);
+      }
+      let _ = pid;
+      drop(st);
+      refresh_now(ctx);
+      return;
+    }
+    DlgAction::CueTabAdd(uuid) if action == "pick" => {
+      let uid = id.to_string();
+      let (pid, uuid) = ("cue".to_string(), uuid.clone());
+      {
+        let mut st = ctx.state.lock().unwrap();
+        let snap = st.snapshot.clone().unwrap_or(Value::Null);
+        let mut name = uid.clone();
+        let mut ch = false;
+        if let Some(acc) = snap_account(&snap, "cue", &uuid) {
+          if let Some(ag) = acc.get("cueAgents").and_then(Value::as_array).and_then(|a| a.iter().find(|x| jstr(x, "agentUid") == uid)) {
+            name = jstr(ag, "name").to_string();
+            ch = jb(ag, "isChannel");
+          }
+        }
+        let key = format!("cue:{uuid}");
+        let entry = st.prefs.cue_tabs.entry(key).or_default();
+        if !entry.iter().any(|t| t.uid == uid) {
+          entry.push(CueTab { uid: uid.clone(), name, channel: ch });
+        }
+        st.prefs_dirty = true;
+      }
+      drop(pid);
+      close_dlg(ctx);
+      run_cmd_snapshot(ctx, "select_cue_agent", json!({ "uuid": uuid, "agentUid": uid }));
+      return;
+    }
     DlgAction::SplitPicker(slot) if action == "pick" => {
       let slot = *slot;
       let key = id.to_string();
@@ -8120,6 +10473,21 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
       };
       close_dlg(ctx);
       open_avatar_picker(ctx, id, &label);
+      return;
+    }
+    DlgAction::KernelUiTemplatePick(_) if action == "pick" => {
+      let uuid_c = id.to_string();
+      close_dlg(ctx);
+      let ctx2 = Arc::clone(ctx);
+      run_cmd(&ctx2, "extract_fp_browser_ui_template", json!({ "uuid": uuid_c }), move |ctx, res| match res {
+        Ok(v) => {
+          let ov = v.get("overrides").cloned().unwrap_or(json!({}));
+          let pretty = serde_json::to_string_pretty(&ov).unwrap_or_else(|_| "{}".into());
+          ctx.state.lock().unwrap().setup_inputs.insert("ui_json".into(), pretty);
+          set_setup_status(ctx, "已读取模板到界面样式 JSON（点「仅保存」或「保存并应用到全部账号」生效）");
+        }
+        Err(e) => set_setup_status(ctx, &format!("读取模板失败：{}", e.chars().take(140).collect::<String>())),
+      });
       return;
     }
     DlgAction::ProtoFontPick if action == "pick" => {
@@ -8178,6 +10546,76 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     }
     DlgAction::PickleHeadersView(_) => {
       close_dlg(ctx);
+      return;
+    }
+    DlgAction::AccountEdit(pid, uuid) if action == "pick" && id == "proxy_test" => {
+      let (proxy_url, pool_id, pool_node, via_relay, acc_uuid) = {
+        let st = ctx.state.lock().unwrap();
+        let Some(snap) = st.snapshot.as_ref() else { return };
+        let Some(acc) = snap_account(snap, &pid, &uuid) else { return };
+        (
+          jstr(acc, "proxyUrl").to_string(),
+          acc.get("proxyPoolId").and_then(Value::as_str).unwrap_or("").to_string(),
+          acc.get("proxyPoolNodeId").and_then(Value::as_str).unwrap_or("").to_string(),
+          jb(acc, "proxyViaRelay"),
+          uuid.clone(),
+        )
+      };
+      let ctx2 = Arc::clone(ctx);
+      run_cmd(
+        &ctx2,
+        "test_account_proxy",
+        json!({
+          "provider_id": pid, "proxy_url": proxy_url, "account_uuid": acc_uuid,
+          "proxy_pool_id": pool_id, "proxy_pool_node_id": pool_node, "proxy_via_relay": via_relay,
+        }),
+        move |ctx, res| match res {
+          Ok(v) => {
+            let ms = v.get("latencyMs").or_else(|| v.get("latency_ms")).and_then(Value::as_u64).unwrap_or(0);
+            let ip = v.get("exitIp").or_else(|| v.get("ip")).and_then(Value::as_str).unwrap_or("");
+            let loc = v.get("exitLocation").or_else(|| v.get("location")).and_then(Value::as_str).unwrap_or("");
+            let msg = if ms > 0 {
+              format!("代理连通 · {ms} ms{}{}", if ip.is_empty() { String::new() } else { format!(" · 出口 IP {ip}") }, if loc.is_empty() { String::new() } else { format!("（{loc}）") })
+            } else {
+              "代理连通".to_string()
+            };
+            toast(ctx, &msg);
+          }
+          Err(e) => {
+            let msg = e.chars().take(120).collect::<String>();
+            push_app_toast(ctx, &format!("代理测试失败：{msg}"));
+          }
+        },
+      );
+      return;
+    }
+    DlgAction::AccountEdit(pid, uuid) if action == "pick" && id == "fp_rotate" => {
+      run_cmd_snapshot(ctx, "rotate_fp_seed", json!({ "provider_id": pid, "uuid": uuid, "auth_only": false }));
+      toast(ctx, "已生成新的指纹种子（FP#）");
+      return;
+    }
+    DlgAction::AccountEdit(pid, uuid) if action == "pick" && id == "fp_copy" => {
+      let fp = {
+        let st = ctx.state.lock().unwrap();
+        let Some(snap) = st.snapshot.as_ref() else { return };
+        snap_account(snap, &pid, &uuid).map(|a| {
+          jstr(a, "fpSeed").to_string()
+        }).unwrap_or_default()
+      };
+      let (label, cur) = {
+        let st = ctx.state.lock().unwrap();
+        st
+          .dlg
+          .items
+          .iter()
+          .find(|it| it.id == id)
+          .map(|it| (it.label.to_string(), it.sub.to_string()))
+          .unwrap_or((id.to_string(), String::new()))
+      };
+      let _ = fp;
+      copy_text(&cur);
+      toast(ctx, "已复制指纹种子");
+      let _ = label;
       return;
     }
     DlgAction::AccountEdit(pid, uuid) if action == "pick" => {
@@ -8331,6 +10769,9 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
         "pkl_build" => {
           close_dlg(ctx);
           run_cmd_snapshot(ctx, "sync_pickle_latest_build", json!({ "uuid": uuid_c }));
+        }
+        "xd_modal" => {
+          open_xiaodou_dialog(ctx, &uuid_c);
         }
         "xd_sso" => {
           close_dlg(ctx);
@@ -8536,42 +10977,158 @@ fn kind_from_mime(mime: &str) -> &'static str {
 }
 
 /// 读取本地文件为待发附件（≤50MB；任意类型一律二进制上传，不做文本嗅探，杜绝 .docx/.xlsx/.pptx/.pdf 乱码）。
+fn is_binary_ext(ext: &str) -> bool {
+  matches!(
+    ext,
+    "7z" | "zip" | "rar" | "gz" | "tgz" | "bz2" | "xz" | "tar" | "zst"
+      | "exe" | "dll" | "so" | "dylib" | "msi" | "apk" | "ipa" | "bin" | "dat" | "class" | "jar" | "o" | "a" | "lib" | "pdb"
+      | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "heic" | "psd"
+      | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "pages" | "numbers" | "key"
+      | "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "opus" | "wma"
+      | "mp4" | "mov" | "avi" | "mkv" | "webm" | "wmv" | "flv" | "m4v"
+      | "ttf" | "otf" | "woff" | "woff2" | "eot"
+      | "sqlite" | "db" | "mdb" | "iso" | "dmg" | "img" | "vhd" | "swf" | "wasm" | "pyc" | "rlib" | "rmeta" | "onnx" | "safetensors" | "gguf"
+  )
+}
+
+fn is_text_ext(ext: &str) -> bool {
+  matches!(
+    ext,
+    "txt" | "text" | "md" | "markdown" | "rst" | "log" | "csv" | "tsv" | "json" | "jsonl" | "jsonc" | "xml" | "html" | "htm" | "xhtml" | "css" | "scss" | "less" | "sass"
+      | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "vue" | "svelte" | "py" | "pyi" | "rb" | "php" | "go" | "rs" | "java" | "kt" | "kts" | "scala" | "swift" | "m" | "mm" | "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "cs" | "vb" | "lua" | "pl" | "r" | "dart" | "sh" | "bash" | "zsh" | "bat" | "cmd" | "ps1" | "sql" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "env" | "properties" | "gradle" | "makefile" | "cmake" | "dockerfile" | "gitignore" | "diff" | "patch" | "tex" | "bib" | "srt" | "vtt" | "ass" | "svg" | "proto" | "graphql" | "gql" | "nsi" | "nsh" | "slint" | "tex" | "asc" | "pem" | "crt"
+  )
+}
+
+fn ext_of_name(name: &str) -> String {
+  name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// TL-13 sniffBytesLookBinary：4096 字节嗅探（NUL / 非法 UTF-8 / U+FFFD / 控制字符比例）
+fn sniff_bytes_look_binary(bytes: &[u8]) -> bool {
+  let head = &bytes[..bytes.len().min(4096)];
+  if head.is_empty() {
+    return false;
+  }
+  if head.contains(&0) {
+    return true;
+  }
+  match std::str::from_utf8(head) {
+    Ok(s) => {
+      let total = s.chars().count().max(1);
+      let bad = s
+        .chars()
+        .filter(|c| {
+          let u = *c as u32;
+          (*c == '\u{FFFD}') || ((u < 0x20) && *c != '\n' && *c != '\r' && *c != '\t' && *c != '\x0c')
+        })
+        .count();
+      (bad as f64) / (total as f64) > 0.02
+    }
+    Err(_) => true,
+  }
+}
+
+/// TL-13 textLooksBinary：全文兜底（控制字符 > 2% 或 U+FFFD 比例 > 2%）
+fn text_looks_binary(s: &str) -> bool {
+  let total = s.chars().count().max(1);
+  let bad = s
+    .chars()
+    .filter(|c| {
+      let u = *c as u32;
+      (*c == '\u{FFFD}') || ((u < 0x20) && *c != '\n' && *c != '\r' && *c != '\t' && *c != '\x0c')
+    })
+    .count();
+  (bad as f64) / (total as f64) > 0.02
+}
+
+/// TL-13 isTextFile：按扩展名先判二进制/文本集合，其余靠 4KB 嗅探
+fn classify_text_file(name: &str, bytes: &[u8]) -> bool {
+  let ext = ext_of_name(name);
+  if !ext.is_empty() {
+    if is_binary_ext(&ext) {
+      return false;
+    }
+    if is_text_ext(&ext) {
+      return !sniff_bytes_look_binary(bytes);
+    }
+  }
+  if sniff_bytes_look_binary(bytes) {
+    return false;
+  }
+  std::str::from_utf8(bytes).map(|s| !text_looks_binary(s)).unwrap_or(false)
+}
+
+/// TL-13 sanitizeDocSnippet：去控制字符 / 压空白 / 截 140 字
+fn sanitize_doc_snippet(raw: &str) -> String {
+  let cleaned: String = raw
+    .chars()
+    .map(|c| {
+      let u = c as u32;
+      if (u < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == '\u{FFFD}' { ' ' } else { c }
+    })
+    .collect();
+  let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+  collapsed.chars().take(140).collect()
+}
+
 fn read_files_as_attachments(paths: Vec<PathBuf>) -> (Vec<PendingAtt>, Vec<String>) {
   use base64::Engine as _;
   let mut out: Vec<PendingAtt> = Vec::new();
   let mut skipped: Vec<String> = Vec::new();
-  for path in paths.into_iter().take(8) {
+  if paths.len() > 6 {
+    skipped.push("最多附加 6 个文件".to_string());
+  }
+  for path in paths.into_iter().take(6) {
     let name = path
       .file_name()
       .map(|n| n.to_string_lossy().to_string())
       .filter(|s| !s.is_empty())
       .unwrap_or_else(|| "附件".to_string());
-    let Ok(meta) = std::fs::metadata(&path) else { continue };
+    let Ok(meta) = std::fs::metadata(&path) else {
+      skipped.push(format!("读取文件「{name}」失败"));
+      continue;
+    };
     if !meta.is_file() {
       continue;
     }
     let size = meta.len();
     if size > 50 * 1024 * 1024 {
-      // R7：拖拽 / 粘贴超过 50MB 弹 toast 提示
-      skipped.push(format!("「{name}」超过 50MB 已跳过（{:.1}MB）", size as f64 / 1048576.0));
+      skipped.push(format!("「{name}」超过 50MB，已跳过"));
       continue;
     }
-    let Ok(bytes) = std::fs::read(&path) else { continue };
+    let Ok(bytes) = std::fs::read(&path) else {
+      skipped.push(format!("读取文件「{name}」失败"));
+      continue;
+    };
     let mime = mime_from_name(&name).to_string();
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    // TL-13：纯文本附件以文本内联进消息（[附件: 名] + ```ext 围栏），其余按二进制附件卡片发送
+    let kind = if classify_text_file(&name, &bytes) { "text" } else { kind_from_mime(&mime) }.to_string();
     out.push(PendingAtt {
       id: String::new(),
       name,
-      mime: mime.clone(),
+      mime: if kind == "text" { "text/plain;inline".to_string() } else { mime },
       size,
       data_base64,
-      kind: kind_from_mime(&mime).to_string(),
+      kind,
     });
   }
   (out, skipped)
 }
 
 fn send_message(ctx: &Arc<AppCtx>, slot: usize, text: &str) {
+  // IX-22 submitGate：附件仍在读取 → 记住待发送文本，读完后自动发送（防重复点击）
+  {
+    let mut st = ctx.state.lock().unwrap();
+    let reading = st.attachments[slot].iter().any(|x| x.kind == "reading");
+    if reading {
+      st.pending_send[slot] = Some(text.to_string());
+      toast_on_ui(ctx, "附件读取中，读取完成后自动发送…");
+      drop(st);
+      refresh_now(ctx);
+      return;
+    }
+  }
   let (key, quote, atts, draft_cleared) = {
     let mut st = ctx.state.lock().unwrap();
     let Some(key) = st.slots[slot].clone() else { return };
@@ -8587,11 +11144,30 @@ fn send_message(ctx: &Arc<AppCtx>, slot: usize, text: &str) {
   if !draft_cleared {
     return;
   }
-  let content = match &quote {
+  let mut content = match &quote {
     Some(q) => build_quoted_content(&q.sender, &q.text, text),
     None => text.to_string(),
   };
-  let attachments_json: Vec<Value> = atts
+  // TL-13：纯文本附件作为 [附件: 名] + ```ext 内联进正文；二进制附件继续走 attachments 字段
+  let mut binary_atts: Vec<&PendingAtt> = Vec::new();
+  for a in &atts {
+    if a.kind == "text" {
+      use base64::Engine as _;
+      if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(a.data_base64.as_bytes()) {
+        if let Ok(body) = String::from_utf8(raw) {
+          let ext = ext_of_name(&a.name);
+          let ext = if ext.is_empty() { "txt".to_string() } else { ext };
+          if !content.is_empty() {
+            content.push_str("\n\n");
+          }
+          content.push_str(&format!("[附件: {}]\n```{}\n{}\n```", a.name, ext, body.trim_end_matches('\n')));
+        }
+      }
+    } else {
+      binary_atts.push(a);
+    }
+  }
+  let attachments_json: Vec<Value> = binary_atts
     .iter()
     .map(|a| {
       json!({
@@ -8602,6 +11178,17 @@ fn send_message(ctx: &Arc<AppCtx>, slot: usize, text: &str) {
       })
     })
     .collect();
+  // IX-23 乐观上屏：先插入我方气泡 + 思考中占位，正式快照回显后自动移除；失败回滚草稿与附件
+  let opt_id = format!("optim-{}", now_ms());
+  {
+    let mut st = ctx.state.lock().unwrap();
+    st.optimistic.entry(key.clone()).or_default().push(Optimistic {
+      id: opt_id.clone(),
+      content: content.clone(),
+      created: now_ms(),
+      att_names: atts.iter().map(|a| a.name.clone()).collect(),
+    });
+  }
   let (kind, a, b) = split_slot_key(&key);
   match kind {
     'a' => {
@@ -8614,7 +11201,7 @@ fn send_message(ctx: &Arc<AppCtx>, slot: usize, text: &str) {
         args["attachments"] = Value::Array(attachments_json);
       }
       refresh_now(ctx);
-      run_cmd_snapshot(ctx, "send_direct_message", args);
+      run_send_with_rollback(ctx, "send_direct_message", args, key.clone(), slot, text.to_string(), atts, opt_id);
     }
     'g' => {
       let mut args = json!({
@@ -8628,10 +11215,46 @@ fn send_message(ctx: &Arc<AppCtx>, slot: usize, text: &str) {
         args["replyToId"] = Value::String(q.id.clone());
       }
       refresh_now(ctx);
-      run_cmd_snapshot(ctx, "send_group_message", args);
+      run_send_with_rollback(ctx, "send_group_message", args, key.clone(), slot, text.to_string(), atts, opt_id);
     }
     _ => {}
   }
+}
+
+/// IX-23：发送失败 → 移除乐观气泡、还原草稿与附件、stageError + 全局 toast；成功 → 应用快照（回显后 prune 乐观条目）
+fn run_send_with_rollback(ctx: &Arc<AppCtx>, cmd: &'static str, args: Value, key: String, slot: usize, text: String, atts: Vec<PendingAtt>, opt_id: String) {
+  let ctx2 = Arc::clone(ctx);
+  run_cmd(&ctx2, cmd, args, move |ctx, res| {
+    match &res {
+      Ok(_) => {
+        maybe_apply_snapshot_result(ctx, &res);
+      }
+      Err(e) => {
+        let msg = e.chars().take(120).collect::<String>();
+        {
+          let mut st = ctx.state.lock().unwrap();
+          if let Some(list) = st.optimistic.get_mut(&key) {
+            list.retain(|o| o.id != opt_id);
+            if list.is_empty() {
+              st.optimistic.remove(&key);
+            }
+          }
+          if st.drafts.get(&key).map(|d| d.is_empty()).unwrap_or(true) {
+            st.drafts.insert(key.clone(), text.clone());
+          }
+          if !atts.is_empty() {
+            let cur = st.attachments[slot].clone();
+            let mut merged = atts.clone();
+            merged.extend(cur);
+            st.attachments[slot] = merged;
+          }
+          st.slot_hint[slot] = Some((false, format!("发送失败：{msg}")));
+        }
+        push_app_toast(ctx, &format!("发送失败：{msg}"));
+      }
+    }
+    refresh_now(ctx);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -8647,7 +11270,7 @@ pub fn play_notify_sound(preset: &str) {
 
 /// `ai-reply-notify` 事件：本地消息提醒 / 提示音开关打开时播放提示音（与 v39.7.5 store.ts 一致）
 pub fn handle_ai_reply_notify(ctx: &Arc<AppCtx>, payload: &Value) {
-  let (local_on, notify_on, sound_on, preset) = {
+  let (local_on, notify_on, sound_on, preset, hide_detail) = {
     let st = ctx.state.lock().unwrap();
     let s = st.snapshot.as_ref().and_then(|sn| sn.get("settings")).cloned().unwrap_or(Value::Null);
     let preset = sound_preset_of(&st, &s);
@@ -8656,15 +11279,98 @@ pub fn handle_ai_reply_notify(ctx: &Arc<AppCtx>, payload: &Value) {
       s.get("replyNotificationEnabled").and_then(Value::as_bool).unwrap_or(true),
       s.get("replySoundEnabled").and_then(Value::as_bool).unwrap_or(true),
       preset,
+      st.prefs.notify_hide_detail.unwrap_or(false),
     )
   };
-  if !local_on || !notify_on {
+  if !local_on {
     return;
   }
   let play = payload.get("playSound").and_then(Value::as_bool).unwrap_or(true);
   if play && sound_on && preset != "silent" {
     play_notify_sound(&preset);
   }
+  if !notify_on {
+    return;
+  }
+  let only_bg = payload.get("onlyWhenBackground").and_then(Value::as_bool).unwrap_or(false);
+  let focused = payload.get("windowFocused").and_then(Value::as_bool).unwrap_or(false);
+  let show_popup = payload.get("showPopup").and_then(Value::as_bool).unwrap_or(true);
+  if !show_popup || (only_bg && focused) {
+    return;
+  }
+  // IX-17：同一批次多会话新回复聚合（title=第一个会话名 +N-1；body=第一条新回复最后 assistant 文本 ≤80 字）
+  let pid = jstr(payload, "providerId").to_string();
+  let uuid = jstr(payload, "accountUuid").to_string();
+  let gid = jstr(payload, "groupId").to_string();
+  let (conv_name, body_snip) = {
+    let st = ctx.state.lock().unwrap();
+    let snap = st.snapshot.clone().unwrap_or(Value::Null);
+    let name = if !gid.is_empty() {
+      snap_group(&snap, &gid).map(|g| jstr(g, "name").to_string()).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "群聊".to_string())
+    } else {
+      snap_account(&snap, &pid, &uuid).map(alias_of).unwrap_or_else(|| "AI".to_string())
+    };
+    let conv_key = if !gid.is_empty() { format!("group:{gid}") } else { format!("direct:{pid}:{uuid}") };
+    let mut last_text = String::new();
+    for m in conv_messages(&snap, &conv_key).iter().rev() {
+      if jstr(m, "role") == "user" {
+        continue;
+      }
+      let c = jstr(m, "content").trim().to_string();
+      if !c.is_empty() {
+        last_text = c;
+        break;
+      }
+      let mc = m.get("media").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+      if mc > 0 {
+        last_text = "[附件]".to_string();
+        break;
+      }
+    }
+    if last_text.is_empty() {
+      last_text = jstr(payload, "body").trim().to_string();
+      if last_text.is_empty() {
+        last_text = "收到新回复".to_string();
+      }
+    }
+    let snip = if hide_detail {
+      "发来一条新消息".to_string()
+    } else {
+      last_text.chars().take(80).collect::<String>()
+    };
+    (name, snip)
+  };
+  {
+    let mut st = ctx.state.lock().unwrap();
+    st.notify_batch.push((conv_name, body_snip));
+    if st.notify_armed {
+      return;
+    }
+    st.notify_armed = true;
+  }
+  let ctx2 = Arc::clone(ctx);
+  ctx.rt.spawn(async move {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = slint::invoke_from_event_loop(move || {
+      let (batch, skip) = {
+        let mut st = ctx2.state.lock().unwrap();
+        st.notify_armed = false;
+        let b = std::mem::take(&mut st.notify_batch);
+        let skip = st.notify_last.map(|t| t.elapsed() < Duration::from_millis(1200)).unwrap_or(false);
+        if !skip {
+          st.notify_last = Some(Instant::now());
+        }
+        (b, skip)
+      };
+      if skip || batch.is_empty() {
+        return;
+      }
+      let first_name = batch[0].0.clone();
+      let title = if batch.len() > 1 { format!("{} +{}", first_name, batch.len() - 1) } else { first_name };
+      let body = batch[0].1.clone();
+      alan_core::mailbox::show_system_notification(&title, &body);
+    });
+  });
 }
 
 pub fn on_stream_text(ctx: &Arc<AppCtx>, payload: &Value) {
@@ -8800,7 +11506,7 @@ pub fn tick_ui(ctx: &Arc<AppCtx>) {
   {
     let mut st = ctx.state.lock().unwrap();
     if let Some((_, at)) = &st.toast {
-      if at.elapsed() >= Duration::from_millis(1900) {
+      if at.elapsed() >= Duration::from_millis(1400) {
         st.toast = None;
         changed = true;
       }
@@ -8808,6 +11514,12 @@ pub fn tick_ui(ctx: &Arc<AppCtx>) {
     if let Some((_, at)) = &st.app_toast {
       if at.elapsed() >= Duration::from_millis(6000) {
         st.app_toast = None;
+        changed = true;
+      }
+    }
+    if let Some((_, at)) = &st.switching {
+      if at.elapsed() >= Duration::from_millis(1500) {
+        st.switching = None;
         changed = true;
       }
     }
@@ -9077,6 +11789,56 @@ fn sound_preset_of(st: &AppState, s: &Value) -> String {
   s.get("replySoundPreset").and_then(Value::as_str).unwrap_or("classic").to_string()
 }
 
+
+fn count_json_keys(raw: &str) -> usize {
+  serde_json::from_str::<Value>(raw)
+    .ok()
+    .and_then(|v| v.as_object().map(|o| o.len()))
+    .unwrap_or(0)
+}
+
+fn load_kernel_extra(ctx: &Arc<AppCtx>) {
+  let go = {
+    let mut st = ctx.state.lock().unwrap();
+    if st.ui_prefs_loaded {
+      false
+    } else {
+      st.ui_prefs_loaded = true;
+      true
+    }
+  };
+  if !go {
+    return;
+  }
+  let ctx2 = Arc::clone(ctx);
+  run_cmd(&ctx2, "get_fp_window_layout_pref", json!({}), move |ctx, res| {
+    if let Ok(v) = res {
+      let mut st = ctx.state.lock().unwrap();
+      st.win_layout = Some(v.clone());
+      st.setup_toggles.insert("kn_win_force".into(), v.get("forceLayout").and_then(Value::as_bool).unwrap_or(true));
+      st.setup_toggles.insert("kn_win_stagger".into(), v.get("stagger").and_then(Value::as_bool).unwrap_or(true));
+      st.setup_inputs.insert("kn_win_w".into(), v.get("width").and_then(Value::as_i64).unwrap_or(1280).to_string());
+      st.setup_inputs.insert("kn_win_h".into(), v.get("height").and_then(Value::as_i64).unwrap_or(820).to_string());
+      st.setup_inputs.insert("kn_win_x".into(), v.get("x").and_then(Value::as_i64).unwrap_or(0).to_string());
+      st.setup_inputs.insert("kn_win_y".into(), v.get("y").and_then(Value::as_i64).unwrap_or(0).to_string());
+      st.setup_inputs.insert("kn_win_step".into(), v.get("step").and_then(Value::as_i64).unwrap_or(28).to_string());
+      st.setup_inputs.insert("kn_win_pos".into(), v.get("positionMode").and_then(Value::as_str).unwrap_or("center").to_string());
+    }
+    refresh_now(ctx);
+  });
+  let ctx3 = Arc::clone(ctx);
+  run_cmd(&ctx3, "get_fp_browser_ui_prefs", json!({}), move |ctx, res| {
+    if let Ok(v) = res {
+      let overrides = v.get("overrides").cloned().unwrap_or(json!({}));
+      let pretty = serde_json::to_string_pretty(&overrides).unwrap_or_else(|_| "{}".to_string());
+      let mut st = ctx.state.lock().unwrap();
+      st.setup_inputs.insert("ui_json".into(), pretty);
+      let has_quick = overrides.get("tab_search.pinned_to_tabstrip").and_then(Value::as_bool) == Some(false);
+      st.setup_toggles.insert("ui_quick_toggle".into(), has_quick);
+    }
+    refresh_now(ctx);
+  });
+}
 fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   let mut r: Vec<SetupRow> = Vec::new();
   let s = snap.get("settings").cloned().unwrap_or(Value::Null);
@@ -9140,6 +11902,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("appearance", 2, "set_show_dock", "显示底部 Dock 栏", "底部 72px 浮动 Dock：全部 / 平台过滤 / 更多 / 设置", "", st.prefs.show_dock.unwrap_or(true), false));
   r.push(srow_g("appearance", 4, "proto_font_pick", "协议聊天字体", "作用于协议聊天 / 群聊所有气泡正文（对齐 v39.7.5 15 种预设 + 自定义字体）", &proto_font_family_label(st), false, false));
   r.push(srow_g("appearance", 4, "proto_size_pick", "协议聊天字号", "12 – 24px（默认 14px）", &format!("{}px", proto_font_size_clamped(st)), false, false));
+  r.push(srow_g("appearance", 4, "proto_size_dec", "字号 −1（步进 26×26）", "", "", false, proto_font_size_clamped(st) <= 12));
+  r.push(srow_g("appearance", 4, "proto_size_inc", "字号 +1（步进 26×26）", "", "", false, proto_font_size_clamped(st) >= 24));
 
   // ================= 电脑指纹内核 =================
   r.push(srow_g("kernel", 0, "hdr", "电脑指纹内核管理（v115 / v118 / v120 等）", "", "", false, false));
@@ -9152,6 +11916,33 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("kernel", 4, "kn_check", "检查内核更新", "", "", false, false));
   r.push(srow_g("kernel", 4, "kn_update_install", "下载并安装已发现的内核更新", "", "", false, false));
   r.push(srow_g("kernel", 4, "kn_cache", "一键清内核缓存", "", "", false, false));
+  // UI-31：窗口布局子卡（wl-grid / wl-row / wl-num）
+  let tog_k = |id: &str, def: bool| -> bool { st.setup_toggles.get(id).copied().unwrap_or(def) };
+  let inp_k = |id: &str, def: &str| -> String { st.setup_inputs.get(id).cloned().unwrap_or_else(|| def.to_string()) };
+  r.push(srow_g("kernel", 11, "kn_win_hdr", "窗口布局（独立指纹浏览器窗口 · 默认位置与大小）", "", "", false, false));
+  r.push(srow_g("kernel", 2, "kn_win_force", "每次打开强制按此样式排布（含老账号）", "", "", tog_k("kn_win_force", true), false));
+  r.push(srow_g("kernel", 12, "kn_win_grid", "宽 × 高（DIP）", "1280 × 820", &format!("{} × {}", inp_k("kn_win_w", "1280"), inp_k("kn_win_h", "820")), false, false));
+  r.push(srow_g("kernel", 5, "kn_win_w", "默认宽度（DIP）", "", &inp_k("kn_win_w", "1280"), false, false));
+  r.push(srow_g("kernel", 5, "kn_win_h", "默认高度（DIP）", "", &inp_k("kn_win_h", "820"), false, false));
+  let pos_mode = inp_k("kn_win_pos", "center");
+  r.push(srow_g("kernel", 4, "kn_win_pos_center", "起始位置：自动居中", "", if pos_mode == "center" { "当前" } else { "" }, false, pos_mode == "center"));
+  r.push(srow_g("kernel", 4, "kn_win_pos_manual", "起始位置：手动 X / Y", "", if pos_mode == "manual" { "当前" } else { "" }, false, pos_mode == "manual"));
+  r.push(srow_g("kernel", 5, "kn_win_x", "手动起始 X（屏幕坐标 DIP）", "", &inp_k("kn_win_x", "0"), false, pos_mode != "manual"));
+  r.push(srow_g("kernel", 5, "kn_win_y", "手动起始 Y（屏幕坐标 DIP）", "", &inp_k("kn_win_y", "0"), false, pos_mode != "manual"));
+  r.push(srow_g("kernel", 2, "kn_win_stagger", "多窗自动阶梯错开", "", "", tog_k("kn_win_stagger", true), false));
+  r.push(srow_g("kernel", 5, "kn_win_step", "阶梯步长（DIP）", "", &inp_k("kn_win_step", "28"), false, false));
+  r.push(srow_g("kernel", 7, "kn_win_save", "保存窗口布局设置", "", "", false, false));
+  // UI-31：界面样式子卡（ui-quick-toggle / ui-quick-panel / ui-rows / ui-warn）
+  r.push(srow_g("kernel", 11, "ui_style_hdr", "统一浏览器界面样式（界面模板 / JSON）", "", "", false, false));
+  r.push(srow_g("kernel", 2, "ui_quick_toggle", "快捷开关：隐藏左上角「标签页搜索」按钮", "", "", tog_k("ui_quick_toggle", true), false));
+  r.push(srow_g("kernel", 15, "ui_json", "界面样式 JSON（overrides 键值对）", "", st.setup_inputs.get("ui_json").map(|s| s.as_str()).unwrap_or(""), false, false));
+  r.push(srow_g("kernel", 12, "ui_kv_count", "当前自定义覆盖项", "", &format!("{} 项", count_json_keys(st.setup_inputs.get("ui_json").map(|s| s.as_str()).unwrap_or(""))), false, false));
+  r.push(srow_g("kernel", 14, "ui_warn", "被保护的界面键（如搜索/地址栏安全布局）会被护栏拒绝；只改界面外观，绝不动指纹。", "", "", false, false));
+  r.push(srow_g("kernel", 4, "ui_tpl_pick", "读取某账号界面为模板…", "", "", false, false));
+  r.push(srow_g("kernel", 4, "ui_save", "仅保存界面样式", "", "", false, false));
+  r.push(srow_g("kernel", 7, "ui_apply_all", "保存并应用到全部账号", "", "", false, false));
+  // UI-31：旧内核残留子卡（顶部细分隔线）
+  r.push(srow_g("kernel", 11, "kn_old_hdr", "旧内核残留（归类折叠）", "", "", false, false));
   r.push(srow_g("kernel", 4, "kn_old_scan", "扫描旧内核残留（归类折叠）", "", "", false, false));
   r.push(srow_g("kernel", 6, "kn_old_remove", "一键清理旧内核", "", "", false, false));
   r.push(srow_g("kernel", 1, "", "", "所有内核操作都保留全部指纹、Cookie、登录态与配置；切换内核只改当前内核选择。", "", false, false));
@@ -9198,6 +11989,14 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   // ================= 协议缓存 =================
   r.push(srow_g("cache", 0, "hdr", "协议缓存（媒体 / 图片 / 附件本地缓存）", "", "", false, false));
   let cov = st.setup_inputs.get("cache_overview").cloned().unwrap_or_else(|| "点「刷新缓存概览」查看占用与上限。".to_string());
+  // UI-32：mc-stats 三张统计卡（文件数 / 占用 / 上限）
+  if let Some(ov) = st.setup_inputs.get("cache_stats").cloned() {
+    if let Ok(v) = serde_json::from_str::<Value>(&ov) {
+      r.push(srow_g("cache", 13, "mc_stat_files", "文件数", &format!("{}", v.get("files").and_then(Value::as_u64).unwrap_or(0)), &format!("/ 上限 {}", v.get("maxFiles").and_then(Value::as_u64).unwrap_or(0)), false, false));
+      r.push(srow_g("cache", 13, "mc_stat_bytes", "占用体积", &format_bytes(v.get("bytes").and_then(Value::as_u64).unwrap_or(0)), "本地缓存", false, false));
+      r.push(srow_g("cache", 13, "mc_stat_limit", "体积上限", &format!("{} MB", v.get("maxMb").and_then(Value::as_u64).unwrap_or(0)), &v.get("dir").and_then(Value::as_str).unwrap_or("").to_string(), false, false));
+    }
+  }
   r.push(srow_g("cache", 1, "", "", &cov, "", false, false));
   r.push(srow_g("cache", 4, "cache_overview", "刷新缓存概览", "", "", false, false));
   r.push(srow_g("cache", 4, "cache_list", "查看缓存文件列表", "", "", false, false));
@@ -9560,41 +12359,72 @@ fn load_cue_avatar_image(spec: &str) -> Option<slint::Image> {
 // R7：折叠旧版历史消息里的二进制乱码围栏
 // ---------------------------------------------------------------------------
 fn fold_legacy_binary_garbage(content: &str) -> String {
-  if !content.contains("```") {
+  // TL-06 对齐 MessageList.tsx:58-74：长度≥400 且含 ```；围栏 ext ∈ 10 种旧二进制扩展名；body≥200 且（控制字符>20 / \uFFFD 连续≥2 / PK + OOXML 特征）
+  if content.is_empty() || content.chars().count() < 400 || !content.contains("```") {
     return content.to_string();
   }
-  let mut out = String::with_capacity(content.len());
+  const EXTS: &[&str] = &["docx", "doc", "xlsx", "xls", "pptx", "ppt", "zip", "rar", "7z", "pdf"];
+  let mut out = String::new();
   let mut rest = content;
   let mut changed = false;
   while let Some(start) = rest.find("```") {
     out.push_str(&rest[..start]);
     let after = &rest[start + 3..];
-    if let Some(end_rel) = after.find("```") {
-      let block = &after[..end_rel];
-      let inner = block.splitn(2, '\n').nth(1).unwrap_or(block);
-      let suspicious = inner.len() > 800
-        && inner
-          .chars()
-          .take(4000)
-          .filter(|c| c.is_control() && *c != '\n' && *c != '\r' && *c != '\t' || *c == '\u{FFFD}')
-          .count()
-          > 2
-        || inner.len() > 3000 && inner.matches('\n').count() < 3;
-      if suspicious {
-        out.push_str("```\n[旧版历史二进制附件乱码已折叠]\n```");
-        changed = true;
-      } else {
-        out.push_str("```");
-        out.push_str(block);
+    // 围栏首行：ext + 其余（[A-Za-z0-9_+-]{1,12}）到换行
+    let line_end = after.find('\n');
+    let (ext, body_and_rest) = match line_end {
+      Some(nl) => (&after[..nl], &after[nl + 1..]),
+      None => ("", ""),
+    };
+    let ext_alpha: String = ext
+      .trim()
+      .chars()
+      .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '+' || *c == '-')
+      .collect();
+    let is_bin_ext = EXTS.contains(&ext_alpha.to_lowercase().as_str()) && !ext_alpha.is_empty() && ext_alpha.len() <= 12;
+    if !is_bin_ext {
+      // 非目标围栏：原样输出开头，继续从后续内容找下一个（避免误吞）
+      out.push_str("```");
+      rest = after;
+      continue;
+    }
+    let close_rel = body_and_rest.find("```");
+    let (body, consumed_to) = match close_rel {
+      Some(cr) => (&body_and_rest[..cr], cr + 3),
+      None => (body_and_rest, body_and_rest.len()),
+    };
+    let body_len = body.chars().count();
+    let control_hits = body
+      .chars()
+      .filter(|c| {
+        let u = *c as u32;
+        (u <= 0x08) || (0x0e..=0x1f).contains(&u) || *c == '\u{FFFD}'
+      })
+      .count();
+    let has_fffd_pair = body.contains("\u{FFFD}\u{FFFD}");
+    let head80: String = body.chars().take(80).collect();
+    let pk_ooxml = head80.contains("PK")
+      && (body.contains("[Content_Types].xml")
+        || body.contains("word/document.xml")
+        || body.contains("xl/workbook.xml")
+        || body.contains("ppt/presentation.xml"));
+    let looks_binary = control_hits > 20 || has_fffd_pair || pk_ooxml;
+    if body_len < 200 || !looks_binary {
+      out.push_str("```");
+      out.push_str(&after[..(line_end.unwrap_or(after.len()))]);
+      if line_end.is_some() {
+        out.push('\n');
+      }
+      out.push_str(body);
+      if close_rel.is_some() {
         out.push_str("```");
       }
-      rest = &after[end_rel + 3..];
-    } else {
-      out.push_str("```");
-      out.push_str(after);
-      rest = "";
-      break;
+      rest = &body_and_rest[consumed_to..];
+      continue;
     }
+    changed = true;
+    out.push_str("```text\n[旧版历史二进制附件乱码已折叠]\n```");
+    rest = &body_and_rest[consumed_to..];
   }
   out.push_str(rest);
   if changed {
@@ -9629,6 +12459,17 @@ fn handle_setup_toggle(ctx: &Arc<AppCtx>, id: &str, on: bool) {
     st.prefs.show_dock = Some(on);
     st.prefs_dirty = true;
   }
+  if id == "ui_quick_toggle" {
+    let raw = st.setup_inputs.get("ui_json").cloned().unwrap_or_else(|| "{}".into());
+    let mut v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    if !v.is_object() { v = json!({}); }
+    if on {
+      v["tab_search.pinned_to_tabstrip"] = Value::Bool(false);
+    } else if let Some(o) = v.as_object_mut() {
+      o.remove("tab_search.pinned_to_tabstrip");
+    }
+    st.setup_inputs.insert("ui_json".into(), serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into()));
+  }
   drop(st);
   refresh_now(ctx);
 }
@@ -9649,19 +12490,46 @@ fn open_confirm(ctx: &Arc<AppCtx>, title: &str, text: &str, ok_text: &str, dange
 }
 
 fn markdown_for_slot(st: &AppState, snap: &Value) -> Option<(String, String)> {
+  // TL-10 导出 Markdown 模板（DirectChatPane.tsx:64-75 / GroupChatPane.tsx:370-385）
   let slot = st.active_slot.min(3);
   let key = st.slots[slot].clone()?;
   let conv_key = slot_to_conv_key(st, snap, &key)?;
+  let is_group = conv_key.starts_with("group:");
   let msgs = conv_messages(snap, &conv_key);
-  let mut md = String::new();
-  md.push_str(&format!("# Alan 聊天记录 · {conv_key}\n\n"));
-  for m in msgs {
-    let role = if jstr(&m, "role") == "user" { "我" } else { jstr(&m, "senderName") };
-    let ts = m.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0);
-    md.push_str(&format!("**{role}** · {} \n\n{}\n\n---\n\n", if ts > 0 { format_conv_time(ts) } else { String::new() }, jstr(&m, "content")));
+  if msgs.is_empty() {
+    return None;
   }
-  let title = alias_or_group_name(snap, &conv_key);
-  Some((title, md))
+  let name = alias_or_group_name(snap, &conv_key);
+  let mut md = String::new();
+  md.push_str(&format!("# {name} {}\n\n", if is_group { "群聊记录" } else { "单聊记录" }));
+  for m in msgs {
+    let is_user = jstr(&m, "role") == "user";
+    let who = if is_user {
+      "我".to_string()
+    } else {
+      let sn = jstr(&m, "senderName").to_string();
+      if sn.is_empty() { "AI".to_string() } else { sn }
+    };
+    let ts = m.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0);
+    let when = if ts > 0 { format_divider_time(ts) } else { String::new() };
+    md.push_str(&format!("## {who} · {when}\n\n{}\n\n", jstr(&m, "content").trim()));
+    if !is_group {
+      if let Some(arr) = m.get("media").and_then(Value::as_array) {
+        for a in arr {
+          let kind = jstr(a, "kind");
+          let nm = jstr(a, "name");
+          let url = jstr(a, "url");
+          let label = if !nm.is_empty() { nm } else { url };
+          md.push_str(&format!("- [{}] {}\n", if kind.is_empty() { "file" } else { kind }, label));
+        }
+        if !arr.is_empty() {
+          md.push('\n');
+        }
+      }
+    }
+  }
+  let suffix = if is_group { "群聊记录" } else { "对话记录" };
+  Some((format!("{name}-{suffix}"), md))
 }
 
 fn alias_or_group_name(snap: &Value, conv_key: &str) -> String {
@@ -9985,7 +12853,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         return;
       };
       let filename = if name_in.trim().is_empty() {
-        format!("{title}-{}.md", now_ms() / 1000)
+        format!("{title}.md")
       } else {
         let n = name_in.trim().to_string();
         if n.to_lowercase().ends_with(".md") { n } else { format!("{n}.md") }
@@ -10308,6 +13176,121 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       drop(st);
       refresh_now(ctx);
     }
+    "proto_size_dec" | "proto_size_inc" => {
+      let cur = { let st = ctx.state.lock().unwrap(); proto_font_size_clamped(&st) as i32 };
+      let next = if id == "proto_size_inc" { (cur + 1).min(24) } else { (cur - 1).max(12) } as u8;
+      {
+        let mut st = ctx.state.lock().unwrap();
+        st.prefs.proto_font_size = Some(next);
+        st.prefs_dirty = true;
+      }
+      refresh_now(ctx);
+      return;
+    }
+    "proto_size_set" => {
+      if let Ok(n) = value.parse::<u8>() {
+        let mut st = ctx.state.lock().unwrap();
+        st.prefs.proto_font_size = Some(n.clamp(12, 24));
+        st.prefs_dirty = true;
+        drop(st);
+        refresh_now(ctx);
+      }
+      return;
+    }
+    "kn_win_pos_center" | "kn_win_pos_manual" => {
+      let mut st = ctx.state.lock().unwrap();
+      st.setup_inputs.insert("kn_win_pos".into(), if id == "kn_win_pos_manual" { "manual".into() } else { "center".into() });
+      let kf = st.setup_toggles.get("kn_win_force").copied().unwrap_or(true);
+      st.setup_toggles.insert("kn_win_force".into(), kf);
+      drop(st);
+      refresh_now(ctx);
+      return;
+    }
+    "kn_win_save" => {
+      let (force, stagger, w, h, x, y, step, pos) = {
+        let st = ctx.state.lock().unwrap();
+        let g = |k: &str, d: i64| st.setup_inputs.get(k).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(d);
+        (
+          st.setup_toggles.get("kn_win_force").copied().unwrap_or(true),
+          st.setup_toggles.get("kn_win_stagger").copied().unwrap_or(true),
+          g("kn_win_w", 1280).clamp(320, 7680),
+          g("kn_win_h", 820).clamp(240, 4320),
+          g("kn_win_x", 0),
+          g("kn_win_y", 0),
+          g("kn_win_step", 28).clamp(0, 400),
+          st.setup_inputs.get("kn_win_pos").cloned().unwrap_or_else(|| "center".into()),
+        )
+      };
+      let pref = json!({ "forceLayout": force, "width": w, "height": h, "positionMode": pos, "x": x, "y": y, "stagger": stagger, "step": step });
+      let ctx2 = Arc::clone(ctx);
+      run_cmd(&ctx2, "set_fp_window_layout_pref", json!({ "pref": pref }), move |ctx, res| {
+        match res {
+          Ok(_) => set_setup_status(ctx, "窗口布局设置已保存"),
+          Err(e) => set_setup_status(ctx, &format!("保存窗口布局失败：{}", e.chars().take(140).collect::<String>())),
+        }
+        refresh_now(ctx);
+      });
+      return;
+    }
+    "ui_save" | "ui_apply_all" => {
+      let raw = ctx.state.lock().unwrap().setup_inputs.get("ui_json").cloned().unwrap_or_else(|| "{}".into());
+      let parsed: Value = match serde_json::from_str::<Value>(&raw) {
+        Ok(v) if v.is_object() => v,
+        _ => { toast(ctx, "界面样式 JSON 格式错误（需要 JSON 对象）"); return; }
+      };
+      if id == "ui_save" {
+        let ctx2 = Arc::clone(ctx);
+        run_cmd(&ctx2, "save_fp_browser_ui_prefs", json!({ "overrides": parsed }), move |ctx, res| {
+          match res {
+            Ok(_) => set_setup_status(ctx, "界面样式已保存"),
+            Err(e) => set_setup_status(ctx, &format!("保存界面样式失败：{}", e.chars().take(140).collect::<String>())),
+          }
+          refresh_now(ctx);
+        });
+      } else {
+        let ctx2 = Arc::clone(ctx);
+        run_cmd(&ctx2, "save_fp_browser_ui_prefs", json!({ "overrides": parsed }), move |ctx, res| match res {
+          Ok(_) => {
+            run_cmd(&ctx, "apply_fp_browser_ui_prefs_to_all", json!({}), move |ctx, res| {
+              match res {
+                Ok(_) => set_setup_status(ctx, "界面样式已保存并应用到全部账号"),
+                Err(e) => set_setup_status(ctx, &format!("应用到全部失败：{}", e.chars().take(140).collect::<String>())),
+              }
+              refresh_now(ctx);
+            });
+          }
+          Err(e) => {
+            set_setup_status(ctx, &format!("保存界面样式失败：{}", e.chars().take(140).collect::<String>()));
+            refresh_now(ctx);
+          }
+        });
+      }
+      return;
+    }
+    "ui_tpl_pick" => {
+      let items: Vec<DlgItem> = {
+        let st = ctx.state.lock().unwrap();
+        let snap = st.snapshot.clone().unwrap_or(Value::Null);
+        snap.get("accounts").and_then(Value::as_array).map(|arr| arr.iter().filter(|a| jstr(a, "providerId") != "pickle").map(|a| DlgItem {
+          id: SharedString::from(jstr(a, "uuid").to_string()),
+          label: SharedString::from(alias_of(a)),
+          sub: SharedString::from(provider_short(&snap, jstr(a, "providerId"))),
+          glyph: SharedString::default(),
+          color: avatar_color(jstr(a, "providerId")),
+          removable: false,
+          checked: false,
+          danger: false,
+        }).collect()).unwrap_or_default()
+      };
+      if items.is_empty() { toast(ctx, "暂无可用账号"); return; }
+      let mut st = ctx.state.lock().unwrap();
+      st.dlg = DialogState { kind: 3, title: "读取某账号界面为模板".into(), hint: "从该账号的独立浏览器偏好中提取安全界面键".into(), items, ..Default::default() };
+      st.dlg_action = DlgAction::KernelUiTemplatePick(String::new());
+      drop(st);
+      refresh_now(ctx);
+      return;
+    }
+    "ui_quick_toggle" => { return; }
     "proto_size_pick" => {
       let cur = { let st = ctx.state.lock().unwrap(); proto_font_size_clamped(&st) };
       let items: Vec<DlgItem> = (12u8..=24u8)
@@ -10465,6 +13448,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           st.setup_inputs.insert("cache_overview".to_string(), format!("共 {files} 个文件 · {} / 上限 {max_files} 个 · {max_mb} MB · 目录 {dir}", format_bytes(bytes)));
           st.setup_inputs.insert("cache_max_files".to_string(), max_files.to_string());
           st.setup_inputs.insert("cache_max_mb".to_string(), max_mb.to_string());
+          st.setup_inputs.insert("cache_stats".to_string(), json!({ "files": files, "bytes": bytes, "maxFiles": max_files, "maxMb": max_mb, "dir": dir }).to_string());
           drop(st);
           refresh_now(ctx);
         }
@@ -10616,16 +13600,8 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         drop(st);
         refresh_now(ctx);
       } else if let Some(pid) = other.strip_prefix("pool_edit:") {
-        let name = snap
-          .get("proxyPools")
-          .and_then(Value::as_array)
-          .and_then(|a| a.iter().find(|p| jstr(p, "id") == pid).map(|p| jstr(p, "name").to_string()))
-          .unwrap_or_default();
-        let mut st = ctx.state.lock().unwrap();
-        st.dlg = DialogState { kind: 2, title: "编辑代理池名称".into(), text: "输入新的代理池名称（节点 / 订阅 / 时区等设置保持不变）".into(), input: name, ok_text: "保存".into(), ..Default::default() };
-        st.dlg_action = DlgAction::PoolRename(pid.to_string());
-        drop(st);
-        refresh_now(ctx);
+        open_pool_editor(ctx, pid);
+        return;
       } else if other.starts_with("pool_import:") {
         run_cmd_snapshot(ctx, "import_proxy_pool_nodes_file", json!({}));
         set_setup_status(ctx, "已打开节点文件选择框…");
