@@ -1,0 +1,12 @@
+[package]
+name = "tauri-plugin-notification"
+version = "2.8.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Alan Slint compat: notification plugin facade (Windows Toast via tauri-winrt-notification)"
+
+[dependencies]
+tauri = "=2.12.6"
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8"
