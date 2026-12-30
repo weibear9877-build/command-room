@@ -300,6 +300,8 @@ pub struct AppState {
   pub drawer_open: bool,
   pub drawer_slot: usize,
   pub platform_filter: Option<String>,
+  pub chat_search: String,
+  pub chat_search_open: bool,
   pub boot_loading: bool,
   pub boot_error: String,
   pub app_toast: Option<(String, Instant)>,
@@ -418,13 +420,14 @@ impl AppState {
       mail_compose_parent: String::new(),
       split_selected: [false; 4],
       split_sel_order: Vec::new(),
-      unread_init: false,
       setup_section: String::new(),
       setup_collapsed: HashSet::new(),
       prev_rail: 0,
       drawer_open: false,
       drawer_slot: 0,
       platform_filter: None,
+      chat_search: String::new(),
+      chat_search_open: false,
       boot_loading: true,
       boot_error: String::new(),
       app_toast: None,
@@ -3024,6 +3027,11 @@ fn build_slot_messages(
       tick,
     });
   }
+  // 会话内搜索：仅当前激活格且搜索词非空时过滤（气泡正文包含匹配，大小写不敏感）
+  let cq = g.state.chat_search.trim().to_lowercase();
+  if !cq.is_empty() && slot == g.state.active_slot {
+    out.retain(|m| m.body.to_lowercase().contains(&cq));
+  }
   out
 }
 
@@ -3534,6 +3542,17 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
       }
     }
     // 附件
+    let active_search_count = if st.chat_search.trim().is_empty() {
+      0
+    } else {
+      all_msgs.iter().filter(|m| m.slot == active_slot).count() as i32
+    };
+    {
+      let app = ui.global::<App>();
+      app.set_chat_search_open(st.chat_search_open);
+      app.set_chat_search_text(SharedString::from(st.chat_search.clone()));
+      app.set_chat_search_count(active_search_count);
+    }
     let mut atts: Vec<AttItem> = Vec::new();
     for i in 0..4 {
       for a in &st.attachments[i] {
@@ -3602,34 +3621,6 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
       Some((t, at)) if at.elapsed() < Duration::from_millis(6000) => t.clone(),
       _ => String::new(),
     };
-    let r3 = build_round3_models(&st);
-    drop(st);
-
-    // ===== 应用到 UI（带签名 diff，未变化绝不重建 VecModel）=====
-    if h.rows_sig != format!("{:x}", rows_sig) {
-      h.rows_sig = format!("{:x}", rows_sig);
-      ui.set_rows(ModelRc::new(VecModel::from(rows)));
-    }
-    let app = ui.global::<App>();
-    app.set_layout_mode(layout_mode);
-    app.set_split_ratio(split_ratio);
-    app.set_grid_ratio(grid_ratio);
-    app.set_active_slot(active_slot);
-    app.set_proto_font_family(SharedString::from(proto_family));
-    app.set_proto_font_size(proto_size);
-    if h.slots_sig != format!("{:x}", slots_sig) {
-      h.slots_sig = format!("{:x}", slots_sig);
-      app.set_slots(ModelRc::new(VecModel::from(slots)));
-    }
-    if h.atts_sig != format!("{:x}", atts_sig) {
-      h.atts_sig = format!("{:x}", atts_sig);
-      app.set_attachments(ModelRc::new(VecModel::from(atts)));
-    }
-    app.set_chat_rev(app.get_chat_rev().wrapping_add(1));
-
-    ui.set_sidebar_width(sbw);
-    ui.set_sidebar_collapsed(sb_collapsed);
-    ui.set_show_dock(show_dock);
     // Dock 平台过滤按钮（日常平台 muse/hark/cue 优先，最多 4 个有账号的平台）
     let dock_items: Vec<NavItem> = {
       let mut v: Vec<String> = Vec::new();
@@ -3663,6 +3654,34 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
         .collect()
     };
     let dock_all_active = st.platform_filter.is_none();
+    let r3 = build_round3_models(&st);
+    drop(st);
+
+    // ===== 应用到 UI（带签名 diff，未变化绝不重建 VecModel）=====
+    if h.rows_sig != format!("{:x}", rows_sig) {
+      h.rows_sig = format!("{:x}", rows_sig);
+      ui.set_rows(ModelRc::new(VecModel::from(rows)));
+    }
+    let app = ui.global::<App>();
+    app.set_layout_mode(layout_mode);
+    app.set_split_ratio(split_ratio);
+    app.set_grid_ratio(grid_ratio);
+    app.set_active_slot(active_slot);
+    app.set_proto_font_family(SharedString::from(proto_family));
+    app.set_proto_font_size(proto_size);
+    if h.slots_sig != format!("{:x}", slots_sig) {
+      h.slots_sig = format!("{:x}", slots_sig);
+      app.set_slots(ModelRc::new(VecModel::from(slots)));
+    }
+    if h.atts_sig != format!("{:x}", atts_sig) {
+      h.atts_sig = format!("{:x}", atts_sig);
+      app.set_attachments(ModelRc::new(VecModel::from(atts)));
+    }
+    app.set_chat_rev(app.get_chat_rev().wrapping_add(1));
+
+    ui.set_sidebar_width(sbw);
+    ui.set_sidebar_collapsed(sb_collapsed);
+    ui.set_show_dock(show_dock);
     ui.set_dock_items(ModelRc::new(VecModel::from(dock_items)));
     ui.set_dock_all_active(dock_all_active);
     ui.set_drawer_open(drawer_open);
@@ -3967,6 +3986,44 @@ fn find_message_in_state(st: &AppState, slot: usize, msg_id: &str) -> Option<Val
 // 回调绑定
 // ---------------------------------------------------------------------------
 pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
+  // ---- App 全局：会话内搜索 ----
+  {
+    let ctx = Arc::clone(ctx);
+    let app = ui.global::<App>();
+    app.on_chat_search_toggle(move || {
+      {
+        let mut st = ctx.state.lock().unwrap();
+        st.chat_search_open = !st.chat_search_open;
+        if !st.chat_search_open {
+          st.chat_search.clear();
+        }
+      }
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    let app = ui.global::<App>();
+    app.on_chat_search_input(move |q| {
+      let mut st = ctx.state.lock().unwrap();
+      st.chat_search = q.to_string();
+      st.chat_search_open = true;
+      drop(st);
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    let app = ui.global::<App>();
+    app.on_chat_search_close(move || {
+      {
+        let mut st = ctx.state.lock().unwrap();
+        st.chat_search_open = false;
+        st.chat_search.clear();
+      }
+      refresh_now(&ctx);
+    });
+  }
   // ---- 窗口按钮 ----
   {
     let ctx = Arc::clone(ctx);

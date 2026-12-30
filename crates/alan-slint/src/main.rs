@@ -356,11 +356,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       };
       if changed && frame_installed_timer.load(Ordering::SeqCst) {
         // Window::size()/position() 是逻辑像素，上报 core 前统一换算为物理像素（与旧版 Tauri 的 PhysicalSize/Position 一致）
-        let sf = win32_frame::scale_factor().max(0.1);
-        let phys_w = (size.width * sf).round().max(1.0) as u32;
-        let phys_h = (size.height * sf).round().max(1.0) as u32;
-        let phys_x = (pos.x * sf).round() as i32;
-        let phys_y = (pos.y * sf).round() as i32;
+        // Slint 1.19 的 Window::size()/position() 已是物理像素（winit PhysicalSize<u32> / PhysicalPosition<i32>）
+        let phys_w = size.width.max(1);
+        let phys_h = size.height.max(1);
+        let phys_x = pos.x;
+        let phys_y = pos.y;
         let app = tauri::AppHandle::<tauri::Wry>::new();
         let ev = tauri::WindowEvent::Resized(tauri::PhysicalSize::new(phys_w, phys_h));
         alan_core::handle_main_window_event(&app, &ev);

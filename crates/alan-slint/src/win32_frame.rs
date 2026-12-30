@@ -647,17 +647,17 @@ fn _consts() {
 
 /// 回复提示音（Windows 系统提示音兜底；不同预设映射不同提示音型）
 pub fn notify_beep(preset: &str) {
-  use windows::Win32::UI::WindowsAndMessaging::{MessageBeep, MB_ICONASTERISK, MB_ICONEXCLAMATION, MB_ICONHAND, MB_OK};
+  use windows::Win32::System::Diagnostics::Debug::Beep;
   if preset == "silent" {
     return;
   }
-  let kind = match preset {
-    "dingdong" | "chime" | "chirp" => MB_ICONASTERISK,
-    "marimba" | "piano" | "thump" => MB_ICONEXCLAMATION,
-    "bubble" | "droplet" | "blip" | "classic" => MB_OK,
-    _ => MB_ICONASTERISK,
+  let freq: u32 = match preset {
+    "dingdong" | "chime" | "chirp" => 1175,
+    "marimba" | "piano" | "thump" => 880,
+    "bubble" | "droplet" | "blip" | "classic" => 660,
+    _ => 1000,
   };
   unsafe {
-    let _ = MessageBeep(kind);
+    let _ = Beep(freq, 180);
   }
 }
