@@ -1032,6 +1032,75 @@ fn hark_str_field<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
     .find_map(|k| item.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()))
 }
 
+// v39.7.2：Hark 产物 / 附件对象字段兼容（只做已有字段的宽读取，不臆造任何私有 API）——
+// 直链可能叫 downloadUrl / url / fileUrl / signedUrl / href / objectUrl …，也可能藏在 file / attachment / metadata / data 等嵌套对象里。
+const HARK_NESTED_CONTAINER_KEYS: &[&str] = &[
+  "file", "attachment", "attachments", "data", "metadata", "meta", "source", "asset", "resource",
+  "payload", "raw", "content", "original", "details", "info",
+];
+const HARK_MEDIA_DIRECT_URL_KEYS: &[&str] = &[
+  "downloadUrl", "download_url", "url", "fileUrl", "file_url", "signedUrl", "signed_url",
+  "presignedUrl", "presigned_url", "href", "objectUrl", "object_url", "publicUrl", "public_url",
+  "uri", "src",
+];
+const HARK_MEDIA_S3_KEY_KEYS: &[&str] = &["s3Key", "s3_key", "storageKey", "storage_key"];
+const HARK_MEDIA_NAME_KEYS: &[&str] = &["name", "filename", "fileName", "file_name", "title", "path"];
+const HARK_MEDIA_MIME_KEYS: &[&str] = &[
+  "mediaType", "media_type", "mimeType", "mime_type", "contentType", "content_type", "mime",
+];
+const HARK_MEDIA_PREVIEW_URL_KEYS: &[&str] = &["previewUrl", "preview_url", "thumbnailUrl", "thumbnail_url"];
+
+fn hark_find_str_field<'a>(item: &'a Value, keys: &[&str], depth: u8) -> Option<&'a str> {
+  if let Some(v) = hark_str_field(item, keys) {
+    return Some(v);
+  }
+  if depth == 0 {
+    return None;
+  }
+  for container in HARK_NESTED_CONTAINER_KEYS {
+    let Some(sub) = item.get(*container) else {
+      continue;
+    };
+    if sub.is_object() {
+      if let Some(v) = hark_find_str_field(sub, keys, depth - 1) {
+        return Some(v);
+      }
+    } else if let Some(arr) = sub.as_array() {
+      for it in arr {
+        if it.is_object() {
+          if let Some(v) = hark_find_str_field(it, keys, depth - 1) {
+            return Some(v);
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+fn hark_media_direct_url(item: &Value) -> Option<&str> {
+  hark_find_str_field(item, HARK_MEDIA_DIRECT_URL_KEYS, 3)
+}
+
+fn hark_media_s3_key(item: &Value) -> Option<&str> {
+  hark_find_str_field(item, HARK_MEDIA_S3_KEY_KEYS, 3)
+}
+
+fn hark_media_mime(item: &Value) -> Option<&str> {
+  hark_find_str_field(item, HARK_MEDIA_MIME_KEYS, 3)
+}
+
+fn hark_media_name(item: &Value, s3_key: Option<&str>) -> Option<String> {
+  hark_find_str_field(item, HARK_MEDIA_NAME_KEYS, 3)
+    .map(ToString::to_string)
+    .or_else(|| {
+      s3_key
+        .and_then(|k| k.rsplit('/').next())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    })
+}
+
 async fn presign_hark_image_keys(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -1089,9 +1158,9 @@ async fn resolve_hark_media_items(
   }
   let mut presign_keys = Vec::new();
   for item in items {
-    let has_direct = hark_str_field(item, &["downloadUrl", "url"]).is_some();
+    let has_direct = hark_media_direct_url(item).is_some();
     if !has_direct {
-      if let Some(k) = hark_str_field(item, &["s3Key", "s3_key"]) {
+      if let Some(k) = hark_media_s3_key(item) {
         presign_keys.push(k.to_string());
       }
     }
@@ -1100,19 +1169,34 @@ async fn resolve_hark_media_items(
 
   let mut media = Vec::new();
   let mut seen_dedup = HashSet::new();
+  let mut unresolved_items: usize = 0;
   for item in items {
     if media.len() >= 12 {
       break;
     }
-    let s3_key = hark_str_field(item, &["s3Key", "s3_key"]);
-    let raw_url = hark_str_field(item, &["downloadUrl", "url"])
+    let s3_key = hark_media_s3_key(item);
+    let raw_url = hark_media_direct_url(item)
       .or_else(|| s3_key.and_then(|k| presigned.get(k).map(String::as_str)))
       .or_else(|| {
-        hark_str_field(item, &["previewUrl", "preview_url"]).filter(|u| {
+        hark_find_str_field(item, HARK_MEDIA_PREVIEW_URL_KEYS, 3).filter(|u| {
           u.starts_with("https://") || u.starts_with("http://") || u.starts_with("data:")
         })
       });
     let Some(raw_url) = raw_url else {
+      // v39.7.2：拿不到直链也拿不到预签名（Word / Excel / PDF 等非图片附件往往只给 s3Key，而 /images/presign 只认图片）→
+      // 打印清晰诊断日志（含对象 keys / s3Key / mime / name），绝不静默丢弃，也不臆造未经验证的私有下载接口。
+      unresolved_items += 1;
+      let keys = item
+        .as_object()
+        .map(|o| o.keys().cloned().collect::<Vec<_>>().join(","))
+        .unwrap_or_default();
+      eprintln!(
+        "[hark-media] unresolved item keys=[{}] s3Key={:?} mime={:?} name={:?}",
+        keys,
+        s3_key,
+        hark_media_mime(item),
+        hark_media_name(item, s3_key),
+      );
       continue;
     };
     let full_url = if raw_url.starts_with("https://")
@@ -1132,16 +1216,8 @@ async fn resolve_hark_media_items(
       continue;
     }
 
-    let mut mime = hark_str_field(item, &["mediaType", "mimeType", "contentType", "mime_type"])
-      .map(ToString::to_string);
-    let name = hark_str_field(item, &["name", "filename", "path"])
-      .map(ToString::to_string)
-      .or_else(|| {
-        s3_key
-          .and_then(|k| k.rsplit('/').next())
-          .filter(|s| !s.is_empty())
-          .map(ToString::to_string)
-      });
+    let mut mime = hark_media_mime(item).map(ToString::to_string);
+    let name = hark_media_name(item, s3_key);
     let mut kind = classify_media_kind(
       mime.as_deref(),
       name.as_deref().or(s3_key).unwrap_or(&full_url),
@@ -1200,6 +1276,14 @@ async fn resolve_hark_media_items(
       size_bytes: None,
       sync_blob_sha256: None,
     });
+  }
+  if unresolved_items > 0 || !items.is_empty() {
+    eprintln!(
+      "[hark-media] resolved {}/{} items (unresolved={})",
+      media.len(),
+      items.len(),
+      unresolved_items
+    );
   }
   media
 }
@@ -1530,7 +1614,24 @@ async fn poll_hark_reply(
 
   while Instant::now() < idle_deadline && Instant::now() < hard_deadline {
     let mut got_poll_snapshot = false;
-    match poll_hark_once_with_retry(client, proxy_url, cookie_header, cid, manager_id).await {
+    // v39.7.2：单次 poll（最长 60s HTTP timeout + 传输错误重试一次）必须用「离最近截止时间还剩多少」硬截断，
+    // 否则到点后这一轮仍可能再卡 1~2 分钟，把 120s 的 hard_deadline 拖成 3 分钟死卡。
+    let poll_wait_budget = idle_deadline
+      .min(hard_deadline)
+      .saturating_duration_since(Instant::now());
+    let poll_result = match tokio::time::timeout(
+      poll_wait_budget,
+      poll_hark_once_with_retry(client, proxy_url, cookie_header, cid, manager_id),
+    )
+    .await
+    {
+      Ok(res) => res,
+      Err(_) => {
+        eprintln!("[hark] poll hard-timeout budget reached cid={cid} -> stop waiting");
+        break;
+      }
+    };
+    match poll_result {
       Ok(Some(poll_json)) => {
         consecutive_poll_errors = 0;
         got_poll_snapshot = true;
@@ -1569,23 +1670,18 @@ async fn poll_hark_reply(
       }
     }
 
-    // v39.6.3：若发送前 pre_poll 失败，首帧只把“已完成的历史消息”记入排除集；
-    // 仍处于 streaming/running 状态的消息、以及后续轮次新出现的消息一律允许认领，避免漏抓真实新回复。
+    // v39.7.2：若发送前 pre_poll 失败（没有历史基线），首帧把所有「发送前就已在会话里的旧消息」统一记入排除集
+    // （包括仍残留 streaming/running 的旧气泡——旧「输入中…」若也被当候选，会永远 any_active 阻塞本轮新回复与附件解析）；
+    // 仅发送时指定的 responseMessageId 与首帧之后新出现的助手消息才可被认领。
     if !effective_pre_poll_ok && got_poll_snapshot {
-      for m in messages.values() {
-        let low = m.job_status.to_ascii_lowercase();
-        let active = m.is_streaming
-          || matches!(
-            low.as_str(),
-            "running" | "pending" | "queued" | "generating" | "searching" | "processing"
-          );
-        if active {
-          fallback_allowed_ids.insert(m.id.clone());
-        } else if !captured_fallback_baseline && expected_response_id != Some(m.id.as_str()) {
-          dynamic_before_ids.insert(m.id.clone());
-        }
-      }
       if !captured_fallback_baseline {
+        for m in messages.values() {
+          if expected_response_id == Some(m.id.as_str()) {
+            fallback_allowed_ids.insert(m.id.clone());
+          } else if !dynamic_before_ids.contains(&m.id) {
+            dynamic_before_ids.insert(m.id.clone());
+          }
+        }
         captured_fallback_baseline = true;
       } else {
         for m in messages.values() {
@@ -1661,9 +1757,17 @@ async fn poll_hark_reply(
   }
 
   // v39.7.1：严格区分「真断网 / 报错」与「对方静默无回复」——
-  // 只要期间出现过轮询错误（consecutive_poll_errors > 0），或仍有消息处于流式 / running|pending|queued|generating|searching|processing
+  // 只要期间出现过轮询错误（consecutive_poll_errors > 0），或仍本轮新消息处于流式 / running|pending|queued|generating|searching|processing
   // → 返回 FallbackWebView；仅在全程无轮询报错 + 没吐字 + 无运行中任务时才落「已送达无回复」（收到，主人）。
+  // v39.7.2：still_running 只检查「本轮发送之后新出现」的助手消息——排除 before_ids / dynamic_before_ids 里的历史老消息，
+  // 彻底杜绝旧气泡残留的 running/streaming 误杀成 FallbackWebView。
   let still_running = messages.values().any(|m| {
+    if dynamic_before_ids.contains(&m.id) || before_ids.contains(&m.id) {
+      return false;
+    }
+    if !m.role.eq_ignore_ascii_case("assistant") {
+      return false;
+    }
     let low = m.job_status.to_ascii_lowercase();
     m.is_streaming
       || matches!(

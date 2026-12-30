@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 mod database;
 pub use database::{AccountStorage, MessageWrites};
-pub const STORE_VERSION: u32 = 2;
+pub const STORE_VERSION: u32 = 3;
 
 fn default_true() -> bool {
   true
@@ -235,9 +235,10 @@ fn default_reply_sound_preset() -> String {
 
 pub const MIN_UI_ZOOM_PERCENT: u16 = 70;
 pub const MAX_UI_ZOOM_PERCENT: u16 = 150;
-pub const MIN_WARM_DESKTOP_VIEWS: u8 = 2;
+pub const MIN_WARM_DESKTOP_VIEWS: u8 = 0;
 pub const MAX_WARM_DESKTOP_VIEWS_LIMIT: u8 = 24;
-pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 10;
+// v39.7.2：默认 0 = 不开机自动预热任何隐藏 WebView2（纯协议聊天不需要；用户显式调到 >0 时仍照常预热）。
+pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 0;
 pub const DEFAULT_IDLE_RECLAIM_MINS: u16 = 30;
 pub const MAX_IDLE_RECLAIM_MINS: u16 = 180;
 
@@ -2714,7 +2715,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .or_else(|| settings_obj.get("max_warm_desktop_views"))
       .and_then(|v| v.as_u64())
     {
-      settings.max_warm_desktop_views = normalize_max_warm_desktop_views(max_warm.min(u8::MAX as u64) as u8);
+      // v39.7.2：旧版本（store version < 3）持久化的 maxWarmDesktopViews 只是旧默认值（此前没有显式设置入口），
+      // 迁移时统一按「未显式设置」处理 → 0（默认不开机自动预热隐藏 WebView2）；v3 里用户显式改过的值照常保留。
+      if file_version >= 3 {
+        settings.max_warm_desktop_views = normalize_max_warm_desktop_views(max_warm.min(u8::MAX as u64) as u8);
+      } else {
+        settings.max_warm_desktop_views = 0;
+      }
     }
     if let Some(reclaim_mins) = settings_obj
       .get("idleReclaimMins")
@@ -4826,7 +4833,8 @@ mod tests {
       "settings": {}
     });
     let (def_store, _) = migrate_from_value(empty_val).expect("migrate defaults");
-    assert_eq!(def_store.settings.max_warm_desktop_views, 10);
+    // v39.7.2：默认 0 = 不再开机自动预热隐藏 WebView2。
+    assert_eq!(def_store.settings.max_warm_desktop_views, 0);
     assert_eq!(def_store.settings.idle_reclaim_mins, 30);
 
     let low_val = json!({
@@ -4838,7 +4846,7 @@ mod tests {
       }
     });
     let (low_store, _) = migrate_from_value(low_val).expect("migrate low");
-    assert_eq!(low_store.settings.max_warm_desktop_views, 2);
+    assert_eq!(low_store.settings.max_warm_desktop_views, 1);
     assert_eq!(low_store.settings.idle_reclaim_mins, 0);
 
     let high_val = json!({
@@ -4852,6 +4860,17 @@ mod tests {
     let (high_store, _) = migrate_from_value(high_val).expect("migrate high");
     assert_eq!(high_store.settings.max_warm_desktop_views, 24);
     assert_eq!(high_store.settings.idle_reclaim_mins, 180);
+
+    // v39.7.2：旧版（version 2）持久化的 maxWarmDesktopViews 只是旧默认值（当时没有显式设置入口）→ 迁移为 0。
+    let legacy_warm_val = json!({
+      "version": 2,
+      "accounts": [],
+      "settings": {
+        "maxWarmDesktopViews": 10
+      }
+    });
+    let (legacy_store, _) = migrate_from_value(legacy_warm_val).expect("migrate legacy warm");
+    assert_eq!(legacy_store.settings.max_warm_desktop_views, 0);
   }
 
   #[test]
