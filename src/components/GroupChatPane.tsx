@@ -34,6 +34,42 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [approvalBusy, setApprovalBusy] = useState(false);
+  // v39.7.1：整个群聊会话窗口（含聊天区任意位置）拖入本地文件 → 交给本面板自己的 Composer 作为待发附件。
+  const composerDropRef = useRef<((files: File[]) => void) | null>(null);
+  const [dragFilesOver, setDragFilesOver] = useState(false);
+  const dragDepthRef = useRef(0);
+  const paneDragHasFiles = (ev: React.DragEvent) => Boolean(ev.dataTransfer?.types?.includes("Files"));
+  const onPaneDragEnter = (ev: React.DragEvent) => {
+    if (!paneDragHasFiles(ev)) return;
+    dragDepthRef.current += 1;
+    if (!dragFilesOver) setDragFilesOver(true);
+  };
+  const onPaneDragOver = (ev: React.DragEvent) => {
+    if (!paneDragHasFiles(ev)) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = "copy";
+  };
+  const onPaneDragLeave = (ev: React.DragEvent) => {
+    if (!paneDragHasFiles(ev)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0 && dragFilesOver) setDragFilesOver(false);
+  };
+  const onPaneDrop = (ev: React.DragEvent) => {
+    if (!paneDragHasFiles(ev)) return;
+    dragDepthRef.current = 0;
+    if (dragFilesOver) setDragFilesOver(false);
+    const target = ev.target as Element | null;
+    if (ev.defaultPrevented || (target && typeof target.closest === "function" && target.closest(".composer"))) return;
+    ev.preventDefault();
+    const fl = ev.dataTransfer?.files;
+    if (fl && fl.length > 0) composerDropRef.current?.(Array.from(fl));
+  };
+  const paneDropProps = {
+    onDragEnter: onPaneDragEnter,
+    onDragOver: onPaneDragOver,
+    onDragLeave: onPaneDragLeave,
+    onDrop: onPaneDrop,
+  };
   // v39.2：群聊引用回复（独立于 ManagerSnapshot；引用气泡全文不截断）
   const [quote, setQuote] = useState<QuotedMessage | null>(null);
   const quoteRef = useRef<QuotedMessage | null>(null);
@@ -334,7 +370,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   );
 
   return (
-    <div className="group-pane">
+    <div className={`group-pane${dragFilesOver ? " is-drag-over" : ""}`} {...paneDropProps}>
       {snapshot.platform === "ios" ? (
         <header className="pane-header ios-chat-header">
           <button type="button" className="ios-chat-back" onClick={() => closeIosChat()} aria-label={t("返回")}>
@@ -449,6 +485,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
         quote={quote}
         onCancelQuote={cancelQuote}
         mentionCandidates={mentionCandidates}
+        dropHandlerRef={composerDropRef}
         onSend={doSend}
         onError={(m) => setError(m)}
       />

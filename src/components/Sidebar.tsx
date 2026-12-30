@@ -851,8 +851,58 @@ function QuickAddMenu({
 }
 
 // ---------- Sidebar ----------
+// v39.7.1：侧栏快照轻量签名——只取侧栏真正渲染 / 判断用到的字段（平台、账号、平台列表、群聊与直聊的最后一条消息及最新时间戳）；
+// 后台无关账号流式吐字、其它快照字段变化时签名不变，Sidebar 直接跳过整栏重绘。
+function sidebarMsgBrief(m?: GroupChatMessage): unknown {
+  if (!m) return null;
+  return [m.id, m.role, m.senderName, m.content, m.createdAtMs, m.media?.length ?? 0];
+}
+
+function sidebarChatsBrief(messages?: GroupChatMessage[]): unknown {
+  const list = messages ?? [];
+  let maxTs = 0;
+  for (const m of list) {
+    if (m.createdAtMs && m.createdAtMs > maxTs) maxTs = m.createdAtMs;
+  }
+  return [list.length, maxTs, sidebarMsgBrief(list[list.length - 1])];
+}
+
+function computeSidebarSnapshotSignature(snap: ManagerSnapshot): string {
+  return JSON.stringify([
+    snap.platform,
+    snap.activeAccount ? `${snap.activeAccount.providerId}:${snap.activeAccount.uuid}` : "",
+    snap.activeGroupId ?? "",
+    snap.accountErrors ?? [],
+    snap.customProviders ?? [],
+    snap.providers,
+    snap.accounts,
+    snap.groupChats.map((g) => [g.id, g.name, g.createdAtMs, g.members, sidebarChatsBrief(g.messages)]),
+    (snap.cueDirectChats ?? []).map((c) => [
+      c.providerId ?? "cue",
+      c.accountUuid,
+      c.activeTopicId ?? "",
+      c.activeTopicTitle ?? "",
+      sidebarChatsBrief(c.messages),
+    ]),
+  ]);
+}
+
+const sidebarSnapshotSigCache = new WeakMap<ManagerSnapshot, string>();
+
+function sidebarSnapshotSignature(snap: ManagerSnapshot | null): string {
+  if (!snap) return "null";
+  const hit = sidebarSnapshotSigCache.get(snap);
+  if (hit !== undefined) return hit;
+  const next = computeSidebarSnapshotSignature(snap);
+  sidebarSnapshotSigCache.set(snap, next);
+  return next;
+}
+
 export function Sidebar() {
-  const snapshot = useStore((s) => s.snapshot);
+  const snapshot = useStore(
+    (s) => s.snapshot,
+    (a, b) => a === b || sidebarSnapshotSignature(a) === sidebarSnapshotSignature(b)
+  );
   const platformFilter = useStore((s) => s.platformFilter);
   const splitMode = useStore((s) => s.splitMode);
   const splitSlots = useStore((s) => s.splitSlots);

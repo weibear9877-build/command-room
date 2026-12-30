@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as api from "../lib/ipc";
-import { acceptSnapshot, getReplyNotifyHideDetail, notifyInlineError, setReplyNotifyHideDetail, setState, useStore } from "../lib/store";
+import { acceptSnapshot, getReplyNotifyHideDetail, getState, notifyInlineError, setReplyNotifyHideDetail, setState, useStore } from "../lib/store";
 import { applyTheme } from "../lib/theme";
 import { requestLocalNotifyPermission } from "../lib/localNotify";
 import { getLanguage, setLanguage, t } from "../i18n";
@@ -127,16 +127,69 @@ function IosNotifySub() {
   );
 }
 
+// v39.7.1：iOS 界面缩放 70%–150% 无极滑块（步长 1%，可任意非整数百分比如 73% / 117% / 149%）。
+const IOS_ZOOM_MIN = 70;
+const IOS_ZOOM_MAX = 150;
+function clampIosZoom(raw: number): number {
+  if (!Number.isFinite(raw)) return 100;
+  return Math.max(IOS_ZOOM_MIN, Math.min(IOS_ZOOM_MAX, Math.round(raw)));
+}
+
 // v37：iOS 常规子页（界面语言 / 界面缩放 / 协议聊天字体；已彻底移除电脑端专属项与指纹内核）
 function IosGeneralSub() {
   const snapshot = useStore((s) => s.snapshot);
   const settings = snapshot?.settings;
   const [language, setLang] = useState(getLanguage());
-  const [zoom, setZoom] = useState(Number(settings?.uiZoomPercent ?? 100));
+  const [zoom, setZoom] = useState(() => clampIosZoom(Number(settings?.uiZoomPercent ?? 100)));
+  const committedRef = useRef(clampIosZoom(Number(settings?.uiZoomPercent ?? 100)));
+  const previewingRef = useRef(false);
+  const savedSnapshotRef = useRef<import("../types").ManagerSnapshot | null>(null);
 
   useEffect(() => {
-    if (settings) setZoom(Number(settings.uiZoomPercent ?? 100));
+    const next = clampIosZoom(Number(settings?.uiZoomPercent ?? 100));
+    setZoom(next);
+    if (!previewingRef.current) committedRef.current = next;
   }, [settings?.uiZoomPercent]);
+
+  // v39.7.1：拖动中实时预览——只在前端把 uiZoomPercent 写进当前快照（App 根容器立即按新比例缩放），不落盘。
+  const previewZoom = (raw: number) => {
+    const v = clampIosZoom(raw);
+    setZoom(v);
+    previewingRef.current = true;
+    const cur = getState().snapshot;
+    if (!cur) return;
+    if (savedSnapshotRef.current === null) savedSnapshotRef.current = cur;
+    if (Number(cur.settings?.uiZoomPercent ?? 100) === v) return;
+    setState({ snapshot: { ...cur, settings: { ...cur.settings, uiZoomPercent: v } } });
+  };
+
+  // 松手 / 键盘调整结束 / 失焦：调用 api.setUiZoom(v, true) 落盘保存（只在值变化时调一次）。
+  const commitZoom = (raw: number) => {
+    const v = clampIosZoom(raw);
+    if (v === committedRef.current) {
+      previewingRef.current = false;
+      savedSnapshotRef.current = null;
+      return;
+    }
+    committedRef.current = v;
+    void api
+      .setUiZoom(v, true)
+      .then((snap) => {
+        previewingRef.current = false;
+        savedSnapshotRef.current = null;
+        acceptSnapshot(snap);
+      })
+      .catch((err) => {
+        // 保存失败：回滚预览到上次已保存的快照 / 数值，避免界面停在一个并未保存的比例上。
+        previewingRef.current = false;
+        const restore = savedSnapshotRef.current;
+        savedSnapshotRef.current = null;
+        committedRef.current = clampIosZoom(Number(restore?.settings?.uiZoomPercent ?? 100));
+        setZoom(committedRef.current);
+        if (restore) acceptSnapshot(restore);
+        notifyInlineError(err);
+      });
+  };
 
   return (
     <div className="settings-pane ios-settings-sub">
@@ -158,20 +211,25 @@ function IosGeneralSub() {
             <option value="en">English</option>
           </select>
         </div>
-        <div className="kv-row">
+        <div className="kv-row ios-zoom-row">
           <span className="kv-label">{t("界面缩放")}</span>
-          <Segmented
-            ariaLabel={t("界面缩放")}
-            value={zoom}
-            onChange={(v) => {
-              setZoom(v);
-              void api
-                .setUiZoom(v, true)
-                .then(acceptSnapshot)
-                .catch((err) => notifyInlineError(err));
-            }}
-            options={[80, 90, 100, 110, 125].map((v) => ({ value: v, label: `${v}%` }))}
-          />
+          <div className="ios-zoom-control">
+            <input
+              className="range ios-zoom-range"
+              type="range"
+              min={IOS_ZOOM_MIN}
+              max={IOS_ZOOM_MAX}
+              step={1}
+              value={zoom}
+              aria-label={t("界面缩放")}
+              onChange={(ev) => previewZoom(Number(ev.currentTarget.value))}
+              onPointerUp={(ev) => commitZoom(Number(ev.currentTarget.value))}
+              onTouchEnd={(ev) => commitZoom(Number(ev.currentTarget.value))}
+              onKeyUp={(ev) => commitZoom(Number(ev.currentTarget.value))}
+              onBlur={(ev) => commitZoom(Number(ev.currentTarget.value))}
+            />
+            <span className="ios-zoom-value">{zoom}%</span>
+          </div>
         </div>
       </div>
       <ProtoFontCard collapsible />
@@ -210,7 +268,7 @@ function IosAboutSub() {
     <div className="ios-settings-about">
       <img src="/logos/app-logo.png" alt="" draggable={false} />
       <div className="ios-settings-about-name">Alan</div>
-      <div className="ios-settings-about-ver">v39.7</div>
+      <div className="ios-settings-about-ver">v39.7.1</div>
       <div>{t("iOS 纯协议版 · 消息 / 通讯录 / 同步 / 设置")}</div>
     </div>
   );
@@ -290,7 +348,7 @@ export function IosSettingsPane({
       <div className="ios-settings-card">
         <button type="button" className="ios-cell" onClick={() => onSub("about")}>
           <span className="ios-cell-label">{t("关于 Alan")}</span>
-          <span className="ios-cell-value">v39.7</span>
+          <span className="ios-cell-value">v39.7.1</span>
           <Icon name="chevron-right" size={15} strokeWidth={2.2} className="ios-cell-arrow" />
         </button>
       </div>

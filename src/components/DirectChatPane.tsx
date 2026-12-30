@@ -158,6 +158,43 @@ export function DirectChatPane({
   // v35.2：按回车发送时先乐观上屏的用户气泡（id 以 optimistic- 开头），后端 acceptSnapshot
   // 返回正式消息后对齐正式 ID；发送失败则回滚移除。
   const [optimistic, setOptimistic] = useState<GroupChatMessage[]>([]);
+  // v39.7.1：整个协议会话窗口（含聊天区任意位置）拖入本地文件 → 交给本面板自己的 Composer 作为待发附件。
+  const composerDropRef = useRef<((files: File[]) => void) | null>(null);
+  const [dragFilesOver, setDragFilesOver] = useState(false);
+  const dragDepthRef = useRef(0);
+  const paneDragHasFiles = (ev: React.DragEvent) => Boolean(ev.dataTransfer?.types?.includes("Files"));
+  const onPaneDragEnter = (ev: React.DragEvent) => {
+    if (!paneDragHasFiles(ev)) return;
+    dragDepthRef.current += 1;
+    if (!dragFilesOver) setDragFilesOver(true);
+  };
+  const onPaneDragOver = (ev: React.DragEvent) => {
+    if (!paneDragHasFiles(ev)) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = "copy";
+  };
+  const onPaneDragLeave = (ev: React.DragEvent) => {
+    if (!paneDragHasFiles(ev)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0 && dragFilesOver) setDragFilesOver(false);
+  };
+  const onPaneDrop = (ev: React.DragEvent) => {
+    if (!paneDragHasFiles(ev)) return;
+    dragDepthRef.current = 0;
+    if (dragFilesOver) setDragFilesOver(false);
+    const target = ev.target as Element | null;
+    // 落在 .composer 上时由 Composer 自己处理（它已 preventDefault），这里只收尾拖拽高亮，绝不重复添加。
+    if (ev.defaultPrevented || (target && typeof target.closest === "function" && target.closest(".composer"))) return;
+    ev.preventDefault();
+    const fl = ev.dataTransfer?.files;
+    if (fl && fl.length > 0) composerDropRef.current?.(Array.from(fl));
+  };
+  const paneDropProps = {
+    onDragEnter: onPaneDragEnter,
+    onDragOver: onPaneDragOver,
+    onDragLeave: onPaneDragLeave,
+    onDrop: onPaneDrop,
+  };
   // v35.5：发送瞬间秒出的 AI「思考中…」占位气泡（id 以 optimistic-thinking- 开头）；
   // 后端真实快照（正式用户气泡 + AI 思考/回复气泡）到达时无缝接管，发送失败一起回滚。
   const [thinkingPlaceholder, setThinkingPlaceholder] = useState<{ id: string; userText: string } | null>(null);
@@ -640,6 +677,7 @@ export function DirectChatPane({
         quote={quote}
         onCancelQuote={cancelQuote}
         mentionCandidates={mentionCandidates}
+        dropHandlerRef={composerDropRef}
         onSend={doSend}
         onError={(m) => setStageError(m)}
       />
@@ -648,7 +686,12 @@ export function DirectChatPane({
 
   if (compact) {
     return (
-      <div className="direct-pane compact" data-direct-provider={acc.providerId} data-cue-uuid={acc.uuid}>
+      <div
+        className={`direct-pane compact${dragFilesOver ? " is-drag-over" : ""}`}
+        data-direct-provider={acc.providerId}
+        data-cue-uuid={acc.uuid}
+        {...paneDropProps}
+      >
         {body}
       </div>
     );
@@ -661,7 +704,12 @@ export function DirectChatPane({
   }`;
 
   return (
-    <div className="direct-pane" data-direct-provider={acc.providerId} data-cue-uuid={acc.uuid}>
+    <div
+      className={`direct-pane${dragFilesOver ? " is-drag-over" : ""}`}
+      data-direct-provider={acc.providerId}
+      data-cue-uuid={acc.uuid}
+      {...paneDropProps}
+    >
       {platform === "ios" ? (
         <header className="pane-header ios-chat-header">
           <button type="button" className="ios-chat-back" onClick={() => closeIosChat()} aria-label={t("返回")}>

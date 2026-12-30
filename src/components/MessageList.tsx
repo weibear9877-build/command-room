@@ -51,7 +51,31 @@ import { t, tBackend } from "../i18n";
 
 export type { QuotedMessage };
 
-const CHAT_PAGE_SIZE = 100;
+// v39.7.1：单个打开的会话窗口首屏只取最近 30 条，往上滑自动每次再加载更早 30 条（绝不删历史）。
+const CHAT_PAGE_SIZE = 30;
+
+// v39.7.1：旧版（v39.3 之前）已入库的二进制附件乱码折叠——仅展示层把命中的超长二进制代码块
+// 替换为一句简短提示；不改动消息原文 / 本地库数据，复制、引用仍按原文。
+const LEGACY_BINARY_FENCE_EXTS = new Set(["docx", "doc", "xlsx", "xls", "pptx", "ppt", "zip", "rar", "7z", "pdf"]);
+function foldLegacyBinaryGarbage(raw: string): string {
+  if (!raw || raw.length < 400 || !raw.includes("```")) return raw;
+  let changed = false;
+  const out = raw.replace(/```([A-Za-z0-9_+-]{1,12})[^\n]*\n([\s\S]*?)(?:```|$)/g, (whole, ext: string, body: string) => {
+    if (!LEGACY_BINARY_FENCE_EXTS.has(String(ext || "").toLowerCase())) return whole;
+    if (body.length < 200) return whole;
+    const controlHits = body.match(/[\u0000-\u0008\u000e-\u001f\ufffd]/g)?.length ?? 0;
+    const looksBinary =
+      controlHits > 20 ||
+      /\ufffd{2,}/.test(body) ||
+      (/PK/.test(body.slice(0, 80)) &&
+        /\[Content_Types\]\.xml|word\/document\.xml|xl\/workbook\.xml|ppt\/presentation\.xml/.test(body));
+    if (!looksBinary) return whole;
+    changed = true;
+    return "```text\n[旧版历史二进制附件乱码已折叠]\n```";
+  });
+  return changed ? out : raw;
+}
+
 // v39.2：iOS 长按气泡判定（460ms；手指移动超过 9px 立即取消，不干扰正常上下滚动）
 const LONG_PRESS_MS = 460;
 const LONG_PRESS_MOVE_TOLERANCE = 9;
@@ -676,9 +700,9 @@ const MessageBubble = React.memo(function MessageBubble({
                 </div>
               ) : null}
               {parsedQuote ? (
-                parsedQuote.rest.trim() ? <div className="msg-text">{renderMarkdown(parsedQuote.rest)}</div> : null
+                parsedQuote.rest.trim() ? <div className="msg-text">{renderMarkdown(foldLegacyBinaryGarbage(parsedQuote.rest))}</div> : null
               ) : fullText ? (
-                <div className="msg-text">{renderMarkdown(rawContent)}</div>
+                <div className="msg-text">{renderMarkdown(foldLegacyBinaryGarbage(rawContent))}</div>
               ) : null}
             </div>
           ) : null}
@@ -880,7 +904,7 @@ const MessageBubble = React.memo(function MessageBubble({
           onClickCapture={handleClickCapture}
           onClick={handleBubbleClick}
         >
-          {displayContent.trim() ? <div className="msg-text">{renderMarkdown(displayContent)}</div> : null}
+          {displayContent.trim() ? <div className="msg-text">{renderMarkdown(foldLegacyBinaryGarbage(displayContent))}</div> : null}
           {media.length > 0 ? (
             <div className="msg-media">
               {media.map((m, i) => (
@@ -1259,6 +1283,12 @@ export function MessageList({
   const atBottomRef = useRef(true);
   const prevCountRef = useRef(0);
   const prevTailRef = useRef("");
+  // v39.7.1：往上滚到顶部自动加载更早 30 条——用 ref 指向最新的 loadOlder，避免 onScroll 闭包拿到旧状态。
+  const loadOlderRef = useRef<() => void>(() => {});
+  // v39.7.1：会话切换 / 新消息到达后的「短窗口补帧贴底」——期间若用户主动上滚会立即取消。
+  const ownerForPinRef = useRef(owner);
+  const lastScrollTopRef = useRef(0);
+  const pinUntilRef = useRef(0);
 
   const isIos = snapshot.platform === "ios";
   // v39.2：气泡菜单（选择 · 复制 · 引用）与 iOS 选字态——全部是 MessageList 本地状态，绝不重建 ManagerSnapshot。
@@ -1412,13 +1442,19 @@ export function MessageList({
   }, [isIos, readRevealId]);
 
   // reset pagination when switching chat / topic
-  useEffect(() => {
+  // v39.7.1：改为 useLayoutEffect——必须比下面的贴底 useLayoutEffect 先执行，切会话（含 Hark 首次进入）时先把
+  // atBottomRef 重置为 true，首帧才能稳稳滚到最底部最新消息（原先 useEffect 晚一拍，刚切过去会停在半中间）。
+  useLayoutEffect(() => {
     if (ownerRef.current !== owner) {
       ownerRef.current = owner;
       setVisibleLimit(CHAT_PAGE_SIZE);
       setOlder([]);
       setOlderCursor(historyStart);
       atBottomRef.current = true;
+      prevCountRef.current = 0;
+      prevTailRef.current = "";
+      pinUntilRef.current = Date.now() + 900;
+      lastScrollTopRef.current = 0;
       setMenu(null);
       setSelectingId(null);
       setReadRevealId(null);
@@ -1490,6 +1526,8 @@ export function MessageList({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    const ownerChanged = ownerForPinRef.current !== owner;
+    ownerForPinRef.current = owner;
     const prevCount = prevCountRef.current;
     prevCountRef.current = filtered.length;
     const tailId = tailMsg?.id ?? "";
@@ -1497,16 +1535,53 @@ export function MessageList({
     const prevTail = prevTailRef.current;
     prevTailRef.current = tailKey;
     const tailGrew = prevTail !== "" && prevTail.split(":")[0] === tailId && prevTail !== tailKey;
-    if (filtered.length > prevCount || atBottomRef.current || tailGrew) {
+    const isNewArrival = filtered.length > prevCount;
+    if (ownerChanged || isNewArrival || atBottomRef.current || tailGrew) {
       el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
       atBottomRef.current = true;
+      // v39.7.1：贴底补帧——电脑端 content-visibility: auto 的占位估算、首帧 Markdown / 附件 / 字体排版
+      // 都可能让本帧 scrollHeight 偏小；连续两帧 rAF + 短窗口定时用最新 scrollHeight 再补贴底，
+      // 会话首次进入（含 Hark）与新发送气泡都不会停在半中间 / 被输入框遮住。
+      // 仅在仍贴底（或补帧窗口内且用户没有主动上滚）时执行，绝不打断用户翻历史。
+      pinUntilRef.current = Date.now() + 700;
+      let cancelled = false;
+      let raf2: number | null = null;
+      const timers: number[] = [];
+      const pinIfStick = () => {
+        if (cancelled) return;
+        if (!atBottomRef.current && Date.now() > pinUntilRef.current) return;
+        const box = scrollRef.current;
+        if (!box) return;
+        box.scrollTop = box.scrollHeight;
+        lastScrollTopRef.current = box.scrollTop;
+        atBottomRef.current = true;
+      };
+      const raf1 = requestAnimationFrame(() => {
+        pinIfStick();
+        raf2 = requestAnimationFrame(pinIfStick);
+      });
+      for (const ms of [80, 200, 420]) timers.push(window.setTimeout(pinIfStick, ms));
+      return () => {
+        cancelled = true;
+        cancelAnimationFrame(raf1);
+        if (raf2 !== null) cancelAnimationFrame(raf2);
+        for (const id of timers) window.clearTimeout(id);
+      };
     }
   }, [filtered.length, owner, typingRow, tailMsg?.id, tailLen, tailStatus]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+    const movingUp = el.scrollTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = el.scrollTop;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    atBottomRef.current = dist <= 80;
+    // 用户在贴底补帧窗口内主动往上翻 → 立即取消补帧，绝不把用户拉回底部。
+    if (movingUp && dist > 80) pinUntilRef.current = 0;
+    // v39.7.1：往上滚到接近顶部时自动加载更早 30 条（可滚动且仍有更早历史才触发，由 loadOlderRef 判断）。
+    if (el.scrollTop <= 24 && el.scrollHeight > el.clientHeight + 40) loadOlderRef.current();
   }, []);
 
   // v37：iOS 键盘弹起 / 收起时可视视口高度变化——原本贴在底部的消息列表继续贴着最新消息，
@@ -1591,6 +1666,12 @@ export function MessageList({
     } finally {
       setLoadingOlder(false);
     }
+  };
+
+  // v39.7.1：把「是否自动加载更早 30 条」的判断挂到 ref 上（onScroll 里调用，总是读到最新状态）。
+  loadOlderRef.current = () => {
+    if (loadingOlder || remainingOlder <= 0) return;
+    void loadOlder();
   };
 
   // v39.2：按 msg id 拿到该气泡的 DOM（选字 / 判断选区都只认这一条气泡）

@@ -934,8 +934,68 @@ function IosProtocolOnlyStage({ acc, provider, snapshot }: { acc: AccountRecord;
 }
 
 // ---------- main stage ----------
+// v39.7.1：舞台快照轻量签名——只包含 Stage 自身与当前聊天窗真正读取的字段：
+// 平台 / 设置 / 平台列表 / 账号 / 代理池 / 账号错误 / 等待中的授权账号 / 当前群聊完整记录 /
+// 当前账号（含切号目标）的直聊记录与输入状态；后台其它会话的流式吐字与无关消息体变化不改变签名，Stage 不重绘。
+function computeStageSnapshotSignature(snap: ManagerSnapshot): string {
+  const gid = snap.activeGroupId;
+  const activeGroup = gid ? snap.groupChats.find((g) => g.id === gid) ?? null : null;
+  const focusKeys = new Set<string>();
+  for (const k of [snap.activeAccount, snap.switchingAccount]) {
+    if (k) focusKeys.add(`${k.providerId}:${k.uuid}`);
+  }
+  const cueChats = (snap.cueDirectChats ?? []).map((c) => {
+    const key = `${c.providerId ?? "cue"}:${c.accountUuid}`;
+    if (focusKeys.has(key)) return c;
+    return [
+      c.providerId ?? "cue",
+      c.accountUuid,
+      c.activeTopicId ?? "",
+      c.activeTopicTitle ?? "",
+      c.messages?.length ?? 0,
+      c.archivedTopics?.length ?? 0,
+    ];
+  });
+  return JSON.stringify([
+    snap.platform,
+    snap.activeAccount,
+    snap.switchingAccount,
+    gid ?? "",
+    activeGroup,
+    cueChats,
+    snap.historyStarts ?? null,
+    snap.cueStreamTyping ?? null,
+    snap.settings,
+    snap.providers,
+    snap.accounts,
+    snap.proxyPools ?? [],
+    snap.accountErrors ?? [],
+    snap.customProviders ?? [],
+    snap.cueBrowserWaitingUuid ?? "",
+    snap.harkBrowserWaitingUuid ?? "",
+    snap.dotBrowserWaitingUuid ?? "",
+    snap.dotOauthAuthorizeUrl ?? "",
+    snap.geminiBrowserWaitingUuid ?? "",
+    snap.pickleBrowserWaitingUuid ?? "",
+  ]);
+}
+
+const stageSnapshotSigCache = new WeakMap<ManagerSnapshot, string>();
+
+function stageSnapshotSignature(snap: ManagerSnapshot | null): string {
+  if (!snap) return "null";
+  const hit = stageSnapshotSigCache.get(snap);
+  if (hit !== undefined) return hit;
+  const next = computeStageSnapshotSignature(snap);
+  stageSnapshotSigCache.set(snap, next);
+  return next;
+}
+
 export function Stage() {
-  const snapshot = useStore((s) => s.snapshot);
+  const snapshot = useStore(
+    (s) => s.snapshot,
+    (a, b) => a === b || stageSnapshotSignature(a) === stageSnapshotSignature(b)
+  );
   const splitMode = useStore((s) => s.splitMode);
   const detailDrawerOpen = useStore((s) => s.detailDrawerOpen);
   const stageCleared = useStore((s) => s.stageCleared);

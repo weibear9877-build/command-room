@@ -100,6 +100,9 @@ export interface ComposerProps {
   onCancelQuote?: () => void;
   /** v39.6.5：输入 @ 时弹出的候选成员列表（普通群聊 / Cue 群聊共用）。 */
   mentionCandidates?: MentionCandidate[];
+  /** v39.7.1：外层聊天面板把「任意位置拖入的本地文件」交给当前输入框——由 Composer 在这里登记 addFiles 处理函数
+   *  （按面板实例隔离，分屏多开时绝不会串到另一个账号的输入框）。 */
+  dropHandlerRef?: { current: ((files: File[]) => void) | null };
   onSend: (text: string, attachments: DirectUploadAttachment[]) => void | Promise<void>;
   onError?: (message: string) => void;
 }
@@ -115,10 +118,15 @@ function joinDictationText(base: string, recognized: string): string {
   return base + recognized;
 }
 
-export function Composer({ draftKey, providerId, placeholder, sending, compact, disabled, isIos, quote, onCancelQuote, mentionCandidates, onSend, onError }: ComposerProps) {
+export function Composer({ draftKey, providerId, placeholder, sending, compact, disabled, isIos, quote, onCancelQuote, mentionCandidates, dropHandlerRef, onSend, onError }: ComposerProps) {
   const [text, setText] = useState(() => draftTexts[draftKey] ?? "");
   const [files, setFiles] = useState<DraftFile[]>(() => draftFiles[draftKey] ?? []);
   const [listening, setListening] = useState(false);
+  // v39.7.1：附件读取中计数（拖拽 / 粘贴 / + 选文件不卡 UI；读取中显示提示，发送前先等读取完成）。
+  const [readingCount, setReadingCount] = useState(0);
+  const readingCountRef = useRef(0);
+  const readingTasksRef = useRef<Promise<void>[]>([]);
+  const submitGateRef = useRef(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -393,37 +401,78 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
 
   // v39.3：拖入 / + 选择 / 粘贴（Ctrl+V / iOS 长按粘贴）全部走这一套；每个文件独立 await 后再合并到最新草稿，
   // 避免并发添加时互相覆盖，也避免 files+items 重复或超 6 个上限。
+  // v39.7.1：拖拽 / 复制文件不卡——先让出一帧把刚松手/粘贴的 UI 渲染出来，再逐个让出事件循环读取；
+  // 每个文件读完都基于最新的 draftFiles 合并，期间在输入框上方显示「读取中…」，发送前会等读取完成防止漏发。
   const addFiles = async (incoming: File[]) => {
     if (!incoming.length) return;
     if ((draftFiles[draftKey] ?? []).length >= 6) {
       onError?.(t("最多附加 6 个文件"));
       return;
     }
+    const yieldFrame = () => new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+    await yieldFrame();
+    const batchStart = readingTasksRef.current.length;
     for (const file of incoming) {
       if ((draftFiles[draftKey] ?? []).length >= 6) break;
-      try {
-        if (file.size > 50 * 1024 * 1024) {
-          onError?.(t("「{0}」超过 50MB，已跳过", file.name));
-          continue;
+      readingCountRef.current += 1;
+      setReadingCount(readingCountRef.current);
+      const task = (async () => {
+        try {
+          if (file.size > 50 * 1024 * 1024) {
+            onErrorRef.current?.(t("「{0}」超过 50MB，已跳过", file.name));
+            return;
+          }
+          // 逐个文件之间再让出一帧事件循环，多个大文件也不把 UI 卡死。
+          await yieldFrame();
+          const next = await buildDraftFile(file, providerId);
+          const latest = draftFiles[draftKey] ?? [];
+          if (latest.length >= 6) return;
+          updateFiles([...latest, next]);
+        } catch {
+          onErrorRef.current?.(t("读取文件「{0}」失败", file.name));
+        } finally {
+          readingCountRef.current = Math.max(0, readingCountRef.current - 1);
+          setReadingCount(readingCountRef.current);
         }
-        const next = await buildDraftFile(file, providerId);
-        const latest = draftFiles[draftKey] ?? [];
-        if (latest.length >= 6) break;
-        updateFiles([...latest, next]);
-      } catch {
-        onError?.(t("读取文件「{0}」失败", file.name));
-      }
+      })();
+      readingTasksRef.current.push(task);
     }
+    // 本批读取任务全部完成后，从「读取中」队列里移除（submit 只需等待仍在读取中的任务）。
+    const batch = readingTasksRef.current.slice(batchStart);
+    void Promise.all(batch).then(() => {
+      readingTasksRef.current = readingTasksRef.current.filter((t) => !batch.includes(t));
+    });
   };
 
+  // v39.7.1：把「拖入文件 → 加入待发附件」的处理函数登记到外层传入的 ref（每次渲染刷新，始终指向最新的 addFiles）。
+  useEffect(() => {
+    if (!dropHandlerRef) return;
+    dropHandlerRef.current = (incoming: File[]) => {
+      void addFiles(incoming);
+    };
+    return () => {
+      dropHandlerRef.current = null;
+    };
+  });
+
   const submit = async () => {
-    if (sending || disabled) return;
+    if (sending || disabled || submitGateRef.current) return;
     // v39：点发送时先收尾正在进行的语音听写，并把最新识别结果落进草稿再读取。
     flushVoiceText();
     if (listeningRef.current) {
       listeningRef.current = false;
       setListening(false);
       void stopVoiceDictation().catch(() => {});
+    }
+    // v39.7.1：还有附件正在读取中 → 先等全部读取完成再发送，避免漏发附件（期间防止重复点击发送）。
+    if (readingCountRef.current > 0) {
+      submitGateRef.current = true;
+      try {
+        await Promise.all(readingTasksRef.current.slice());
+      } finally {
+        submitGateRef.current = false;
+      }
+      if (sending || disabled) return;
     }
     const base = (draftTexts[draftKey] ?? "").trim();
     const picked = draftFiles[draftKey] ?? [];
@@ -479,6 +528,7 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
       onDrop={(ev) => {
         const fl = ev.dataTransfer?.files;
         if (fl && fl.length > 0) {
+          // v39.7.1：ev.preventDefault() 会随冒泡告知外层聊天面板「已由输入框处理」，避免同一批文件被添加两次。
           ev.preventDefault();
           void addFiles(Array.from(fl));
         }
@@ -516,8 +566,14 @@ export function Composer({ draftKey, providerId, placeholder, sending, compact, 
           </button>
         </div>
       ) : null}
-      {files.length > 0 ? (
+      {files.length > 0 || readingCount > 0 ? (
         <div className="composer-tray">
+          {readingCount > 0 ? (
+            <span className="composer-chip composer-reading-chip" role="status" aria-live="polite">
+              <span className="composer-chip-name">{t("读取中…")}</span>
+              <span>{readingCount}</span>
+            </span>
+          ) : null}
           {files.map((f) => (
             <span key={f.id} className="composer-chip" title={f.name}>
               <span className="composer-chip-name">{f.name}</span>
