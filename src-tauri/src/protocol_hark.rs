@@ -1589,21 +1589,24 @@ async fn upload_hark_attachments(
 /// 不再把 idle_deadline 每轮续期 60s~75s 拖到 120s 硬超时。
 const HARK_SILENT_COMPLETE_SECS: u64 = 7;
 
-/// v39.7.3：用于判断 Hark 本轮消息是否有新文本增长 / 新状态变化的轻量签名（内容长度、job_status、
-/// 流式标记、附件数、待审批、错误任一变化都算「有新进展」）。
-fn hark_messages_progress_sig(messages: &HashMap<String, HarkMsgState>) -> String {
+/// v39.7.4：只盯「本轮新出现的助手消息」（排除发送前就存在的 before_ids / 历史基线与动态基线 dynamic_before_ids）
+/// 的正文长度与附件 / artifact 数量——旧历史消息或 job_status / is_streaming 抖动不再计入签名，
+/// 确保本轮回复吐完后 7 秒静默必定落 Done。
+fn hark_messages_progress_sig(
+  messages: &HashMap<String, HarkMsgState>,
+  before_ids: &HashSet<String>,
+  dynamic_before_ids: &HashSet<String>,
+) -> String {
   let mut parts: Vec<String> = messages
     .values()
+    .filter(|m| m.role.eq_ignore_ascii_case("assistant"))
+    .filter(|m| !before_ids.contains(&m.id) && !dynamic_before_ids.contains(&m.id))
     .map(|m| {
       format!(
-        "{}:{}:{}:{}:{}:{}:{}",
+        "{}:{}:{}",
         m.id,
         m.content.chars().count(),
-        m.job_status,
-        if m.is_streaming { 1 } else { 0 },
-        m.artifacts.len() + m.attachments.len(),
-        if m.pending_approval.is_some() { 1 } else { 0 },
-        m.error.as_deref().map(str::len).unwrap_or(0)
+        m.artifacts.len() + m.attachments.len()
       )
     })
     .collect();
@@ -1700,14 +1703,7 @@ async fn poll_hark_reply(
       }
     }
 
-    // v39.7.3：记录本轮消息快照签名——只要有新字符 / 新状态 / 新附件 / 新审批变化就重置静默计时。
-    let progress_sig = hark_messages_progress_sig(&messages);
-    if progress_sig != last_progress_sig {
-      last_progress_sig = progress_sig;
-      last_progress_at = Instant::now();
-    }
-
-    // v39.7.2：若发送前 pre_poll 失败（没有历史基线），首帧把所有「发送前就已在会话里的旧消息」统一记入排除集
+    // v39.7.3：若发送前 pre_poll 失败（没有历史基线），首帧把所有「发送前就已在会话里的旧消息」统一记入排除集
     // （包括仍残留 streaming/running 的旧气泡——旧「输入中…」若也被当候选，会永远 any_active 阻塞本轮新回复与附件解析）；
     // 仅发送时指定的 responseMessageId 与首帧之后新出现的助手消息才可被认领。
     if !effective_pre_poll_ok && got_poll_snapshot {
@@ -1730,6 +1726,14 @@ async fn poll_hark_reply(
       if !fallback_allowed_ids.is_empty() {
         effective_pre_poll_ok = true;
       }
+    }
+
+    // v39.7.4：记录本轮新助手消息的快照签名（在基线更新之后计算，确保排除全部旧消息）——
+    // 只有本轮新消息的正文长度 / 附件数量变化才重置静默计时，7 秒静默必落 Done。
+    let progress_sig = hark_messages_progress_sig(&messages, before_ids, &dynamic_before_ids);
+    if progress_sig != last_progress_sig {
+      last_progress_sig = progress_sig;
+      last_progress_at = Instant::now();
     }
 
     let allow_unchanged = started_at.elapsed() >= Duration::from_secs(15);
