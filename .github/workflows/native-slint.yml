@@ -64,7 +64,8 @@ jobs:
           if [ ! -f "$MAKENSIS" ]; then
             choco install nsis -y --no-progress
           fi
-          "$MAKENSIS" /V2 crates/alan-slint/installer.nsi
+          # Git Bash (MSYS) 会把 /V2 误当路径转换：需关闭路径转换
+          MSYS_NO_PATHCONV=1 "$MAKENSIS" /V2 crates/alan-slint/installer.nsi
           ls -la out
 
       - name: Verify PE import table (no WebView2Loader.dll / no Tauri runtime)
