@@ -83,13 +83,14 @@ pub fn update_geometry_from_ui(ui: &MainWindow) {
   set_scale(scale);
   let size = win.size();
   let pos = win.position();
-  // Slint 1.19 的 Window::size() / position() 返回的已经是逻辑像素（LogicalSize / LogicalPosition），
-  // 高 DPI 下绝不能再除一次 scale，否则 125% 屏会得到 80% 的错误几何。
+  // Slint 1.19 的 Window::size() / position() 返回的是物理像素（与 main.rs 12) 节拍里按物理像素上报 core 一致）；
+  // 这里统一除以 scale 换算成逻辑像素再存 SIZE_LOGICAL / POS_LOGICAL，避免高 DPI（125%/150%）下窗口几何偏大、错位。
+  let sf = scale as f64;
   if let Ok(mut s) = SIZE_LOGICAL.lock() {
-    *s = (size.width as f64, size.height as f64);
+    *s = (size.width as f64 / sf, size.height as f64 / sf);
   }
   if let Ok(mut p) = POS_LOGICAL.lock() {
-    *p = (pos.x as f64, pos.y as f64);
+    *p = (pos.x as f64 / sf, pos.y as f64 / sf);
   }
   MAXIMIZED.store(win.is_maximized(), Ordering::SeqCst);
   MINIMIZED.store(win.is_minimized(), Ordering::SeqCst);
@@ -391,7 +392,7 @@ pub fn acquire_single_instance() -> SingleInstanceState {
 pub fn activate_existing_window() {
   unsafe {
     let mut hwnd = HWND::default();
-    for title in ["Alan Slint V1.1", "Alan Slint V1"] {
+    for title in ["Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
       let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
       if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), windows::core::PCWSTR(wide.as_ptr())) {
         if !h.0.is_null() {
@@ -415,11 +416,11 @@ pub fn activate_existing_window() {
 /// 旧版 Alan 正在运行时给出原生提示（release 版是 windows 子系统，没有控制台）。
 pub fn show_legacy_running_warning() {
   unsafe {
-    let text: Vec<u16> = "检测到旧版 Alan（v39.7.x）正在运行。\n\n为避免两个版本同时读写同一份账号数据（%APPDATA%\\com.commandroom.app），\n请先完全退出旧版 Alan（托盘 → 退出），再启动 Alan Slint V1.1。"
+    let text: Vec<u16> = "检测到旧版 Alan（v39.7.x）正在运行。\n\n为避免两个版本同时读写同一份账号数据（%APPDATA%\\com.commandroom.app），\n请先完全退出旧版 Alan（托盘 → 退出），再启动 Alan Slint V1.1.1。"
       .encode_utf16()
       .chain(std::iter::once(0))
       .collect();
-    let cap: Vec<u16> = "Alan Slint V1.1".encode_utf16().chain(std::iter::once(0)).collect();
+    let cap: Vec<u16> = "Alan Slint V1.1.1".encode_utf16().chain(std::iter::once(0)).collect();
     let _ = MessageBoxW(
       None,
       windows::core::PCWSTR(text.as_ptr()),

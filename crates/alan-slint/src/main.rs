@@ -176,7 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // 5) Slint 主窗
   let ui = MainWindow::new()?;
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1.1"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1.1"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]
@@ -355,8 +355,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => false,
       };
       if changed && frame_installed_timer.load(Ordering::SeqCst) {
-        // Window::size()/position() 是逻辑像素，上报 core 前统一换算为物理像素（与旧版 Tauri 的 PhysicalSize/Position 一致）
-        // Slint 1.19 的 Window::size()/position() 已是物理像素（winit PhysicalSize<u32> / PhysicalPosition<i32>）
+        // Slint 1.19 的 Window::size()/position() 已是物理像素（winit PhysicalSize<u32> / PhysicalPosition<i32>），
+        // 直接上报 core（与旧版 Tauri 的 PhysicalSize/Position 一致）；win32_frame 里存逻辑几何时会除以 scale。
         let phys_w = size.width.max(1);
         let phys_h = size.height.max(1);
         let phys_x = pos.x;
@@ -442,7 +442,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       .ok();
   }
 
-  // 14) 进入 Slint 事件循环
+  // 14) 进入 Slint 事件循环（V1.1.1 修复：此前漏掉这一行，程序会直接落到下面的退出清理并秒退）
+  //     run_event_loop_until_quit 在 quit_event_loop() 被调用（quit_app_ui_thread / 托盘退出 / 关闭请求）时返回，
+  //     随后正常执行下面的 drop(tray) 与后台收尾清理。
+  let _ = slint::run_event_loop_until_quit();
 
   // 退出：托盘图标随 tray 释放移除；等待后台收尾（最多 1.5s）后强制结束进程，绝不残留幽灵托盘/进程
   drop(tray);

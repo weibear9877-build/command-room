@@ -233,6 +233,8 @@ pub enum DlgAction {
   PoolRename(String),
   // ---- V1.1 收尾 ----
   PoolEditor(String),
+  // ---- V1.1.1 ----
+  MediaCacheList,
   CueAgentRename(String, String), // uuid, agent_uid
   CueAgentDelete(String, String), // uuid, agent_uid
   CueTabAdd(String),              // uuid
@@ -366,6 +368,17 @@ pub struct AppState {
   pub win_layout: Option<Value>,
   pub ui_prefs_json: String,
   pub ui_prefs_loaded: bool,
+  // ---- V1.1.1：UI-15 同步配置码二维码 / UI-32 协议缓存文件预览 ----
+  pub sync_qr_uri: String,
+  pub sync_qr_path: Option<PathBuf>,
+  pub cache_files: Vec<Value>,
+  pub cache_preview_file: String,
+  pub cache_preview_text: String,
+  pub cache_preview_img_path: Option<PathBuf>,
+  // ---- V1.1.1：流式文本缓存上限 + 刷 UI 节流 ----
+  pub stream_keys: Vec<String>,
+  pub stream_last_refresh: Option<Instant>,
+  pub stream_dirty: bool,
   // IX-17 本地通知聚合
   pub notify_batch: Vec<(String, String)>,
   pub notify_last: Option<Instant>,
@@ -526,6 +539,15 @@ impl AppState {
       win_layout: None,
       ui_prefs_json: String::new(),
       ui_prefs_loaded: false,
+      sync_qr_uri: String::new(),
+      sync_qr_path: None,
+      cache_files: Vec::new(),
+      cache_preview_file: String::new(),
+      cache_preview_text: String::new(),
+      cache_preview_img_path: None,
+      stream_keys: Vec::new(),
+      stream_last_refresh: None,
+      stream_dirty: false,
       notify_batch: Vec::new(),
       notify_last: None,
       notify_armed: false,
@@ -2341,6 +2363,8 @@ pub fn apply_snapshot(ctx: &Arc<AppCtx>, snap: Value) {
     }
   }
   st.snapshot = Some(snap);
+  // V1.1.1：快照里已不在 sending/streaming/queued 的消息（落盘 Done / 报错 / 停止）立即清掉对应流式缓存
+  prune_done_streams(&mut st);
   let _ = platform;
   st.prefs_dirty = true;
 }
@@ -4694,6 +4718,11 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
     let (xd_tab, xd_status, xd_mobile, xd_code, xd_busy) = (st.xd_tab.clone(), st.xd_status.clone(), st.xd_mobile.clone(), st.xd_code.clone(), st.xd_busy);
     let xd_qr_bytes = st.xd_qr_bytes.clone();
     let xd_qr_path = st.xd_qr_path.clone();
+    // V1.1.1：UI-15 同步二维码 / UI-32 协议缓存预览
+    let sync_qr_uri = st.sync_qr_uri.clone();
+    let sync_qr_path = st.sync_qr_path.clone();
+    let cache_preview_text = st.cache_preview_text.clone();
+    let cache_preview_img_path = st.cache_preview_img_path.clone();
     let (mascot_shape, mascot_face, mascot_color) = (st.mascot_shape, st.mascot_face, st.mascot_color.clone());
     let mascot_colors: Vec<(String, String)> = vec![
       ("#8c8c8c".into(), "官方灰".into()),
@@ -4758,6 +4787,31 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
       if let Ok(img) = slint::Image::load_from_path(p) {
         app.set_xd_qr_img(img);
       }
+    }
+    // V1.1.1 UI-15：同步配置码二维码（仅内容变化时重新加载 PNG）
+    if app.get_sync_qr_uri().as_str() != sync_qr_uri.as_str() {
+      app.set_sync_qr_uri(SharedString::from(sync_qr_uri));
+      let loaded = sync_qr_path
+        .as_ref()
+        .filter(|p| p.exists())
+        .and_then(|p| slint::Image::load_from_path(p).ok())
+        .unwrap_or_default();
+      app.set_sync_qr_img(loaded);
+    }
+    // V1.1.1 UI-32：协议缓存单文件预览（图片 / 文本）
+    app.set_cache_preview_text(SharedString::from(cache_preview_text));
+    let cp_src = cache_preview_img_path
+      .as_ref()
+      .map(|p| p.to_string_lossy().to_string())
+      .unwrap_or_default();
+    if app.get_cache_preview_src().as_str() != cp_src.as_str() {
+      app.set_cache_preview_src(SharedString::from(cp_src));
+      let loaded = cache_preview_img_path
+        .as_ref()
+        .filter(|p| p.exists())
+        .and_then(|p| slint::Image::load_from_path(p).ok())
+        .unwrap_or_default();
+      app.set_cache_preview_img(loaded);
     }
     app.set_wait_input(SharedString::from(wait_input_s));
     app.set_lang(SharedString::from(if lang_en { "en" } else { "zh" }));
@@ -6580,6 +6634,30 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       }
     });
   });
+  // ===== V1.1.1 UI-32：协议缓存预览弹窗「保存 / 分享」 =====
+  {
+    let ctx = Arc::clone(ctx);
+    ui.global::<App>().on_cache_preview_save(move || {
+      let fname = { let st = ctx.state.lock().unwrap(); st.cache_preview_file.clone() };
+      if fname.is_empty() {
+        return;
+      }
+      let ctx2 = Arc::clone(&ctx);
+      run_cmd(
+        &ctx2,
+        "save_cached_media_to_downloads",
+        json!({ "cacheFile": fname.clone(), "suggestedName": fname }),
+        move |ctx, res| match res {
+          Ok(v) => {
+            let p = v.as_str().unwrap_or("").to_string();
+            toast_on_ui(ctx, &format!("已保存到下载目录：{p}"));
+          }
+          Err(e) => toast_on_ui(ctx, &format!("保存失败：{}", e.chars().take(140).collect::<String>())),
+        },
+      );
+      refresh_now(&ctx2);
+    });
+  }
   // ===== C-12 / TL-18 Cue 标签页 =====
   {
     let ctx = Arc::clone(ctx);
@@ -7743,6 +7821,11 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_dlg_cancel(move || {
       {
         let mut st = ctx.state.lock().unwrap();
+        if st.dlg.kind == 9 {
+          st.cache_preview_text.clear();
+          st.cache_preview_img_path = None;
+          st.cache_preview_file.clear();
+        }
         st.dlg = DialogState::default();
         st.dlg_action = DlgAction::None;
       }
@@ -10340,8 +10423,164 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
   }
 }
 
+/// V1.1.1 UI-15：把同步配置码编码成二维码 PNG 位图（qrcode 0.14 生成模块矩阵 + image 0.25 写 PNG，
+/// 与 alan-core 的 render_qr_svg 用同一默认纠错级别；不引入任何 SVG 渲染库）。
+/// 输出：白底黑码、四边各留 4 模块静区、每模块 4px（约 148×148 起，Slint Image 里按 contain 缩放显示）。
+fn write_qr_png(text: &str, path: &Path) -> Result<(), String> {
+  let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| e.to_string())?;
+  let modules = code.width();
+  let colors = code.to_colors();
+  let quiet = 4usize;
+  let scale = 4usize;
+  let dim = ((modules + quiet * 2) * scale) as u32;
+  let mut img = image::RgbaImage::from_pixel(dim, dim, image::Rgba([255, 255, 255, 255]));
+  for y in 0..modules {
+    for x in 0..modules {
+      if colors[y * modules + x] == qrcode::Color::Dark {
+        for dy in 0..scale {
+          for dx in 0..scale {
+            let px = ((x + quiet) * scale + dx) as u32;
+            let py = ((y + quiet) * scale + dy) as u32;
+            img.put_pixel(px, py, image::Rgba([15, 23, 42, 255]));
+          }
+        }
+      }
+    }
+  }
+  img.save(path).map_err(|e| e.to_string())
+}
+
+fn cache_cat_label(cat: &str) -> &'static str {
+  match cat {
+    "image" => "图片",
+    "document" => "文档",
+    _ => "其他",
+  }
+}
+
+/// V1.1.1 UI-32：协议缓存单文件预览弹窗（860px · mc-preview-modal）——
+/// 通过 load_cached_media（上限 64MB）读取缓存：图片按位图显示，文本 / 文档显示文本预览，
+/// 其他二进制提示不支持内嵌预览（点「保存 / 分享」用系统应用打开）。
+fn open_media_cache_preview(ctx: &Arc<AppCtx>, filename: &str) {
+  let (cat, size, mime) = {
+    let st = ctx.state.lock().unwrap();
+    let it = st.cache_files.iter().find(|x| jstr(x, "filename") == filename).cloned().unwrap_or(Value::Null);
+    (
+      jstr(&it, "category").to_string(),
+      it.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0),
+      jstr(&it, "mimeType").to_string(),
+    )
+  };
+  let size_txt = {
+    let b = format_bytes(size);
+    if b.is_empty() { "0KB".to_string() } else { b }
+  };
+  let mime_show = if mime.is_empty() { "-".to_string() } else { mime };
+  {
+    let mut st = ctx.state.lock().unwrap();
+    st.cache_preview_file = filename.to_string();
+    st.cache_preview_text = "正在读取缓存文件…".to_string();
+    st.cache_preview_img_path = None;
+    st.dlg = DialogState {
+      kind: 9,
+      title: filename.to_string(),
+      text: format!("{} · {} · {}", cache_cat_label(&cat), size_txt, mime_show),
+      hint: String::new(),
+      ..Default::default()
+    };
+    st.dlg_action = DlgAction::None;
+  }
+  refresh_now(ctx);
+  let ctx2 = Arc::clone(ctx);
+  let fname = filename.to_string();
+  run_cmd(
+    &ctx2,
+    "load_cached_media",
+    json!({ "cache_file": fname.clone(), "max_bytes": 67108864u64 }),
+    move |ctx, res| {
+      // 用户可能已关掉弹窗或点了别的文件：只在仍预览同一个文件时写入
+      let still = {
+        let st = ctx.state.lock().unwrap();
+        st.dlg.kind == 9 && st.cache_preview_file == fname
+      };
+      if !still {
+        return;
+      }
+      match res {
+        Ok(v) => {
+          let mime_t = jstr(&v, "mimeType").to_string();
+          let text_content = v.get("textContent").and_then(Value::as_str).map(|s| s.to_string());
+          let data_b64 = jstr(&v, "dataBase64").to_string();
+          let bytes = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.decode(data_b64.as_bytes()).unwrap_or_default()
+          };
+          if mime_t.starts_with("image/") && !bytes.is_empty() {
+            let ext = if mime_t.contains("png") {
+              "png"
+            } else if mime_t.contains("jpeg") || mime_t.contains("jpg") {
+              "jpg"
+            } else if mime_t.contains("gif") {
+              "gif"
+            } else if mime_t.contains("webp") {
+              "webp"
+            } else if mime_t.contains("bmp") {
+              "bmp"
+            } else {
+              "bin"
+            };
+            let p = ctx.app_data_dir.join(format!("cache-preview-{}.{ext}", now_ms()));
+            if std::fs::write(&p, &bytes).is_ok() {
+              let old = {
+                let mut st = ctx.state.lock().unwrap();
+                let old = std::mem::replace(&mut st.cache_preview_img_path, Some(p));
+                st.cache_preview_text.clear();
+                old
+              };
+              if let Some(old) = old {
+                let _ = std::fs::remove_file(old);
+              }
+            } else {
+              ctx.state.lock().unwrap().cache_preview_text = "预览图片写入临时文件失败，请点「保存 / 分享」".to_string();
+            }
+          } else if let Some(t) = text_content {
+            let clipped = if t.chars().count() > 200000 {
+              format!("{}\n…", t.chars().take(200000).collect::<String>())
+            } else {
+              t
+            };
+            let mut st = ctx.state.lock().unwrap();
+            st.cache_preview_img_path = None;
+            st.cache_preview_text = clipped;
+          } else if let Ok(t) = String::from_utf8(bytes) {
+            let mut st = ctx.state.lock().unwrap();
+            st.cache_preview_img_path = None;
+            st.cache_preview_text = t;
+          } else {
+            let mut st = ctx.state.lock().unwrap();
+            st.cache_preview_img_path = None;
+            st.cache_preview_text = "该文件类型不支持内嵌预览，可点下方「保存 / 分享」用系统应用打开。".to_string();
+          }
+        }
+        Err(e) => {
+          let mut st = ctx.state.lock().unwrap();
+          st.cache_preview_img_path = None;
+          st.cache_preview_text = format!("读取缓存文件失败：{}", e.chars().take(160).collect::<String>());
+        }
+      }
+      refresh_now(ctx);
+    },
+  );
+}
+
 fn close_dlg(ctx: &Arc<AppCtx>) {
   let mut st = ctx.state.lock().unwrap();
+  if st.dlg.kind == 9 {
+    // 关闭预览弹窗时释放内存里的预览文本 / 图片
+    st.cache_preview_text.clear();
+    st.cache_preview_img_path = None;
+    st.cache_preview_file.clear();
+  }
   st.dlg = DialogState::default();
   st.dlg_action = DlgAction::None;
   drop(st);
@@ -10407,6 +10646,11 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     (st.dlg.kind, st.dlg_action.clone())
   };
   match &dlg_action {
+    // V1.1.1 UI-32：协议缓存列表点选文件 → 打开 860px 单文件预览弹窗
+    DlgAction::MediaCacheList if action == "pick" => {
+      open_media_cache_preview(ctx, id);
+      return;
+    }
     DlgAction::PoolEditor(pid) if action == "toggle" => {
       let idx = id.parse::<usize>().ok();
       let mut st = ctx.state.lock().unwrap();
@@ -11373,6 +11617,49 @@ pub fn handle_ai_reply_notify(ctx: &Arc<AppCtx>, payload: &Value) {
   });
 }
 
+/// V1.1.1：流式文本缓存硬上限（超过即剔除最旧条目，防止久聊内存无限涨）
+const STREAM_MAX_ENTRIES: usize = 200;
+/// V1.1.1：流式刷 UI 合并节流窗口（winit-software 软件渲染下不逐 token 全量 refresh）
+const STREAM_REFRESH_MIN_MS: u64 = 80;
+
+/// V1.1.1：快照里已不在 sending/streaming/queued 的消息（落盘 Done / 报错 / 停止）→ 清掉对应流式缓存。
+fn prune_done_streams(st: &mut AppState) {
+  if st.stream.is_empty() && st.stream_keys.is_empty() {
+    return;
+  }
+  let active: HashSet<String> = {
+    let Some(snap) = st.snapshot.as_ref() else { return };
+    let mut active: HashSet<String> = HashSet::new();
+    let mut collect = |msgs: &Vec<Value>| {
+      for m in msgs {
+        if matches!(jstr(m, "status"), "sending" | "streaming" | "queued") {
+          let id = jstr(m, "id");
+          if !id.is_empty() {
+            active.insert(id.to_string());
+          }
+        }
+      }
+    };
+    if let Some(groups) = snap.get("groupChats").and_then(Value::as_array) {
+      for g in groups {
+        if let Some(msgs) = g.get("messages").and_then(Value::as_array) {
+          collect(msgs);
+        }
+      }
+    }
+    if let Some(chats) = snap.get("cueDirectChats").and_then(Value::as_array) {
+      for c in chats {
+        if let Some(msgs) = c.get("messages").and_then(Value::as_array) {
+          collect(msgs);
+        }
+      }
+    }
+    active
+  };
+  st.stream.retain(|k, _| active.contains(k));
+  st.stream_keys.retain(|k| active.contains(k));
+}
+
 pub fn on_stream_text(ctx: &Arc<AppCtx>, payload: &Value) {
   // payload = (owner_key, msg_id, content)
   let arr = match payload.as_array() {
@@ -11384,13 +11671,34 @@ pub fn on_stream_text(ctx: &Arc<AppCtx>, payload: &Value) {
   if msg_id.is_empty() {
     return;
   }
-  {
+  let due = {
     let mut st = ctx.state.lock().unwrap();
-    st.stream.insert(msg_id, content);
+    if !st.stream.contains_key(&msg_id) {
+      st.stream_keys.push(msg_id.clone());
+    }
+    st.stream.insert(msg_id.clone(), content);
+    // V1.1.1：硬上限 200 条，超了剔除最旧条目（按首次出现顺序）
+    while st.stream_keys.len() > STREAM_MAX_ENTRIES {
+      let oldest = st.stream_keys.remove(0);
+      st.stream.remove(&oldest);
+    }
+    st.stream_dirty = true;
+    let now = Instant::now();
+    let due = st
+      .stream_last_refresh
+      .map(|t| now.duration_since(t) >= Duration::from_millis(STREAM_REFRESH_MIN_MS))
+      .unwrap_or(true);
+    if due {
+      st.stream_last_refresh = Some(now);
+      st.stream_dirty = false;
+    }
+    due
+  };
+  // V1.1.1：合并节流——80ms 内最多 refresh 一次；最后一帧由 tick_ui（250ms 节拍）兜底冲刷，不丢字。
+  // refresh_now 对同一槽位且 id 序列一致的消息模型走增量 set_row_data，只重绘正文变化的这一条气泡。
+  if due {
+    refresh_now(ctx);
   }
-  // refresh_now 对同一槽位且 id 序列一致的消息模型走增量 set_row_data，
-  // 只重绘正文变化的这一条气泡（其余气泡复用 StyledText 缓存，不重建）。
-  refresh_now(ctx);
 }
 
 pub fn on_snapshot_event(ctx: &Arc<AppCtx>, payload: Value) {
@@ -11525,6 +11833,17 @@ pub fn tick_ui(ctx: &Arc<AppCtx>) {
     }
     if st.prefs_dirty {
       st.persist(&ctx.app_data_dir);
+    }
+    // V1.1.1：流式节流兜底——最后一帧 token 在 80ms 窗口后由节拍冲刷，确保不丢最后一个字
+    if st.stream_dirty
+      && st
+        .stream_last_refresh
+        .map(|t| t.elapsed() >= Duration::from_millis(STREAM_REFRESH_MIN_MS))
+        .unwrap_or(true)
+    {
+      st.stream_dirty = false;
+      st.stream_last_refresh = Some(Instant::now());
+      changed = true;
     }
   }
   if changed {
@@ -11719,8 +12038,13 @@ fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
 
   // ================= 配置码 =================
   r.push(srow_g("cfg", 0, "hdr", "云同步配置码（电脑端 → 手机一键带入谷歌云盘授权）", "", "", false, false));
-  r.push(srow_g("cfg", 5, "cfg_uri", "同步配置码（helm-sync-config://…）", "", st.setup_inputs.get("cfg_uri").map(|s| s.as_str()).unwrap_or(""), false, false));
-  r.push(srow_g("cfg", 4, "cfg_qr", "生成同步配置码（写入上方输入框）", "", "", false, false));
+  // UI-15（V1.1.1）：sync-uri-text 用 10.5px 等宽多行独立样式（kind 17）
+  r.push(srow_g("cfg", 17, "cfg_uri", "同步配置码（maam-cloud-cfg://… · 也可直接粘贴手机端配置码）", "", st.setup_inputs.get("cfg_uri").map(|s| s.as_str()).unwrap_or(""), false, false));
+  r.push(srow_g("cfg", 4, "cfg_qr", "生成同步配置码（写入上方输入框并显示二维码）", "", "", false, false));
+  // UI-15（V1.1.1）：148×148 同步二维码（PNG 位图，kind 16）
+  if st.sync_qr_path.as_ref().map(|p| p.exists()).unwrap_or(false) || !st.sync_qr_uri.is_empty() {
+    r.push(srow_g("cfg", 16, "sync_qr", "", "", "", false, false));
+  }
   r.push(srow_g("cfg", 4, "cfg_import", "导入配置码并立即拉取", "", "", false, false));
 
   // ================= 加密备份 =================
@@ -12010,8 +12334,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 6, "cache_clear_all", "全部清空", "", "", false, false));
 
   // ================= 关于 =================
-  r.push(srow_g("about", 0, "hdr", "关于 Alan Slint V1.1", "", "", false, false));
-  r.push(srow_g("about", 3, "about_ver", "版本", "", "Alan Slint V1.1 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("about", 0, "hdr", "关于 Alan Slint V1.1.1", "", "", false, false));
+  r.push(srow_g("about", 3, "about_ver", "版本", "", "Alan Slint V1.1.1 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("about", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("about", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("about", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
@@ -12742,11 +13066,32 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         move |ctx, res| match res {
           Ok(v) => {
             let uri = v.get("uri").and_then(Value::as_str).or_else(|| v.get("configUri").and_then(Value::as_str)).unwrap_or("").to_string();
+            // UI-15（V1.1.1）：用 qrcode 生成 148×148 PNG 位图（不再依赖 SVG 渲染库），存到数据目录后交给 Slint Image 显示
+            let mut qr_path: Option<PathBuf> = None;
+            if !uri.is_empty() {
+              // 文件名带毫秒时间戳：避开 Slint 图片按「路径 + 修改时间(秒)」缓存的命中问题
+              let p = ctx.app_data_dir.join(format!("sync-config-qr-{}.png", now_ms()));
+              match write_qr_png(&uri, &p) {
+                Ok(()) => qr_path = Some(p),
+                Err(e) => eprintln!("[sync-qr] 生成二维码 PNG 失败: {e}"),
+              }
+            }
             let mut st = ctx.state.lock().unwrap();
             if !uri.is_empty() {
-              st.setup_inputs.insert("cfg_uri".to_string(), uri);
+              st.setup_inputs.insert("cfg_uri".to_string(), uri.clone());
             }
-            st.setup_status = "已生成同步配置码，可复制给手机导入".to_string();
+            st.sync_qr_uri = uri;
+            let prev_qr = std::mem::replace(&mut st.sync_qr_path, qr_path);
+            drop(st);
+            if let Some(old) = prev_qr {
+              let _ = std::fs::remove_file(old);
+            }
+            let mut st = ctx.state.lock().unwrap();
+            st.setup_status = if st.sync_qr_path.is_some() {
+              "已生成同步配置码与二维码（148×148 PNG），可扫码或复制给手机导入".to_string()
+            } else {
+              "已生成同步配置码，可复制给手机导入".to_string()
+            };
             drop(st);
             refresh_now(ctx);
           }
@@ -13479,8 +13824,9 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
             })
             .collect();
           let mut st = ctx.state.lock().unwrap();
-          st.dlg = DialogState { kind: 3, title: format!("缓存文件列表（{} 个）", arr.len()), hint: "关闭即可返回".into(), items, ..Default::default() };
-          st.dlg_action = DlgAction::None;
+          st.cache_files = arr.clone();
+          st.dlg = DialogState { kind: 3, title: format!("缓存文件列表（{} 个）", arr.len()), hint: "点任意文件可预览（UI-32 单文件预览弹窗）".into(), items, ..Default::default() };
+          st.dlg_action = DlgAction::MediaCacheList;
           drop(st);
           refresh_now(ctx);
         }
