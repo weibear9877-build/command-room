@@ -667,7 +667,7 @@ async fn fetch_and_store_media(url: String, name: String, pid: String, uuid: Str
 /// 根因：Slint 布局约束（min/max/preferred）随页面内容变化时，winit 后端会 set_max_inner_size /
 /// adjust_window_size_to_satisfy_constraints 把主窗口挤窄。除 main.slint 里给 Window 锁死
 /// max-width/max-height 外，这里在 Rust 侧再做一道尺寸守卫，任何 DPI / 屏幕都绝不缩小。
-fn schedule_window_size_restore(ui: &MainWindow, before: slint::LogicalSize) {
+fn schedule_window_size_restore(ui: &MainWindow, before: slint::PhysicalSize) {
   let weak = ui.as_weak();
   let _ = slint::invoke_from_event_loop(move || {
     if let Some(ui) = weak.upgrade() {
