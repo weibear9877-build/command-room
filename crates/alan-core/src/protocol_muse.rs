@@ -36,6 +36,23 @@ const SERVICE_SENTINEL: u64 = 1;
 static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static MUSE_SIDE_CHAT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// V1.1.5：同一账号（按 Cookie 头摘要区分，不引入任何请求头/指纹改动）的 Noise WS 握手串行锁 + 上次尝试时间
+/// （防止同账号并发抢连触发 429；不改变跨账号隔离）
+static MUSE_WS_ACCOUNT_GATES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Instant>>>>>> = OnceLock::new();
+
+fn muse_ws_account_gate(cookie_header: &str) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
+  let digest = Sha256::digest(cookie_header.as_bytes());
+  let mut tag = String::new();
+  for b in digest.iter().take(8) {
+    tag.push_str(&format!("{:02x}", b));
+  }
+  let map = MUSE_WS_ACCOUNT_GATES.get_or_init(|| Mutex::new(HashMap::new()));
+  let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+  g
+    .entry(tag)
+    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+    .clone()
+}
 
 fn side_chat_cache() -> &'static Mutex<HashMap<String, String>> {
   MUSE_SIDE_CHAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -3179,6 +3196,16 @@ async fn connect_muse_noise_with_refresh(
   cookie_header: &str,
   force_refresh_first: bool,
 ) -> ProtocolOutcome<MuseNoiseConn> {
+  // V1.1.5：单账号 WS 握手串行锁（同一账号同一时刻只允许一个握手在跑，排队账号间再做 600ms 冷却）
+  let acct_gate = muse_ws_account_gate(cookie_header);
+  let mut gate_guard = acct_gate.lock_owned().await;
+  if let Some(prev) = *gate_guard {
+    let since = prev.elapsed();
+    let min_gap = Duration::from_millis(600);
+    if since < min_gap {
+      tokio::time::sleep(min_gap - since).await;
+    }
+  }
   let mut connected_ws = None;
   let mut last_ws_err = None;
   for attempt in 0..3 {
@@ -3223,15 +3250,26 @@ async fn connect_muse_noise_with_refresh(
       q.append_pair("request_id", &request_id);
     }
 
-    // v39.6.2：Muse Noise WS 遇 429 Too Many Requests 仅在本账号本次连接内做局部退避重试
-    // （最多重试 2 次，退避 1500ms / 3000ms）；每次重试都重新建立该账号自己的独立 tcp_stream，
-    // 沿用该账号原本的 ws_url / proxy_url / vm_id / auth_token / notary_token / request_id。
-    // 不改任何请求头，不引入任何全局状态或跨账号共享。
+    // V1.1.5：Muse Noise WS 遇 429 仅在本账号本次连接内退避重试（最多重试 3 次，共 4 次尝试）
+    // 优先遵守响应 Retry-After（封顶 20s），否则抖动退避 2500ms / 6000ms / 12000ms；
+    // 每次重试都重新建立该账号自己的独立 tcp_stream，沿用原本的 ws_url / proxy_url / vm_id / auth_token /
+    // notary_token / request_id；不改任何请求头与指纹，不跨账号共享状态。
     let mut ws_connected = false;
     let mut rate_limit_exhausted = false;
-    for ws_try in 0..3u32 {
+    let mut retry_after_ms: Option<u64> = None;
+    for ws_try in 0..4u32 {
       if ws_try > 0 {
-        let backoff_ms = if ws_try == 1 { 1500 } else { 3000 };
+        let backoff_ms = match retry_after_ms.take() {
+          Some(ms) => ms,
+          None => {
+            let base = match ws_try {
+              1 => 2500u64,
+              2 => 6000u64,
+              _ => 12000u64,
+            };
+            crate::protocol_client::jitter_around_ms(base, base / 4)
+          }
+        };
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
       }
 
@@ -3257,10 +3295,19 @@ async fn connect_muse_noise_with_refresh(
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
           if resp.status().as_u16() == 429 =>
         {
-          if ws_try >= 2 {
+          // 优先遵守 Retry-After（秒，封顶 20s，下限 500ms）
+          if let Some(secs) = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+          {
+            retry_after_ms = Some(secs.saturating_mul(1000).clamp(500, 20_000));
+          }
+          if ws_try >= 3 {
             rate_limit_exhausted = true;
             last_ws_err = Some(
-              "Muse Noise WS 连接失败: HTTP 429 Too Many Requests（退避重试 2 次后仍被限流）"
+              "Muse Noise WS 连接失败: HTTP 429 Too Many Requests（退避重试 3 次后仍被限流）"
                 .to_string(),
             );
           } else {
@@ -3281,12 +3328,15 @@ async fn connect_muse_noise_with_refresh(
       break;
     }
     if rate_limit_exhausted {
+      *gate_guard = Some(Instant::now());
       // 仍 429：不再反复冲击网关，直接返回清晰错误给上层回退 WebView。
       return ProtocolOutcome::FallbackWebView(
         last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败: HTTP 429 Too Many Requests".to_string()),
       );
     }
   }
+  *gate_guard = Some(Instant::now());
+  drop(gate_guard);
 
   let Some(mut ws) = connected_ws else {
     return ProtocolOutcome::FallbackWebView(
@@ -5919,7 +5969,10 @@ async fn process_muse_event_line(
               return Some(res);
             }
           } else if is_muse_approval_activity(&sub_code) {
-            state.saw_unmatched_approval_signal = true;
+            // V1.1.5：只记录日志，不因此判失败（仅在确认超时且无任何文本时才提示）
+            eprintln!(
+              "[muse-approval] sub-agent approval-like status sub={sub_code} (no pending approval card matched; keep streaming)"
+            );
           }
         } else if is_muse_active_activity(&sub_code) {
           state.settle_deadline = None;
@@ -5967,7 +6020,9 @@ async fn process_muse_event_line(
           }
           return None;
         } else if is_muse_approval_activity(&code) {
-          state.saw_unmatched_approval_signal = true;
+          eprintln!(
+            "[muse-approval] root status approval-like act={code} (no pending approval matched; keep streaming)"
+          );
         }
       }
       if is_muse_active_activity(&code) || state.active_subagent_count > 0 {
@@ -6221,7 +6276,7 @@ async fn process_muse_event_line(
           .unwrap_or("")
           .to_ascii_lowercase();
         if stop_low.contains("approv") || stop_low.contains("requires_action") {
-          state.saw_unmatched_approval_signal = true;
+          eprintln!("[muse-approval] stop_reason/status={stop_low} (no pending approval matched; log only)");
         }
       }
 
@@ -6471,8 +6526,14 @@ async fn process_muse_event_line(
           }
           return None;
         }
-        state.saw_unmatched_approval_signal = true;
-        eprintln!("[muse-event] approval-like event without sentinel item: {}", ev_name);
+        let keys = payload
+          .as_object()
+          .map(|o| o.keys().cloned().collect::<Vec<_>>().join(","))
+          .unwrap_or_default();
+        eprintln!(
+          "[muse-approval] approval-like event without sentinel item: ev={} keys=[{}]",
+          ev_name, keys
+        );
       }
       None
     }
@@ -7008,7 +7069,10 @@ async fn stream_muse_reply_core_ext(
         {
           idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
         }
-        if state.saw_unmatched_approval_signal
+        let approval_like_wait = state.saw_unmatched_approval_signal
+          || is_muse_approval_activity(&state.last_activity_code)
+          || is_muse_waiting_activity(&state.last_activity_code);
+        if approval_like_wait
           && !muse_state_has_output(&state)
           && no_active_wait
           && quiet_elapsed >= Duration::from_secs(12)
@@ -7039,6 +7103,13 @@ async fn stream_muse_reply_core_ext(
             }
             continue;
           }
+          // 确实等待确认卡超时（静默 12s、无任何输出、也无待处理审批）→ 才允许在收尾处提示
+          state.saw_unmatched_approval_signal = true;
+          eprintln!(
+            "[muse-approval] timed out waiting for approval card: last_activity={} quiet={}s",
+            state.last_activity_code,
+            quiet_elapsed.as_secs()
+          );
           break;
         }
         if state.post_deny_resume

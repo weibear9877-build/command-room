@@ -82,6 +82,15 @@ pub struct MailAccount {
   pub connected: bool,
   #[serde(default)]
   pub profile_dir: String,
+  /// V1.1.5：自定义 IMAP（provider == "custom"）的服务器参数（Gmail/Outlook 留空走内置预设）
+  #[serde(default)]
+  pub imap_host: String,
+  #[serde(default)]
+  pub imap_port: u16,
+  #[serde(default)]
+  pub smtp_host: String,
+  #[serde(default)]
+  pub smtp_port: u16,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -263,6 +272,10 @@ pub fn add_account(
     unread: 0,
     connected: false,
     profile_dir: profile_dir.to_string_lossy().to_string(),
+    imap_host: String::new(),
+    imap_port: 0,
+    smtp_host: String::new(),
+    smtp_port: 0,
   };
   let mut list = load_accounts();
   list.push(acc.clone());
@@ -536,30 +549,95 @@ async fn open_tcp(acc: &MailAccount, host: &str, port: u16) -> Result<TcpStream,
 // 账号的服务器参数
 // ---------------------------------------------------------------------------
 struct ServerCfg {
-  imap_host: &'static str,
+  imap_host: String,
   imap_port: u16,
-  smtp_host: &'static str,
+  smtp_host: String,
   smtp_port: u16,
   smtp_implicit_tls: bool,
 }
 
-fn server_cfg(provider: &str) -> ServerCfg {
-  match provider {
+fn server_cfg(acc: &MailAccount) -> ServerCfg {
+  if acc.provider == "custom" && !acc.imap_host.trim().is_empty() && !acc.smtp_host.trim().is_empty() {
+    let imap_port = if acc.imap_port == 0 { 993 } else { acc.imap_port };
+    let smtp_port = if acc.smtp_port == 0 { 465 } else { acc.smtp_port };
+    return ServerCfg {
+      imap_host: acc.imap_host.trim().to_string(),
+      imap_port,
+      smtp_host: acc.smtp_host.trim().to_string(),
+      smtp_port,
+      smtp_implicit_tls: smtp_port == 465,
+    };
+  }
+  match acc.provider.as_str() {
     PROVIDER_GMAIL => ServerCfg {
-      imap_host: "imap.gmail.com",
+      imap_host: "imap.gmail.com".to_string(),
       imap_port: 993,
-      smtp_host: "smtp.gmail.com",
+      smtp_host: "smtp.gmail.com".to_string(),
       smtp_port: 465,
       smtp_implicit_tls: true,
     },
     _ => ServerCfg {
-      imap_host: "outlook.office365.com",
+      imap_host: "outlook.office365.com".to_string(),
       imap_port: 993,
-      smtp_host: "smtp.office365.com",
+      smtp_host: "smtp.office365.com".to_string(),
       smtp_port: 587,
       smtp_implicit_tls: false,
     },
   }
+}
+
+/// V1.1.5：新增自定义 IMAP 邮箱（授权码/密码登录；服务器参数自填）。
+pub fn add_custom_account(
+  email: &str,
+  alias: &str,
+  proxy_url: &str,
+  imap_host: &str,
+  imap_port: u16,
+  smtp_host: &str,
+  smtp_port: u16,
+) -> Result<MailAccount, String> {
+  let email = email.trim().to_string();
+  if email.is_empty() || !email.contains('@') {
+    return Err("请填写完整的邮箱地址".to_string());
+  }
+  if imap_host.trim().is_empty() || smtp_host.trim().is_empty() {
+    return Err("请填写 IMAP 与 SMTP 服务器地址".to_string());
+  }
+  let proxy_url = normalize_proxy(proxy_url)?;
+  let id = uuid::Uuid::new_v4().simple().to_string();
+  let id = id.chars().take(16).collect::<String>();
+  let fp_seed: u32 = {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    rng.gen_range(10_000..99_999_999u32)
+  };
+  let profile_dir = profile_dir_for(&id);
+  let _ = std::fs::create_dir_all(&profile_dir);
+  let acc = MailAccount {
+    id: id.clone(),
+    provider: "custom".to_string(),
+    email: email.clone(),
+    alias: if alias.trim().is_empty() { email } else { alias.trim().to_string() },
+    proxy_url,
+    auth_kind: "password".to_string(),
+    client_id: String::new(),
+    fp_seed,
+    created_at: now_ms(),
+    last_sync_at: 0,
+    last_error: String::new(),
+    last_uid: 0,
+    unread: 0,
+    connected: false,
+    profile_dir: profile_dir.to_string_lossy().to_string(),
+    imap_host: imap_host.trim().to_string(),
+    imap_port: if imap_port == 0 { 993 } else { imap_port },
+    smtp_host: smtp_host.trim().to_string(),
+    smtp_port: if smtp_port == 0 { 465 } else { smtp_port },
+  };
+  let mut list = load_accounts();
+  list.push(acc.clone());
+  save_accounts(&list);
+  Ok(acc)
 }
 
 // ---------------------------------------------------------------------------
@@ -752,9 +830,9 @@ impl Imap {
   }
 
   async fn open(acc: &MailAccount) -> Result<Imap, String> {
-    let cfg = server_cfg(&acc.provider);
-    let tcp = open_tcp(acc, cfg.imap_host, cfg.imap_port).await?;
-    let tls = tls_connect(cfg.imap_host, tcp).await?;
+    let cfg = server_cfg(acc);
+    let tcp = open_tcp(acc, &cfg.imap_host, cfg.imap_port).await?;
+    let tls = tls_connect(&cfg.imap_host, tcp).await?;
     let mut imap = Imap {
       io: BufReader::new(Stream::Tls(Box::new(tls))),
       tag: 0,
@@ -1435,10 +1513,10 @@ pub async fn send_mail(
   if to_addr.is_empty() || !to_addr.contains('@') {
     return Err("请填写收件人邮箱地址".to_string());
   }
-  let cfg = server_cfg(&acc.provider);
-  let tcp = open_tcp(&acc, cfg.smtp_host, cfg.smtp_port).await?;
+  let cfg = server_cfg(&acc);
+  let tcp = open_tcp(&acc, &cfg.smtp_host, cfg.smtp_port).await?;
   let stream = if cfg.smtp_implicit_tls {
-    Stream::Tls(Box::new(tls_connect(cfg.smtp_host, tcp).await?))
+    Stream::Tls(Box::new(tls_connect(&cfg.smtp_host, tcp).await?))
   } else {
     Stream::Plain(tcp)
   };
@@ -1459,7 +1537,7 @@ pub async fn send_mail(
     let Stream::Plain(tcp) = old else {
       return Err("STARTTLS 状态异常".to_string());
     };
-    let tls = tls_connect(cfg.smtp_host, tcp).await?;
+    let tls = tls_connect(&cfg.smtp_host, tcp).await?;
     smtp = Smtp {
       io: BufReader::new(Stream::Tls(Box::new(tls))),
     };
@@ -1705,7 +1783,7 @@ async fn finish_oauth_exchange(account_id: &str, code: &str) -> Result<(), Strin
 /// Gmail 兼容路径：2FA 应用专用密码（不经过 OAuth）。
 pub async fn connect_with_app_password(account_id: &str, app_password: &str) -> Result<(), String> {
   let acc = find_account(account_id).ok_or_else(|| "邮箱账号不存在".to_string())?;
-  if acc.provider != PROVIDER_GMAIL {
+  if acc.provider != PROVIDER_GMAIL && acc.provider != "custom" {
     return Err("Outlook 已停用密码登录，请使用浏览器授权（OAuth2）".to_string());
   }
   let pwd: String = app_password.chars().filter(|c| !c.is_whitespace()).collect();
