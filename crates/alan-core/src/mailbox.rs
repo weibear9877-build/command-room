@@ -272,13 +272,14 @@ pub fn add_account(
   let profile_dir = profile_dir_for(&id);
   let _ = std::fs::create_dir_all(&profile_dir);
   let has_proxy = !proxy_url.is_empty();
+  let default_alias = if provider == PROVIDER_GMAIL { "Gmail 邮箱".to_string() } else { "Outlook 邮箱".to_string() };
   let acc = MailAccount {
     id: id.clone(),
     provider,
     email: email.clone(),
     alias: if alias.trim().is_empty() {
       if email.is_empty() {
-        if provider == PROVIDER_GMAIL { "Gmail 邮箱".to_string() } else { "Outlook 邮箱".to_string() }
+        default_alias
       } else {
         email
       }
