@@ -220,6 +220,22 @@ pub struct ProxyPoolNodeTestResult {
   pub ok: bool,
   pub latency_ms: u64,
   pub message: String,
+  /// V1.1.10：出口 IP / 地区（国家代码 · 城市，如 JP · Tokyo）/ 出口时区（如 Asia/Tokyo），供界面展示并联动时区/语言。
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit_ip: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit_location: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timezone: Option<String>,
+}
+
+/// V1.1.10：把「国家代码 · 城市」转成简洁地区标签（优先国家代码，如 JP / US / SG；没有国家码则退回原串）。
+pub fn region_label_of(exit_location: &str) -> String {
+  let t = exit_location.trim();
+  if t.is_empty() {
+    return String::new();
+  }
+  t.split(|c: char| c == '·' || c == ',' || c == '，' || c == ' ').next().unwrap_or("").trim().to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
