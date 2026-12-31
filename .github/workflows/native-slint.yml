@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   windows-slint:
-    name: Windows x64 · Alan Slint V1 (portable exe)
+    name: Windows x64 · Alan Slint V1.1.1 (NSIS installer)
     runs-on: windows-2025
     timeout-minutes: 70
     steps:
@@ -41,6 +41,17 @@ jobs:
         with:
           workspaces: crates -> target
 
+      # V1.1.1：与 release.yml 完全相同的官方脚本拉取 sing-box 1.12.24（SagerNet/sing-box GitHub Release，windows-amd64.zip）
+      # 输出 src-tauri/binaries/sing-box-x86_64-pc-windows-msvc.exe。
+      # continue-on-error：拉取失败绝不拖死构建（NSIS 用 File /nonfatal，安装包只是本次不内置 sing-box）。
+      - name: Fetch sing-box sidecar (Windows x64)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
+          ls -la src-tauri/binaries/ || true
+
       - name: Build alan-slint (release)
         working-directory: crates
         shell: bash
@@ -54,9 +65,15 @@ jobs:
           set -euo pipefail
           mkdir -p out
           cp crates/target/x86_64-pc-windows-msvc/release/AlanNative.exe out/AlanNative.exe
+          if [ -f src-tauri/binaries/sing-box-x86_64-pc-windows-msvc.exe ]; then
+            cp src-tauri/binaries/sing-box-x86_64-pc-windows-msvc.exe out/sing-box.exe
+            echo "sing-box.exe staged into out/ ($(stat -c %s out/sing-box.exe) bytes)"
+          else
+            echo "WARN: sing-box-x86_64-pc-windows-msvc.exe not found; installer will ship without bundled sing-box"
+          fi
           ls -la out
 
-      - name: Package NSIS installer (Alan_Slint_V1.1_x64-setup.exe)
+      - name: Package NSIS installer (Alan_Slint_V1.1.1_x64-setup.exe)
         shell: bash
         run: |
           set -euo pipefail
@@ -123,6 +140,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: windows-x64-slint
-          path: out/Alan_Slint_V1.1_x64-setup.exe
+          path: out/Alan_Slint_V1.1.1_x64-setup.exe
           if-no-files-found: error
           retention-days: 14
