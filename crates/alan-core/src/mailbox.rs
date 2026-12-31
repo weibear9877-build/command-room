@@ -269,6 +269,7 @@ pub fn add_account(
   };
   let profile_dir = profile_dir_for(&id);
   let _ = std::fs::create_dir_all(&profile_dir);
+  let has_proxy = !proxy_url.is_empty();
   let acc = MailAccount {
     id: id.clone(),
     provider,
@@ -289,7 +290,7 @@ pub fn add_account(
     imap_port: 0,
     smtp_host: String::new(),
     smtp_port: 0,
-    proxy_mode: if proxy_url.is_empty() { String::new() } else { "manual".to_string() },
+    proxy_mode: if has_proxy { "manual".to_string() } else { String::new() },
     pool_id: String::new(),
     pool_node: String::new(),
     timezone: String::new(),
@@ -666,6 +667,7 @@ pub fn add_custom_account(
   };
   let profile_dir = profile_dir_for(&id);
   let _ = std::fs::create_dir_all(&profile_dir);
+  let has_proxy = !proxy_url.is_empty();
   let acc = MailAccount {
     id: id.clone(),
     provider: "custom".to_string(),
@@ -686,7 +688,7 @@ pub fn add_custom_account(
     imap_port: if imap_port == 0 { 993 } else { imap_port },
     smtp_host: smtp_host.trim().to_string(),
     smtp_port: if smtp_port == 0 { 465 } else { smtp_port },
-    proxy_mode: if proxy_url.is_empty() { String::new() } else { "manual".to_string() },
+    proxy_mode: if has_proxy { "manual".to_string() } else { String::new() },
     pool_id: String::new(),
     pool_node: String::new(),
     timezone: String::new(),
