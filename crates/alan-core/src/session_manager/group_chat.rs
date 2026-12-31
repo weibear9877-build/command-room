@@ -3137,7 +3137,7 @@ impl SessionManager {
             .await;
           return Ok(self.get_snapshot().await);
         }
-        crate::protocol_client::ProtocolOutcome::Ok(reply) => {
+        crate::protocol_client::ProtocolOutcome::Ok((reply, _created_at_ms)) => {
           if let Some(new_thread) = reply.thread_url {
             self
               .save_group_thread_url_binding(app, &group_id, &member_key, new_thread)

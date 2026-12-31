@@ -4547,11 +4547,15 @@ impl SessionManager {
       }
     } else if key.provider_id.is_muse() {
       let sid = thread_url.and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
-      if let ProtocolOutcome::Ok(reply) =
+      if let ProtocolOutcome::Ok((reply, created_at_ms)) =
         crate::protocol_muse::sync_session_reply_or_approval(proxy_url, cookie_header, sid.as_deref()).await
       {
-        if !reply.text.trim().is_empty() || !reply.media.is_empty() {
-          out.push((None, reply.text, reply.media, 0));
+        // V1.1.4：必须带真实 created_at_ms 且晚于本次发送时间（since_ms）；无有效时间戳时绝不把历史旧回复填 0 重塞底部
+        if (!reply.text.trim().is_empty() || !reply.media.is_empty())
+          && created_at_ms > 0
+          && created_at_ms.saturating_add(3_000) >= since_ms
+        {
+          out.push((None, reply.text, reply.media, created_at_ms));
         }
       }
     } else if key.provider_id.is_hark() {
@@ -4560,8 +4564,13 @@ impl SessionManager {
       )
       .await
       {
-        for (id, text) in list {
-          out.push((Some(id), text, Vec::new(), 0));
+        for (id, text, created_at_ms) in list {
+          // V1.1.4：严格过滤——只补拉真实晚于本次锚点（since_ms）的回复；
+          // 无有效时间戳（0）时绝不把历史旧消息当新回复塞入，且把真实 created_at_ms 写入 out（不再填 0）。
+          if created_at_ms == 0 || created_at_ms.saturating_add(3_000) < since_ms {
+            continue;
+          }
+          out.push((Some(id), text, Vec::new(), created_at_ms));
         }
       }
     } else if key.provider_id.is_dot() {
@@ -4593,8 +4602,12 @@ impl SessionManager {
       )
       .await
       {
-        for (id, text, media) in list {
-          out.push((Some(id), text, media, 0));
+        for (id, text, media, created_at_ms) in list {
+          // V1.1.4：保留真实 created_at_ms（create_time 秒 → 毫秒），不再填 0
+          if created_at_ms > 0 && created_at_ms.saturating_add(3_000) < since_ms {
+            continue;
+          }
+          out.push((Some(id), text, media, created_at_ms));
         }
       }
     }
