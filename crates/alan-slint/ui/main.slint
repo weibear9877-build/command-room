@@ -5156,8 +5156,9 @@ component ContextMenu inherits Rectangle {
                     mouse-cursor: it.disabled ? default : pointer;
                     enabled: !it.disabled;
                     clicked => {
+                        // V1.1.2：只触发 item-clicked；菜单关闭由 Rust 端 on_menu_item_clicked 统一置 menu.kind=0 并刷新，
+                        // 避免在回调中同步销毁自身后又调用 root.close() 导致点击无效/双关闭竞争。
                         root.item-clicked(it.value);
-                        root.close();
                     }
                 }
             }
