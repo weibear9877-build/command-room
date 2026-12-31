@@ -4392,8 +4392,8 @@ fn build_drawer(st: &AppState, snap: &Value) -> (String, String, Vec<SetupRow>) 
         let off = acc.map(|x| jstr(x, "authState") == "logged_out").unwrap_or(true);
         let sub = format!("{} · {}", provider_short(snap, &pid), if off { "已退出" } else { "在线" });
         // V1.1.4：成员行 = plain 白底灰字头像 + 平台角标 + 右侧细线 × 一键移出
-        let mut mrow = srow(21, &format!("m:{pid}:{uuid}"), &nm, &sub, "", false, false);
-        mrow.id = SharedString::from(initial_of(&nm));
+        // kind 21：id 放单首字母（头像字形），value 放移出动作 id
+        let mrow = srow(21, &initial_of(&nm), &nm, &sub, &format!("m:{pid}:{uuid}"), false, false);
         rows.push(mrow);
       }
       rows.push(srow(0, "sec_gops", "群操作", "", "", false, false));
@@ -5148,7 +5148,10 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       })
       .collect();
     let mascot_glyph = mascot_shape_glyph(mascot_shape).to_string();
-    let sync_flags_v = sync_flags_of(&st, &snap);
+    let sync_on_v: Vec<bool> = {
+      let f = sync_flags_of(&st, &snap);
+      (0..10).map(|i| (f >> i) & 1 == 1).collect()
+    };
     drop(st);
 
     // ===== 应用到 UI（带签名 diff，未变化绝不重建 VecModel）=====
@@ -5157,7 +5160,7 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       ui.set_rows(ModelRc::new(VecModel::from(rows)));
     }
     let app = ui.global::<App>();
-    app.set_sync_flags(sync_flags_v);
+    app.set_sync_on(slint::ModelRc::new(slint::VecModel::from(sync_on_v)));
     app.set_layout_mode(layout_mode);
     app.set_split_ratio(split_ratio);
     app.set_grid_ratio(grid_ratio);
