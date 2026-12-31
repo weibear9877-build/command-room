@@ -1589,7 +1589,7 @@ component SidebarRow inherits Rectangle {
     }
 
     // ---- 账号行（通讯录） / V1.1.8 邮箱行（kind 6）----
-    if root.it.kind == 1 || root.it.kind == 6 : Rectangle {
+    if root.it.kind == 1 || root.it.kind == 6 : acct-body := Rectangle {
         border-radius: 10px;
         opacity: root.it.switching ? 0.6 : 1;
         // v39.7.5 .sb-row.open.lit-proto（浅绿 + 绿竖条）/ .lit-web（浅蓝 + 蓝竖条）/ .sel（浅灰，无竖条）/ hover / pinned
@@ -1842,15 +1842,15 @@ component SidebarRow inherits Rectangle {
         // UI-21：账号行悬停 → 260ms 延迟后由 Sidebar 层弹出额度悬停卡
         // V1.1.8：悬停状态统一合并（行本体 + 胶囊底 + 4 个按钮）—— 根治 has-hover 抢焦点导致的狂闪死循环
         property <bool> ops-hover: p-touch.has-hover || w-touch.has-hover || pin-touch.has-hover || del-touch.has-hover;
-        property <bool> row-hover: touch.has-hover || ops-bg-touch.has-hover || root.ops-hover;
-        property <bool> hov: root.row-hover && root.it.kind == 1;
+        property <bool> row-hover: touch.has-hover || ops-bg-touch.has-hover || acct-body.ops-hover;
+        property <bool> hov: acct-body.row-hover && root.it.kind == 1;
         changed hov => {
             root.hover-card(root.it, hov, root.absolute-position.x, root.absolute-position.y);
         }
 
         // 行悬停操作条（协议聊天 / 网页窗口 / 置顶 / 移除）—— V1.1.8：常驻实例 + visible 绑定；按钮 28×28 热区 + 高清矢量图标
         Rectangle {
-            visible: root.row-hover && !root.batch-mode && root.it.kind == 1;
+            visible: acct-body.row-hover && !root.batch-mode && root.it.kind == 1;
             x: parent.width - self.width - 6px;
             y: (parent.height - self.height) / 2;
             height: 32px;
@@ -2701,7 +2701,6 @@ component MediaCard inherits Rectangle {
             }
             VerticalLayout {
                 horizontal-stretch: 1;
-                y: 8px;
                 spacing: 1px;
                 Text { text: root.name; font-size: 12px; font-weight: 550; color: root.own ? #ffffff : Theme.text; overflow: elide; }
                 Text { text: root.size; font-size: 10.5px; color: root.own ? #ffffffcc : Theme.text-3; overflow: elide; }
@@ -4211,39 +4210,40 @@ component Pane inherits Rectangle {
         // ================= 网页账号状态卡（路线 B · 对齐 v39.7.5 WebStage 白卡）=================
         // V1.1.8：高度全部按固定段计算（灰底信息框第 5 行「额度」完整显示）；单屏水平 + 垂直居中；
         //         2 分屏紧凑三按钮同行；4 分屏更紧凑 + 可滚动，所有按钮都在卡框内绝不跑出窗口。
-        if root.s.kind == 3 : Rectangle {
+        if root.s.kind == 3 : webwrap := Rectangle {
             vertical-stretch: 1;
             background: Theme.bg-canvas;
             clip: true;
             property <bool> wc-compact: App.layout-mode == 4 || root.width < 470px;
-            property <length> wc-pad: root.wc-compact ? 12px : 18px;
-            property <length> wc-w: Math.min(540px, Math.max(210px, root.width - (root.wc-compact ? 14px : 32px)));
-            property <length> wc-head-h: root.wc-compact ? 42px : 52px;
-            property <length> wc-main-h: root.wc-compact ? 32px : 36px;
-            property <length> wc-sec-h: root.wc-compact ? 28px : 30px;
+            property <length> wc-pad: webwrap.wc-compact ? 12px : 18px;
+            property <length> wc-w: Math.min(540px, Math.max(210px, root.width - (webwrap.wc-compact ? 14px : 32px)));
+            property <length> wc-head-h: webwrap.wc-compact ? 42px : 52px;
+            property <length> wc-main-h: webwrap.wc-compact ? 32px : 36px;
+            property <length> wc-sec-h: webwrap.wc-compact ? 28px : 30px;
             property <int> wc-info-rows: root.s.quota != "" ? 5 : 4;
-            property <length> wc-info-h: root.wc-info-rows * 18px + (root.wc-info-rows - 1) * 6px + 20px;
+            property <length> wc-info-h: webwrap.wc-info-rows * 18px + (webwrap.wc-info-rows - 1) * 6px + 20px;
             property <int> wc-extra-rows: (root.s.auth-offline ? 1 : 0)
                 + ((root.s.auth-offline && root.s.supports-mode && root.s.provider != "Pickle") ? 1 : 0)
                 + ((!root.s.is-auth-window-provider && root.s.fp-running) ? 1 : 0);
             property <length> wc-hint-h: root.s.hint != "" ? 44px : 0px;
-            property <length> wc-h: root.wc-pad * 2 + root.wc-head-h + 10px + root.wc-info-h + 10px + root.wc-main-h + 10px + root.wc-sec-h
-                + (root.wc-extra-rows > 0 ? (root.wc-extra-rows * 38px) : 0px)
-                + (root.s.hint != "" ? (10px + root.wc-hint-h) : 0px);
+            property <length> wc-h: webwrap.wc-pad * 2 + webwrap.wc-head-h + 10px + webwrap.wc-info-h + 10px + webwrap.wc-main-h + 10px + webwrap.wc-sec-h
+                + (webwrap.wc-extra-rows > 0 ? (webwrap.wc-extra-rows * 38px) : 0px)
+                + (root.s.hint != "" ? (10px + webwrap.wc-hint-h) : 0px);
 
             ScrollView {
                 width: 100%;
                 height: 100%;
                 content-width: self.width;
-                VerticalLayout {
+                Rectangle {
                     width: parent.width;
-                    height: Math.max(parent.height, root.wc-h + 24px);
-                    alignment: center;
-                    cross-axis-alignment: center;
+                    height: Math.max(parent.height, webwrap.wc-h + 24px);
+                    background: transparent;
 
                     Rectangle {
-                        width: root.wc-w;
-                        height: root.wc-h;
+                        x: (parent.width - self.width) / 2;
+                        y: Math.max(12px, (parent.height - self.height) / 2);
+                        width: webwrap.wc-w;
+                        height: webwrap.wc-h;
                         border-radius: 16px;
                         background: Theme.bg-elevated;
                         border-width: 1px;
@@ -4254,24 +4254,24 @@ component Pane inherits Rectangle {
                         clip: true;
 
                         VerticalLayout {
-                            x: root.wc-pad;
-                            y: root.wc-pad;
-                            width: parent.width - root.wc-pad * 2;
-                            height: parent.height - root.wc-pad * 2;
+                            x: webwrap.wc-pad;
+                            y: webwrap.wc-pad;
+                            width: parent.width - webwrap.wc-pad * 2;
+                            height: parent.height - webwrap.wc-pad * 2;
                             spacing: 10px;
 
                             // 头部：头像 + 名称 + 平台 / 运行状态
                             HorizontalLayout {
-                                height: root.wc-head-h;
+                                height: webwrap.wc-head-h;
                                 spacing: 12px;
                                 alignment: stretch; cross-axis-alignment: center;
                                 Rectangle {
-                                    width: root.wc-compact ? 40px : 52px;
-                                    height: root.wc-compact ? 40px : 52px;
+                                    width: webwrap.wc-compact ? 40px : 52px;
+                                    height: webwrap.wc-compact ? 40px : 52px;
                                     background: transparent;
                                     Avatar {
-                                        sz: root.wc-compact ? 40px : 52px;
-                                        fs: root.wc-compact ? 16px : 21px;
+                                        sz: webwrap.wc-compact ? 40px : 52px;
+                                        fs: webwrap.wc-compact ? 16px : 21px;
                                         glyph: root.s.avatar-glyph;
                                         initial: root.s.initial;
                                         bg: root.s.avatar-color;
@@ -4286,7 +4286,7 @@ component Pane inherits Rectangle {
                                     height: parent.height;
                                     Text {
                                         text: root.s.title;
-                                        font-size: root.wc-compact ? 14px : 16.5px;
+                                        font-size: webwrap.wc-compact ? 14px : 16.5px;
                                         font-weight: 700;
                                         color: Theme.text;
                                         overflow: elide;
@@ -4311,7 +4311,7 @@ component Pane inherits Rectangle {
                             // 灰底信息框：高度按行数精确计算（4 行 / 带额度 5 行），第 5 行完整显示绝不裁切
                             Rectangle {
                                 width: parent.width;
-                                height: root.wc-info-h;
+                                height: webwrap.wc-info-h;
                                 border-radius: 12px;
                                 background: Theme.bg-hover;
                                 clip: true;
@@ -4351,7 +4351,7 @@ component Pane inherits Rectangle {
                             // 主按钮：蓝底白字，撑满卡片宽度
                             Rectangle {
                                 width: parent.width;
-                                height: root.wc-main-h;
+                                height: webwrap.wc-main-h;
                                 border-radius: 10px;
                                 background: main-touch.pressed ? Theme.accent.darker(0.15) : (main-touch.has-hover ? Theme.accent.brighter(0.08) : Theme.accent);
                                 opacity: root.s.busy ? 0.55 : 1;
@@ -4363,12 +4363,12 @@ component Pane inherits Rectangle {
                                     GlyphIcon {
                                         d: root.s.is-auth-window-provider ? "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4 M10 17l5-5-5-5 M15 12H3" : "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14L21 3";
                                         tint: #ffffff;
-                                        sz: root.wc-compact ? 12px : 14px;
+                                        sz: webwrap.wc-compact ? 12px : 14px;
                                         sw: 2px;
                                     }
                                     Text {
                                         text: root.s.is-auth-window-provider ? "打开登录授权窗口" : (root.s.fp-running ? "置顶 / 显示浏览器窗口" : "打开独立指纹浏览器窗口");
-                                        font-size: root.wc-compact ? 12px : 13px;
+                                        font-size: webwrap.wc-compact ? 12px : 13px;
                                         font-weight: 600;
                                         color: #ffffff;
                                         vertical-alignment: center;
@@ -4381,12 +4381,12 @@ component Pane inherits Rectangle {
                             // 次按钮：三个主操作固定一行均分（换新指纹绝不压下边框 / 不出卡）
                             HorizontalLayout {
                                 width: parent.width;
-                                height: root.wc-sec-h;
+                                height: webwrap.wc-sec-h;
                                 spacing: 6px;
                                 alignment: stretch; cross-axis-alignment: center;
-                                TextBtn { text: "编辑账号…"; fs: root.wc-compact ? 10.5px : 11.5px; height: root.wc-sec-h; horizontal-stretch: 1; clicked => { root.web-edit(); } }
-                                TextBtn { text: "复制 FP#"; fs: root.wc-compact ? 10.5px : 11.5px; height: root.wc-sec-h; horizontal-stretch: 1; clicked => { root.web-copy-fp(); } }
-                                TextBtn { text: "换新指纹"; fs: root.wc-compact ? 10.5px : 11.5px; height: root.wc-sec-h; horizontal-stretch: 1; enabled: !root.s.busy; clicked => { root.web-rotate(root.slot-index); } }
+                                TextBtn { text: "编辑账号…"; fs: webwrap.wc-compact ? 10.5px : 11.5px; height: webwrap.wc-sec-h; horizontal-stretch: 1; clicked => { root.web-edit(); } }
+                                TextBtn { text: "复制 FP#"; fs: webwrap.wc-compact ? 10.5px : 11.5px; height: webwrap.wc-sec-h; horizontal-stretch: 1; clicked => { root.web-copy-fp(); } }
+                                TextBtn { text: "换新指纹"; fs: webwrap.wc-compact ? 10.5px : 11.5px; height: webwrap.wc-sec-h; horizontal-stretch: 1; enabled: !root.s.busy; clicked => { root.web-rotate(root.slot-index); } }
                             }
 
                             // 条件次按钮（各占一行 28px + 10px 间距 = 38px，与 wc-extra-rows 严格一致）
@@ -4406,7 +4406,7 @@ component Pane inherits Rectangle {
 
                             if root.s.hint != "" : Rectangle {
                                 width: parent.width;
-                                height: root.wc-hint-h;
+                                height: webwrap.wc-hint-h;
                                 border-radius: 10px;
                                 background: root.s.hint-ok ? #34c75922 : #ff3b3022;
                                 clip: true;
@@ -5678,15 +5678,19 @@ component ContextMenu inherits Rectangle {
         frame-lay := VerticalLayout {
             padding: root.wide ? 6px : 5px;
             spacing: 1px;
-            if root.title != "" : Text {
+            if root.title != "" : HorizontalLayout {
                 height: 28px;
-                text: root.title;
-                font-size: root.wide ? 11px : 10.5px;
-                font-weight: 650;
-                color: Theme.text-3;
-                vertical-alignment: center;
-                horizontal-alignment: root.wide ? start : center;
                 padding-left: root.wide ? 8px : 0px;
+                alignment: start; cross-axis-alignment: center;
+                Text {
+                    text: root.title;
+                    font-size: root.wide ? 11px : 10.5px;
+                    font-weight: 650;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                    horizontal-alignment: root.wide ? start : center;
+                    horizontal-stretch: 1;
+                }
             }
             for it in root.items : Rectangle {
                 height: it.separator ? 9px : (root.wide ? 32px : 30px);
@@ -7303,7 +7307,6 @@ component MailPage inherits Rectangle {
                 spacing: 0;
                 Rectangle {
                     height: 46px;
-                    width: 100%;
                     background: transparent;
                     HorizontalLayout {
                         x: 12px;
@@ -7331,8 +7334,6 @@ component MailPage inherits Rectangle {
                         padding: 6px;
                         spacing: 2px;
                         if root.accounts.length == 0 : Text {
-                            x: 6px;
-                            width: parent.width - 18px;
                             text: "还没有邮箱账号，点上方「+ 添加邮箱」";
                             font-size: 11px;
                             color: Theme.text-3;
@@ -7411,7 +7412,6 @@ component MailPage inherits Rectangle {
             // 顶栏 44px：头像 + 邮箱名 + [邮箱] 徽章 + 在线点 + 图标按钮（搜索 / 刷新 / 轮询 / 写信）
             Rectangle {
                 height: 44px;
-                width: 100%;
                 background: Theme.bg-canvas;
                 Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.divider; }
                 HorizontalLayout {
@@ -7484,7 +7484,6 @@ component MailPage inherits Rectangle {
             // 紧凑筛选胶囊行：全部 / 未读 / 验证码 + 状态字
             Rectangle {
                 height: 38px;
-                width: 100%;
                 background: Theme.bg-canvas;
                 HorizontalLayout {
                     x: 14px;
@@ -7504,7 +7503,6 @@ component MailPage inherits Rectangle {
             // ===== 消息流：收件 = 左侧卡片；已发 = 右侧蓝气泡；点卡片展开全文（不再与空提示互相叠压） =====
             Rectangle {
                 vertical-stretch: 1;
-                width: 100%;
                 background: Theme.bg-canvas;
                 clip: true;
                 ScrollView {
@@ -7519,9 +7517,7 @@ component MailPage inherits Rectangle {
                         padding-bottom: 14px;
                         spacing: 10px;
                         if root.mails.length == 0 : Rectangle {
-                            width: Math.min(380px, parent.width - 40px);
                             height: 118px;
-                            x: (parent.width - self.width) / 2;
                             border-radius: 14px;
                             background: Theme.bg-elevated;
                             border-width: 1px;
@@ -7601,7 +7597,6 @@ component MailPage inherits Rectangle {
             // ===== 底部快速发信栏（与协议聊天输入框视觉统一） =====
             Rectangle {
                 height: 56px;
-                width: 100%;
                 background: Theme.bg-canvas;
                 Rectangle { y: 0; height: 1px; width: 100%; background: Theme.divider; }
                 HorizontalLayout {
@@ -7678,7 +7673,6 @@ component MailPage inherits Rectangle {
                 // 标题行（可点 × 关闭）
                 Rectangle {
                     height: 58px;
-                    width: 100%;
                     background: transparent;
                     HorizontalLayout {
                         x: 20px; width: parent.width - 32px; height: parent.height; spacing: 8px;
@@ -7787,6 +7781,7 @@ component MailPage inherits Rectangle {
                                         ScrollView {
                                             width: 100%; height: 100%; content-width: self.width;
                                             VerticalLayout {
+                                                width: parent.width;
                                                 padding: 4px; spacing: 2px;
                                                 for nd in root.form-pool-nodes : Rectangle {
                                                     height: 26px; border-radius: 6px;
@@ -7862,7 +7857,6 @@ component MailPage inherits Rectangle {
 
                             // OAuth 应用（轻灰分组卡，默认展开）
                             if root.form-provider != "custom" : Rectangle {
-                                width: parent.width;
                                 height: oauth-col.preferred-height + 20px;
                                 border-radius: 10px;
                                 background: Theme.bg-hover;
@@ -7886,7 +7880,6 @@ component MailPage inherits Rectangle {
                 // 底部按钮行（留足内边距，稳稳落在圆角白卡内部）
                 Rectangle {
                     height: 54px;
-                    width: 100%;
                     background: Theme.menu-bg;
                     Rectangle { y: 0; height: 1px; width: 100%; background: Theme.divider; }
                     HorizontalLayout {
@@ -9127,6 +9120,7 @@ export component MainWindow inherits Window {
                         height: Math.min(430px, root.height - 230px);
                         content-width: self.width;
                         VerticalLayout {
+                            width: parent.width;
                             spacing: 4px;
                             if App.cache-items.length == 0 : Text { text: "该分类暂无缓存文件"; font-size: 11.5px; color: Theme.text-3; horizontal-alignment: center; }
                             for it in App.cache-items : Rectangle {
@@ -9177,6 +9171,7 @@ export component MainWindow inherits Window {
                         height: Math.min(520px, root.height - 150px);
                         content-width: self.width;
                         VerticalLayout {
+                            width: parent.width;
                             padding-left: 4px;
                             padding-right: 4px;
                             spacing: 6px;
@@ -9242,6 +9237,7 @@ export component MainWindow inherits Window {
                                         ScrollView {
                                             width: 100%; height: 100%; content-width: self.width;
                                             VerticalLayout {
+                                                width: parent.width;
                                                 padding: 4px; spacing: 2px;
                                                 for nd in root.af-pool-nodes : Rectangle {
                                                     height: 26px; border-radius: 6px;
