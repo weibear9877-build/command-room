@@ -430,7 +430,7 @@ export global App {
     callback drag-drop(int, string);
     // V1.1.4：分屏格几何回报（外部文件拖拽落点 → 命中具体槽位）与同步内容勾选位图（10 项紧凑网格）
     callback slot-geom(int, length, length, length, length);
-    in-out property <int> sync-flags: 0;
+    in-out property <[bool]> sync-on: [false, false, false, false, false, false, false, false, false, false];
     // V1.1.4：外部写入草稿（@ 补全等）单向同步到指定槽位输入框
     in-out property <int> draft-set-tick: 0;
     in-out property <int> draft-set-slot: -1;
@@ -5818,7 +5818,7 @@ component DetailDrawer inherits Rectangle {
                                 border-radius: 6px;
                                 background: m21x.has-hover ? Theme.red.with-alpha(0.14) : transparent;
                                 GlyphIcon { d: "M6 6l12 12M18 6L6 18"; tint: m21x.has-hover ? Theme.red : Theme.text-3; sz: 10px; sw: 1.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
-                                m21x := TouchArea { mouse-cursor: pointer; clicked => { root.action(r.id); } }
+                                m21x := TouchArea { mouse-cursor: pointer; clicked => { root.action(r.value); } }
                             }
                         }
                         m21 := TouchArea { z: -1; x: 0; y: 0; width: 100%; height: 100%; }
@@ -6088,21 +6088,21 @@ component SetupPage inherits Rectangle {
                                     height: 25px;
                                     spacing: 2px;
                                     alignment: stretch; cross-axis-alignment: center;
-                                    SyncCheck { label: "文字"; horizontal-stretch: 1; on: (App.sync-flags & 1) != 0; toggle => { root.setup-toggle("cfc:chatText", (App.sync-flags & 1) == 0); } }
-                                    SyncCheck { label: "图片"; horizontal-stretch: 1; on: (App.sync-flags & 2) != 0; toggle => { root.setup-toggle("cfc:image", (App.sync-flags & 2) == 0); } }
-                                    SyncCheck { label: "视频"; horizontal-stretch: 1; on: (App.sync-flags & 4) != 0; toggle => { root.setup-toggle("cfc:video", (App.sync-flags & 4) == 0); } }
-                                    SyncCheck { label: "音频"; horizontal-stretch: 1; on: (App.sync-flags & 8) != 0; toggle => { root.setup-toggle("cfc:audio", (App.sync-flags & 8) == 0); } }
-                                    SyncCheck { label: "Word"; horizontal-stretch: 1; on: (App.sync-flags & 16) != 0; toggle => { root.setup-toggle("cfc:word", (App.sync-flags & 16) == 0); } }
+                                    SyncCheck { label: "文字"; horizontal-stretch: 1; on: App.sync-on[0]; toggle => { root.setup-toggle("cfc:chatText", !App.sync-on[0]); } }
+                                    SyncCheck { label: "图片"; horizontal-stretch: 1; on: App.sync-on[1]; toggle => { root.setup-toggle("cfc:image", !App.sync-on[1]); } }
+                                    SyncCheck { label: "视频"; horizontal-stretch: 1; on: App.sync-on[2]; toggle => { root.setup-toggle("cfc:video", !App.sync-on[2]); } }
+                                    SyncCheck { label: "音频"; horizontal-stretch: 1; on: App.sync-on[3]; toggle => { root.setup-toggle("cfc:audio", !App.sync-on[3]); } }
+                                    SyncCheck { label: "Word"; horizontal-stretch: 1; on: App.sync-on[4]; toggle => { root.setup-toggle("cfc:word", !App.sync-on[4]); } }
                                 }
                                 HorizontalLayout {
                                     height: 25px;
                                     spacing: 2px;
                                     alignment: stretch; cross-axis-alignment: center;
-                                    SyncCheck { label: "PPT"; horizontal-stretch: 1; on: (App.sync-flags & 32) != 0; toggle => { root.setup-toggle("cfc:ppt", (App.sync-flags & 32) == 0); } }
-                                    SyncCheck { label: "Excel"; horizontal-stretch: 1; on: (App.sync-flags & 64) != 0; toggle => { root.setup-toggle("cfc:excel", (App.sync-flags & 64) == 0); } }
-                                    SyncCheck { label: "PDF"; horizontal-stretch: 1; on: (App.sync-flags & 128) != 0; toggle => { root.setup-toggle("cfc:pdf", (App.sync-flags & 128) == 0); } }
-                                    SyncCheck { label: "压缩包"; horizontal-stretch: 1; on: (App.sync-flags & 256) != 0; toggle => { root.setup-toggle("cfc:archive", (App.sync-flags & 256) == 0); } }
-                                    SyncCheck { label: "其他附件"; horizontal-stretch: 1; on: (App.sync-flags & 512) != 0; toggle => { root.setup-toggle("cfc:other", (App.sync-flags & 512) == 0); } }
+                                    SyncCheck { label: "PPT"; horizontal-stretch: 1; on: App.sync-on[5]; toggle => { root.setup-toggle("cfc:ppt", !App.sync-on[5]); } }
+                                    SyncCheck { label: "Excel"; horizontal-stretch: 1; on: App.sync-on[6]; toggle => { root.setup-toggle("cfc:excel", !App.sync-on[6]); } }
+                                    SyncCheck { label: "PDF"; horizontal-stretch: 1; on: App.sync-on[7]; toggle => { root.setup-toggle("cfc:pdf", !App.sync-on[7]); } }
+                                    SyncCheck { label: "压缩包"; horizontal-stretch: 1; on: App.sync-on[8]; toggle => { root.setup-toggle("cfc:archive", !App.sync-on[8]); } }
+                                    SyncCheck { label: "其他附件"; horizontal-stretch: 1; on: App.sync-on[9]; toggle => { root.setup-toggle("cfc:other", !App.sync-on[9]); } }
                                 }
                             }
                         }
@@ -7074,7 +7074,7 @@ component MailPage inherits Rectangle {
                                     spacing: 2px;
                                     HorizontalLayout {
                                         spacing: 6px;
-                                        if m.unread : Rectangle { width: 7px; height: 7px; border-radius: self.width / 2; background: Theme.accent; vertical-alignment: center; }
+                                        if m.unread : Rectangle { width: 7px; height: 7px; border-radius: self.width / 2; background: Theme.accent; }
                                         Text { text: m.from; font-size: 12px; font-weight: m.unread ? 700 : 500; color: Theme.text; horizontal-stretch: 1; overflow: elide; }
                                         Text { text: m.time; font-size: 9.5px; color: Theme.text-3; vertical-alignment: center; }
                                     }
