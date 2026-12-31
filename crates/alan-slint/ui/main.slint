@@ -857,7 +857,8 @@ component ScrollView inherits Rectangle {
             }
             moved => {
                 if (sb-touch.pressed && root.height - 4px - root.thumb-h > 1px) {
-                    flick.content-y = Math.max(-root.max-y, Math.min(0px, sb-touch.grab-val + (sb-touch.mouse-y - sb-touch.grab-y) * root.max-y / (root.height - 4px - root.thumb-h)));
+                    // V1.1.7：drag 方向修正 —— content-y 0=顶、-max=底，按住往下拖 delta>0 时 content-y 要变小（更负），所以是减号
+                    flick.content-y = Math.max(-root.max-y, Math.min(0px, sb-touch.grab-val - (sb-touch.mouse-y - sb-touch.grab-y) * root.max-y / (root.height - 4px - root.thumb-h)));
                 }
             }
         }
@@ -3070,6 +3071,8 @@ component MsgRow inherits Rectangle {
                             sel-bg: #ffffff;
                             sel-fg: #0a5bdc;
                             in-msg-id: root.m.id;
+                            // V1.1.7：短文本（如「哥们儿」）按 preferred 恰好等宽时会被亚像素压成 2 行（哥们/儿）→ 预留 3px 余量；长文本仍受气泡最大宽（own-max - 28px 内边距）约束正常折行
+                            width: Math.min(self.preferred-width + 3px, root.own-max - 28px);
                             copy-fallback => { root.copy-msg(root.m.id); }
                         }
                     }
@@ -3555,8 +3558,9 @@ component Pane inherits Rectangle {
 
             HorizontalLayout {
                 // V1.1.3：分屏格左右各留 8px 安全边距（右上 + 选号 不再贴着裁剪）
+                // V1.1.7：单屏右侧多留 6px（总右缘 14px），确保 新对话 / 多选 / ··· / × 完整显示不被贴边裁切
                 x: App.layout-mode > 1 ? 8px : 10px;
-                width: parent.width - (App.layout-mode > 1 ? 16px : 18px);
+                width: parent.width - (App.layout-mode > 1 ? 16px : 24px);
                 height: parent.height;
                 spacing: App.layout-mode > 1 ? 5px : 6px;
                 alignment: stretch; cross-axis-alignment: center;
@@ -4850,7 +4854,8 @@ component Pane inherits Rectangle {
                             }
                             moved => {
                                 if (msb-touch.pressed && parent.height - msg-box.msg-thumb-h > 1px) {
-                                    flick.content-y = Math.max(-msg-box.msg-max-y, Math.min(0px, msb-touch.grab-val + (msb-touch.mouse-y - msb-touch.grab-y) * msg-box.msg-max-y / (parent.height - msg-box.msg-thumb-h)));
+                                    // V1.1.7：drag 方向修正（同上：content-y 向下为负，鼠标往下拖 delta>0 → content-y 减）
+                                    flick.content-y = Math.max(-msg-box.msg-max-y, Math.min(0px, msb-touch.grab-val - (msb-touch.mouse-y - msb-touch.grab-y) * msg-box.msg-max-y / (parent.height - msg-box.msg-thumb-h)));
                                     root.stick = flick.content-y <= -(flick.content-height - flick.height) + 56px;
                                 }
                             }
@@ -7603,7 +7608,7 @@ component MailPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.6";
+    title: "Alan Slint V1.1.7";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -7676,7 +7681,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.6";
+    in property <string> version-label: "Alan Slint V1.1.7";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -8131,7 +8136,7 @@ export component MainWindow inherits Window {
         title: root.rail-index == 2 ? "同步" : "设置";
         subtitle: root.rail-index == 2
             ? "Cloudflare Worker 实时同步 · Google Drive · 配置码 · .maam 加密备份 · 允许补回本机已删内容"
-            : "常规 · 外观 · 电脑指纹内核 · 手机指纹内核 · 代理池 · 后台优化 · 协议缓存（Alan Slint V1.1.6）";
+            : "常规 · 外观 · 电脑指纹内核 · 手机指纹内核 · 代理池 · 后台优化 · 协议缓存（Alan Slint V1.1.7）";
         status: root.setup-status;
         sync-on: root.rail-index == 2 && root.sync-on;
         rows: root.rail-index == 2 ? root.sync-rows : root.settings-rows;
@@ -9024,7 +9029,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.6 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.7 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;

@@ -3472,6 +3472,10 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
             .unwrap_or(0);
           let members = grp.get("members").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
           let cells = group_cells(grp);
+          // V1.1.7（P0）：3 人群聊时 cells 只有 3 个元素，旧代码硬读 cells[0]..cells[8] 必然越界 panic
+          // （用户 crash.log 275/275 次 panic 全在此处：index out of bounds: the len is 3 but the index is 3）。
+          // 一律用 .get(i) 安全取，缺失格给空串。
+          let cell = |i: usize| SharedString::from(cells.get(i).cloned().unwrap_or_default());
           let last_msg = msgs.and_then(|arr| arr.last());
           let g_preview = match last_msg {
             Some(m) => {
@@ -3521,16 +3525,16 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
             can_proto: false,
             can_web: false,
             preview_warn: false,
-            group_avatar: !cells[0].is_empty(),
-            ga1: SharedString::from(cells[0].clone()),
-            ga2: SharedString::from(cells[1].clone()),
-            ga3: SharedString::from(cells[2].clone()),
-            ga4: SharedString::from(cells[3].clone()),
-            ga5: SharedString::from(cells[4].clone()),
-            ga6: SharedString::from(cells[5].clone()),
-            ga7: SharedString::from(cells[6].clone()),
-            ga8: SharedString::from(cells[7].clone()),
-            ga9: SharedString::from(cells[8].clone()),
+            group_avatar: cells.first().is_some_and(|s| !s.is_empty()),
+            ga1: cell(0),
+            ga2: cell(1),
+            ga3: cell(2),
+            ga4: cell(3),
+            ga5: cell(4),
+            ga6: cell(5),
+            ga7: cell(6),
+            ga8: cell(7),
+            ga9: cell(8),
             switching: false,
             hover_status: SharedString::default(),
             hover_tip: SharedString::default(),
@@ -5245,13 +5249,42 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
   // 任何 UI 刷新里的逻辑 panic 都被捕获并记日志，绝不让 panic 穿过 winit 的 FFI 边界直接崩掉整个进程
   let ctx_c = Arc::clone(ctx);
   let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || refresh_now_inner(&ctx_c)));
-  if res.is_err() {
-    eprintln!("[alan-slint] refresh_now caught panic (ignored to keep UI alive)");
+  if let Err(e) = res {
+    // V1.1.7：不再静默吞掉 —— 记入 click.log，同一会话首次往 app_toast_text 留痕（方便一眼看到）
+    let msg = if let Some(s) = e.downcast_ref::<&str>() {
+      s.to_string()
+    } else if let Some(s) = e.downcast_ref::<String>() {
+      s.clone()
+    } else {
+      "unknown panic".to_string()
+    };
+    eprintln!("[alan-slint] refresh_now caught panic (ignored to keep UI alive): {msg}");
+    click_log("refresh-panic", &msg);
+    let first = REFRESH_PANIC_TOASTED.with(|f| !f.swap(true, std::sync::atomic::Ordering::SeqCst));
+    if first {
+      let toast = format!("界面刷新异常已捕获（详情见 click.log）：{}", msg.chars().take(60).collect::<String>());
+      {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.app_toast = Some((toast.clone(), Instant::now()));
+      }
+      // 直接写入 UI：万一 refresh 仍失败，也能让这次的提示落到 app_toast_text 上
+      UI.with(|cell| {
+        if let Ok(borrow) = cell.try_borrow() {
+          if let Some(h) = borrow.as_ref() {
+            if let Some(ui) = h.ui.upgrade() {
+              ui.set_app_toast_text(SharedString::from(toast.clone()));
+            }
+          }
+        }
+      });
+      click_log("refresh-panic-toast", &toast);
+    }
   }
 }
 
 thread_local! {
   static REFRESH_RETRY_PENDING: std::sync::atomic::AtomicBool = const { std::sync::atomic::AtomicBool::new(false) };
+  static REFRESH_PANIC_TOASTED: std::sync::atomic::AtomicBool = const { std::sync::atomic::AtomicBool::new(false) };
 }
 
 fn refresh_now_inner(ctx: &Arc<AppCtx>) {
@@ -10612,10 +10645,15 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let ui_now = UI.with(|c| c.borrow().as_ref().and_then(|h| h.ui.upgrade()));
       let size_before = ui_now.as_ref().map(|u| u.window().size());
       let was_maximized = ui_now.as_ref().map(|u| u.window().is_maximized()).unwrap_or(false);
-      {
+      let next_rail = {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.menu.kind = 0; // V1.1.6：关闭设置同步关菜单
         st.rail = st.prev_rail.clamp(0, 1);
+        st.rail
+      };
+      // V1.1.7：与 on_rail_clicked 一致，直接同步 ui.rail-index（不再只靠 refresh 里的回写）
+      if let Some(ui) = ui_now.as_ref() {
+        ui.set_rail_index(next_rail);
       }
       refresh_now(&ctx);
       if let (Some(ui), Some(b)) = (ui_now.as_ref(), size_before) {
@@ -14698,8 +14736,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 20, "cache_clear_actions", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.6", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.6 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.7", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.7 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
