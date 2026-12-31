@@ -663,6 +663,34 @@ async fn fetch_and_store_media(url: String, name: String, pid: String, uuid: Str
   }
 }
 
+/// V1.1.3：切进/切出设置·同步页后，延迟两帧核对并恢复原窗口尺寸（仅非最大化时）。
+/// 根因：Slint 布局约束（min/max/preferred）随页面内容变化时，winit 后端会 set_max_inner_size /
+/// adjust_window_size_to_satisfy_constraints 把主窗口挤窄。除 main.slint 里给 Window 锁死
+/// max-width/max-height 外，这里在 Rust 侧再做一道尺寸守卫，任何 DPI / 屏幕都绝不缩小。
+fn schedule_window_size_restore(ui: &MainWindow, before: slint::LogicalSize) {
+  let weak = ui.as_weak();
+  let _ = slint::invoke_from_event_loop(move || {
+    if let Some(ui) = weak.upgrade() {
+      let w = ui.window();
+      if !w.is_maximized() && w.size() != before {
+        w.set_size(before);
+      }
+    }
+  });
+  let weak2 = ui.as_weak();
+  let _ = slint::invoke_from_event_loop(move || {
+    let weak3 = weak2.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+      if let Some(ui) = weak3.upgrade() {
+        let w = ui.window();
+        if !w.is_maximized() && w.size() != before {
+          w.set_size(before);
+        }
+      }
+    });
+  });
+}
+
 pub fn boot(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   if let Ok(mut g) = CTX_FOR_MEDIA.lock() {
     *g = Some(Arc::downgrade(ctx));
@@ -4411,15 +4439,10 @@ fn build_drawer(st: &AppState, snap: &Value) -> (String, String, Vec<SetupRow>) 
 
 fn setup_sections_for(st: &AppState, is_sync: bool) -> (Vec<NavItem>, String) {
   let cur = st.setup_section.as_str();
+  // V1.1.3：对齐 v39.7.5 —— 同步是单栏卡片页（Cloudflare / Google Drive（含同步配置码）/ .maam 备份 / 允许补回），
+  // 「同步配置码」不是一级菜单，不再拆成左侧一级导航。
   let defs: &[(&str, &str)] = if is_sync {
-    &[
-      ("cf", "Cloudflare 实时同步"),
-      ("gdrive", "Google Drive"),
-      ("cfg", "同步配置码"),
-      ("backup", ".maam 加密备份"),
-      ("markdown", "导出 Markdown"),
-      ("restore", "允许补回本机删除"),
-    ]
+    &[("all", "同步")]
   } else {
     &[
       ("general", "常规"),
@@ -4484,6 +4507,50 @@ fn prune_optimistic(st: &mut AppState) {
       }
     }
   }
+}
+
+/// V1.1.3：分屏格落点统一处理（Slint 指针拖拽经 App.drag-drop 进来，或旧 DropArea 回调进来）
+fn apply_slot_drop(ctx: &Arc<AppCtx>, s: usize, d: &str) {
+  if let Some(from_s) = d.strip_prefix("slot:") {
+    if let Ok(from) = from_s.parse::<usize>() {
+      if from < 4 && from != s {
+        {
+          let mut st = ctx.state.lock().unwrap();
+          let a = st.slots[from].clone();
+          st.slots[from] = st.slots[s].clone();
+          st.slots[s] = a;
+          // 选中 / 激活索引同步迁移
+          let sa = st.split_selected[from];
+          st.split_selected[from] = st.split_selected[s];
+          st.split_selected[s] = sa;
+          for x in st.split_sel_order.iter_mut() {
+            if *x == from {
+              *x = s;
+            } else if *x == s {
+              *x = from;
+            }
+          }
+          if st.active_slot == from {
+            st.active_slot = s;
+          } else if st.active_slot == s {
+            st.active_slot = from;
+          }
+          st.prefs_dirty = true;
+        }
+        refresh_now(ctx);
+      }
+    }
+    return;
+  }
+  if d.starts_with("a:") || d.starts_with("g:") {
+    open_key_in_slot(ctx, s, d);
+  }
+}
+
+/// V1.1.3：Slint 指针拖拽落点（App.drag-drop(slot, key)）：左侧账号/群聊/会话 → 分屏格，或分屏格 → 分屏格互换
+pub fn drag_drop(ctx: &Arc<AppCtx>, slot: i32, key: &str) {
+  let s = slot.clamp(0, 3) as usize;
+  apply_slot_drop(ctx, s, key);
 }
 
 pub fn refresh_now(ctx: &Arc<AppCtx>) {
@@ -5881,6 +5948,10 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let w = ui.as_weak();
     ui.on_rail_clicked(move |idx| {
       let idx = idx.clamp(0, 3);
+      // V1.1.3：记住切换前的窗口尺寸（同步 / 设置覆盖层出现时绝不让主窗口缩小）
+      let ui_now = w.upgrade();
+      let size_before = ui_now.as_ref().map(|u| u.window().size());
+      let was_maximized = ui_now.as_ref().map(|u| u.window().is_maximized()).unwrap_or(false);
       {
         let mut st = ctx.state.lock().unwrap();
         if (idx == 2 || idx == 3) && (st.rail == 0 || st.rail == 1) {
@@ -5914,6 +5985,11 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         });
       }
       refresh_now(&ctx);
+      if let (Some(ui), Some(b)) = (ui_now.as_ref(), size_before) {
+        if !was_maximized {
+          schedule_window_size_restore(ui, b);
+        }
+      }
     });
   }
 
@@ -6222,8 +6298,12 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_menu_item_clicked(move |value| {
       handle_menu_item(&ctx, &value.to_string());
-      ctx.state.lock().unwrap().menu.kind = 0;
-      refresh_now(&ctx);
+      // V1.1.3：延后一帧再关闭菜单 —— 不在菜单项 TouchArea 自己的 clicked 回调里同步销毁 ContextMenu
+      let ctx2 = Arc::clone(&ctx);
+      let _ = slint::invoke_from_event_loop(move || {
+        ctx2.state.lock().unwrap().menu.kind = 0;
+        refresh_now(&ctx2);
+      });
     });
   }
 
@@ -8535,42 +8615,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_slot_drop(move |slot, data| {
-      let s = slot.clamp(0, 3) as usize;
-      let d = data.to_string();
-      if let Some(from_s) = d.strip_prefix("slot:") {
-        if let Ok(from) = from_s.parse::<usize>() {
-          if from < 4 && from != s {
-            {
-              let mut st = ctx.state.lock().unwrap();
-              let a = st.slots[from].clone();
-              st.slots[from] = st.slots[s].clone();
-              st.slots[s] = a;
-              // 选中 / 激活索引同步迁移
-              let sa = st.split_selected[from];
-              st.split_selected[from] = st.split_selected[s];
-              st.split_selected[s] = sa;
-              for x in st.split_sel_order.iter_mut() {
-                if *x == from {
-                  *x = s;
-                } else if *x == s {
-                  *x = from;
-                }
-              }
-              if st.active_slot == from {
-                st.active_slot = s;
-              } else if st.active_slot == s {
-                st.active_slot = from;
-              }
-              st.prefs_dirty = true;
-            }
-            refresh_now(&ctx);
-          }
-        }
-        return;
-      }
-      if d.starts_with("a:") || d.starts_with("g:") {
-        open_key_in_slot(&ctx, s, &d);
-      }
+      apply_slot_drop(&ctx, slot.clamp(0, 3) as usize, &data.to_string());
     });
   }
   {
@@ -8745,11 +8790,19 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_setup_close(move || {
+      let ui_now = UI.with(|c| c.borrow().as_ref().and_then(|h| h.ui.upgrade()));
+      let size_before = ui_now.as_ref().map(|u| u.window().size());
+      let was_maximized = ui_now.as_ref().map(|u| u.window().is_maximized()).unwrap_or(false);
       {
         let mut st = ctx.state.lock().unwrap();
         st.rail = st.prev_rail.clamp(0, 1);
       }
       refresh_now(&ctx);
+      if let (Some(ui), Some(b)) = (ui_now.as_ref(), size_before) {
+        if !was_maximized {
+          schedule_window_size_restore(ui, b);
+        }
+      }
     });
   }
   {
@@ -9007,7 +9060,7 @@ fn open_quick_add_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
   }
   items.push(menu_item("新增自定义平台…", "qa:custom-provider", "\u{E710}", false));
   items.push(menu_item("管理账号与平台…", "qa:manage", "\u{E713}", false));
-  items.push(menu_item("内置隔离邮箱（Gmail / Outlook 纯协议收信）…", "qa:mail", "\u{E715}", false));
+  items.push(menu_item("内置隔离邮箱（Gmail/Outlook）", "qa:mail", "\u{E715}", false));
   let mut st = ctx.state.lock().unwrap();
   st.menu = MenuState {
     kind: 4,
@@ -11804,6 +11857,12 @@ pub fn push_app_toast(ctx: &Arc<AppCtx>, msg: &str) {
   let _ = slint::invoke_from_event_loop(move || {
     {
       let mut st = ctx2.state.lock().unwrap();
+      // V1.1.3：同一条错误 1.5s 内重复到达不再重置计时（避免键入/刷新时同一条提示闪跳）
+      if let Some((prev, at)) = &st.app_toast {
+        if prev == &m && at.elapsed() < Duration::from_millis(1500) {
+          return;
+        }
+      }
       st.app_toast = Some((m.clone(), Instant::now()));
       st.boot_loading = false;
       if st.snapshot.is_none() {
@@ -12302,11 +12361,10 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   let dark_now = st.prefs.theme.as_deref() == Some("dark");
   r.push(srow_g("appearance", 4, "set_theme_light", "浅色主题", "", if !dark_now { "当前" } else { "" }, false, false));
   r.push(srow_g("appearance", 4, "set_theme_dark", "深色主题", "", if dark_now { "当前" } else { "" }, false, false));
-  r.push(srow_g("appearance", 2, "set_show_dock", "显示底部 Dock", "关闭后为聊天与分屏腾出更多高度，左下角保留一个 ⚙ 设置入口", "", st.prefs.show_dock.unwrap_or(true), false));
+  r.push(srow_g("appearance", 2, "set_show_dock", "显示底部 Dock", "关闭后为聊天与分屏腾出更多高度（设置入口在左侧竖栏）", "", st.prefs.show_dock.unwrap_or(true), false));
   r.push(srow_g("appearance", 4, "proto_font_pick", "协议聊天字体", "作用于协议聊天 / 群聊所有气泡正文（对齐 v39.7.5 15 种预设 + 自定义字体）", &proto_font_family_label(st), false, false));
   r.push(srow_g("appearance", 4, "proto_size_pick", "协议聊天字号", "12 – 24px（默认 14px）", &format!("{}px", proto_font_size_clamped(st)), false, false));
-  r.push(srow_g("appearance", 4, "proto_size_dec", "字号 −1（步进 26×26）", "", "", false, proto_font_size_clamped(st) <= 12));
-  r.push(srow_g("appearance", 4, "proto_size_inc", "字号 +1（步进 26×26）", "", "", false, proto_font_size_clamped(st) >= 24));
+  // V1.1.3：删除冗余的「字号 −1 / +1（步进 26×26）」两行（上方滑块 + −/+ 已足够）
 
   // ================= 电脑指纹内核 =================
   r.push(srow_g("kernel", 0, "hdr", "电脑指纹内核管理（v115 / v118 / v120 等）", "", "", false, false));
@@ -12356,14 +12414,30 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("mobile", 1, "", "", &mob_info, "", false, false));
   r.push(srow_g("mobile", 4, "mob_load", "读取当前手机内核配置", "", "", false, false));
   r.push(srow_g("mobile", 4, "mob_presets", "拉取 Moltskin 官方手机预设", "", "", false, false));
-  r.push(srow_g("mobile", 5, "mob_json", "手机内核配置 JSON（可改后保存）", "", st.setup_inputs.get("mob_json").map(|s| s.as_str()).unwrap_or(""), false, false));
+  // V1.1.3：列出已读取的手机预设（点击切换默认预设，当前默认高亮）
+  if let Some(raw) = st.setup_inputs.get("mob_presets_list").cloned() {
+    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+      let def = v.get("default").and_then(Value::as_str).unwrap_or("").to_string();
+      if let Some(arr) = v.get("presets").and_then(Value::as_array) {
+        for p in arr {
+          let pid = jstr(p, "id").to_string();
+          let label = jstr(p, "label").to_string();
+          let platform = jstr(p, "platform").to_string();
+          let sm = jstr(p, "screenMetrics").to_string();
+          r.push(srow_g("mobile", 18, &pid, &label, &format!("{platform} · {sm}"), "", pid == def, false));
+        }
+      }
+    }
+  }
+  r.push(srow_g("mobile", 15, "mob_json", "手机内核配置 JSON（可改后保存）", "", st.setup_inputs.get("mob_json").map(|s| s.as_str()).unwrap_or(""), false, false));
   r.push(srow_g("mobile", 7, "mob_save", "保存手机内核配置", "", "", false, false));
   r.push(srow_g("mobile", 6, "mob_reset", "恢复默认手机内核配置", "", "", false, false));
 
   // ================= 代理池 =================
   r.push(srow_g("proxy", 0, "hdr", "全局代理池管理", "", "", false, false));
   let pools = snap.get("proxyPools").and_then(Value::as_array).cloned().unwrap_or_default();
-  r.push(srow_g("proxy", 1, "", "", &format!("共 {} 个代理池 · 自动健康检查与轮询隔离（点击代理池名称或按钮管理）", pools.len()), "", false, false));
+  r.push(srow_g("proxy", 1, "", "", &format!("共 {} 个代理池 · 自动健康检查与轮询隔离（每张卡片横排：测速 / 节点 / 编辑 / 导入 / 删除）", pools.len()), "", false, false));
+  // V1.1.3：对齐 v39.7.5 —— 每个代理池归纳为 1 张紧凑卡片（不再每池竖铺 6 条长条）
   for p in &pools {
     let pid = jstr(p, "id").to_string();
     let name = jstr(p, "name").to_string();
@@ -12371,12 +12445,9 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
       + p.get("proxies").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
     let tz = p.get("timezone").and_then(Value::as_str).unwrap_or("");
     let sub = p.get("subscriptionUrl").and_then(Value::as_str).unwrap_or("");
-    r.push(srow_g("proxy", 3, &format!("pool:{pid}"), name.as_str(), if tz.is_empty() { "时区跟随系统" } else { tz }, &format!("{nodes} 节点"), false, false));
-    r.push(srow_g("proxy", 4, &format!("pool_test:{pid}"), &format!("测试代理池「{name}」"), "", "", false, false));
-    r.push(srow_g("proxy", 4, &format!("pool_nodes:{pid}"), &format!("查看节点列表 / 拉取订阅节点…"), "", if sub.is_empty() { "" } else { "已配置订阅链接" }, false, false));
-    r.push(srow_g("proxy", 4, &format!("pool_edit:{pid}"), &format!("编辑代理池「{name}」"), "", "", false, false));
-    r.push(srow_g("proxy", 4, &format!("pool_import:{pid}"), "从节点文件导入（.txt）", "", "", false, false));
-    r.push(srow_g("proxy", 6, &format!("pool_del:{pid}"), &format!("删除代理池「{name}」"), "", "", false, false));
+    let status = if sub.is_empty() { "未配置订阅".to_string() } else { "已配置订阅".to_string() };
+    r.push(srow_g("proxy", 19, &pid, name.as_str(), &status, &format!("{nodes} 节点"), false, false));
+    let _ = tz;
   }
   r.push(srow_g("proxy", 5, "pool_name", "新建代理池名称", "", st.setup_inputs.get("pool_name").map(|s| s.as_str()).unwrap_or(""), false, false));
   r.push(srow_g("proxy", 5, "pool_sub", "订阅链接（可留空，稍后导入节点）", "", st.setup_inputs.get("pool_sub").map(|s| s.as_str()).unwrap_or(""), false, false));
@@ -12401,20 +12472,16 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
     }
   }
   r.push(srow_g("cache", 1, "", "", &cov, "", false, false));
-  r.push(srow_g("cache", 4, "cache_overview", "刷新缓存概览", "", "", false, false));
-  r.push(srow_g("cache", 4, "cache_list", "查看缓存文件列表", "", "", false, false));
+  // V1.1.3：刷新/列表/选目录 与 清理四类缓存 各自收纳为一排紧凑小按钮（不再 4 条通栏红字）
+  r.push(srow_g("cache", 20, "cache_top_actions", "", "", "", false, false));
   r.push(srow_g("cache", 5, "cache_max_files", "缓存文件数上限", "", st.setup_inputs.get("cache_max_files").map(|s| s.as_str()).unwrap_or("2000"), false, false));
   r.push(srow_g("cache", 5, "cache_max_mb", "缓存体积上限（MB）", "", st.setup_inputs.get("cache_max_mb").map(|s| s.as_str()).unwrap_or("2048"), false, false));
   r.push(srow_g("cache", 4, "cache_save_limits", "保存缓存上限", "", "", false, false));
-  r.push(srow_g("cache", 4, "cache_pick_dir", "选择缓存目录…", "", "", false, false));
-  r.push(srow_g("cache", 6, "cache_clear_image", "清理图片缓存", "", "", false, false));
-  r.push(srow_g("cache", 6, "cache_clear_document", "清理文档缓存（Word / PPT / Excel / PDF）", "", "", false, false));
-  r.push(srow_g("cache", 6, "cache_clear_other", "清理其他文件缓存", "", "", false, false));
-  r.push(srow_g("cache", 6, "cache_clear_all", "全部清空", "", "", false, false));
+  r.push(srow_g("cache", 20, "cache_clear_actions", "", "", "", false, false));
 
   // ================= 关于 =================
-  r.push(srow_g("about", 0, "hdr", "关于 Alan Slint V1.1.2", "", "", false, false));
-  r.push(srow_g("about", 3, "about_ver", "版本", "", "Alan Slint V1.1.2 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("about", 0, "hdr", "关于 Alan Slint V1.1.3", "", "", false, false));
+  r.push(srow_g("about", 3, "about_ver", "版本", "", "Alan Slint V1.1.3 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("about", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("about", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("about", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
@@ -12428,16 +12495,19 @@ fn shape_setup_rows(all: Vec<SetupRow>, section: &str, st: &AppState) -> Vec<Set
   for mut r in all {
     if r.kind == 0 {
       cur_group = r.group.to_string();
-      if cur_group == section {
-        let key = format!("{}:{}", r.group, r.id);
-        collapsed = st.setup_collapsed.contains(&key);
-        r.id = SharedString::from(key);
-        r.collapsed = collapsed;
+      let key = format!("{}:{}", r.group, r.id);
+      collapsed = st.setup_collapsed.contains(&key);
+      r.id = SharedString::from(key);
+      r.collapsed = collapsed;
+      if section == "all" || cur_group == section {
         out.push(r);
       }
       continue;
     }
-    if cur_group != section || collapsed {
+    if section != "all" && cur_group != section {
+      continue;
+    }
+    if collapsed {
       continue;
     }
     r.group = SharedString::default();
@@ -13799,8 +13869,13 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           let pretty = serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string());
           let presets = v.get("presets").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
           let def = v.get("defaultPresetId").and_then(Value::as_str).unwrap_or("");
+          let list = json!({
+            "default": def,
+            "presets": v.get("presets").cloned().unwrap_or(json!([])),
+          });
           let mut st = ctx.state.lock().unwrap();
           st.setup_inputs.insert("mob_json".to_string(), pretty);
+          st.setup_inputs.insert("mob_presets_list".to_string(), serde_json::to_string(&list).unwrap_or_default());
           st.setup_inputs.insert("mobile_status".to_string(), format!("已读取当前手机内核配置：{presets} 套预设 · 默认预设 {def}"));
           drop(st);
           refresh_now(ctx);
@@ -13982,6 +14057,33 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           "已更新同步内容勾选：下次推送/拉取按新勾选执行（绝不删除本机已有数据）".to_string()
         });
         refresh_now(ctx);
+        return;
+      }
+      if let Some(new_id) = other.strip_prefix("mob_preset:") {
+        let new_id = new_id.to_string();
+        let raw = ctx.state.lock().unwrap().setup_inputs.get("mob_json").cloned().unwrap_or_default();
+        if let Ok(mut cfg) = serde_json::from_str::<Value>(&raw) {
+          if cfg.is_object() {
+            cfg["defaultPresetId"] = Value::String(new_id.clone());
+            let ctx2 = Arc::clone(ctx);
+            let nid = new_id.clone();
+            run_cmd(&ctx2, "save_mobile_kernel_config", json!({ "config": cfg }), move |ctx, res| match res {
+              Ok(v) => {
+                let pretty = serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string());
+                let def = v.get("defaultPresetId").and_then(Value::as_str).unwrap_or("").to_string();
+                let list = json!({ "default": def, "presets": v.get("presets").cloned().unwrap_or(json!([])) });
+                let mut st = ctx.state.lock().unwrap();
+                st.setup_inputs.insert("mob_json".to_string(), pretty);
+                st.setup_inputs.insert("mob_presets_list".to_string(), serde_json::to_string(&list).unwrap_or_default());
+                drop(st);
+                set_setup_status(ctx, &format!("已将预设 {nid} 设为当前默认手机预设"));
+              }
+              Err(e) => set_setup_status(ctx, &format!("切换手机预设失败：{}", e.chars().take(140).collect::<String>())),
+            });
+            return;
+          }
+        }
+        set_setup_status(ctx, "请先点「读取当前手机内核配置」");
         return;
       }
       if let Some(pid) = other.strip_prefix("pool_nodes:") {

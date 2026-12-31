@@ -176,7 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // 5) Slint 主窗
   let ui = MainWindow::new()?;
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1.1.2"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1.3"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]
@@ -228,6 +228,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       dt
     });
     app_global.on_transfer_key(|data| data.plain_text().unwrap_or_default());
+    // V1.1.3：Slint 指针拖拽落点（左侧账号/群聊/会话 → 分屏格 / 分屏格互换）
+    let ctx_drag = Arc::clone(&ctx);
+    app_global.on_drag_drop(move |slot, key| {
+      app::drag_drop(&ctx_drag, slot, &key.to_string());
+    });
   }
 
   // 9) 事件订阅（在 bootstrap 之前注册，避免漏掉启动期事件）
