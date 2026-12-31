@@ -4609,7 +4609,7 @@ pub fn handle_os_file_drop(lx: f32, ly: f32, files: Vec<PathBuf>) {
         }
       }
     }
-    (st.layout_mode, st.active_slot.min(3), hit)
+    (st.layout_mode as i32, st.active_slot.min(3), hit)
   };
   if target.is_none() {
     // 没命中任何已回报几何：单屏回落到当前槽位；分屏用最近中心点或当前激活槽位
