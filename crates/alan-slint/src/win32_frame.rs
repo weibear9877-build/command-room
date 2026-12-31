@@ -369,8 +369,25 @@ unsafe extern "system" fn subclass_proc(
         if let Some(weak) = weak {
           let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
+              // V1.1.8：Esc 统一兜底 —— 右键菜单 → 任意模态对话框 → 同步/设置弹窗（此前只能关菜单）
               if ui.get_menu_kind() != 0 {
                 ui.invoke_menu_close();
+                return;
+              }
+              let dk = ui.get_dlg_kind();
+              if dk != 0 {
+                match dk {
+                  10 => ui.invoke_af_action(slint::SharedString::from("cancel")),
+                  11 => ui.invoke_pf_action(slint::SharedString::from("cancel")),
+                  12 => ui.invoke_mg_action(slint::SharedString::from("close"), slint::SharedString::from("")),
+                  7 => ui.invoke_pool_cancel(),
+                  _ => ui.invoke_dlg_cancel(),
+                }
+                return;
+              }
+              let rail = ui.get_rail_index();
+              if rail == 2 || rail == 3 {
+                ui.invoke_setup_close();
               }
             }
           });
@@ -531,7 +548,7 @@ pub fn acquire_single_instance() -> SingleInstanceState {
 pub fn activate_existing_window() {
   unsafe {
     let mut hwnd = HWND::default();
-    for title in ["Alan Slint V1.1.7", "Alan Slint V1.1.6", "Alan Slint V1.1.5", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
+    for title in ["Alan Slint V1.1.8", "Alan Slint V1.1.7", "Alan Slint V1.1.6", "Alan Slint V1.1.5", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
       let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
       if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), windows::core::PCWSTR(wide.as_ptr())) {
         if !h.0.is_null() {
@@ -559,7 +576,7 @@ pub fn show_legacy_running_warning() {
       .encode_utf16()
       .chain(std::iter::once(0))
       .collect();
-    let cap: Vec<u16> = "Alan Slint V1.1.7".encode_utf16().chain(std::iter::once(0)).collect();
+    let cap: Vec<u16> = "Alan Slint V1.1.8".encode_utf16().chain(std::iter::once(0)).collect();
     let _ = MessageBoxW(
       None,
       windows::core::PCWSTR(text.as_ptr()),

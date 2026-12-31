@@ -228,7 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // 5) Slint 主窗
   let ui = MainWindow::new()?;
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1.1.7"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1.8"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]
@@ -282,12 +282,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app_global.on_transfer_key(|data| data.plain_text().unwrap_or_default());
     // V1.1.3：Slint 指针拖拽落点（左侧账号/群聊/会话 → 分屏格 / 分屏格互换）
     let ctx_drag = Arc::clone(&ctx);
+    let ui_drag = ui.as_weak();
     app_global.on_drag_drop(move |slot, key| {
-      app::drag_drop(&ctx_drag, slot, &key.to_string());
+      // V1.1.8：松手时若 Slint 侧 slot 仍为 -1（极快拖放来不及更新 drag-slot），按松手坐标兜底命中槽位
+      let mut s = slot;
+      if s < 0 {
+        if let Some(u) = ui_drag.upgrade() {
+          let g = u.global::<crate::App>();
+          s = app::hit_slot_at(g.get_drag_x(), g.get_drag_y());
+          if s >= 0 {
+            app::click_log("drag-drop", &format!("fallback slot={s} at ({:.0},{:.0})", g.get_drag_x(), g.get_drag_y()));
+          }
+        }
+      }
+      app::drag_drop(&ctx_drag, s, &key.to_string());
     });
     // V1.1.4：分屏格几何回报（外部文件拖拽落点命中槽位用）
     app_global.on_slot_geom(move |slot, x, y, w, h| {
       app::set_slot_geom(slot, x as f32, y as f32, w as f32, h as f32);
+    });
+    // V1.1.8：左侧 → 舞台拖拽链路埋点（click.log 的 [drag] 行：起点 / 命中槽位 / 松手坐标结果）
+    app_global.on_drag_log(move |msg| {
+      app::click_log("drag", &msg.to_string());
     });
   }
 
