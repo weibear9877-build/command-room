@@ -736,10 +736,10 @@ pub struct AppCtx {
 struct UiHandles {
   mention_sig: String,
   ui: slint::Weak<MainWindow>,
-  msg_model: Option<ModelRc<MsgItem>>,
-  msg_ids: Vec<String>,
-  msg_ticks: Vec<i32>,
-  msg_slot: i32,
+  // V1.1.9：4 份独立消息模型（每格只装自己槽位的消息）
+  msg_models: [Option<ModelRc<MsgItem>>; 4],
+  msg_ids: [Vec<String>; 4],
+  msg_ticks: [Vec<i32>; 4],
   styled: HashMap<String, (String, slint::StyledText)>,
   // V1.1 性能：签名 diff，避免每次 refresh_now 都全量重建 VecModel
   rows_sig: String,
@@ -839,10 +839,9 @@ pub fn boot(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     *c.borrow_mut() = Some(UiHandles {
       mention_sig: String::new(),
       ui: ui.as_weak(),
-      msg_model: None,
-      msg_ids: Vec::new(),
-      msg_ticks: Vec::new(),
-      msg_slot: -1,
+      msg_models: std::array::from_fn(|_| None),
+      msg_ids: std::array::from_fn(|_| Vec::new()),
+      msg_ticks: std::array::from_fn(|_| Vec::new()),
       styled: HashMap::new(),
       rows_sig: String::new(),
       slots_sig: String::new(),
@@ -3591,7 +3590,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
         }
       }
     }
-    // ===== V1.1.8：邮箱分组（把已添加的独立隔离邮箱接入通讯录，像平台分组一样可折叠） =====
+    // ===== V1.1.9：邮箱与 AI 平台同权 —— 通讯录按 Outlook / Gmail / 其他邮箱 分组（可折叠） =====
     if !g.state.mail_accounts.is_empty() && g.state.platform_filter.is_none() {
       let mail_accs: Vec<&MailAccount> = g
         .state
@@ -3604,33 +3603,57 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
           a.email.to_lowercase().contains(&q) || a.alias.to_lowercase().contains(&q) || a.provider.to_lowercase().contains(&q)
         })
         .collect();
-      if !mail_accs.is_empty() {
-        let collapsed = g.collapsed.contains("mail:all") && q.is_empty();
-        rows.push(make_group_header("mail:all", "邮箱", mail_accs.len(), collapsed));
-        if !collapsed {
-          for a in mail_accs {
-            let label = if a.alias.trim().is_empty() { a.email.clone() } else { a.alias.clone() };
-            let unread = if a.id == g.state.mail_active && !g.state.mail_summaries.is_empty() {
-              g.state.mail_summaries.iter().filter(|m| m.unread).count() as i32
-            } else {
-              a.unread
-            };
-            let provider = if a.provider == "gmail" {
-              "gmail"
-            } else if a.provider == "outlook" {
-              "outlook"
-            } else {
-              "mail"
-            };
-            let ok = a.connected && a.last_error.is_empty();
-            let status = if !a.last_error.is_empty() {
-              format!("异常：{}", a.last_error.chars().take(24).collect::<String>())
-            } else if ok {
-              "已连接".to_string()
-            } else {
-              "未连接".to_string()
-            };
-            let key = format!("m:{}", a.id);
+      let groups: [(&str, &str, &str); 3] = [
+        ("outlook", "Outlook", "mail:outlook"),
+        ("gmail", "Gmail", "mail:gmail"),
+        ("other", "邮箱", "mail:all"),
+      ];
+      for (gid, glabel, gkey) in groups.iter() {
+        let mut grp_accs: Vec<&MailAccount> = Vec::new();
+        for a in &mail_accs {
+          let pv = a.provider.to_lowercase();
+          let hit = if *gid == "outlook" {
+            pv == "outlook" || pv == "hotmail" || pv == "office365"
+          } else if *gid == "gmail" {
+            pv == "gmail" || pv == "google"
+          } else {
+            pv != "outlook" && pv != "hotmail" && pv != "office365" && pv != "gmail" && pv != "google"
+          };
+          if hit {
+            grp_accs.push(a);
+          }
+        }
+        if grp_accs.is_empty() {
+          continue;
+        }
+        let collapsed = g.collapsed.contains(*gkey) && q.is_empty();
+        rows.push(make_group_header(gkey, glabel, grp_accs.len(), collapsed));
+        if collapsed {
+          continue;
+        }
+        for a in grp_accs {
+          let label = if a.alias.trim().is_empty() { a.email.clone() } else { a.alias.clone() };
+          let unread = if a.id == g.state.mail_active && !g.state.mail_summaries.is_empty() {
+            g.state.mail_summaries.iter().filter(|m| m.unread).count() as i32
+          } else {
+            a.unread
+          };
+          let provider = if a.provider == "gmail" {
+            "gmail"
+          } else if a.provider == "outlook" {
+            "outlook"
+          } else {
+            "mail"
+          };
+          let ok = a.connected && a.last_error.is_empty();
+          let status = if !a.last_error.is_empty() {
+            format!("异常：{}", a.last_error.chars().take(24).collect::<String>())
+          } else if ok {
+            "已连接".to_string()
+          } else {
+            "未连接".to_string()
+          };
+          let key = format!("m:{}", a.id);
             rows.push(RowItem {
               kind: 6,
               key: SharedString::from(key.clone()),
@@ -3693,8 +3716,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
               h_extra_tone: 0,
               h_extra_reset: SharedString::default(),
             });
-            let _ = &key;
-          }
+          let _ = &key;
         }
       }
     }
@@ -5535,18 +5557,13 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     let proto_family = proto_font_family_slint(&st);
     let proto_size = proto_font_size_clamped(&st) as f32;
 
-    // 消息（只给有内容的协议/群聊格）
-    let mut all_msgs: Vec<MsgItem> = Vec::new();
-    let mut msg_slot = -1i32;
+    // V1.1.9：消息按槽位拆成 4 份独立模型（每格只实例化本格真实消息，彻底消除白板占位）
+    let mut slot_msgs: [Vec<MsgItem>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for i in 0..4 {
       if let Some(key) = st.slots[i].clone() {
         if slots[i].kind == 1 || slots[i].kind == 2 {
           let checked = st.multi_checked[i].clone();
-          let mut m = build_slot_messages(&g, h, i, &key, st.multi_mode[i], &checked);
-          all_msgs.append(&mut m);
-          if msg_slot < 0 || st.active_slot == i {
-            msg_slot = i as i32;
-          }
+          slot_msgs[i] = build_slot_messages(&g, h, i, &key, st.multi_mode[i], &checked);
         }
       }
     }
@@ -5554,7 +5571,7 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     let active_search_count = if st.chat_search.trim().is_empty() {
       0
     } else {
-      all_msgs.iter().filter(|m| m.slot == active_slot && (m.kind == 0 || m.kind == 1)).count() as i32
+      slot_msgs.iter().flatten().filter(|m| m.slot == active_slot && (m.kind == 0 || m.kind == 1)).count() as i32
     };
     {
       let app = ui.global::<App>();
@@ -5832,7 +5849,7 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     }
     let app = ui.global::<App>();
     app.set_cache_filter(SharedString::from(cache_filter_s.clone()));
-    if dlg_kind == 14 {
+    if dlg_kind == 14 || !cache_files_v.is_empty() {
       let mut csig = format!("{}:{}:{}", cache_filter_s, cache_files_v.len(), cache_dir_s);
       for it in &cache_files_v {
         csig.push(',');
@@ -5969,34 +5986,39 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     }
     ui.set_setup_title(SharedString::from(setup_title));
 
-    // 消息模型：同一槽位且 id 序列一致 → 仅增量更新变化的行（流式顺滑）
-    let new_ids: Vec<String> = all_msgs.iter().map(|m| m.id.to_string()).collect();
-    let new_ticks: Vec<i32> = all_msgs.iter().map(|m| m.tick).collect();
-    let model_rows = h.msg_model.as_ref().map(|m| m.row_count()).unwrap_or(0);
-    let same_shape = msg_slot == h.msg_slot
-      && h.msg_ids.len() == new_ids.len()
-      && h.msg_ticks.len() == new_ticks.len()
-      && model_rows == all_msgs.len()
-      && h.msg_ids == new_ids
-      && h.msg_model.is_some();
-    if same_shape {
-      for (idx, m) in all_msgs.into_iter().enumerate() {
-        if h.msg_ticks.get(idx).copied().unwrap_or(i32::MIN) != new_ticks.get(idx).copied().unwrap_or(i32::MIN) {
-          if let Some(model) = h.msg_model.as_ref() {
-            if idx < model.row_count() {
-              model.set_row_data(idx, m);
+    // V1.1.9：4 份消息模型各自增量 diff（同一槽位 id 序列一致 → 只更新 tick 变化的行）
+    for si in 0..4usize {
+      let msgs = std::mem::take(&mut slot_msgs[si]);
+      let new_ids: Vec<String> = msgs.iter().map(|m| m.id.to_string()).collect();
+      let new_ticks: Vec<i32> = msgs.iter().map(|m| m.tick).collect();
+      let model_rows = h.msg_models[si].as_ref().map(|m| m.row_count()).unwrap_or(0);
+      let same_shape = h.msg_models[si].is_some()
+        && model_rows == msgs.len()
+        && h.msg_ids[si].len() == new_ids.len()
+        && h.msg_ids[si] == new_ids;
+      if same_shape {
+        for (idx, m) in msgs.into_iter().enumerate() {
+          if h.msg_ticks[si].get(idx).copied().unwrap_or(i32::MIN) != new_ticks.get(idx).copied().unwrap_or(i32::MIN) {
+            if let Some(model) = h.msg_models[si].as_ref() {
+              if idx < model.row_count() {
+                model.set_row_data(idx, m);
+              }
             }
           }
         }
+        h.msg_ticks[si] = new_ticks;
+      } else {
+        let model: ModelRc<MsgItem> = ModelRc::new(VecModel::from(msgs));
+        match si {
+          0 => app.set_messages_0(model.clone()),
+          1 => app.set_messages_1(model.clone()),
+          2 => app.set_messages_2(model.clone()),
+          _ => app.set_messages_3(model.clone()),
+        }
+        h.msg_models[si] = Some(model);
+        h.msg_ids[si] = new_ids;
+        h.msg_ticks[si] = new_ticks;
       }
-      h.msg_ticks = new_ticks;
-    } else {
-      let model: ModelRc<MsgItem> = ModelRc::new(VecModel::from(all_msgs));
-      app.set_messages(model.clone());
-      h.msg_model = Some(model);
-      h.msg_ids = new_ids;
-      h.msg_ticks = new_ticks;
-      h.msg_slot = msg_slot;
     }
 
     ui.set_menu_wide(menu_wide);
@@ -6142,7 +6164,7 @@ fn push_v115_props(ui: &MainWindow, st: &AppState, snap: &Value) {
     Vec::new()
   } else {
     // 邮箱只能用池里的手工代理节点（订阅节点依赖 sing-box，仅指纹浏览器可用）
-    pool_nodes_for(snap, &st.mail_form_pool_id, &st.mail_form_node_query, &st.mail_form_pool_node, true, false)
+    pool_nodes_for(snap, &st.mail_form_pool_id, &st.mail_form_node_query, &st.mail_form_pool_node, true, true)
   };
   ui.set_mail_form_pool_nodes(ModelRc::new(VecModel::from(m_nodes)));
   if let Some((idx, a)) = st.mail_accounts.iter().enumerate().find(|(_, a)| a.id == st.mail_active) {
@@ -7788,7 +7810,7 @@ fn open_pool_editor(ctx: &Arc<AppCtx>, pool_id: &str) {
   st.pool_edit_nodes = nodes;
   st.dlg = DialogState {
     kind: 7,
-    title: format!("编辑代理池 · {name0}"),
+    title: if pool_id.is_empty() { "新建代理池".to_string() } else { format!("编辑代理池 · {name0}") },
     hint: format!("共 {node_count} 个节点 · 单池运行时最多同时启用前 64 个节点"),
     items,
     ..Default::default()
@@ -11348,6 +11370,29 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if id.as_str() == "kernel" {
         load_kernel_extra(&ctx);
       }
+      // V1.1.9：进入「手机指纹内核」自动读取当前预设（3 张卡直接有数据）
+      if id.as_str() == "mobile" {
+        let has_list = {
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          st.setup_inputs.contains_key("mob_presets_list")
+        };
+        if !has_list {
+          handle_setup_action(&ctx, "mob_load", "");
+        }
+      }
+      // V1.1.9：进入「协议缓存」自动拉一次文件列表（内嵌面板直接有内容）
+      if id.as_str() == "cache" {
+        let ctx2 = Arc::clone(&ctx);
+        run_cmd(&ctx2, "list_media_cache_files", json!({}), move |ctx, res| {
+          if let Ok(v) = res {
+            let arr = v.as_array().cloned().unwrap_or_default();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cache_files = arr;
+            drop(st);
+            refresh_now(ctx);
+          }
+        });
+      }
       refresh_now(&ctx);
     });
   }
@@ -11693,8 +11738,9 @@ fn menu_item_sub(label: &str, value: &str, sub: &str, checked: bool, disabled: b
 
 fn open_quick_add_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
   let mut items: Vec<MenuItem> = Vec::new();
-  // V1.1.5：内置隔离邮箱提到顶部（与各平台新增同级，不再挤在底部被截断）
-  items.push(menu_item("内置隔离邮箱", "qa:mail", "\u{E715}", false));
+  // V1.1.9：不再叫「内置隔离邮箱」—— 直接按邮箱类型新增（复用统一账号弹窗流程）
+  items.push(menu_item("新增 Outlook 邮箱", "qa:mail-outlook", "\u{E715}", false));
+  items.push(menu_item("新增 Gmail 邮箱", "qa:mail-gmail", "\u{E715}", false));
   items.push(menu_item("发起多 AI 群聊", "qa:new-group", "\u{E716}", false));
   let (providers, hidden): (Vec<(String, String)>, HashSet<String>) = {
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -12080,7 +12126,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
     open_provider_form(ctx, "new", "");
     return;
   }
-  if value == "qa:mail" {
+  if value == "qa:mail" || value == "qa:mail-outlook" || value == "qa:mail-gmail" {
     {
       let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.mail_accounts = mailbox::load_accounts();
@@ -12088,11 +12134,11 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         st.prev_rail = st.rail;
       }
       st.rail = 4;
-      // V1.1.5：从 + 快速新建点「内置隔离邮箱」→ 直接弹出新增邮箱配置卡
+      // V1.1.9：从 + 快速新建点「新增 Outlook / Gmail 邮箱」→ 直接弹出新增邮箱配置卡
       st.mail_form_open = true;
       st.mail_form_mode = "new".into();
       st.mail_form_id.clear();
-      st.mail_form_provider = "outlook".into();
+      st.mail_form_provider = if value == "qa:mail-gmail" { "gmail".into() } else { "outlook".into() };
       st.mail_form_email.clear();
       st.mail_form_alias.clear();
       st.mail_form_proxy.clear();
@@ -13675,6 +13721,138 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
       let _ = pid;
       drop(st);
       refresh_now(ctx);
+      return;
+    }
+    // V1.1.9：代理池编辑器 —— 拉取解析节点 / 全选 / 全不选 / 节点测速
+    DlgAction::PoolEditor(_) if action == "fetch" => {
+      let (sub, filter) = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+          st.pool_edit_fields.get("subUrl").cloned().unwrap_or_default(),
+          st.pool_edit_fields.get("nodeFilter").cloned().unwrap_or_default(),
+        )
+      };
+      if sub.trim().is_empty() {
+        toast(ctx, "请先填写订阅链接或分享节点内容");
+        return;
+      }
+      let terms: Vec<String> = filter
+        .split(|c: char| c == '|' || c == ',' || c == '，' || c.is_whitespace())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+      toast(ctx, "正在拉取解析节点…");
+      let ctx2 = Arc::clone(ctx);
+      run_cmd(&ctx2, "fetch_subscription_nodes", json!({ "source": sub.trim() }), move |ctx, res| match res {
+        Ok(v) => {
+          let mut arr = v
+            .as_array()
+            .cloned()
+            .or_else(|| v.get("nodes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+          for (i, n) in arr.iter_mut().enumerate() {
+            if jstr(n, "id").is_empty() {
+              n["id"] = Value::String(format!("n{}", i));
+            }
+            if jstr(n, "type").is_empty() {
+              n["type"] = Value::String("auto".to_string());
+            }
+            let name_l = jstr(n, "name").to_lowercase();
+            let enabled = terms.is_empty() || terms.iter().any(|t| name_l.contains(t));
+            n["enabled"] = Value::Bool(enabled);
+          }
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          let n = arr.len();
+          st.pool_edit_nodes = arr.clone();
+          st.dlg.items = arr
+            .iter()
+            .enumerate()
+            .map(|(i, d)| DlgItem {
+              id: SharedString::from(jstr(d, "id").to_string()),
+              label: SharedString::from(format!("{}. {}", i + 1, jstr(d, "name"))),
+              sub: SharedString::from(jstr(d, "type").to_string()),
+              glyph: SharedString::default(),
+              color: slint::Color::from_rgb_u8(142, 142, 147),
+              removable: false,
+              checked: d.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+              danger: false,
+              collapsed: false,
+            })
+            .collect();
+          st.dlg.hint = format!("共 {n} 个节点 · 单池运行时最多同时启用前 64 个节点");
+          drop(st);
+          refresh_now(ctx);
+        }
+        Err(e) => {
+          toast(ctx, &format!("拉取订阅失败：{}", e.chars().take(120).collect::<String>()));
+        }
+      });
+      return;
+    }
+    DlgAction::PoolEditor(_) if action == "all" || action == "none" => {
+      let on = action == "all";
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      for (i, it) in st.dlg.items.iter_mut().enumerate() {
+        let v = on && i < 64;
+        it.checked = v;
+        if let Some(n) = st.pool_edit_nodes.get_mut(i) {
+          n["enabled"] = Value::Bool(v);
+        }
+      }
+      drop(st);
+      refresh_now(ctx);
+      return;
+    }
+    DlgAction::PoolEditor(_) if action == "test" => {
+      let (nodes, bypass, ipv6) = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+          st.pool_edit_nodes.clone(),
+          st.pool_edit_toggles.get("bypassTun").copied().unwrap_or(true),
+          st.pool_edit_toggles.get("enableIpv6").copied().unwrap_or(false),
+        )
+      };
+      if nodes.is_empty() {
+        toast(ctx, "请先拉取或导入订阅节点");
+        return;
+      }
+      toast(ctx, "正在测速…");
+      let ctx2 = Arc::clone(ctx);
+      run_cmd(&ctx2, "test_proxy_pool", json!({ "providerId": "", "rawProxies": [], "subscriptionNodes": nodes, "bypassTun": bypass, "enableIpv6": ipv6 }), move |ctx, res| match res {
+        Ok(v) => {
+          let arr = v
+            .as_array()
+            .cloned()
+            .or_else(|| v.get("results").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          let mut lat_map: HashMap<String, (bool, u64)> = HashMap::new();
+          for r in &arr {
+            let nid = if !jstr(r, "nodeId").is_empty() { jstr(r, "nodeId").to_string() } else { jstr(r, "id").to_string() };
+            let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let lms = r.get("latencyMs").and_then(Value::as_u64).unwrap_or(0);
+            if !nid.is_empty() {
+              lat_map.insert(nid, (ok, lms));
+            }
+          }
+          for (i, n) in st.pool_edit_nodes.iter_mut().enumerate() {
+            let nid = jstr(n, "id").to_string();
+            if let Some((ok, lms)) = lat_map.get(&nid) {
+              n["_lat"] = Value::from(*lms);
+              n["_ok"] = Value::Bool(*ok);
+              if let Some(it) = st.dlg.items.get_mut(i) {
+                let ty = jstr(n, "type").to_string();
+                it.sub = SharedString::from(if *ok { format!("{} ms · {}", lms, ty) } else { format!("超时 · {}", ty) });
+              }
+            }
+          }
+          drop(st);
+          refresh_now(ctx);
+        }
+        Err(e) => {
+          toast(ctx, &format!("测速失败：{}", e.chars().take(120).collect::<String>()));
+        }
+      });
       return;
     }
     DlgAction::CueTabAdd(uuid) if action == "pick" => {
@@ -15340,33 +15518,77 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("kernel", 7, "ui_apply_all", "保存并应用到全部账号", "", "", false, false));
   r.push(srow_g("kernel", 1, "", "", "所有内核操作都保留全部指纹、Cookie、登录态与配置；切换内核只改当前内核选择。", "", false, false));
 
-  // ================= 手机指纹内核 =================
-  r.push(srow_g("mobile", 0, "grp_mobile_preset", "当前默认手机预设", "", "", false, false));
-  r.push(srow_g("mobile", 1, "", "", "全软件唯一集中管理手机型号、预设与参数的地方：所有设为「手机」的平台或账号，打开网页时都套用这里「当前默认手机预设」的参数。", "", false, false));
-  let mob_info = st.setup_inputs.get("mobile_status").cloned().unwrap_or_else(|| "点「读取当前手机内核配置」查看当前 5 套预设 / 机型参数。".to_string());
-  r.push(srow_g("mobile", 1, "", "", &mob_info, "", false, false));
-  r.push(srow_g("mobile", 4, "mob_load", "读取当前手机内核配置", "", "", false, false));
-  r.push(srow_g("mobile", 4, "mob_presets", "拉取 Moltskin 官方手机预设", "", "", false, false));
-  // V1.1.5：第 22 项 —— 读完预设与 JSON 后可一键收起/展开，不再一直占满屏
-  let mob_collapsed = st.setup_toggles.get("mob_collapsed").copied().unwrap_or(false);
-  r.push(srow_g("mobile", 4, "mob_toggle", if mob_collapsed { "展开手机内核预设与 JSON" } else { "收起手机内核预设与 JSON" }, "", "", false, false));
-  // V1.1.3：列出已读取的手机预设（点击切换默认预设，当前默认高亮）
-  if !mob_collapsed {
-    if let Some(raw) = st.setup_inputs.get("mob_presets_list").cloned() {
-      if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-        let def = v.get("default").and_then(Value::as_str).unwrap_or("").to_string();
-        if let Some(arr) = v.get("presets").and_then(Value::as_array) {
-          for p in arr {
-            let pid = jstr(p, "id").to_string();
-            let label = jstr(p, "label").to_string();
-            let platform = jstr(p, "platform").to_string();
-            let sm = jstr(p, "screenMetrics").to_string();
-            r.push(srow_g("mobile", 18, &pid, &label, &format!("{platform} · {sm}"), "", pid == def, false));
-          }
-        }
-      }
+  // ================= 手机指纹内核（V1.1.9：严格 3 张卡） =================
+  let mob_list_v: Option<Value> = st
+    .setup_inputs
+    .get("mob_presets_list")
+    .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+  let mob_presets: Vec<Value> = mob_list_v
+    .as_ref()
+    .and_then(|v| v.get("presets").and_then(Value::as_array).cloned())
+    .unwrap_or_default();
+  let mob_default_id = mob_list_v
+    .as_ref()
+    .and_then(|v| v.get("default").and_then(Value::as_str).map(|s| s.to_string()))
+    .unwrap_or_default();
+  let mut mob_def_label = String::new();
+  let mut mob_def_platform = String::new();
+  for p in &mob_presets {
+    if jstr(p, "id") == mob_default_id {
+      mob_def_label = jstr(p, "label").to_string();
+      mob_def_platform = jstr(p, "platform").to_string();
     }
-    r.push(srow_g("mobile", 0, "grp_mobile_edit", "手机内核配置", "", "", false, false));
+  }
+  if mob_def_label.is_empty() {
+    mob_def_label = "Android 15 · Google Pixel 9".to_string();
+  }
+  if mob_def_platform.is_empty() {
+    mob_def_platform = "android:15.0.0:arm64:Pixel 9".to_string();
+  }
+  let mob_platform_line = format!("--moltskin-platform={}", mob_def_platform);
+  // 卡 1：当前默认手机预设 + 等宽 --moltskin-platform ｜ 右侧绿色「当前默认」
+  r.push(srow_g("mobile", 26, "mob_default", &mob_def_label, &mob_platform_line, "", true, false));
+  // 卡 2：手机预设（共 N 套）｜ 右侧 当前默认：xxx ›（点开在内部展开预设列表）
+  let mob_open = st.setup_toggles.get("mob_presets_open").copied().unwrap_or(false);
+  r.push(srow_g(
+    "mobile",
+    27,
+    "mob_presets_hdr",
+    &format!("手机预设（共 {} 套）", mob_presets.len()),
+    &mob_def_label,
+    if mob_open { "1" } else { "0" },
+    false,
+    false,
+  ));
+  if mob_open {
+    for p in &mob_presets {
+      let pid = jstr(p, "id").to_string();
+      let label = jstr(p, "label").to_string();
+      let platform = jstr(p, "platform").to_string();
+      let sm = jstr(p, "screenMetrics").to_string();
+      let is_def = pid == mob_default_id;
+      let src = jstr(p, "source").to_string();
+      let official = p.get("official").and_then(Value::as_bool).unwrap_or(false) || src == "official";
+      let sub = if official {
+        format!("官方 · {} · {}", platform, sm)
+      } else {
+        format!("常用 · {} · {}", platform, sm)
+      };
+      r.push(srow_g("mobile", 18, &pid, &label, &sub, "", is_def, false));
+    }
+  }
+  // 卡 3：获取官方推荐 + 2 行灰字 ｜ 右侧白底描边按钮
+  let mob_reco_note = st.setup_inputs.get("mobile_reco_note").cloned().unwrap_or_default();
+  let mob_fetch_sub = if mob_reco_note.is_empty() {
+    "仅在点击时联网读取一次 yushui2022/Moltskin-Browser 官方仓库的 chromium_presets.py 与 config.py，解析最新的 Android / iOS 预设；平时绝不后台联网、绝不定时搜索。".to_string()
+  } else {
+    mob_reco_note
+  };
+  r.push(srow_g("mobile", 29, "mob_fetch", "获取官方推荐", &mob_fetch_sub, "", false, false));
+  // 高级：JSON 编辑（默认可展开，保存 / 恢复默认保留）
+  let mob_json_open = st.setup_toggles.get("mob_json_open").copied().unwrap_or(false);
+  r.push(srow_g("mobile", 4, "mob_json_toggle", if mob_json_open { "收起手机内核配置 JSON" } else { "手机内核配置 JSON（高级）" }, "", "", false, false));
+  if mob_json_open {
     r.push(srow_g("mobile", 15, "mob_json", "手机内核配置 JSON（可改后保存）", "", st.setup_inputs.get("mob_json").map(|s| s.as_str()).unwrap_or(""), false, false));
   }
   r.push(srow_g("mobile", 7, "mob_save", "保存手机内核配置", "", "", false, false));
@@ -15424,10 +15646,12 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   // V1.1.3：刷新/列表/选目录 与 清理四类缓存 各自收纳为一排紧凑小按钮（不再 4 条通栏红字）
   r.push(srow_g("cache", 20, "cache_top_actions", "", "", "", false, false));
   r.push(srow_g("cache", 20, "cache_clear_actions", "", "", "", false, false));
+  // V1.1.9：内嵌筛选+清理+真实文件列表（不再弹第 3 层「缓存文件列表」弹窗）
+  r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.8", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.8 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.9", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.9 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
@@ -16629,6 +16853,13 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       }
       refresh_now(ctx);
     }
+    "mob_json_toggle" => {
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      let cur = st.setup_toggles.get("mob_json_open").copied().unwrap_or(false);
+      st.setup_toggles.insert("mob_json_open".into(), !cur);
+      drop(st);
+      refresh_now(ctx);
+    }
     "mob_toggle" => {
       let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let cur = st.setup_toggles.get("mob_collapsed").copied().unwrap_or(false);
@@ -16749,6 +16980,10 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         true,
         DlgAction::KernelConfirm("old_remove".into()),
       );
+    }
+    "pool_new" => {
+      open_pool_editor(ctx, "");
+      return;
     }
     "pool_save" => {
       let (name, sub) = {
@@ -17039,10 +17274,20 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.setup_inputs.insert("mobile_status".to_string(), format!("Moltskin 官方预设：{presets} 套 · {note}"));
           st.setup_inputs.insert("mob_presets_json".to_string(), serde_json::to_string(&v).unwrap_or_default());
+          st.setup_inputs.insert("mobile_reco_note".to_string(), format!("已联网拉取官方推荐：成功解析 {presets} 套 Android / iOS 预设 · {note}"));
           drop(st);
+          toast(ctx, &format!("已获取官方推荐：{presets} 套预设"));
           refresh_now(ctx);
         }
-        Err(e) => set_setup_status(ctx, &format!("拉取官方预设失败：{}", e.chars().take(140).collect::<String>())),
+        Err(e) => {
+          let msg = format!("拉取官方预设失败：{}", e.chars().take(140).collect::<String>());
+          {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.setup_inputs.insert("mobile_reco_note".to_string(), format!("{} · 请检查网络 / 代理后重试", msg));
+          }
+          toast(ctx, &msg);
+          refresh_now(ctx);
+        }
       });
     }
     "mob_save" => {
@@ -17100,20 +17345,24 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.cache_filter = match value {
           "image" => "image".to_string(),
+          "video" => "video".to_string(),
+          "audio" => "audio".to_string(),
           "document" => "document".to_string(),
           "other" => "other".to_string(),
           _ => "all".to_string(),
         };
       }
-      // 重新拉一次列表（会按新筛选重建弹窗模型）
+      // 重新拉一次列表（内嵌文件列表按新筛选重建模型）
       let ctx2 = Arc::clone(ctx);
       run_cmd(&ctx2, "list_media_cache_files", json!({}), move |ctx, res| match res {
         Ok(v) => {
           let arr = v.as_array().cloned().unwrap_or_default();
           let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.cache_files = arr.clone();
-          st.dlg.title = format!("缓存文件列表（{} 个）", arr.len());
-          st.dlg.text = format!("共 {} 个缓存文件 · 点卡片预览 · 支持图片缩略图与文本/文档预览", arr.len());
+          if st.dlg.kind == 14 {
+            st.dlg.title = format!("缓存文件列表（{} 个）", arr.len());
+            st.dlg.text = format!("共 {} 个缓存文件 · 点卡片预览 · 支持图片缩略图与文本/文档预览", arr.len());
+          }
           drop(st);
           refresh_now(ctx);
         }
@@ -17195,19 +17444,15 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       });
     }
     "cache_list" => {
+      // V1.1.9：取消第 3 层缓存文件列表弹窗 —— 直接内嵌进「分类清理与缓存文件」面板
       let ctx2 = Arc::clone(ctx);
       run_cmd(&ctx2, "list_media_cache_files", json!({}), move |ctx, res| match res {
         Ok(v) => {
           let arr = v.as_array().cloned().unwrap_or_default();
           let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.cache_files = arr.clone();
-          st.dlg = DialogState {
-            kind: 14,
-            title: format!("缓存文件列表（{} 个）", arr.len()),
-            text: format!("共 {} 个缓存文件 · 点卡片预览 · 支持图片缩略图与文本/文档预览", arr.len()),
-            ..Default::default()
-          };
-          st.dlg_action = DlgAction::MediaCacheList;
+          st.setup_status = format!("已加载 {} 个缓存文件", arr.len());
+          st.setup_status_at = Some(Instant::now());
           drop(st);
           refresh_now(ctx);
         }
@@ -17243,10 +17488,25 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       let ctx2 = Arc::clone(ctx);
       let cat = category.to_string();
       run_cmd(&ctx2, "clear_media_cache_category", json!({ "category": cat }), move |ctx, res| match res {
-        Ok(_) => set_setup_status(ctx, &format!("已清理缓存分类：{cat}")),
-        Err(e) => set_setup_status(ctx, &format!("清理缓存失败：{}", e.chars().take(140).collect::<String>())),
+        Ok(_) => {
+          set_setup_status(ctx, &format!("已清理缓存分类：{cat}"));
+          // 清理后立刻重载列表，内嵌文件列表同步刷新
+          let ctx3 = Arc::clone(ctx);
+          run_cmd(&ctx3, "list_media_cache_files", json!({}), move |ctx, r2| {
+            if let Ok(v) = r2 {
+              let arr = v.as_array().cloned().unwrap_or_default();
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+              st.cache_files = arr;
+              drop(st);
+            }
+            refresh_now(ctx);
+          });
+        }
+        Err(e) => {
+          set_setup_status(ctx, &format!("清理缓存失败：{}", e.chars().take(140).collect::<String>()));
+          refresh_now(ctx);
+        }
       });
-      refresh_now(ctx);
     }
     other => {
       if let Some(k) = other.strip_prefix("cfc:") {
@@ -17283,6 +17543,15 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         } else {
           "已更新同步内容勾选：下次推送/拉取按新勾选执行（绝不删除本机已有数据）".to_string()
         });
+        refresh_now(ctx);
+        return;
+      }
+      if other == "mob_presets_hdr" {
+        // 卡 2 点击：在内部展开 / 收起 5 套预设
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = st.setup_toggles.get("mob_presets_open").copied().unwrap_or(false);
+        st.setup_toggles.insert("mob_presets_open".into(), !cur);
+        drop(st);
         refresh_now(ctx);
         return;
       }

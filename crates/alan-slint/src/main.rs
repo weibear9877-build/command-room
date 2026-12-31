@@ -228,7 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // 5) Slint 主窗
   let ui = MainWindow::new()?;
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1.1.8"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1.9"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]

@@ -548,7 +548,7 @@ pub fn acquire_single_instance() -> SingleInstanceState {
 pub fn activate_existing_window() {
   unsafe {
     let mut hwnd = HWND::default();
-    for title in ["Alan Slint V1.1.8", "Alan Slint V1.1.7", "Alan Slint V1.1.6", "Alan Slint V1.1.5", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
+    for title in ["Alan Slint V1.1.9", "Alan Slint V1.1.8", "Alan Slint V1.1.7", "Alan Slint V1.1.6", "Alan Slint V1.1.5", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
       let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
       if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), windows::core::PCWSTR(wide.as_ptr())) {
         if !h.0.is_null() {
@@ -576,7 +576,7 @@ pub fn show_legacy_running_warning() {
       .encode_utf16()
       .chain(std::iter::once(0))
       .collect();
-    let cap: Vec<u16> = "Alan Slint V1.1.8".encode_utf16().chain(std::iter::once(0)).collect();
+    let cap: Vec<u16> = "Alan Slint V1.1.9".encode_utf16().chain(std::iter::once(0)).collect();
     let _ = MessageBoxW(
       None,
       windows::core::PCWSTR(text.as_ptr()),
