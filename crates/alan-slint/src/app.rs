@@ -193,6 +193,7 @@ pub enum DlgAction {
   NewGroupName,
   NewGroupMembers,
   GroupDetail(String),
+  GroupEdit(String),
   GroupKick(String, String),
   CueAvatarCustom(String),
   CueAvatarCtx(String),
@@ -296,6 +297,8 @@ pub struct AppState {
   pub mail_summaries: Vec<MailSummary>,
   pub mail_view: Vec<usize>,
   pub mail_search: String,
+  /// V1.1.4：邮箱筛选（all / unread / code）
+  pub mail_filter: String,
   pub mail_selected: u32,
   pub mail_polling: bool,
   pub mail_notify: bool,
@@ -470,6 +473,7 @@ impl AppState {
       mail_summaries,
       mail_view: Vec::new(),
       mail_search: String::new(),
+      mail_filter: "all".to_string(),
       mail_selected: 0,
       mail_polling,
       mail_notify,
@@ -4387,7 +4391,10 @@ fn build_drawer(st: &AppState, snap: &Value) -> (String, String, Vec<SetupRow>) 
         let nm = acc.map(alias_of).unwrap_or_else(|| format!("{pid}:{}", uuid.chars().take(6).collect::<String>()));
         let off = acc.map(|x| jstr(x, "authState") == "logged_out").unwrap_or(true);
         let sub = format!("{} · {}", provider_short(snap, &pid), if off { "已退出" } else { "在线" });
-        rows.push(srow(2, &format!("m:{pid}:{uuid}"), &nm, &sub, "", false, false));
+        // V1.1.4：成员行 = plain 白底灰字头像 + 平台角标 + 右侧细线 × 一键移出
+        let mut mrow = srow(21, &format!("m:{pid}:{uuid}"), &nm, &sub, "", false, false);
+        mrow.id = SharedString::from(initial_of(&nm));
+        rows.push(mrow);
       }
       rows.push(srow(0, "sec_gops", "群操作", "", "", false, false));
       rows.push(srow(4, &format!("grp:rename:{a}"), "编辑群名与成员…", "", "", false, false));
@@ -6645,6 +6652,21 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   }
   {
     let ctx = Arc::clone(ctx);
+    // V1.1.4：点顶栏协作模式胶囊 → 直接弹出工作流切换面板
+    ui.on_workflow_menu(move |slot, _x, _y| {
+      let gid = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(k) = st.slots[slot.clamp(0, 3) as usize].clone() else { return };
+        let (kd, a, _) = split_slot_key(&k);
+        if kd != 'g' { return }
+        a
+      };
+      handle_menu_item(&ctx, &format!("grp:workflow:{}", group_key(&gid)));
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
     ui.on_slot_menu(move |slot, x, y| {
       open_slot_menu(&ctx, slot.clamp(0, 3) as usize, x as f32, y as f32);
     });
@@ -8487,6 +8509,20 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   }
   {
     let ctx = Arc::clone(ctx);
+    ui.on_mail_filter_set(move |v| {
+      {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.mail_filter = match v.as_str() {
+          "unread" => "unread".to_string(),
+          "code" => "code".to_string(),
+          _ => "all".to_string(),
+        };
+      }
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
     ui.on_mail_search_edited(move |t| {
       let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.mail_search = t.to_string();
@@ -9235,6 +9271,26 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if v.starts_with("grp:") || v.starts_with("acct:") {
         handle_menu_item(&ctx, &v);
         refresh_now(&ctx);
+      } else if let Some(rest) = v.strip_prefix("m:") {
+        // V1.1.4：抽屉群成员 × 一键移出
+        let gid = {
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          let Some(k) = st.slots.get(st.drawer_slot.clamp(0, 3)).cloned().flatten() else { return };
+          let (kd, a, _) = split_slot_key(&k);
+          if kd != 'g' { return; }
+          a
+        };
+        let (count, name) = {
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          let snap = st.snapshot.clone().unwrap_or(Value::Null);
+          let Some(g) = snap_group(&snap, &gid) else { return };
+          (g.get("members").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0), jstr(g, "name").to_string())
+        };
+        if count <= 1 {
+          toast(&ctx, "群聊至少需要保留 1 个成员");
+          return;
+        }
+        open_confirm(&ctx, "移出群成员", &format!("确定把该成员移出群聊「{name}」吗？"), "移出", true, DlgAction::GroupKick(gid, rest.to_string()));
       }
     });
   }
@@ -9955,24 +10011,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
     match action {
       "open" => open_key_in_slot(ctx, slot, key),
       "detail" => open_group_detail(ctx, &gid),
-      "rename" => {
-        let name = {
-          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-          st.snapshot.as_ref().and_then(|s| snap_group(s, &gid)).map(|g| jstr(g, "name").to_string()).unwrap_or_default()
-        };
-        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.dlg = DialogState {
-          kind: 2,
-          title: "编辑群名".into(),
-          text: "输入新的群聊名称".into(),
-          input: name,
-          ok_text: "保存".into(),
-          ..Default::default()
-        };
-        st.dlg_action = DlgAction::GroupRename(gid);
-        drop(st);
-        refresh_now(ctx);
-      }
+      "rename" | "edit" => open_group_edit(ctx, &gid),
       "clear" => {
         let name = {
           let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -10243,6 +10282,65 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
   refresh_now(ctx);
 }
 
+/// V1.1.4：编辑群聊弹窗（对齐 v39.7.5 GroupModal）—— 群名输入 + 成员勾选（勾选即加入、取消即移出，保存一次生效）
+fn open_group_edit(ctx: &Arc<AppCtx>, gid: &str) {
+  let (name, member_keys, items) = {
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(snap) = st.snapshot.as_ref() else { return };
+    let Some(g) = snap_group(snap, gid) else { return };
+    let name = jstr(g, "name").to_string();
+    let mut member_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(ms) = g.get("members").and_then(Value::as_array) {
+      for m in ms {
+        member_keys.insert(account_key(jstr(m, "providerId"), jstr(m, "uuid")));
+      }
+    }
+    let mut items: Vec<DlgItem> = Vec::new();
+    if let Some(accounts) = snap.get("accounts").and_then(Value::as_array) {
+      for acc in accounts {
+        let pid = jstr(acc, "providerId");
+        let uuid = jstr(acc, "uuid");
+        let key = account_key(pid, uuid);
+        let alias = alias_of(acc);
+        let offline = jstr(acc, "authState") == "logged_out";
+        let on = member_keys.contains(&key);
+        let sub = format!(
+          "{} · {}{}",
+          provider_short(snap, pid),
+          if offline { "已退出" } else { "在线" },
+          if on { " · 已在群内" } else { "" }
+        );
+        items.push(DlgItem {
+          id: SharedString::from(key),
+          label: SharedString::from(alias),
+          sub: SharedString::from(sub),
+          glyph: SharedString::default(),
+          color: avatar_color(pid),
+          removable: false,
+          checked: on,
+          danger: offline && !on,
+        });
+      }
+    }
+    (name, member_keys, items)
+  };
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+  st.group_new_name = name.clone();
+  st.group_pick_selected = member_keys;
+  st.dlg = DialogState {
+    kind: 5,
+    title: format!("编辑群聊 · {name}"),
+    hint: "点成员切换勾选（勾选即加入、取消即移出），改完群名后一次保存生效".into(),
+    input: name,
+    ok_text: "保存".into(),
+    items,
+    ..Default::default()
+  };
+  st.dlg_action = DlgAction::GroupEdit(gid.to_string());
+  drop(st);
+  refresh_now(ctx);
+}
+
 fn open_group_detail(ctx: &Arc<AppCtx>, gid: &str) {
   let items = {
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -10332,7 +10430,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     (st.dlg_action.clone(), st.dlg.kind)
   };
-  // 群成员多选（新群）确认
+  // 群成员多选（新建 / 编辑群聊）确认
   if dlg_kind == 5 {
     let (name, members) = {
       let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -10341,18 +10439,34 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
         let (_, pid, uuid) = split_slot_key(key);
         members.push(json!({ "providerId": pid, "uuid": uuid }));
       }
-      (st.group_new_name.clone(), members)
+      let typed = input.trim().to_string();
+      let name = if typed.is_empty() {
+        st.group_new_name.trim().to_string()
+      } else {
+        typed
+      };
+      (name, members)
     };
     if members.is_empty() {
       toast(ctx, "请至少选择 1 个 AI 成员");
+      return;
+    }
+    if name.is_empty() {
+      toast(ctx, "请填写群聊名称");
       return;
     }
     {
       let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState::default();
       st.dlg_action = DlgAction::None;
+      st.group_pick_selected.clear();
     }
-    run_cmd_snapshot(ctx, "create_group_chat", json!({ "name": name, "members": members }));
+    if let DlgAction::GroupEdit(gid) = action {
+      run_cmd_snapshot(ctx, "update_group_chat", json!({ "groupId": gid, "name": name, "members": members }));
+      toast(ctx, "群聊已更新");
+    } else {
+      run_cmd_snapshot(ctx, "create_group_chat", json!({ "name": name, "members": members }));
+    }
     return;
   }
   match action {
@@ -10716,7 +10830,8 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       st.dlg = DialogState {
         kind: 5,
         title: format!("选择群成员 · {name}"),
-        hint: "点成员切换选中（已退出账号不能加入群聊）".into(),
+        hint: "点成员切换选中（已退出账号不能加入群聊），群名可在此直接修改".into(),
+        input: name.clone(),
         ok_text: "创建群聊".into(),
         items,
         ..Default::default()
@@ -12905,6 +13020,7 @@ struct R3Models {
   mail_items: Vec<MailItem>,
   mail_unread: i32,
   mail_search: String,
+  mail_filter: String,
   mail_status: String,
   mail_polling: bool,
   mail_notify: bool,
@@ -12917,11 +13033,26 @@ struct R3Models {
 
 fn mail_filtered(st: &AppState) -> Vec<usize> {
   let q = st.mail_search.trim().to_lowercase();
-  st
+  let filter = st.mail_filter.as_str();
+  // V1.1.4：验证码筛选下把带码邮件排到最前（自动置顶）
+  let mut out: Vec<usize> = st
     .mail_summaries
     .iter()
     .enumerate()
     .filter(|(_, m)| {
+      match filter {
+        "unread" => {
+          if !m.unread {
+            return false;
+          }
+        }
+        "code" => {
+          if m.code.trim().is_empty() {
+            return false;
+          }
+        }
+        _ => {}
+      }
       if q.is_empty() {
         return true;
       }
@@ -12932,7 +13063,11 @@ fn mail_filtered(st: &AppState) -> Vec<usize> {
         || m.code.contains(&q)
     })
     .map(|(i, _)| i)
-    .collect()
+    .collect();
+  if filter == "all" {
+    out.sort_by_key(|&i| if st.mail_summaries[i].code.trim().is_empty() { 1 } else { 0 });
+  }
+  out
 }
 
 fn build_round3_models(st: &AppState) -> R3Models {
@@ -13011,6 +13146,7 @@ fn build_round3_models(st: &AppState) -> R3Models {
     mail_items: mail_items_v,
     mail_unread,
     mail_search: st.mail_search.clone(),
+    mail_filter: st.mail_filter.clone(),
     mail_status: st.mail_status.clone(),
     mail_polling: st.mail_polling,
     mail_notify: st.mail_notify,
@@ -13053,6 +13189,7 @@ fn apply_round3(ui: &MainWindow, h: &mut UiHandles, r3: R3Models) {
   ui.set_mail_mails(ModelRc::new(VecModel::from(r3.mail_items)));
   ui.set_mail_unread(r3.mail_unread);
   ui.set_mail_search(SharedString::from(r3.mail_search));
+  ui.set_mail_filter(SharedString::from(r3.mail_filter.clone()));
   ui.set_mail_status(SharedString::from(r3.mail_status));
   ui.set_mail_polling(r3.mail_polling);
   ui.set_mail_notify(r3.mail_notify);
