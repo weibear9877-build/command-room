@@ -3362,6 +3362,7 @@ component Pane inherits Rectangle {
     callback new-chat(int);
     callback cue-agent-menu(int, length, length);
     callback topic-menu(int, length, length);
+    callback workflow-menu(int, length, length);
     callback detail-open(int);
     callback avatar-clicked(int, string);
     callback agent-avatar-clicked(string);
@@ -3601,7 +3602,7 @@ component Pane inherits Rectangle {
                         glyph: root.s.avatar-glyph;
                         initial: root.s.initial;
                         bg: root.s.avatar-color;
-                        plain: root.s.avatar-glyph == "";
+                        plain: true;
                     }
                     if root.s.is-cue : TouchArea {
                         mouse-cursor: pointer;
@@ -3740,11 +3741,24 @@ component Pane inherits Rectangle {
                         clicked => { root.topic-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
                     }
                 }
-                if root.s.kind == 2 && root.show-agent-pill && root.s.workflow-label != "" : PillWrap {
-                    text: root.s.workflow-label;
-                    fs: 10.5px;
-                    fg: Theme.dark ? #64a8ff : #0066e0;
-                    bg: Theme.web-pill-bg;
+                // V1.1.4：协作模式胶囊（指挥官派活 / 并行广播 …）可直接点击弹出模式切换菜单
+                if root.s.kind == 2 && root.show-agent-pill && root.s.workflow-label != "" : Rectangle {
+                    width: wf-pill.width;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: wf-touch.has-hover ? Theme.web-pill-bg.darker(0.08) : Theme.web-pill-bg;
+                    clip: true;
+                    wf-pill := PillWrap {
+                        text: root.s.workflow-label;
+                        fs: 10.5px;
+                        fg: Theme.dark ? #64a8ff : #0066e0;
+                        bg: transparent;
+                    }
+                    wf-touch := TouchArea {
+                        x: 0; y: 0; width: 100%; height: 100%; z: 1;
+                        mouse-cursor: pointer;
+                        clicked => { root.workflow-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
+                    }
                 }
                 if root.s.kind == 2 && root.show-agent-pill : Rectangle {
                     height: 24px;
@@ -5132,6 +5146,7 @@ component Workspace inherits Rectangle {
     callback new-chat(int);
     callback cue-agent-menu(int, length, length);
     callback topic-menu(int, length, length);
+    callback workflow-menu(int, length, length);
     callback detail-open(int);
     callback avatar-clicked(int, string);
     callback agent-avatar-clicked(string);
@@ -5231,6 +5246,7 @@ component Workspace inherits Rectangle {
         new-chat(sl) => { root.new-chat(sl); }
         cue-agent-menu(sl, mx, my) => { root.cue-agent-menu(sl, mx, my); }
         topic-menu(sl, mx, my) => { root.topic-menu(sl, mx, my); }
+        workflow-menu(sl, mx, my) => { root.workflow-menu(sl, mx, my); }
         detail-open(sl) => { root.detail-open(sl); }
         avatar-clicked(sl, id) => { root.avatar-clicked(sl, id); }
         agent-avatar-clicked(id) => { root.agent-avatar-clicked(id); }
@@ -5540,7 +5556,7 @@ component AvatarPicker inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         spacing: 4px;
-                        Avatar { sz: 30px; fs: 15px; glyph: it.glyph; initial: it.label; bg: it.color; }
+                        Avatar { sz: 30px; fs: 15px; glyph: it.glyph; initial: it.label; bg: it.color; plain: true; }
                         Text { text: it.label; font-size: 9.5px; color: Theme.text-2; horizontal-alignment: center; overflow: elide; }
                     }
                     pick-touch := TouchArea {
@@ -5730,10 +5746,11 @@ component DetailDrawer inherits Rectangle {
                 spacing: 5px;
                 for r in root.rows : Rectangle {
                     height: r.kind == 0 ? 22px
+                        : (r.kind == 21 ? 34px
                         : (r.kind == 2 ? 34px
                         : (r.kind == 3 ? 28px
                         : (r.kind == 1 ? 28px
-                        : (r.kind == 4 || r.kind == 6 ? 32px : 0px))));
+                        : (r.kind == 4 || r.kind == 6 ? 32px : 0px)))));
                     background: transparent;
 
                     if r.kind == 0 : Text {
@@ -5775,6 +5792,37 @@ component DetailDrawer inherits Rectangle {
                             }
                         }
                     }
+                    // 21 · V1.1.4 群成员行：plain 白底灰字单首字母 + 平台角标 + 细线 × 移出
+                    if r.kind == 21 : Rectangle {
+                        height: 34px;
+                        border-radius: 8px;
+                        background: m21.has-hover ? Theme.bg-active : Theme.bg-hover;
+                        HorizontalLayout {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            spacing: 7px;
+                            alignment: stretch; cross-axis-alignment: center;
+                            Avatar { sz: 22px; fs: 10px; glyph: r.id; initial: r.label; bg: Theme.accent; plain: true; }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                spacing: 0px;
+                                alignment: center;
+                                Text { text: r.label; font-size: 11.5px; font-weight: 600; color: Theme.text; overflow: elide; }
+                                Text { text: r.sub; font-size: 10px; color: Theme.text-3; overflow: elide; }
+                            }
+                            Rectangle {
+                                width: 20px;
+                                height: 20px;
+                                border-radius: 6px;
+                                background: m21x.has-hover ? Theme.red.with-alpha(0.14) : transparent;
+                                GlyphIcon { d: "M6 6l12 12M18 6L6 18"; tint: m21x.has-hover ? Theme.red : Theme.text-3; sz: 10px; sw: 1.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                m21x := TouchArea { mouse-cursor: pointer; clicked => { root.action(r.id); } }
+                            }
+                        }
+                        m21 := TouchArea { z: -1; x: 0; y: 0; width: 100%; height: 100%; }
+                    }
                     if r.kind == 3 : HorizontalLayout {
                         spacing: 6px;
                         height: parent.height;
@@ -5791,8 +5839,8 @@ component DetailDrawer inherits Rectangle {
                             height: parent.height;
                             spacing: 6px;
                             alignment: stretch; cross-axis-alignment: center;
-                            Text { text: r.label; font-size: 11.5px; font-weight: 600; color: r.kind == 6 ? Theme.red : Theme.accent; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-                            GlyphIcon { d: "M9 6l6 6-6 6"; tint: r.kind == 6 ? Theme.red : Theme.accent; sz: 9px; sw: 2.2px; }
+                            Text { text: r.label; font-size: 11.5px; font-weight: 500; color: r.kind == 6 ? Theme.red : Theme.text; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                            GlyphIcon { d: "M9 6l6 6-6 6"; tint: r.kind == 6 ? Theme.red : Theme.text-3; sz: 9px; sw: 2.2px; }
                         }
                         dbtn := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.action(r.id); } }
                     }
@@ -6753,6 +6801,31 @@ component MailField inherits Rectangle {
     }
 }
 
+component MailFilterChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+    width: mfc-el.preferred-width + 22px;
+    height: 26px;
+    border-radius: 13px;
+    background: root.active ? Theme.accent : (mfc-touch.has-hover ? Theme.bg-hover : Theme.bg-elevated);
+    border-width: root.active ? 0px : 1px;
+    border-color: Theme.divider;
+    Text {
+        text: root.label;
+        font-size: 11.5px;
+        font-weight: root.active ? 650 : 500;
+        color: root.active ? #ffffff : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: parent.width;
+        height: parent.height;
+        overflow: elide;
+    }
+    mfc-el := Text { visible: false; text: root.label; font-size: 11.5px; font-weight: 650; }
+    mfc-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
 component MailPage inherits Rectangle {
     horizontal-stretch: 1;
     height: 100%;
@@ -6760,6 +6833,9 @@ component MailPage inherits Rectangle {
 
     in property <[MailAccItem]> accounts;
     in property <[MailItem]> mails;
+    // V1.1.4：全部 / 未读 / 验证码 一键筛选
+    in property <string> filter: "all";
+    callback filter-set(string);
     in property <string> search-text: "";
     in property <string> status-text: "";
     in property <bool> polling: true;
@@ -6861,7 +6937,7 @@ component MailPage inherits Rectangle {
                                 spacing: 3px;
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    Avatar { sz: 22px; fs: 10px; initial: a.label; bg: a.provider == "gmail" ? #d93025 : #0f6cbd; y: (parent.height - self.height) / 2; }
+                                    Avatar { sz: 22px; fs: 10px; initial: a.label; bg: a.provider == "gmail" ? #d93025 : #0f6cbd; plain: true; y: (parent.height - self.height) / 2; }
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         spacing: 0px;
@@ -6942,11 +7018,31 @@ component MailPage inherits Rectangle {
                 spacing: 0;
                 // 收件箱列表
                 Rectangle {
-                    width: 300px;
+                    width: 316px;
                     height: 100%;
                     background: Theme.bg-canvas;
                     Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Theme.divider; }
+                    // V1.1.4：全部 / 未读 / 验证码 一键筛选
+                    Rectangle {
+                        x: 0; y: 0;
+                        width: 100%;
+                        height: 42px;
+                        background: Theme.bg-canvas;
+                        HorizontalLayout {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            spacing: 6px;
+                            alignment: start; cross-axis-alignment: center;
+                            MailFilterChip { label: "全部"; active: root.filter == "all"; clicked => { root.filter-set("all"); } }
+                            MailFilterChip { label: "未读"; active: root.filter == "unread"; clicked => { root.filter-set("unread"); } }
+                            MailFilterChip { label: "验证码"; active: root.filter == "code"; clicked => { root.filter-set("code"); } }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.divider; }
+                    }
                     ScrollView {
+                        y: 43px;
+                        height: parent.height - 43px;
                         width: 100%;
                         height: 100%;
                         content-width: self.width;
@@ -6961,25 +7057,24 @@ component MailPage inherits Rectangle {
                                 color: Theme.text-3;
                                 width: parent.width - 24px;
                             }
+                            // V1.1.4：圆角邮件卡片（未读高亮 + 左侧蓝条），不再是一行行贴边的毛坯行
                             for m in root.mails : Rectangle {
-                                height: 72px;
-                                width: 100%;
-                                background: m-row.has-hover ? Theme.bg-hover : transparent;
-                                Rectangle {
-                                    x: 10px;
-                                    width: parent.width - 20px;
-                                    height: 1px;
-                                    y: parent.height - 1px;
-                                    background: Theme.divider;
-                                }
-                                if m.unread : Rectangle { x: 3px; y: 14px; width: 4px; height: 44px; border-radius: 2px; background: Theme.accent; }
+                                height: 76px;
+                                x: 6px;
+                                width: parent.width - 12px;
+                                border-radius: 10px;
+                                background: m-row.has-hover ? Theme.bg-hover : (m.unread ? Theme.bg-elevated : transparent);
+                                border-width: m.unread ? 1px : 0px;
+                                border-color: Theme.divider;
+                                if m.unread : Rectangle { x: 8px; y: 16px; width: 4px; height: 44px; border-radius: 2px; background: Theme.accent; }
                                 VerticalLayout {
-                                    x: 12px;
-                                    y: 6px;
-                                    width: parent.width - 22px;
+                                    x: 17px;
+                                    y: 8px;
+                                    width: parent.width - 27px;
                                     spacing: 2px;
                                     HorizontalLayout {
                                         spacing: 6px;
+                                        if m.unread : Rectangle { width: 7px; height: 7px; border-radius: self.width / 2; background: Theme.accent; vertical-alignment: center; }
                                         Text { text: m.from; font-size: 12px; font-weight: m.unread ? 700 : 500; color: Theme.text; horizontal-stretch: 1; overflow: elide; }
                                         Text { text: m.time; font-size: 9.5px; color: Theme.text-3; vertical-alignment: center; }
                                     }
@@ -7249,6 +7344,7 @@ export component MainWindow inherits Window {
     // 邮箱页
     in-out property <[MailAccItem]> mail-accounts;
     in-out property <[MailItem]> mail-mails;
+    in-out property <string> mail-filter: "all";
     in-out property <int> mail-unread: 0;
     in-out property <string> mail-search: "";
     in-out property <string> mail-status: "";
@@ -7399,6 +7495,7 @@ export component MainWindow inherits Window {
     callback new-chat(int);
     callback cue-agent-menu(int, length, length);
     callback topic-menu(int, length, length);
+    callback workflow-menu(int, length, length);
     callback detail-open(int);
     callback pane-avatar-clicked(int, string);
     callback agent-avatar-clicked(string);
@@ -7448,6 +7545,7 @@ export component MainWindow inherits Window {
     callback mail-acc-edit-proxy(int);
     callback mail-acc-delete(int);
     callback mail-acc-test(int);
+    callback mail-filter-set(string);
     callback mail-refresh();
     callback mail-search-edited(string);
     callback mail-open(int);
@@ -7525,6 +7623,8 @@ export component MainWindow inherits Window {
             }
 
             if root.rail-index == 4 : MailPage {
+                filter: root.mail-filter;
+                filter-set(v) => { root.mail-filter-set(v); }
                 accounts: root.mail-accounts;
                 mails: root.mail-mails;
                 search-text: root.mail-search;
@@ -7593,6 +7693,7 @@ export component MainWindow inherits Window {
                 new-chat(sl) => { root.new-chat(sl); }
                 cue-agent-menu(sl, x, y) => { root.cue-agent-menu(sl, x, y); }
                 topic-menu(sl, x, y) => { root.topic-menu(sl, x, y); }
+                workflow-menu(sl, x, y) => { root.workflow-menu(sl, x, y); }
                 detail-open(sl) => { root.detail-open(sl); }
                 avatar-clicked(sl, id) => { root.pane-avatar-clicked(sl, id); }
                 agent-avatar-clicked(id) => { root.agent-avatar-clicked(id); }
@@ -7961,7 +8062,7 @@ export component MainWindow inherits Window {
                 alignment: center;
 
                 Rectangle {
-                    width: root.dlg-kind == 9 ? 860px : (root.dlg-kind == 4 ? 560px : (root.dlg-kind == 3 ? 520px : (root.dlg-kind == 7 ? 640px : (root.dlg-kind == 8 ? 480px : 380px))));
+                    width: root.dlg-kind == 9 ? 860px : (root.dlg-kind == 4 ? 560px : (root.dlg-kind == 3 ? 520px : (root.dlg-kind == 5 ? 480px : (root.dlg-kind == 7 ? 640px : (root.dlg-kind == 8 ? 480px : 380px))));
                     border-radius: 14px;
                     background: Theme.menu-bg;
                     border-width: 1px;
@@ -8030,12 +8131,38 @@ export component MainWindow inherits Window {
                     custom => { root.picker-custom(); }
                     close => { root.dlg-cancel(); }
                 }
-                if root.dlg-kind == 5 : ListDialog {
-                    items: root.dlg-items;
-                    hint: root.dlg-hint;
-                    item-action(id, act) => { root.dlg-item-action(id, act); }
-                    ok => { root.dlg-ok(""); }
-                    cancel => { root.dlg-cancel(); }
+                // V1.1.4：群聊创建 / 编辑弹窗 —— 顶部群名输入框（预填当前群名）+ 成员勾选列表
+                if root.dlg-kind == 5 : VerticalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "群聊名称"; font-size: 10.5px; font-weight: 600; color: Theme.text-3; }
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 8px;
+                            background: Theme.input-bg;
+                            border-width: 1px;
+                            border-color: Theme.input-border;
+                            dlg-gname := TextInput {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: root.dlg-input;
+                                font-size: 12.5px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                single-line: true;
+                                edited => { root.dlg-input = self.text; root.dlg-input-edited(self.text); }
+                            }
+                        }
+                    }
+                    ListDialog {
+                        items: root.dlg-items;
+                        hint: root.dlg-hint;
+                        item-action(id, act) => { root.dlg-item-action(id, act); }
+                        ok => { root.dlg-ok(root.dlg-input); }
+                        cancel => { root.dlg-cancel(); }
+                    }
                 }
 
                 // C-15：代理池编辑器（kind 7）
