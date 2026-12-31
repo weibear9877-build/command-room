@@ -1,4 +1,4 @@
-// Alan Slint V1.1.9 · 原生桌面壳界面（第 2 回合：P2+P3 主力）
+// Alan Slint V1.1.10 · 原生桌面壳界面（第 2 回合：P2+P3 主力）
 // 视觉令牌对照 v39.7.5 src/styles.css 的 :root / [data-theme="dark"] 与实拍图 1:1 复刻。
 // 关键交互：消息视图 / 通讯录视图（批量、测速、置顶、右键、拖拽排序）；舞台单屏 / 2 分屏 / 4 分屏（每格自带小顶栏）；
 // 协议直聊 + 群聊（Markdown 气泡可局部划选复制、右键菜单 选择·复制·引用、悬停已读/重发、多选删除、附件卡片、审批卡）；
@@ -468,6 +468,26 @@ export global App {
     in-out property <int> draft-set-tick: 0;
     in-out property <int> draft-set-slot: -1;
     in-out property <string> draft-set-text: "";
+    // V1.1.10：邮箱协议槽位（Pane kind 6）数据（由 Rust 端 apply_round3 同步）
+    in-out property <[MailItem]> mail-mails;
+    in-out property <string> mail-filter: "all";
+    in-out property <string> mail-search: "";
+    in-out property <string> mail-status: "";
+    in-out property <bool> mail-busy: false;
+    in-out property <bool> mail-selected-open: false;
+    in-out property <string> mail-body-subject: "";
+    in-out property <string> mail-body-from: "";
+    in-out property <string> mail-body-meta: "";
+    in-out property <string> mail-body-text: "";
+    in-out property <string> mail-body-code: "";
+    in-out property <string> mail-last-sync: "";
+    in-out property <string> mail-quick-text: "";
+    in-out property <bool> mail-compose-open: false;
+    in-out property <string> mail-compose-to: "";
+    in-out property <string> mail-compose-subject: "";
+    in-out property <string> mail-compose-body: "";
+    in-out property <string> mail-compose-status: "";
+    in-out property <bool> mail-compose-busy: false;
 
     pure callback to-transfer(string) -> data-transfer;
     pure callback transfer-key(data-transfer) -> string;
@@ -3497,6 +3517,19 @@ component Pane inherits Rectangle {
     callback msg-avatar-clicked(string);
     callback export-md(int);
     callback refresh-slot(int);
+    // V1.1.10：邮箱槽位回调（转发到 MainWindow 既有 mail-* 回调 → Rust）
+    callback mail-filter-set(string);
+    callback mail-refresh();
+    callback mail-open(int);
+    callback mail-copy-code(string);
+    callback mail-body-close();
+    callback mail-compose-open-new();
+    callback mail-compose-open-reply();
+    callback mail-compose-close();
+    callback mail-compose-field(string, string);
+    callback mail-compose-send();
+    callback mail-quick-field(string);
+    callback mail-quick-send();
 
     background: Theme.bg-canvas;
     clip: true;
@@ -4045,6 +4078,70 @@ component Pane inherits Rectangle {
         }
 
         if root.s.kind != 0 || App.layout-mode > 1 : Rectangle { height: 1px; background: Theme.divider; }
+
+        // ================= V1.1.10：邮箱槽位（kind 6）—— 协议 | 网页 与 AI 账号完全同权 =================
+        if root.s.kind == 6 && root.s.mode != "网页" : MailStage {
+            vertical-stretch: 1;
+            mails: App.mail-mails;
+            filter: App.mail-filter;
+            status-text: App.mail-status;
+            busy: App.mail-busy;
+            selected-open: App.mail-selected-open;
+            body-subject: App.mail-body-subject;
+            body-from: App.mail-body-from;
+            body-meta: App.mail-body-meta;
+            body-text: App.mail-body-text;
+            body-code: App.mail-body-code;
+            last-sync: App.mail-last-sync;
+            quick-text: App.mail-quick-text;
+            compose-open: App.mail-compose-open;
+            compose-to: App.mail-compose-to;
+            compose-subject: App.mail-compose-subject;
+            compose-body: App.mail-compose-body;
+            compose-status: App.mail-compose-status;
+            compose-busy: App.mail-compose-busy;
+            filter-set(v) => { root.mail-filter-set(v); }
+            refresh => { root.mail-refresh(); }
+            mail-open(i) => { root.mail-open(i); }
+            copy-code(c) => { root.mail-copy-code(c); }
+            body-close => { root.mail-body-close(); }
+            compose-open-new => { root.mail-compose-open-new(); }
+            compose-open-reply => { root.mail-compose-open-reply(); }
+            compose-close => { root.mail-compose-close(); }
+            compose-field(f, v) => { root.mail-compose-field(f, v); }
+            compose-send => { root.mail-compose-send(); }
+            quick-field(t) => { root.mail-quick-field(t); }
+            quick-send => { root.mail-quick-send(); }
+        }
+        if root.s.kind == 6 && root.s.mode == "网页" : Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-canvas;
+            VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                Text {
+                    text: root.s.title + " · 网页模式";
+                    font-size: 15px;
+                    font-weight: 650;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "已拉起该邮箱的独立 Moltskin 指纹浏览器窗口打开网页登录页；登录后 Cookie 自动保存在该邮箱独立资料目录，与 AI 账号完全同一套指纹隔离。";
+                    width: Math.min(430px, root.width - 70px);
+                    font-size: 12px;
+                    color: Theme.text-3;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    TextBtn { text: "打开网页邮箱指纹浏览器"; primary: true; fs: 12px; height: 32px; clicked => { root.web-open(root.slot-index); } }
+                    TextBtn { text: "切到协议模式"; fs: 12px; height: 32px; clicked => { root.web-switch-proto(root.slot-index); } }
+                }
+            }
+        }
 
         // ================= 空态 =================
         if root.s.kind == 0 : Rectangle {
@@ -5517,6 +5614,18 @@ component Workspace inherits Rectangle {
     callback refresh-slot(int);
     callback split-ratio-changed(float);
     callback grid-ratio-changed(float);
+    callback mail-filter-set(string);
+    callback mail-refresh();
+    callback mail-open(int);
+    callback mail-copy-code(string);
+    callback mail-body-close();
+    callback mail-compose-open-new();
+    callback mail-compose-open-reply();
+    callback mail-compose-close();
+    callback mail-compose-field(string, string);
+    callback mail-compose-send();
+    callback mail-quick-field(string);
+    callback mail-quick-send();
 
     in-out property <bool> drag-v: false;
     in-out property <bool> drag-h: false;
@@ -5621,6 +5730,18 @@ component Workspace inherits Rectangle {
         msg-avatar-clicked(id) => { root.msg-avatar-clicked(id); }
         export-md(sl) => { root.export-md(sl); }
         refresh-slot(sl) => { root.refresh-slot(sl); }
+        mail-filter-set(v) => { root.mail-filter-set(v); }
+        mail-refresh => { root.mail-refresh(); }
+        mail-open(i) => { root.mail-open(i); }
+        mail-copy-code(c) => { root.mail-copy-code(c); }
+        mail-body-close => { root.mail-body-close(); }
+        mail-compose-open-new => { root.mail-compose-open-new(); }
+        mail-compose-open-reply => { root.mail-compose-open-reply(); }
+        mail-compose-close => { root.mail-compose-close(); }
+        mail-compose-field(f, v) => { root.mail-compose-field(f, v); }
+        mail-compose-send => { root.mail-compose-send(); }
+        mail-quick-field(t) => { root.mail-quick-field(t); }
+        mail-quick-send => { root.mail-quick-send(); }
     }
 
     // 竖向分隔线（2 分屏 / 4 分屏）
@@ -6296,6 +6417,7 @@ component SetupPage inherits Rectangle {
     in property <string> subtitle;
     in property <bool> sync-on: false;
     in property <string> status: "";
+    in property <string> pool-test-text: "";
     in property <[SetupRow]> rows;
     in property <[NavItem]> sections;
     callback setup-action(string, string);
@@ -7133,6 +7255,10 @@ component SetupPage inherits Rectangle {
                                         Text { text: r.value + " · " + r.sub; font-size: 11px; color: Theme.text-3; vertical-alignment: center; overflow: elide; }
                                     }
                                     Rectangle { height: 26px; width: 46px; border-radius: 7px; background: Theme.bg-canvas; border-width: 1px; border-color: Theme.divider;
+                                        Text { text: "测速"; font-size: 11px; font-weight: 600; color: Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.setup-action("pool_test:" + r.id, ""); } }
+                                    }
+                                    Rectangle { height: 26px; width: 46px; border-radius: 7px; background: Theme.bg-canvas; border-width: 1px; border-color: Theme.divider;
                                         Text { text: "编辑"; font-size: 11px; font-weight: 500; color: Theme.text; horizontal-alignment: center; vertical-alignment: center; }
                                         TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.setup-action("pool_edit:" + r.id, ""); } }
                                     }
@@ -7343,20 +7469,13 @@ component MailFilterChip inherits Rectangle {
     mfc-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
-component MailPage inherits Rectangle {
-    horizontal-stretch: 1;
-    height: 100%;
-    background: Theme.bg-canvas;
-
-    in property <[MailAccItem]> accounts;
+// ===========================================================================
+// V1.1.10：邮箱协议舞台（供右侧 1/2/4 分屏槽位 kind 6 复用；顶栏与 协议|网页 切换由 Pane 统一提供）
+// ===========================================================================
+component MailStage inherits Rectangle {
     in property <[MailItem]> mails;
-    // V1.1.4：全部 / 未读 / 验证码 一键筛选
     in property <string> filter: "all";
-    callback filter-set(string);
-    in property <string> search-text: "";
     in property <string> status-text: "";
-    in property <bool> polling: true;
-    in property <bool> notify: true;
     in property <bool> busy: false;
     in property <bool> selected-open: false;
     in property <string> body-subject: "";
@@ -7364,42 +7483,8 @@ component MailPage inherits Rectangle {
     in property <string> body-meta: "";
     in property <string> body-text: "";
     in property <string> body-code: "";
-
-    // V1.1.8：当前激活邮箱（顶栏协议聊天风格头部）
-    in property <string> active-label: "";
-    in property <string> active-initial: "";
-    in property <string> active-email: "";
-    in property <string> active-provider: "";
-    in property <bool> active-connected: false;
-    in property <int> active-idx: 0;
-
-    in property <bool> form-open: false;
-    in property <string> form-mode: "new";
-    in property <string> form-provider: "outlook";
-    in property <string> form-email: "";
-    in property <string> form-alias: "";
-    in property <string> form-proxy: "";
-    in property <string> form-proxy-mode: "direct";
-    in property <string> form-pool-id: "";
-    in property <string> form-pool-node: "";
-    in property <[NavItem]> form-pools;
-    in property <[DlgItem]> form-pool-nodes;
-    in property <string> form-node-query: "";
-    in property <string> form-tz-mode: "proxy";
-    in property <string> form-tz: "";
-    in property <string> form-lang: "system";
-    in property <string> form-env: "follow";
-    in property <string> form-client-id: "";
-    in property <string> form-client-secret: "";
-    in property <string> form-secret: "";
-    in property <string> form-imap-host: "";
-    in property <string> form-imap-port: "993";
-    in property <string> form-smtp-host: "";
-    in property <string> form-smtp-port: "465";
     in property <string> last-sync: "";
-    in property <string> form-status: "";
-    in property <bool> form-busy: false;
-
+    in property <string> quick-text: "";
     in property <bool> compose-open: false;
     in property <string> compose-to: "";
     in property <string> compose-subject: "";
@@ -7407,223 +7492,28 @@ component MailPage inherits Rectangle {
     in property <string> compose-status: "";
     in property <bool> compose-busy: false;
 
-    // V1.1.8：底部快速发信栏
-    in property <string> quick-text: "";
-    callback quick-field(string);
-    callback quick-send();
-
-    property <[string]> tz-presets: ["Asia/Shanghai", "Asia/Tokyo", "America/New_York", "America/Los_Angeles", "Europe/London", "UTC"];
-    property <bool> search-open: false;
-
-    callback acc-clicked(int);
-    callback acc-add();
-    callback acc-edit-proxy(int);
-    callback acc-delete(int);
-    callback acc-connect-test(int);
+    callback filter-set(string);
     callback refresh();
-    callback search-edited(string);
     callback mail-open(int);
     callback copy-code(string);
-    callback polling-toggled(bool);
-    callback notify-toggled(bool);
     callback body-close();
     callback compose-open-new();
     callback compose-open-reply();
     callback compose-close();
     callback compose-field(string, string);
     callback compose-send();
-    callback form-close();
-    callback form-field(string, string);
-    callback form-set-provider(string);
-    callback form-submit(string);
+    callback quick-field(string);
+    callback quick-send();
 
-    HorizontalLayout {
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    background: Theme.bg-canvas;
+    clip: true;
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
         spacing: 0;
-
-        // ===== V1.1.8：左侧紧凑邮箱行（与 AI 账号列表同款：首字徽章 + 邮箱名 + 未读蓝点 + 在线点 + 简洁「+ 添加邮箱」） =====
-        Rectangle {
-            width: 236px;
-            height: 100%;
-            background: Theme.bg-sidebar;
-            Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Theme.divider; }
-            VerticalLayout {
-                spacing: 0;
-                Rectangle {
-                    height: 46px;
-                    background: transparent;
-                    HorizontalLayout {
-                        x: 12px;
-                        width: parent.width - 20px;
-                        height: parent.height;
-                        spacing: 6px;
-                        alignment: stretch; cross-axis-alignment: center;
-                        Text { text: "邮箱"; font-size: 15px; font-weight: 700; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
-                        Rectangle {
-                            height: 26px;
-                            horizontal-stretch: 0;
-                            width: madd-label.preferred-width + 20px;
-                            border-radius: 8px;
-                            background: madd-touch.pressed ? Theme.bg-active : (madd-touch.has-hover ? Theme.accent.with-alpha(0.14) : Theme.bg-hover);
-                            madd-label := Text { text: "+ 添加邮箱"; font-size: 11px; font-weight: 600; color: Theme.accent; x: 10px; y: 0; height: parent.height; vertical-alignment: center; }
-                            madd-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.acc-add(); } }
-                        }
-                    }
-                }
-                ScrollView {
-                    vertical-stretch: 1;
-                    content-width: self.width;
-                    VerticalLayout {
-                        width: parent.width;
-                        padding: 6px;
-                        spacing: 2px;
-                        if root.accounts.length == 0 : Text {
-                            text: "还没有邮箱账号，点上方「+ 添加邮箱」";
-                            font-size: 11px;
-                            color: Theme.text-3;
-                            wrap: word-wrap;
-                        }
-                        for a in root.accounts : Rectangle {
-                            height: 58px;
-                            border-radius: 10px;
-                            background: a.active ? Theme.row-sel-bg : (acc-touch.has-hover ? Theme.bg-hover : transparent);
-                            HorizontalLayout {
-                                x: 8px;
-                                width: parent.width - 12px;
-                                height: parent.height;
-                                spacing: 8px;
-                                alignment: stretch; cross-axis-alignment: center;
-                                Rectangle {
-                                    width: 34px;
-                                    height: 34px;
-                                    background: transparent;
-                                    Avatar { sz: 34px; fs: 13px; initial: a.initial; bg: Theme.bg-elevated; plain: true; }
-                                    // 平台角标（Outlook / Gmail / 其他邮箱）
-                                    Rectangle {
-                                        width: 14px; height: 14px; border-radius: 7px;
-                                        x: parent.width - self.width + 1px;
-                                        y: parent.height - self.height + 1px;
-                                        background: Theme.bg-sidebar;
-                                        border-width: 1px;
-                                        border-color: Theme.divider;
-                                        PlatformLogo { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; sz: 9px; provider: a.provider == "gmail" ? "gmail" : (a.provider == "outlook" ? "outlook" : "mail"); }
-                                    }
-                                    if a.connected : Rectangle { width: 8px; height: 8px; border-radius: 4px; x: parent.width - self.width; y: -1px; border-width: 1.5px; border-color: Theme.bg-sidebar; background: Theme.green; }
-                                }
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    spacing: 1px;
-                                    HorizontalLayout {
-                                        spacing: 5px;
-                                        height: 17px;
-                                        alignment: stretch; cross-axis-alignment: center;
-                                        Text { text: a.label; font-size: 12.5px; font-weight: a.active ? 650 : 550; color: Theme.text; overflow: elide; horizontal-stretch: 1; }
-                                        if a.unread > 0 : Rectangle {
-                                            height: 15px;
-                                            width: max(15px, ubadge.preferred-width + 8px);
-                                            border-radius: 7.5px;
-                                            background: Theme.accent;
-                                            ubadge := Text { x: (parent.width - self.width) / 2; y: 0; height: parent.height; text: a.unread > 99 ? "99+" : "\{a.unread}"; font-size: 9.5px; font-weight: 650; color: #ffffff; vertical-alignment: center; horizontal-alignment: center; }
-                                        }
-                                    }
-                                    Text { text: a.email; font-size: 10.5px; color: Theme.text-3; overflow: elide; }
-                                    HorizontalLayout {
-                                        spacing: 5px;
-                                        height: 14px;
-                                        alignment: start; cross-axis-alignment: center;
-                                        Rectangle { width: 6px; height: 6px; border-radius: 3px; background: a.connected ? Theme.green : Theme.text-3; }
-                                        Text { text: a.status != "" ? a.status : (a.connected ? "已连接" : "未连接"); font-size: 10px; color: a.connected ? Theme.proto-text : Theme.text-3; overflow: elide; horizontal-stretch: 1; }
-                                    }
-                                }
-                            }
-                            acc-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.acc-clicked(a.idx); }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ===== 右侧：协议聊天风格舞台（顶栏 + 筛选胶囊 + 消息流 + 底部快速发信栏） =====
-        VerticalLayout {
-            horizontal-stretch: 1;
-            height: 100%;
-            spacing: 0;
-
-            // 顶栏 44px：头像 + 邮箱名 + [邮箱] 徽章 + 在线点 + 图标按钮（搜索 / 刷新 / 轮询 / 写信）
-            Rectangle {
-                height: 44px;
-                background: Theme.bg-canvas;
-                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.divider; }
-                HorizontalLayout {
-                    x: 14px;
-                    width: parent.width - 28px;
-                    height: parent.height;
-                    spacing: 6px;
-                    alignment: stretch; cross-axis-alignment: center;
-                    Rectangle {
-                        width: 26px; height: 26px; background: transparent; horizontal-stretch: 0;
-                        Avatar { sz: 26px; fs: 11px; initial: root.active-initial != "" ? root.active-initial : "邮"; bg: Theme.bg-elevated; plain: true; }
-                    }
-                    if !root.search-open : Text {
-                        text: root.active-label != "" ? root.active-label : (root.active-email != "" ? root.active-email : "邮箱");
-                        font-size: 13.5px;
-                        font-weight: 600;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                    }
-                    if root.search-open : Rectangle {
-                        horizontal-stretch: 1;
-                        height: 28px;
-                        border-radius: 8px;
-                        background: Theme.input-bg;
-                        border-width: 1px;
-                        border-color: Theme.input-border;
-                        HorizontalLayout {
-                            x: 8px; width: parent.width - 16px; height: parent.height; spacing: 5px; alignment: stretch; cross-axis-alignment: center;
-                            GlyphIcon { d: "M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14Z M20 20l-3.2-3.2"; tint: Theme.text-3; sz: 12px; sw: 1.8px; }
-                            mail-search-in := TextInput { horizontal-stretch: 1; text: root.search-text; font-size: 12px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.search-edited(self.text); } }
-                        }
-                    }
-                    PillWrap { text: "邮箱"; fs: 10px; }
-                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.active-connected ? Theme.green : Theme.text-3; }
-                    if !root.search-open && root.last-sync != "" : Text { text: "上次同步 " + root.last-sync; font-size: 10px; color: Theme.text-3; vertical-alignment: center; }
-                    // 搜索（切换搜索框）
-                    Rectangle {
-                        width: 26px; height: 24px; border-radius: 7px; horizontal-stretch: 0;
-                        background: root.search-open ? Theme.bg-active : (msbtn-touch.has-hover ? Theme.bg-hover : transparent);
-                        GlyphIcon { d: "M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14Z M20 20l-3.2-3.2"; tint: root.search-open ? Theme.accent : Theme.text-2; sz: 13px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
-                        msbtn-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; clicked => { root.search-open = !root.search-open; if (!root.search-open) { root.search-edited(""); } } }
-                    }
-                    // 刷新收件箱
-                    Rectangle {
-                        width: 26px; height: 24px; border-radius: 7px; horizontal-stretch: 0;
-                        background: mrbtn-touch.has-hover ? Theme.bg-hover : transparent;
-                        GlyphIcon { d: "M21 12a9 9 0 1 1-2.64-6.36 M21 3v6h-6"; tint: root.busy ? Theme.accent : Theme.text-2; sz: 13px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
-                        mrbtn-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; enabled: !root.busy; mouse-cursor: pointer; clicked => { root.refresh(); } }
-                    }
-                    // 轮询开关
-                    Rectangle {
-                        width: 40px; height: 24px; border-radius: 7px; horizontal-stretch: 0;
-                        background: root.polling ? Theme.bg-active : (mpbtn-touch.has-hover ? Theme.bg-hover : transparent);
-                        Text { text: root.polling ? "轮询开" : "轮询关"; font-size: 9.5px; font-weight: 600; color: root.polling ? Theme.accent : Theme.text-2; horizontal-alignment: center; vertical-alignment: center; }
-                        mpbtn-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; clicked => { root.polling-toggled(!root.polling); } }
-                    }
-                    // 写信（修复被裁成「写」：横向不伸缩 + 足够宽度，稳稳在顶栏内）
-                    Rectangle {
-                        width: 54px; height: 26px; border-radius: 8px; horizontal-stretch: 0;
-                        background: mcbtn-touch.pressed ? Theme.accent.darker(0.12) : (mcbtn-touch.has-hover ? Theme.accent.brighter(0.08) : Theme.accent);
-                        Text { text: "写信"; font-size: 11px; font-weight: 600; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; }
-                        mcbtn-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; clicked => { root.compose-open-new(); } }
-                    }
-                }
-            }
-
             // 紧凑筛选胶囊行：全部 / 未读 / 验证码 + 状态字
             Rectangle {
                 height: 38px;
@@ -7639,6 +7529,7 @@ component MailPage inherits Rectangle {
                     MailFilterChip { label: "验证码"; active: root.filter == "code"; clicked => { root.filter-set("code"); } }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
                     if root.status-text != "" : Text { text: root.status-text; font-size: 10.5px; color: Theme.accent; vertical-alignment: center; horizontal-stretch: 0; overflow: elide; }
+                    TextBtn { text: "刷新"; fs: 10.5px; height: 24px; horizontal-stretch: 0; clicked => { root.refresh(); } }
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.divider; }
             }
@@ -7784,262 +7675,6 @@ component MailPage inherits Rectangle {
                     }
                 }
             }
-        }
-    }
-
-    // ===== V1.1.8 添加邮箱 / 编辑代理弹窗（精致圆角白卡：标题 + × + 副标题 + 胶囊分段槽 + 内部滚动 + 底部按钮稳在卡内） =====
-    if root.form-open : Rectangle {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: parent.height;
-        background: Theme.scrim;
-        z: 20;
-        TouchArea { x: 0; y: 0; width: parent.width; height: parent.height; clicked => { root.form-close(); } }
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: Math.min(560px, parent.width - 32px);
-            height: Math.min(640px, parent.height - 36px);
-            border-radius: 16px;
-            background: Theme.menu-bg;
-            border-width: 1px;
-            border-color: Theme.divider;
-            drop-shadow-blur: 28px;
-            drop-shadow-color: #00000044;
-            drop-shadow-offset-y: 10px;
-            clip: true;
-
-            VerticalLayout {
-                x: 0; y: 0; width: parent.width; height: parent.height; spacing: 0;
-
-                // 标题行（可点 × 关闭）
-                Rectangle {
-                    height: 58px;
-                    background: transparent;
-                    HorizontalLayout {
-                        x: 20px; width: parent.width - 32px; height: parent.height; spacing: 8px;
-                        alignment: stretch; cross-axis-alignment: center;
-                        VerticalLayout {
-                            spacing: 2px; alignment: center; horizontal-stretch: 1;
-                            Text { text: root.form-mode == "proxy" ? "编辑邮箱代理" : "添加邮箱"; font-size: 15px; font-weight: 700; color: Theme.text; overflow: elide; }
-                            Text { text: "独立指纹 · 独立代理"; font-size: 10.5px; color: Theme.text-3; overflow: elide; }
-                        }
-                        Rectangle {
-                            width: 28px; height: 28px; border-radius: 8px; horizontal-stretch: 0;
-                            background: mfx-touch.has-hover ? Theme.bg-hover : transparent;
-                            GlyphIcon { d: "M6 6l12 12M18 6L6 18"; tint: mfx-touch.has-hover ? Theme.text : Theme.text-2; sz: 12px; sw: 2.1px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
-                            mfx-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.form-close(); } }
-                        }
-                    }
-                    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.divider; }
-                }
-
-                // 可滚动内容区（矮屏也不溢出）
-                ScrollView {
-                    vertical-stretch: 1;
-                    content-width: self.width;
-                    VerticalLayout {
-                        width: parent.width;
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 14px;
-                        padding-bottom: 12px;
-                        spacing: 7px;
-
-                        if root.form-mode == "new" : VerticalLayout {
-                            spacing: 4px;
-                            Text { text: "邮箱类型"; font-size: 10.5px; color: Theme.text-3; }
-                            Rectangle {
-                                height: 26px; border-radius: 8px; background: Theme.seg-track;
-                                HorizontalLayout {
-                                    x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
-                                    SegButton { text: "Outlook"; horizontal-stretch: 1; active: root.form-provider == "outlook"; clicked => { root.form-set-provider("outlook"); } }
-                                    SegButton { text: "Gmail"; horizontal-stretch: 1; active: root.form-provider == "gmail"; clicked => { root.form-set-provider("gmail"); } }
-                                    SegButton { text: "自定义 IMAP"; horizontal-stretch: 1; active: root.form-provider == "custom"; clicked => { root.form-set-provider("custom"); } }
-                                }
-                            }
-                            MailField { label: "邮箱地址"; field-id: "email"; value: root.form-email; mono: false; edited(f, v) => { root.form-field(f, v); } committed(f) => {} }
-                            MailField { label: "备注名（可留空）"; field-id: "alias"; value: root.form-alias; edited(f, v) => { root.form-field(f, v); } committed(f) => {} }
-                            if root.form-provider == "custom" : VerticalLayout {
-                                spacing: 4px;
-                                Text { text: "IMAP / SMTP 服务器"; font-size: 10.5px; color: Theme.text-3; }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    Rectangle { horizontal-stretch: 1; height: 30px; border-radius: 8px; background: Theme.input-bg; border-width: 1px; border-color: Theme.input-border;
-                                        ih-in := TextInput { x: 8px; width: parent.width - 16px; height: parent.height; text: root.form-imap-host; font-size: 11.5px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.form-field("imap-host", ih-in.text); } }
-                                        if root.form-imap-host == "" : Text { x: 8px; text: "IMAP 主机（如 imap.qq.com）"; font-size: 11px; color: Theme.text-3; vertical-alignment: center; }
-                                    }
-                                    Rectangle { width: 70px; height: 30px; border-radius: 8px; background: Theme.input-bg; border-width: 1px; border-color: Theme.input-border;
-                                        ip-in := TextInput { x: 8px; width: parent.width - 16px; height: parent.height; text: root.form-imap-port; font-size: 11.5px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.form-field("imap-port", ip-in.text); } }
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    Rectangle { horizontal-stretch: 1; height: 30px; border-radius: 8px; background: Theme.input-bg; border-width: 1px; border-color: Theme.input-border;
-                                        sh-in := TextInput { x: 8px; width: parent.width - 16px; height: parent.height; text: root.form-smtp-host; font-size: 11.5px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.form-field("smtp-host", sh-in.text); } }
-                                        if root.form-smtp-host == "" : Text { x: 8px; text: "SMTP 主机（如 smtp.qq.com）"; font-size: 11px; color: Theme.text-3; vertical-alignment: center; }
-                                    }
-                                    Rectangle { width: 70px; height: 30px; border-radius: 8px; background: Theme.input-bg; border-width: 1px; border-color: Theme.input-border;
-                                        sp-in := TextInput { x: 8px; width: parent.width - 16px; height: parent.height; text: root.form-smtp-port; font-size: 11.5px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.form-field("smtp-port", sp-in.text); } }
-                                    }
-                                }
-                            }
-
-                            // 代理方式（代理池 | 直连 | 独立代理 + 真实节点）
-                            Text { text: "代理方式"; font-size: 10.5px; color: Theme.text-3; }
-                            Rectangle {
-                                height: 26px; border-radius: 8px; background: Theme.seg-track;
-                                HorizontalLayout {
-                                    x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
-                                    SegButton { text: "代理池"; horizontal-stretch: 1; active: root.form-proxy-mode == "pool"; clicked => { root.form-field("proxy-mode", "pool"); } }
-                                    SegButton { text: "直连"; horizontal-stretch: 1; active: root.form-proxy-mode == "direct"; clicked => { root.form-field("proxy-mode", "direct"); } }
-                                    SegButton { text: "独立代理"; horizontal-stretch: 1; active: root.form-proxy-mode == "manual"; clicked => { root.form-field("proxy-mode", "manual"); } }
-                                }
-                            }
-                            if root.form-proxy-mode == "manual" : MailField { label: "代理地址（socks5:// 或 http://）"; field-id: "proxy"; value: root.form-proxy; mono: true; edited(f, v) => { root.form-field(f, v); } committed(f) => {} }
-                            if root.form-proxy-mode == "pool" : VerticalLayout {
-                                spacing: 4px;
-                                if root.form-pools.length == 0 : Text { text: "还没有代理池，请先到设置 → 代理池新建。"; font-size: 11px; color: Theme.text-3; }
-                                FlexboxLayout {
-                                    spacing: 6px;
-                                    for p in root.form-pools : Rectangle {
-                                        height: 26px; width: fp-label.preferred-width + 20px; border-radius: 7px;
-                                        background: root.form-pool-id == p.id ? Theme.bg-active : (fp-t.has-hover ? Theme.bg-hover : Theme.bg-canvas);
-                                        border-width: 1px; border-color: root.form-pool-id == p.id ? Theme.accent : Theme.divider;
-                                        fp-label := Text { x: 10px; text: p.label; font-size: 11px; color: root.form-pool-id == p.id ? Theme.accent : Theme.text-2; vertical-alignment: center; }
-                                        fp-t := TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; clicked => { root.form-field("pool-id", p.id); } }
-                                    }
-                                }
-                                if root.form-pool-id != "" : VerticalLayout {
-                                    spacing: 4px;
-                                    Rectangle {
-                                        height: 28px; border-radius: 8px; background: Theme.input-bg; border-width: 1px; border-color: Theme.input-border;
-                                        fnq := TextInput { x: 8px; width: parent.width - 16px; height: parent.height; text: root.form-node-query; font-size: 11.5px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.form-field("node-query", fnq.text); } }
-                                        if root.form-node-query == "" : Text { x: 8px; text: "搜索节点…"; font-size: 11.5px; color: Theme.text-3; vertical-alignment: center; }
-                                    }
-                                    Rectangle {
-                                        height: 108px; border-radius: 8px; background: Theme.bg-canvas; border-width: 1px; border-color: Theme.divider; clip: true;
-                                        if root.form-pool-nodes.length == 0 : Text { x: 8px; y: 8px; width: parent.width - 16px; text: "该代理池暂无匹配节点"; font-size: 11px; color: Theme.text-3; }
-                                        ScrollView {
-                                            width: 100%; height: 100%; content-width: self.width;
-                                            VerticalLayout {
-                                                width: parent.width;
-                                                padding: 4px; spacing: 2px;
-                                                for nd in root.form-pool-nodes : Rectangle {
-                                                    height: 26px; border-radius: 6px;
-                                                    background: nd.checked ? Theme.bg-active : (fnd-t.has-hover ? Theme.bg-hover : transparent);
-                                                    HorizontalLayout {
-                                                        x: 8px; width: parent.width - 16px; height: parent.height; spacing: 6px; alignment: stretch; cross-axis-alignment: center;
-                                                        Rectangle { width: 14px; height: 14px; border-radius: 7px; border-width: 1.5px; border-color: nd.checked ? Theme.accent : Theme.input-border; background: Theme.bg-canvas;
-                                                            if nd.checked : Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.accent; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
-                                                        }
-                                                        Text { text: nd.label; font-size: 11.5px; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                                        if nd.sub != "" : Text { text: nd.sub; font-size: 10px; color: Theme.text-3; vertical-alignment: center; }
-                                                    }
-                                                    fnd-t := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.form-field("pool-node", nd.id); } }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 时区
-                            Text { text: "时区"; font-size: 10.5px; color: Theme.text-3; }
-                            Rectangle {
-                                height: 26px; border-radius: 8px; background: Theme.seg-track;
-                                HorizontalLayout {
-                                    x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
-                                    SegButton { text: "跟随代理"; horizontal-stretch: 1; active: root.form-tz-mode == "proxy"; clicked => { root.form-field("tz-mode", "proxy"); } }
-                                    SegButton { text: "跟随系统"; horizontal-stretch: 1; active: root.form-tz-mode == "system"; clicked => { root.form-field("tz-mode", "system"); } }
-                                    SegButton { text: "手填"; horizontal-stretch: 1; active: root.form-tz-mode == "manual"; clicked => { root.form-field("tz-mode", "manual"); } }
-                                }
-                            }
-                            if root.form-tz-mode == "manual" : VerticalLayout {
-                                spacing: 4px;
-                                Rectangle {
-                                    height: 30px; border-radius: 8px; background: Theme.input-bg; border-width: 1px; border-color: Theme.input-border;
-                                    ftz-in := TextInput { x: 8px; width: parent.width - 16px; height: parent.height; text: root.form-tz; font-size: 11.5px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.form-field("tz", ftz-in.text); } }
-                                    if root.form-tz == "" : Text { x: 8px; text: "Asia/Shanghai"; font-size: 11.5px; color: Theme.text-3; vertical-alignment: center; }
-                                }
-                                FlexboxLayout {
-                                    spacing: 4px;
-                                    for tzp in root.tz-presets : Rectangle {
-                                        height: 22px; width: ftzp-t.preferred-width + 14px; border-radius: 6px; background: root.form-tz == tzp ? Theme.bg-active : Theme.bg-hover;
-                                        ftzp-t := Text { x: 7px; text: tzp; font-size: 10px; color: Theme.text-2; vertical-alignment: center; }
-                                        TouchArea { mouse-cursor: pointer; clicked => { root.form-field("tz", tzp); } }
-                                    }
-                                }
-                            }
-
-                            // 语言（第一项 跟随系统）
-                            Text { text: "语言"; font-size: 10.5px; color: Theme.text-3; }
-                            Rectangle {
-                                height: 26px; border-radius: 8px; background: Theme.seg-track;
-                                HorizontalLayout {
-                                    x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
-                                    SegButton { text: "跟随系统"; horizontal-stretch: 1; active: root.form-lang == "system"; clicked => { root.form-field("lang", "system"); } }
-                                    SegButton { text: "代理"; horizontal-stretch: 1; active: root.form-lang == "proxy"; clicked => { root.form-field("lang", "proxy"); } }
-                                    SegButton { text: "英文"; horizontal-stretch: 1; active: root.form-lang == "en-US"; clicked => { root.form-field("lang", "en-US"); } }
-                                    SegButton { text: "日文"; horizontal-stretch: 1; active: root.form-lang == "ja-JP"; clicked => { root.form-field("lang", "ja-JP"); } }
-                                }
-                            }
-
-                            // 浏览器环境
-                            Text { text: "浏览器环境"; font-size: 10.5px; color: Theme.text-3; }
-                            Rectangle {
-                                height: 26px; border-radius: 8px; background: Theme.seg-track;
-                                HorizontalLayout {
-                                    x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
-                                    SegButton { text: "跟随平台（桌面）"; horizontal-stretch: 1; active: root.form-env == "follow"; clicked => { root.form-field("env", "follow"); } }
-                                    SegButton { text: "桌面"; horizontal-stretch: 1; active: root.form-env == "desktop"; clicked => { root.form-field("env", "desktop"); } }
-                                    SegButton { text: "手机"; horizontal-stretch: 1; active: root.form-env == "mobile"; clicked => { root.form-field("env", "mobile"); } }
-                                }
-                            }
-
-                            // OAuth 应用（轻灰分组卡，默认展开）
-                            if root.form-provider != "custom" : Rectangle {
-                                height: oauth-col.preferred-height + 20px;
-                                border-radius: 10px;
-                                background: Theme.bg-hover;
-                                oauth-col := VerticalLayout {
-                                    x: 10px; y: 10px; width: parent.width - 20px; spacing: 4px;
-                                    Text { text: "OAuth 应用（该邮箱自己的 OAuth 桌面应用）"; font-size: 10.5px; font-weight: 600; color: Theme.text-2; }
-                                    MailField { label: "OAuth Client ID"; field-id: "client-id"; value: root.form-client-id; mono: true; edited(f, v) => { root.form-field(f, v); } committed(f) => {} }
-                                    MailField { label: "OAuth Client Secret（Gmail 需要，Outlook 可留空）"; field-id: "client-secret"; value: root.form-client-secret; mono: true; password: true; edited(f, v) => { root.form-field(f, v); } committed(f) => {} }
-                                }
-                            }
-                            if root.form-provider != "outlook" : MailField { label: root.form-provider == "custom" ? "授权码 / 密码（IMAP/SMTP 登录用）" : "Gmail 2FA 应用专用密码（可选，16 位）"; field-id: "secret"; value: root.form-secret; password: true; edited(f, v) => { root.form-field(f, v); } committed(f) => {} }
-                        }
-                        if root.form-mode == "proxy" : VerticalLayout {
-                            spacing: 4px;
-                            MailField { label: "独立代理（socks5:// 或 http://，留空 = 直连）"; field-id: "proxy"; value: root.form-proxy; mono: true; edited(f, v) => { root.form-field(f, v); } committed(f) => {} }
-                        }
-                        if root.form-status != "" : Text { text: root.form-status; font-size: 11px; color: Theme.accent; wrap: word-wrap; }
-                    }
-                }
-
-                // 底部按钮行（留足内边距，稳稳落在圆角白卡内部）
-                Rectangle {
-                    height: 54px;
-                    background: Theme.menu-bg;
-                    Rectangle { y: 0; height: 1px; width: 100%; background: Theme.divider; }
-                    HorizontalLayout {
-                        x: 20px;
-                        width: parent.width - 32px;
-                        height: parent.height;
-                        spacing: 8px;
-                        alignment: end; cross-axis-alignment: center;
-                        TextBtn { text: "取消"; height: 30px; horizontal-stretch: 0; clicked => { root.form-close(); } }
-                        if root.form-mode == "proxy" : TextBtn { text: root.form-busy ? "保存中…" : "保存代理"; primary: true; height: 30px; horizontal-stretch: 0; enabled: !root.form-busy; clicked => { root.form-submit("save-proxy"); } }
-                        if root.form-mode == "new" && root.form-provider != "custom" : TextBtn { text: "保存"; height: 30px; horizontal-stretch: 0; enabled: !root.form-busy; clicked => { root.form-submit("save"); } }
-                        if root.form-mode == "new" && root.form-provider != "outlook" : TextBtn { text: root.form-provider == "custom" ? "授权码登录" : "应用专用密码登录"; primary: root.form-provider == "custom"; height: 30px; horizontal-stretch: 0; enabled: !root.form-busy; clicked => { root.form-submit("password"); } }
-                        if root.form-mode == "new" && root.form-provider != "custom" : TextBtn { text: root.form-busy ? "授权中…" : "浏览器授权（OAuth2）"; primary: true; height: 30px; horizontal-stretch: 0; enabled: !root.form-busy; clicked => { root.form-submit("oauth"); } }
-                    }
-                }
-            }
-        }
     }
 
     // 写邮件 / 回复浮层
@@ -8109,7 +7744,7 @@ component MailPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.9";
+    title: "Alan Slint V1.1.10";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -8201,7 +7836,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.9";
+    in property <string> version-label: "Alan Slint V1.1.10";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -8242,6 +7877,8 @@ export component MainWindow inherits Window {
     in-out property <bool> pool-bypass-tun: true;
     in-out property <bool> pool-rotate: false;
     in-out property <bool> pool-ipv6: false;
+    // V1.1.10：代理池测速结果（手动节点 + 订阅节点延迟/出口地区/时区）
+    in-out property <string> pool-test-text: "";
     in-out property <string> xd-cookie: "";
     callback pool-field(string, string);
     callback pool-toggle(string, bool);
@@ -8280,6 +7917,9 @@ export component MainWindow inherits Window {
     in-out property <string> af-env-platform-label: "跟随平台（桌面）";
     in-out property <string> af-fp-seed: "";
     in-out property <string> af-status: "";
+    // V1.1.10：代理测速返回的出口时区 / 地区（联动 时区(跟随代理) / 语言(跟随代理) 提示）
+    in-out property <string> af-test-tz: "";
+    in-out property <string> af-test-region: "";
     in-out property <string> af-error: "";
     in-out property <bool> af-busy: false;
     in-out property <bool> af-cookie-import-open: false;
@@ -8500,85 +8140,7 @@ export component MainWindow inherits Window {
                 sidebar-toggle => { root.toggle-sidebar(); }
             }
 
-            if root.rail-index == 4 : MailPage {
-                filter: root.mail-filter;
-                filter-set(v) => { root.mail-filter-set(v); }
-                accounts: root.mail-accounts;
-                mails: root.mail-mails;
-                search-text: root.mail-search;
-                status-text: root.mail-status;
-                polling: root.mail-polling;
-                notify: root.mail-notify;
-                busy: root.mail-busy;
-                selected-open: root.mail-selected-open;
-                body-subject: root.mail-body-subject;
-                body-from: root.mail-body-from;
-                body-meta: root.mail-body-meta;
-                body-text: root.mail-body-text;
-                body-code: root.mail-body-code;
-                form-open: root.mail-form-open;
-                form-mode: root.mail-form-mode;
-                form-provider: root.mail-form-provider;
-                form-email: root.mail-form-email;
-                form-alias: root.mail-form-alias;
-                form-proxy: root.mail-form-proxy;
-                form-proxy-mode: root.mail-form-proxy-mode;
-                form-pool-id: root.mail-form-pool-id;
-                form-pool-node: root.mail-form-pool-node;
-                form-pools: root.mail-form-pools;
-                form-pool-nodes: root.mail-form-pool-nodes;
-                form-node-query: root.mail-form-node-query;
-                form-tz-mode: root.mail-form-tz-mode;
-                form-tz: root.mail-form-tz;
-                form-lang: root.mail-form-lang;
-                form-env: root.mail-form-env;
-                form-client-id: root.mail-form-client-id;
-                form-client-secret: root.mail-form-client-secret;
-                form-secret: root.mail-form-secret;
-                form-imap-host: root.mail-form-imap-host;
-                form-imap-port: root.mail-form-imap-port;
-                form-smtp-host: root.mail-form-smtp-host;
-                form-smtp-port: root.mail-form-smtp-port;
-                last-sync: root.mail-last-sync;
-                form-status: root.mail-form-status;
-                form-busy: root.mail-form-busy;
-                compose-open: root.mail-compose-open;
-                compose-to: root.mail-compose-to;
-                compose-subject: root.mail-compose-subject;
-                compose-body: root.mail-compose-body;
-                compose-status: root.mail-compose-status;
-                compose-busy: root.mail-compose-busy;
-                acc-clicked(i) => { root.mail-acc-clicked(i); }
-                acc-add => { root.mail-acc-add(); }
-                acc-edit-proxy(i) => { root.mail-acc-edit-proxy(i); }
-                acc-delete(i) => { root.mail-acc-delete(i); }
-                acc-connect-test(i) => { root.mail-acc-test(i); }
-                refresh => { root.mail-refresh(); }
-                search-edited(t) => { root.mail-search-edited(t); }
-                mail-open(i) => { root.mail-open(i); }
-                copy-code(c) => { root.mail-copy-code(c); }
-                polling-toggled(on) => { root.mail-polling-toggled(on); }
-                notify-toggled(on) => { root.mail-notify-toggled(on); }
-                body-close => { root.mail-body-close(); }
-                compose-open-new => { root.mail-compose-open-new(); }
-                compose-open-reply => { root.mail-compose-open-reply(); }
-                compose-close => { root.mail-compose-close(); }
-                compose-field(f, v) => { root.mail-compose-field(f, v); }
-                compose-send => { root.mail-compose-send(); }
-                form-close => { root.mail-form-close(); }
-                form-field(f, v) => { root.mail-form-field(f, v); }
-                form-set-provider(p) => { root.mail-form-set-provider(p); }
-                form-submit(a) => { root.mail-form-submit(a); }
-                active-label: root.mail-active-label;
-                active-initial: root.mail-active-initial;
-                active-email: root.mail-active-email;
-                active-provider: root.mail-active-provider;
-                active-connected: root.mail-active-connected;
-                active-idx: root.mail-active-idx;
-                quick-text: root.mail-quick-draft;
-                quick-field(t) => { root.mail-quick-field(t); }
-                quick-send => { root.mail-quick-send(); }
-            }
+            // V1.1.10：独立全屏 MailPage 遮罩已拆除 —— 邮箱统一进入右侧 1/2/4 分屏舞台槽位（Pane kind 6）
 
             if root.rail-index == 0 || root.rail-index == 1 : Workspace {
                 slot-activated(sl) => { root.slot-activated(sl); }
@@ -8638,6 +8200,18 @@ export component MainWindow inherits Window {
                 msg-avatar-clicked(id) => { root.msg-avatar-clicked(id); }
                 export-md(sl) => { root.export-md(sl); }
                 refresh-slot(sl) => { root.refresh-slot(sl); }
+                mail-filter-set(v) => { root.mail-filter-set(v); }
+                mail-refresh => { root.mail-refresh(); }
+                mail-open(i) => { root.mail-open(i); }
+                mail-copy-code(c) => { root.mail-copy-code(c); }
+                mail-body-close => { root.mail-body-close(); }
+                mail-compose-open-new => { root.mail-compose-open-new(); }
+                mail-compose-open-reply => { root.mail-compose-open-reply(); }
+                mail-compose-close => { root.mail-compose-close(); }
+                mail-compose-field(f, v) => { root.mail-compose-field(f, v); }
+                mail-compose-send => { root.mail-compose-send(); }
+                mail-quick-field(t) => { root.mail-quick-field(t); }
+                mail-quick-send => { root.mail-quick-send(); }
                 split-ratio-changed(r) => { root.split-ratio-changed(r); }
                 grid-ratio-changed(r) => { root.grid-ratio-changed(r); }
             }
@@ -8680,6 +8254,7 @@ export component MainWindow inherits Window {
         title: root.rail-index == 2 ? "同步" : "设置";
         subtitle: "";
         status: root.setup-status;
+        pool-test-text: root.pool-test-text;
         sync-on: root.rail-index == 2 && root.sync-on;
         rows: root.rail-index == 2 ? root.sync-rows : root.settings-rows;
         sections: root.setup-sections;
@@ -9076,10 +8651,24 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         height: 30px; spacing: 6px; alignment: start; cross-axis-alignment: center;
                         TextBtn { text: "拉取解析节点"; fs: 11.5px; height: 28px; primary: true; clicked => { root.dlg-item-action("", "fetch"); } }
-                        TextBtn { text: "全选"; fs: 11.5px; height: 28px; clicked => { root.dlg-item-action("", "all"); } }
-                        TextBtn { text: "全不选"; fs: 11.5px; height: 28px; clicked => { root.dlg-item-action("", "none"); } }
-                        TextBtn { text: "测速"; fs: 11.5px; height: 28px; clicked => { root.dlg-item-action("", "test"); } }
+                        TextBtn { text: "测试手动节点"; fs: 11.5px; height: 28px; clicked => { root.dlg-item-action("", "test-raw"); } }
+                        TextBtn { text: "测试订阅节点"; fs: 11.5px; height: 28px; clicked => { root.dlg-item-action("", "test-sub"); } }
                         Text { text: root.dlg-hint; font-size: 10.5px; color: Theme.text-3; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                    }
+                    if root.pool-test-text != "" : Rectangle {
+                        height: 78px;
+                        border-radius: 8px;
+                        background: Theme.bg-canvas;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        clip: true;
+                        ScrollView {
+                            width: 100%; height: 100%; content-width: self.width;
+                            VerticalLayout {
+                                width: parent.width; padding: 6px; spacing: 2px;
+                                Text { width: parent.width; text: root.pool-test-text; font-size: 11px; color: Theme.text-2; wrap: word-wrap; }
+                            }
+                        }
                     }
                     Text { text: "绑定账号（逗号分隔：备注名 或 providerId:uuid）"; font-size: 10.5px; color: Theme.text-3; }
                     Rectangle { height: 30px; border-radius: 8px; background: Theme.input-bg; border-width: 1px; border-color: Theme.input-border;
@@ -9327,11 +8916,14 @@ export component MainWindow inherits Window {
                             padding-right: 6px;
                             spacing: 5px;
 
-                            // 备注名称
+                            // 备注名称（对照黄金参考图：标签在上，聚焦蓝色描边 + 浅蓝光晕）
+                            Text { text: "备注名称"; font-size: 12px; font-weight: 600; color: Theme.text-2; }
                             Rectangle {
                                 height: 42px; border-radius: 9px; background: Theme.input-bg;
                                 border-width: af-alias-in.has-focus ? 1.5px : 1px;
-                                border-color: af-alias-in.has-focus ? Theme.accent : Theme.input-border;
+                                border-color: af-alias-in.has-focus ? #007aff : Theme.input-border;
+                                drop-shadow-blur: af-alias-in.has-focus ? 6px : 0px;
+                                drop-shadow-color: #007aff33;
                                 af-alias-in := TextInput { x: 12px; width: parent.width - 24px; height: parent.height; text: root.af-alias; font-size: 13px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.af-alias = self.text; root.af-field("alias", self.text); } }
                                 if root.af-alias == "" : Text { x: 12px; text: root.af-mode == "add" ? "备注名称（留空则自动获取登录邮箱）" : "备注名称（留空保留原备注）"; font-size: 13px; color: Theme.text-3; vertical-alignment: center; }
                             }
@@ -9350,9 +8942,9 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
                                     alignment: start; cross-axis-alignment: center;
-                                    SegPill { text: "代理池"; active: root.af-proxy-mode == "pool"; clicked => { root.af-field("proxy-mode", "pool"); } }
                                     SegPill { text: "直连"; active: root.af-proxy-mode == "direct"; clicked => { root.af-field("proxy-mode", "direct"); } }
                                     SegPill { text: "独立代理"; active: root.af-proxy-mode == "manual"; clicked => { root.af-field("proxy-mode", "manual"); } }
+                                    SegPill { text: "代理池"; active: root.af-proxy-mode == "pool"; clicked => { root.af-field("proxy-mode", "pool"); } }
                                 }
                             }
                             if root.af-proxy-mode == "manual" : VerticalLayout {
@@ -9413,7 +9005,7 @@ export component MainWindow inherits Window {
                             if root.af-proxy-mode != "direct" : HorizontalLayout {
                                 spacing: 8px; height: 28px; alignment: start;
                                 TextBtn { text: "测试代理连通性"; fs: 11.5px; height: 26px; enabled: !root.af-busy; clicked => { root.af-action("test-proxy"); } }
-                                if root.af-status != "" : Text { text: root.af-status; font-size: 11px; color: Theme.text-2; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                if root.af-status != "" : Text { text: root.af-status; font-size: 11px; color: root.af-status.starts-with("连通") ? Theme.green : (root.af-status.starts-with("失败") ? Theme.red : Theme.text-2); horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                             }
 
                             // 时区
@@ -9444,7 +9036,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
-                            Text { text: root.af-tz-mode == "manual" ? "手填 IANA 时区名，例如 Asia/Tokyo、America/New_York。" : "自动跟随当前代理出口的时区。"; font-size: 11px; color: Theme.text-3; wrap: word-wrap; }
+                            Text { text: root.af-tz-mode == "manual" ? "手填 IANA 时区名，例如 Asia/Tokyo、America/New_York。" : (root.af-tz-mode == "proxy" ? ("自动跟随当前代理出口的时区。" + (root.af-test-tz != "" ? " · 已探测： " + root.af-test-tz : (root.af-test-region != "" ? " · 出口地区： " + root.af-test-region : ""))) : "跟随本机系统时区。"); font-size: 11px; color: Theme.text-3; wrap: word-wrap; }
 
                             // 语言：严格 5 项
                             Text { text: "语言"; font-size: 12px; font-weight: 600; color: Theme.text-2; }
@@ -9465,7 +9057,7 @@ export component MainWindow inherits Window {
                                 af-lang-in := TextInput { x: 10px; width: parent.width - 20px; height: parent.height; text: root.af-lang; font-size: 12px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.af-field("lang", self.text); } }
                                 if root.af-lang == "" : Text { x: 10px; text: "例如 zh-CN / en-GB / ko-KR"; font-size: 12px; color: Theme.text-3; vertical-alignment: center; }
                             }
-                            Text { text: "跟随系统：不传 --lang；跟随代理：按代理出口国家/时区自动选择语言（直连或未识别时跟随系统）；英文/日文：固定 --lang=en-US / --lang=ja-JP。下次打开或重启浏览器窗口生效。"; font-size: 11px; color: Theme.text-3; wrap: word-wrap; }
+                            Text { text: "跟随系统：不传 --lang；跟随代理：按代理出口国家/时区自动选择语言（直连或未识别时跟随系统）；英文/日文：固定 --lang=en-US / --lang=ja-JP。下次打开或重启浏览器窗口生效。" + (root.af-lang == "proxy" && root.af-test-region != "" ? " 当前测速出口 " + root.af-test-region + "，已联动为跟随代理自动匹配语言。" : ""); font-size: 11px; color: Theme.text-3; wrap: word-wrap; }
 
                             // 浏览器环境
                             Text { text: "浏览器环境"; font-size: 12px; font-weight: 600; color: Theme.text-2; }
@@ -9751,7 +9343,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.9 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.10 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
