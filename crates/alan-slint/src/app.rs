@@ -6802,11 +6802,11 @@ fn handle_acct_form_action(ctx: &Arc<AppCtx>, action: &str) {
         st.af_error.clear();
       }
       refresh_now(ctx);
-      let proxy_url = if pmode == "manual" { purl } else { String::new() };
+      let proxy_url = if pmode == "manual" { purl.clone() } else { String::new() };
       let has_pool = !pool.is_empty();
-      let pool_id = if pmode == "pool" && has_pool { Some(pool) } else { None };
+      let pool_id = if pmode == "pool" && has_pool { Some(pool.clone()) } else { None };
       // V1.1.8：只有确实选了代理池时才带节点（修复清空代理池后仍把旧节点写进保存参数的 bug）
-      let node_id = if pmode == "pool" && has_pool && !node.is_empty() { Some(node) } else { None };
+      let node_id = if pmode == "pool" && has_pool && !node.is_empty() { Some(node.clone()) } else { None };
       let tz_final = if tzmode == "manual" {
         tz.clone()
       } else if tzmode == "proxy" {
@@ -8314,7 +8314,7 @@ fn format_pool_test_results(arr: &[Value]) -> (Vec<String>, String, HashMap<Stri
     }
     let nid = jstr(r, "nodeId").to_string();
     if !nid.is_empty() {
-      sub_map.insert(nid, detail.clone());
+      sub_map.insert(nid.clone(), detail.clone());
     }
     let proxy = jstr(r, "proxy").to_string();
     let name = if !nid.is_empty() {
