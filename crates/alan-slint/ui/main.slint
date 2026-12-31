@@ -428,6 +428,13 @@ export global App {
     in-out property <length> drag-y: 0px;
     in-out property <int> drag-slot: -1;
     callback drag-drop(int, string);
+    // V1.1.4：分屏格几何回报（外部文件拖拽落点 → 命中具体槽位）与同步内容勾选位图（10 项紧凑网格）
+    callback slot-geom(int, length, length, length, length);
+    in-out property <int> sync-flags: 0;
+    // V1.1.4：外部写入草稿（@ 补全等）单向同步到指定槽位输入框
+    in-out property <int> draft-set-tick: 0;
+    in-out property <int> draft-set-slot: -1;
+    in-out property <string> draft-set-text: "";
 
     pure callback to-transfer(string) -> data-transfer;
     pure callback transfer-key(data-transfer) -> string;
@@ -1263,13 +1270,13 @@ component PlatformLogo inherits Rectangle {
     width: root.sz;
     height: root.sz;
     background: transparent;
-    // V1.1.3：真实商标签名（hark / gemini 用预生成 PNG，其余沿用真实 PNG 资源），对齐 v39.7.5 PROVIDER_LOGOS
-    if root.provider == "muse" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/muse-24.png"); }
-    if root.provider == "cue" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/cue-24.png"); }
-    if root.provider == "dot" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/dot-24.png"); }
-    if root.provider == "xiaodou" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/xiaodou-24.png"); }
-    if root.provider == "hark" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/hark-24.png"); image-fit: contain; }
-    if root.provider == "gemini" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/gemini-24.png"); image-fit: contain; }
+    // V1.1.4：角标高清抗锯齿 —— 全部改用高倍超采样大图（≥96px）由软件渲染器平滑缩放，告别 24px 小图锯齿发虚
+    if root.provider == "muse" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/muse.png"); image-fit: contain; }
+    if root.provider == "cue" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/cue.png"); image-fit: contain; }
+    if root.provider == "dot" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/dot.png"); image-fit: contain; }
+    if root.provider == "xiaodou" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/xiaodou.png"); image-fit: contain; }
+    if root.provider == "hark" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/hark-96.png"); image-fit: contain; }
+    if root.provider == "gemini" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/gemini-96.png"); image-fit: contain; }
     // 无独立商标图片的平台：沿用 v39.7.5 ProviderLogo 的「首字母占位」规则（取平台短名首字母）
     if root.provider != "muse" && root.provider != "cue" && root.provider != "dot" && root.provider != "xiaodou" && root.provider != "hark" && root.provider != "gemini" : Rectangle {
         width: 100%;
@@ -1333,13 +1340,14 @@ component AccountAvatar inherits Rectangle {
         }
     }
     // 头像右上角：状态点（在线绿 / 低额度黄 / 已限额橙 / 离线·异常红 / 待检测灰）
+    // V1.1.4：精致正圆 9px（border-radius = width/2）+ 1.5px 描边环
     if root.presence >= 0 : Rectangle {
-        width: 10px;
-        height: 10px;
-        border-radius: 5px;
+        width: 9px;
+        height: 9px;
+        border-radius: self.width / 2;
         x: parent.width - self.width + 1px;
         y: -1px;
-        border-width: 2px;
+        border-width: 1.5px;
         border-color: Theme.bg-sidebar;
         background: root.presence == 1 ? Theme.green
             : (root.presence == 2 ? Theme.presence-low
@@ -1998,11 +2006,49 @@ component SidebarRow inherits Rectangle {
         }
 
         conv-touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.row-clicked(root.it.key, root.it.kind); }
+            mouse-cursor: root.dragging ? grabbing : pointer;
+            clicked => {
+                if (!root.drag-suppress) {
+                    root.row-clicked(root.it.key, root.it.kind);
+                }
+                root.drag-suppress = false;
+            }
             pointer-event(e) => {
-                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
-                    root.row-menu(root.it.key, root.it.kind, conv-touch.absolute-position.x + conv-touch.mouse-x, conv-touch.absolute-position.y + conv-touch.mouse-y);
+                if (e.kind == PointerEventKind.down) {
+                    root.dragging = false;
+                    root.drag-suppress = false;
+                    root.drag-pressed = false;
+                    if (e.button == PointerEventButton.right) {
+                        root.row-menu(root.it.key, root.it.kind, conv-touch.absolute-position.x + conv-touch.mouse-x, conv-touch.absolute-position.y + conv-touch.mouse-y);
+                    } else if (root.draggable) {
+                        root.drag-pressed = true;
+                        root.drag-sx = conv-touch.absolute-position.x + conv-touch.mouse-x;
+                        root.drag-sy = conv-touch.absolute-position.y + conv-touch.mouse-y;
+                    }
+                }
+                if (e.kind == PointerEventKind.move) {
+                    if (root.drag-pressed) {
+                        root.drag-move-to(conv-touch.absolute-position.x + conv-touch.mouse-x, conv-touch.absolute-position.y + conv-touch.mouse-y);
+                    }
+                }
+                if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    if (root.dragging) {
+                        let s = App.drag-slot;
+                        let k = root.it.key;
+                        root.dragging = false;
+                        root.drag-pressed = false;
+                        App.dragging = false;
+                        App.drag-slot = -1;
+                        if (e.kind == PointerEventKind.up && s >= 0) {
+                            App.drag-drop(s, k);
+                        }
+                    }
+                    root.drag-pressed = false;
+                }
+            }
+            moved => {
+                if (root.drag-pressed) {
+                    root.drag-move-to(conv-touch.absolute-position.x + conv-touch.mouse-x, conv-touch.absolute-position.y + conv-touch.mouse-y);
                 }
             }
         }
@@ -2203,6 +2249,7 @@ component Sidebar inherits Rectangle {
     callback row-op(string, int, string);
     callback sidebar-go-contacts();
     callback side-resized(float);
+    callback sidebar-toggle();
 
     // 测速图标旋转（styles.css 5496-5502 sb-speed-spin .9s）
     property <angle> spin-angle: 0deg;
@@ -2346,6 +2393,15 @@ component Sidebar inherits Rectangle {
                         mouse-cursor: pointer;
                         clicked => { root.tool-add(self.absolute-position.x, self.absolute-position.y + self.height); }
                     }
+                }
+                // V1.1.4：苹果风格侧边栏收起按钮（圆角矩形 + 左竖线），展开态常显可点
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: col-touch.has-hover ? Theme.bg-hover : transparent;
+                    GlyphIcon { d: "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M9 5v14"; tint: Theme.text-2; sz: 16px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    col-touch := TouchArea { mouse-cursor: pointer; clicked => { root.sidebar-toggle(); } }
                 }
             }
         }
@@ -2600,7 +2656,8 @@ component MediaCard inherits Rectangle {
                 spacing: 1px;
                 Text { text: root.name; font-size: 12px; font-weight: 550; color: root.own ? #ffffff : Theme.text; overflow: elide; }
                 Text { text: root.size; font-size: 10.5px; color: root.own ? #ffffffcc : Theme.text-3; overflow: elide; }
-                if root.snippet != "" : Text { text: root.snippet; font-size: 11px; color: Theme.text-2; wrap: word-wrap; max-lines: 3; overflow: elide; }
+                // V1.1.4：文件气泡只显示原始文件名卡片（+ 图标/大小/下载），不再显示任何摘录正文 / 表格 / 乱码
+                
             }
             Rectangle {
                 width: 28px; height: 26px; border-radius: 7px; y: 7px;
@@ -2723,13 +2780,16 @@ component FluentBubble inherits Rectangle {
 component StyledText2 inherits StyledText {
     in property <string> in-msg-id;
     in property <bool> in-own: false;
-    in property <color> sel-bg: #007aff59;
+    // V1.1.4：高对比度选中底色/前景色（不再浅灰蓝底配白字看不清）
+    in property <color> sel-bg: #0078d4;
+    in property <color> sel-fg: #ffffff;
     in property <color> tc: root.in-own ? #ffffff : Theme.bubble-ai-text;
 
     default-color: root.tc;
     default-font-size: App.proto-font-size;
     default-font-family: App.proto-font-family;
     selection-background-color: root.sel-bg;
+    selection-foreground-color: root.sel-fg;
     link-color: root.in-own ? #ffffff : Theme.accent;
 
     callback copy-fallback();
@@ -2771,6 +2831,9 @@ component StyledText2 inherits StyledText {
 component MsgRow inherits Rectangle {
     in property <MsgItem> m;
     in property <int> slot-index: 0;
+    // V1.1.4：气泡动态最大宽度（按容器宽度计算，窄槽位不会压成 4 字竖条，也不撑破右边界）
+    property <length> own-max: Math.max(96px, Math.min(Math.max(root.width - 96px, 96px), Math.max(root.width * 0.74, 180px)));
+    property <length> ai-max: Math.max(96px, Math.min(Math.max(root.width - 76px, 96px), Math.max(root.width * 0.78, 200px)));
 
     callback bubble-menu(string, length, length);
     callback toggle-check(string);
@@ -2870,10 +2933,12 @@ component MsgRow inherits Rectangle {
         // 用户消息（右对齐）
         if root.m.kind == 0 : Rectangle {
             background: transparent;
+            clip: true;
             HorizontalLayout {
                 alignment: end;
-                spacing: 8px;
-                padding-left: 48px;
+                spacing: 6px;
+                padding-left: 10px;
+                padding-right: 10px;
                 padding-top: 3px;
                 padding-bottom: 3px;
 
@@ -2901,7 +2966,8 @@ component MsgRow inherits Rectangle {
                 VerticalLayout {
                     spacing: 3px;
                     alignment: end;
-                    max-width: root.width * 0.74;
+                    max-width: root.own-max;
+                    min-width: 0px;
 
                     FluentBubble {
                         own: true;
@@ -2992,42 +3058,10 @@ component MsgRow inherits Rectangle {
                             text: root.m.body;
                             in-own: true;
                             selectable: !root.m.multi;
-                            sel-bg: #ffffff66;
+                            sel-bg: #ffffff;
+                            sel-fg: #0a5bdc;
                             in-msg-id: root.m.id;
                             copy-fallback => { root.copy-msg(root.m.id); }
-                        }
-                    }
-
-                    // 悬停操作：引用 / 复制 / 重发（紧凑靠右排列，绝不拉宽）
-                    HorizontalLayout {
-                        alignment: end;
-                        spacing: 8px;
-                        height: 15px;
-                        opacity: row-hover.has-hover ? 1 : 0;
-                        animate opacity { duration: 150ms; }
-                        Text {
-                            text: "引用";
-                            font-size: 11px;
-                            color: Theme.text-3;
-                            vertical-alignment: center;
-                            width: self.preferred-width;
-                            TouchArea { mouse-cursor: pointer; clicked => { root.quote-msg(root.m.id); } }
-                        }
-                        Text {
-                            text: "复制";
-                            font-size: 11px;
-                            color: Theme.text-3;
-                            vertical-alignment: center;
-                            width: self.preferred-width;
-                            TouchArea { mouse-cursor: pointer; clicked => { root.copy-msg(root.m.id); } }
-                        }
-                        if root.m.raw != "" || root.m.media-count > 0 : Text {
-                            text: "重发";
-                            font-size: 11px;
-                            color: Theme.text-3;
-                            vertical-alignment: center;
-                            width: self.preferred-width;
-                            TouchArea { mouse-cursor: pointer; clicked => { root.retry(root.m.id); } }
                         }
                     }
 
@@ -3059,10 +3093,12 @@ component MsgRow inherits Rectangle {
         // 助手消息（左对齐）
         if root.m.kind == 1 : Rectangle {
             background: transparent;
+            clip: true;
             HorizontalLayout {
                 alignment: start;
                 spacing: 8px;
-                padding-right: 48px;
+                padding-left: 10px;
+                padding-right: 10px;
                 padding-top: 3px;
                 padding-bottom: 3px;
 
@@ -3095,7 +3131,8 @@ component MsgRow inherits Rectangle {
                         glyph: root.m.avatar-glyph;
                         initial: root.m.sender != "" ? root.m.sender : "AI";
                         bg: root.m.avatar-color;
-                        plain: root.m.avatar-glyph == "";
+                        // V1.1.4：消息气泡头像统一 plain 白底灰字（与顶栏/左栏/状态卡一致）；真图片 glyph 仍走图片
+                        plain: true;
                     }
                     if root.m.avatar-glyph == "@cue" || root.m.avatar-glyph != "" : TouchArea {
                         mouse-cursor: pointer;
@@ -3106,7 +3143,8 @@ component MsgRow inherits Rectangle {
                 VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: 3px;
-                    max-width: root.width * 0.78;
+                    max-width: root.ai-max;
+                    min-width: 0px;
 
                     // 发送者 + 状态胶囊 + 停止 / 同步结果
                     HorizontalLayout {
@@ -3163,7 +3201,8 @@ component MsgRow inherits Rectangle {
                             text: root.m.body;
                             in-own: false;
                             selectable: !root.m.multi;
-                            sel-bg: Theme.accent.with-alpha(0.35);
+                            sel-bg: #0078d4;
+                            sel-fg: #ffffff;
                             in-msg-id: root.m.id;
                             copy-fallback => { root.copy-msg(root.m.id); }
                         }
@@ -3270,30 +3309,10 @@ component MsgRow inherits Rectangle {
                         }
                     }
 
-                    // 悬停操作 + 已读淡入（紧凑靠左，固定 10px 间距，绝不拉满整行）
-                    HorizontalLayout {
+                    if root.m.read : HorizontalLayout {
                         alignment: start;
-                        spacing: 8px;
                         height: 15px;
-                        opacity: row-hover.has-hover ? 1 : 0;
-                        animate opacity { duration: 150ms; }
-                        if root.m.raw != "" : Text {
-                            text: "引用";
-                            font-size: 11px;
-                            color: Theme.text-3;
-                            vertical-alignment: center;
-                            width: self.preferred-width;
-                            TouchArea { mouse-cursor: pointer; clicked => { root.quote-msg(root.m.id); } }
-                        }
-                        if root.m.raw != "" : Text {
-                            text: "复制";
-                            font-size: 11px;
-                            color: Theme.text-3;
-                            vertical-alignment: center;
-                            width: self.preferred-width;
-                            TouchArea { mouse-cursor: pointer; clicked => { root.copy-msg(root.m.id); } }
-                        }
-                        if root.m.read : Text {
+                        Text {
                             text: "已读";
                             font-size: 10.5px;
                             color: Theme.text-3;
@@ -3318,6 +3337,7 @@ component Pane inherits Rectangle {
     callback slot-activated(int);
     callback slot-close(int);
     callback slot-maximize(int);
+    callback slot-menu(int, length, length);
     callback slot-pick();
     callback smart-switch();
     callback split-picker-open();
@@ -3348,6 +3368,8 @@ component Pane inherits Rectangle {
 
     in-out property <string> draft-text: "";
     property <string> last-seed: "";
+    // V1.1.4（P0 打字跳光标/吃字/回车失效）：本地正在输入标记 —— 输入期间绝不用模型回写覆盖 TextInput.text
+    property <bool> draft-typing: false;
     in-out property <bool> stick: true;
     // V1.1.3：分屏格标题拖拽互换状态
     property <bool> h-drag-pressed: false;
@@ -3414,8 +3436,12 @@ component Pane inherits Rectangle {
             root.stick = true;
             root.pin-left = 8;
             root.pin-pending = true;
-        }
-        if (root.s.draft-seed != root.last-seed) {
+            // 切换会话：单向同步一次该会话草稿，并退出本地输入态
+            root.draft-typing = false;
+            root.last-seed = root.s.draft-seed;
+            root.draft-text = root.s.draft-seed;
+        } else if (root.s.draft-seed != root.last-seed && !root.draft-typing) {
+            // 仅在非输入状态（外部写入草稿，如 @ 补全）时单向同步，绝不打断 IME / 光标
             root.last-seed = root.s.draft-seed;
             root.draft-text = root.s.draft-seed;
         }
@@ -3426,6 +3452,22 @@ component Pane inherits Rectangle {
         root.last-key = root.s.key;
         root.pin-left = 8;
         root.pin-pending = true;
+    }
+    property <int> draft-set-seen: App.draft-set-tick;
+    changed draft-set-seen => {
+        if (App.draft-set-slot == root.slot-index) {
+            root.draft-typing = false;
+            root.last-seed = App.draft-set-text;
+            root.draft-text = App.draft-set-text;
+        }
+    }
+    // V1.1.4：每 400ms 回报本格绝对几何（外部文件拖拽落点命中槽位用）
+    Timer {
+        interval: 400ms;
+        running: root.visible;
+        triggered => {
+            App.slot-geom(root.slot-index, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+        }
     }
 
     // 点击空白处激活该格
@@ -3543,7 +3585,7 @@ component Pane inherits Rectangle {
                 if root.s.kind != 0 : Rectangle {
                     width: 8px;
                     height: 8px;
-                    border-radius: 4px;
+                    border-radius: self.width / 2;
                     background: root.s.presence-tone == 1 ? Theme.green
                         : (root.s.presence-tone == 2 ? Theme.presence-low
                         : (root.s.presence-tone == 3 ? Theme.orange
@@ -3566,15 +3608,29 @@ component Pane inherits Rectangle {
                         clicked => { root.avatar-clicked(root.slot-index, ""); }
                     }
                 }
-                if root.s.kind != 0 : Text {
-                    text: root.s.title;
-                    font-size: 13.5px;
-                    font-weight: 600;
-                    color: Theme.text;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                if root.s.kind != 0 && root.s.provider != "" && root.show-tag : PillWrap {
+                // V1.1.4：中段弹性区（标题 + 各类胶囊）—— 可收缩 + clip，绝不把右侧按钮顶出屏幕
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    height: parent.height;
+                    clip: true;
+                    background: transparent;
+                    HorizontalLayout {
+                        x: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        spacing: App.layout-mode > 1 ? 5px : 6px;
+                        alignment: start; cross-axis-alignment: center;
+                        if root.s.kind != 0 : Text {
+                            text: root.s.title;
+                            font-size: 13.5px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            min-width: 0px;
+                        }
+                        if root.s.kind != 0 && root.s.provider != "" && root.show-tag : PillWrap {
                     text: root.s.provider;
                     fs: 10px;
                 }
@@ -3611,8 +3667,9 @@ component Pane inherits Rectangle {
                 if root.s.kind == 3 && root.s.fp-seed != "" && root.show-fp-pill : PillWrap {
                     text: root.s.fp-seed;
                     fs: 10px;
-                    fg: Theme.dark ? #64a8ff : #0a5bdc;
-                    bg: Theme.web-pill-bg;
+                    // V1.1.4：FP 胶囊与旁边路由/额度胶囊统一中性灰底灰字（不再蓝底蓝字）
+                    fg: Theme.text-2;
+                    bg: Theme.bg-hover;
                 }
                 if root.s.kind != 0 && root.s.node != "" && root.show-route-pill : PillWrap {
                     text: root.s.node;
@@ -3709,8 +3766,8 @@ component Pane inherits Rectangle {
                         clicked => { root.detail-open(root.slot-index); }
                     }
                 }
-
-                Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                }
 
                 // 会话内搜索按钮（对齐 v39.7.5 hdr-sec2 搜索图标）
                 if (root.s.kind == 1 || root.s.kind == 2) && (root.active || App.layout-mode > 1) : Rectangle {
@@ -3753,6 +3810,8 @@ component Pane inherits Rectangle {
                     text: "新对话";
                     fs: 10.5px;
                     height: 24px;
+                    width: 58px;
+                    horizontal-stretch: 0;
                     clicked => { root.new-chat(root.slot-index); }
                 }
 
@@ -3782,14 +3841,38 @@ component Pane inherits Rectangle {
                     }
                 }
 
+                // V1.1.4：右段按钮固定宽度钉死最右边（horizontal-stretch: 0 + 显式 width = 固定约束）
                 if App.layout-mode > 1 && root.s.kind != 0 : IconBtn {
                     glyph: "\u{E740}";
                     fs: 11px;
+                    horizontal-stretch: 0;
                     clicked => { root.slot-maximize(root.slot-index); }
+                }
+                // 所有分屏格（单屏/2分屏/4分屏）补齐「···」更多操作
+                Rectangle {
+                    width: 26px;
+                    height: 24px;
+                    border-radius: 7px;
+                    horizontal-stretch: 0;
+                    background: sm-touch.pressed ? Theme.bg-active : (sm-touch.has-hover ? Theme.bg-hover : transparent);
+                    Text {
+                        text: "···";
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    sm-touch := TouchArea {
+                        x: 0; y: 0; width: 100%; height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.slot-menu(root.slot-index, sm-touch.absolute-position.x, sm-touch.absolute-position.y + sm-touch.height); }
+                    }
                 }
                 if root.s.kind != 0 : IconBtn {
                     glyph: "\u{E8BB}";
                     fs: 10px;
+                    horizontal-stretch: 0;
                     clicked => { root.slot-close(root.slot-index); }
                 }
             }
@@ -4001,15 +4084,20 @@ component Pane inherits Rectangle {
         if root.s.kind == 3 : Rectangle {
             vertical-stretch: 1;
             background: Theme.bg-canvas;
+            clip: true;
             ScrollView {
                 VerticalLayout {
                     alignment: center;
-                    padding: 24px;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 20px;
+                    padding-bottom: 20px;
                     spacing: 14px;
 
+                    // V1.1.4：卡片宽度随容器收窄（min(540, 容器宽-边距)），绝不溢出窗口；高度随内容自适应
                     Rectangle {
-                        width: 540px;
-                        height: 500px;
+                        width: Math.min(540px, Math.max(240px, root.width - 44px));
+                        height: status-col.preferred-height + 40px;
                         border-radius: 16px;
                         background: Theme.bg-elevated;
                         border-width: 1px;
@@ -4017,8 +4105,9 @@ component Pane inherits Rectangle {
                         drop-shadow-blur: 20px;
                         drop-shadow-color: #00000014;
                         drop-shadow-offset-y: 6px;
+                        clip: true;
 
-                        VerticalLayout {
+                        status-col := VerticalLayout {
                             x: 22px;
                             y: 20px;
                             width: parent.width - 44px;
@@ -4037,12 +4126,15 @@ component Pane inherits Rectangle {
                                         glyph: root.s.avatar-glyph;
                                         initial: root.s.initial;
                                         bg: root.s.avatar-color;
+                                        // V1.1.4：状态卡头像统一 plain 白底灰字（对齐 v39.7.5，不再亮橙底白字）
+                                        plain: true;
                                     }
                                 }
                                 VerticalLayout {
                                     spacing: 5px;
                                     alignment: center;
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
                                     Text {
                                         text: root.s.title;
                                         font-size: 17px;
@@ -4052,7 +4144,7 @@ component Pane inherits Rectangle {
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        alignment: center;
+                                        alignment: start; cross-axis-alignment: center;
                                         PillWrap { text: root.s.provider; fs: 10px; }
                                         Rectangle {
                                             width: 7px;
@@ -4065,62 +4157,67 @@ component Pane inherits Rectangle {
                                             font-size: 11.5px;
                                             color: root.s.fp-running ? Theme.proto-text : Theme.text-3;
                                             vertical-alignment: center;
+                                            overflow: elide;
                                         }
                                     }
                                 }
                             }
 
-                            // 信息块：加宽圆角浅底，行距舒展
+                            // 信息块：圆角浅底包住全部 5 行（含额度行），高度随内容自适应，绝不溢出底框
                             Rectangle {
                                 width: parent.width;
                                 height: info-layout.preferred-height + 20px;
                                 border-radius: 12px;
                                 background: Theme.bg-hover;
-                                VerticalLayout {
+                                clip: true;
+                                info-layout := VerticalLayout {
                                     x: 14px;
                                     y: 10px;
                                     width: parent.width - 28px;
                                     spacing: 7px;
-                                    info-layout := VerticalLayout {
-                                        spacing: 7px;
-                                        HorizontalLayout {
-                                            spacing: 10px;
-                                            Text { text: "代理"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
-                                            Text { text: root.s.fp-proxy != "" ? root.s.fp-proxy : "跟随代理池 / 直连"; font-size: 12px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 10px;
-                                            Text { text: "指纹"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
-                                            Text { text: root.s.fp-seed != "" ? root.s.fp-seed : "—"; font-size: 12px; font-weight: 600; color: Theme.accent; horizontal-stretch: 1; vertical-alignment: center; }
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 10px;
-                                            Text { text: "时区"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
-                                            Text { text: root.s.fp-timezone != "" ? root.s.fp-timezone : "跟随系统 / 代理"; font-size: 12px; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; }
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 10px;
-                                            Text { text: "语言"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
-                                            Text { text: root.s.fp-lang != "" ? root.s.fp-lang : "跟随系统 / 代理"; font-size: 12px; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; }
-                                        }
-                                        if root.s.quota != "" : HorizontalLayout {
-                                            spacing: 10px;
-                                            Text { text: "额度"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
-                                            Text { text: root.s.quota; font-size: 12px; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; }
-                                        }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "代理"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
+                                        Text { text: root.s.fp-proxy != "" ? root.s.fp-proxy : "跟随代理池 / 直连"; font-size: 12px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "指纹"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
+                                        Text { text: root.s.fp-seed != "" ? root.s.fp-seed : "—"; font-size: 12px; font-weight: 600; color: Theme.accent; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "时区"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
+                                        Text { text: root.s.fp-timezone != "" ? root.s.fp-timezone : "跟随系统 / 代理"; font-size: 12px; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "语言"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
+                                        Text { text: root.s.fp-lang != "" ? root.s.fp-lang : "跟随系统 / 代理"; font-size: 12px; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    }
+                                    if root.s.quota != "" : HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "额度"; font-size: 11.5px; color: Theme.text-3; width: 48px; vertical-alignment: center; }
+                                        Text { text: root.s.quota; font-size: 12px; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                                     }
                                 }
                             }
 
-                            // 主按钮组：与信息块同宽
+                            // 主按钮组：与信息块同宽；内部 HorizontalLayout 显式撑满父宽高，图标与文字同行正居中
                             Rectangle {
                                 width: parent.width;
                                 height: 36px;
                                 border-radius: 10px;
                                 background: main-touch.pressed ? Theme.accent.darker(0.15) : (main-touch.has-hover ? Theme.accent.brighter(0.08) : Theme.accent);
                                 opacity: root.s.busy ? 0.55 : 1;
+                                clip: true;
                                 HorizontalLayout {
+                                    x: 0;
+                                    y: 0;
+                                    width: parent.width;
+                                    height: parent.height;
                                     alignment: center;
+                                    cross-axis-alignment: center;
                                     spacing: 6px;
                                     GlyphIcon {
                                         d: root.s.is-auth-window-provider ? "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4 M10 17l5-5-5-5 M15 12H3" : "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14L21 3";
@@ -4134,6 +4231,7 @@ component Pane inherits Rectangle {
                                         font-weight: 600;
                                         color: #ffffff;
                                         vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                 }
                                 main-touch := TouchArea {
@@ -4143,18 +4241,16 @@ component Pane inherits Rectangle {
                                 }
                             }
 
-                            // 次按钮组：自动换行（绝不挤成一行 6 个）
+                            // 次按钮组：自适应多行折行（居中），绝不溢出卡片，也不出现孤立按钮
                             FlexboxLayout {
                                 width: parent.width;
                                 spacing: 8px;
                                 alignment: center;
                                 if root.s.auth-offline : TextBtn { text: "重新登录 / 授权…"; fs: 11.5px; height: 30px; enabled: !root.s.busy; clicked => { root.web-auth(root.slot-index); } }
-                                TextBtn { text: "刷新状态"; fs: 11.5px; height: 30px; enabled: !root.s.busy; clicked => { root.web-open(root.slot-index); } }
                                 TextBtn { text: "编辑账号 / 代理…"; fs: 11.5px; height: 30px; clicked => { root.web-edit(); } }
                                 TextBtn { text: "复制 FP#"; fs: 11.5px; height: 30px; clicked => { root.web-copy-fp(); } }
                                 if !root.s.is-auth-window-provider && root.s.fp-running : TextBtn { text: "休眠释放内存"; fs: 11.5px; height: 30px; enabled: !root.s.busy; clicked => { root.web-sleep(root.slot-index); } }
                                 TextBtn { text: "换新指纹"; fs: 11.5px; height: 30px; enabled: !root.s.busy; clicked => { root.web-rotate(root.slot-index); } }
-                                if !root.s.is-auth-window-provider : TextBtn { text: "换节点"; fs: 11.5px; height: 30px; enabled: !root.s.busy; clicked => { root.web-new-node(root.slot-index); } }
                                 if root.s.supports-mode && root.s.auth-offline && root.s.provider != "Pickle" : TextBtn { text: "切到协议模式"; fs: 11.5px; height: 30px; enabled: !root.s.busy; clicked => { root.web-switch-proto(root.slot-index); } }
                                 if root.s.supports-mode && root.s.auth-offline && root.s.provider != "Pickle" : TextBtn { text: "我已登录，同步 Cookie"; fs: 11.5px; height: 30px; enabled: !root.s.busy; clicked => { root.web-sync-login(root.slot-index); } }
                             }
@@ -4164,6 +4260,7 @@ component Pane inherits Rectangle {
                                 height: hint-txt.preferred-height + 18px;
                                 border-radius: 10px;
                                 background: root.s.hint-ok ? #34c75922 : #ff3b3022;
+                                clip: true;
                                 hint-txt := Text {
                                     x: 10px;
                                     y: 9px;
@@ -4175,15 +4272,6 @@ component Pane inherits Rectangle {
                                 }
                             }
                         }
-                    }
-
-                    Text {
-                        width: 540px;
-                        text: "独立原生浏览器窗口（Moltskin 159）：同一资料目录、FP # 种子、代理、时区完全隔离；分屏请用 Win11 自带贴靠（悬停窗口右上角 □ 或 Win + ← / →）。";
-                        font-size: 11px;
-                        color: Theme.text-3;
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
                     }
                 }
             }
@@ -4415,7 +4503,7 @@ component Pane inherits Rectangle {
                                 if App.cue-tabs.length > 1 : Rectangle {
                                     width: 16px; height: 16px; border-radius: 8px;
                                     background: ct-x.has-hover ? Theme.divider : transparent;
-                                    GlyphIcon { d: "M6 6l12 12M18 6L6 18"; tint: Theme.text-3; sz: 7px; sw: 2.4px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                    GlyphIcon { d: "M6 6l12 12M18 6L6 18"; tint: Theme.text-3; sz: 10px; sw: 1.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                                     ct-x := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { App.cue-tab-close(t.id); } }
                                 }
                             }
@@ -4454,7 +4542,7 @@ component Pane inherits Rectangle {
                                 if App.group-members.length > 1 : Rectangle {
                                     width: 16px; height: 16px; border-radius: 8px;
                                     background: gm-x.has-hover ? Theme.red : transparent;
-                                    GlyphIcon { d: "M6 6l12 12M18 6L6 18"; tint: gm-x.has-hover ? #ffffff : Theme.text-3; sz: 7px; sw: 2.4px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                    GlyphIcon { d: "M6 6l12 12M18 6L6 18"; tint: gm-x.has-hover ? #ffffff : Theme.text-3; sz: 10px; sw: 1.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                                     gm-x := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { App.group-member-kick(m.id); } }
                                 }
                             }
@@ -4882,6 +4970,7 @@ component Pane inherits Rectangle {
                                 selection-background-color: Theme.accent.with-alpha(0.35);
 
                                 edited => {
+                                    root.draft-typing = true;
                                     root.draft-text = self.text;
                                     root.draft-changed(root.slot-index, self.text);
                                     App.mention-update(self.text);
@@ -4890,11 +4979,13 @@ component Pane inherits Rectangle {
                                     if App.mention-open {
                                         if e.text == Key.DownArrow { App.mention-move(1); return EventResult.accept; }
                                         if e.text == Key.UpArrow { App.mention-move(-1); return EventResult.accept; }
-                                        if e.text == Key.Return || e.text == "\n" || e.text == Key.Tab { App.mention-accept(); return EventResult.accept; }
+                                        if e.text == Key.Return || e.text == "\n" || e.text == Key.Tab { App.mention-accept(); root.draft-typing = false; return EventResult.accept; }
                                         if e.text == Key.Escape { App.mention-close(); return EventResult.accept; }
                                     }
                                     if (e.text == "\n" && !e.modifiers.shift) {
                                         root.composer-send(root.slot-index, self.text);
+                                        root.draft-text = "";
+                                        root.draft-typing = false;
                                         return EventResult.accept;
                                     }
                                     if ((e.modifiers.control || e.modifiers.meta) && (e.text == "v" || e.text == "V")) {
@@ -4914,8 +5005,12 @@ component Pane inherits Rectangle {
                             border-radius: 17px;
                             background: send-touch.pressed ? Theme.accent.darker(0.15) : (send-touch.has-hover ? Theme.accent.brighter(0.08) : Theme.accent);
                             opacity: input.text != "" || root.s.att-count > 0 ? 1 : 0.55;
-                            // V1.1.3：arrow + 文字「同行正居中」—— cross-axis-alignment 必须为 center（此前缺省顶对齐，箭头飞到左上角）
+                            // V1.1.4：发送钮内容显式撑满按钮盒并几何居中（纯圆球 34×34 时箭头 x/y 中心锁死）
                             HorizontalLayout {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                height: parent.height;
                                 alignment: center;
                                 cross-axis-alignment: center;
                                 spacing: root.width <= 430px ? 0px : 6px;
@@ -4942,7 +5037,11 @@ component Pane inherits Rectangle {
                             send-touch := TouchArea {
                                 x: 0; y: 0; width: 100%; height: 100%;
                                 mouse-cursor: pointer;
-                                clicked => { root.composer-send(root.slot-index, input.text); }
+                                clicked => {
+                                    root.composer-send(root.slot-index, input.text);
+                                    root.draft-text = "";
+                                    root.draft-typing = false;
+                                }
                             }
                         }
                     }
@@ -5022,6 +5121,7 @@ component Workspace inherits Rectangle {
     callback slot-activated(int);
     callback slot-close(int);
     callback slot-maximize(int);
+    callback slot-menu(int, length, length);
     callback mode-clicked(int, string);
     callback web-open(int);
     callback web-sleep(int);
@@ -5120,6 +5220,7 @@ component Workspace inherits Rectangle {
         slot-activated(sl) => { root.slot-activated(sl); }
         slot-close(sl) => { root.slot-close(sl); }
         slot-maximize(sl) => { root.slot-maximize(sl); }
+        slot-menu(sl, mx, my) => { root.slot-menu(sl, mx, my); }
         mode-clicked(sl, m) => { root.mode-clicked(sl, m); }
         web-open(sl) => { root.web-open(sl); }
         web-sleep(sl) => { root.web-sleep(sl); }
@@ -5356,7 +5457,7 @@ component ListDialog inherits Rectangle {
                         height: parent.height;
                         spacing: 8px;
                         alignment: stretch; cross-axis-alignment: center;
-                        Avatar { sz: 24px; fs: 10px; glyph: it.glyph; initial: it.label; bg: it.color; }
+                        Avatar { sz: 24px; fs: 11px; glyph: it.glyph; initial: it.label; bg: it.color; plain: true; }
                         VerticalLayout {
                             horizontal-stretch: 1;
                             alignment: center;
@@ -5701,6 +5802,53 @@ component DetailDrawer inherits Rectangle {
     }
 }
 
+component SegOpt inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+    height: 24px;
+    border-radius: 6px;
+    background: root.active ? Theme.bg-elevated : (so-touch.has_hover ? Theme.bg-hover : transparent);
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.divider;
+    Text {
+        text: root.label;
+        font-size: 11.5px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? Theme.accent : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    so-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component SyncCheck inherits Rectangle {
+    in property <string> label;
+    in property <string> act;
+    in property <bool> on: false;
+    callback toggle();
+    height: 26px;
+    border-radius: 7px;
+    background: sc-touch.has_hover ? Theme.bg-active : transparent;
+    HorizontalLayout {
+        x: 6px;
+        width: parent.width - 12px;
+        height: parent.height;
+        spacing: 6px;
+        alignment: start; cross-axis-alignment: center;
+        Rectangle {
+            width: 15px; height: 15px; border-radius: 4px;
+            border-width: 1.5px;
+            border-color: root.on ? Theme.accent : Theme.input-border;
+            background: root.on ? Theme.accent : Theme.input-bg;
+            GlyphIcon { visible: root.on; d: "m5 12 5 5L20 7"; tint: #ffffff; sz: 9px; sw: 2.8px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+        }
+        Text { text: root.label; font-size: 11.5px; color: Theme.text; vertical-alignment: center; overflow: elide; }
+    }
+    sc-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.toggle(); } }
+}
+
 component SetupPage inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
@@ -5878,8 +6026,40 @@ component SetupPage inherits Rectangle {
                         padding-bottom: 22px;
                         spacing: 4px;
 
+                        // V1.1.4：同步内容 10 项紧凑网格（2 行 × 5 项，对齐 v39.7.5 SyncPane）
+                        if root.title == "同步" : Rectangle {
+                            height: 70px;
+                            border-radius: 10px;
+                            background: Theme.bg-hover;
+                            VerticalLayout {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    height: 25px;
+                                    spacing: 2px;
+                                    alignment: stretch; cross-axis-alignment: center;
+                                    SyncCheck { label: "文字"; horizontal-stretch: 1; on: (App.sync-flags & 1) != 0; toggle => { root.setup-toggle("cfc:chatText", (App.sync-flags & 1) == 0); } }
+                                    SyncCheck { label: "图片"; horizontal-stretch: 1; on: (App.sync-flags & 2) != 0; toggle => { root.setup-toggle("cfc:image", (App.sync-flags & 2) == 0); } }
+                                    SyncCheck { label: "视频"; horizontal-stretch: 1; on: (App.sync-flags & 4) != 0; toggle => { root.setup-toggle("cfc:video", (App.sync-flags & 4) == 0); } }
+                                    SyncCheck { label: "音频"; horizontal-stretch: 1; on: (App.sync-flags & 8) != 0; toggle => { root.setup-toggle("cfc:audio", (App.sync-flags & 8) == 0); } }
+                                    SyncCheck { label: "Word"; horizontal-stretch: 1; on: (App.sync-flags & 16) != 0; toggle => { root.setup-toggle("cfc:word", (App.sync-flags & 16) == 0); } }
+                                }
+                                HorizontalLayout {
+                                    height: 25px;
+                                    spacing: 2px;
+                                    alignment: stretch; cross-axis-alignment: center;
+                                    SyncCheck { label: "PPT"; horizontal-stretch: 1; on: (App.sync-flags & 32) != 0; toggle => { root.setup-toggle("cfc:ppt", (App.sync-flags & 32) == 0); } }
+                                    SyncCheck { label: "Excel"; horizontal-stretch: 1; on: (App.sync-flags & 64) != 0; toggle => { root.setup-toggle("cfc:excel", (App.sync-flags & 64) == 0); } }
+                                    SyncCheck { label: "PDF"; horizontal-stretch: 1; on: (App.sync-flags & 128) != 0; toggle => { root.setup-toggle("cfc:pdf", (App.sync-flags & 128) == 0); } }
+                                    SyncCheck { label: "压缩包"; horizontal-stretch: 1; on: (App.sync-flags & 256) != 0; toggle => { root.setup-toggle("cfc:archive", (App.sync-flags & 256) == 0); } }
+                                    SyncCheck { label: "其他附件"; horizontal-stretch: 1; on: (App.sync-flags & 512) != 0; toggle => { root.setup-toggle("cfc:other", (App.sync-flags & 512) == 0); } }
+                                }
+                            }
+                        }
                         for r in root.rows : Rectangle {
-                            height: (r.kind == 18 ? 46px : (r.kind == 19 ? 96px : (r.kind == 20 ? 48px : (r.kind == 10 ? 108px : (r.kind == 0 ? 44px : (r.kind == 1 ? (meas.preferred-height + 10px) : (r.kind == 2 ? (r.sub != "" ? 46px : 38px) : (r.kind == 3 ? (r.value != "" && r.sub == "" ? 34px : 38px) : (r.kind == 5 ? 44px : (r.kind == 7 ? 36px : (r.kind == 8 ? 30px : (r.kind == 9 ? 46px : (r.kind == 15 ? 136px : (r.kind == 11 ? 36px : (r.kind == 13 ? 66px : (r.kind == 14 ? (meas.preferred-height + 12px) : (r.kind == 12 ? 28px : (r.kind == 16 ? 170px : (r.kind == 17 ? 78px : (r.kind == 4 || r.kind == 6 ? 32px : 30px)))))))))))))))))))); // kind 4/6 按钮行（V1.1.3 追加 18/19/20 三种卡片行）
+                            height: (r.kind == 18 ? 46px : (r.kind == 19 ? 96px : (r.kind == 20 ? 48px : (r.kind == 10 ? 108px : (r.kind == 0 ? 32px : (r.kind == 1 ? (meas.preferred-height + 10px) : (r.kind == 2 ? (r.sub != "" ? 46px : 38px) : (r.kind == 3 ? (r.value != "" && r.sub == "" ? 34px : 38px) : (r.kind == 5 ? 44px : (r.kind == 7 ? 36px : (r.kind == 8 ? 30px : (r.kind == 9 ? 46px : (r.kind == 15 ? 136px : (r.kind == 11 ? 36px : (r.kind == 13 ? 66px : (r.kind == 14 ? (meas.preferred-height + 12px) : (r.kind == 12 ? 28px : (r.kind == 16 ? 170px : (r.kind == 17 ? 78px : (r.kind == 23 ? 44px : (r.kind == 4 || r.kind == 6 ? 32px : 30px))))))))))))))))))))); // V1.1.4：kind 23 分段选择行
                             background: transparent;
                             meas := Text { visible: false; width: parent.width - 16px; text: r.kind == 1 ? (r.sub != "" ? r.sub : r.label) : r.sub; font-size: 11px; wrap: word-wrap; }
 
@@ -6092,60 +6272,19 @@ component SetupPage inherits Rectangle {
                                 }
                             }
 
-                            // 0 · 可折叠卡片头
+                            // 0 · 分组标题（V1.1.4：去掉无意义的折叠壳，直接平铺展示）
                             if r.kind == 0 : Rectangle {
-                                border-radius: 10px;
-                                background: Theme.bg-hover;
-                                HorizontalLayout {
-                                    x: 12px;
-                                    width: parent.width - 24px;
+                                background: transparent;
+                                Text {
+                                    x: 2px;
+                                    width: parent.width - 4px;
                                     height: parent.height;
-                                    spacing: 8px;
-                                    alignment: stretch; cross-axis-alignment: center;
-                                    GlyphIcon {
-                                        d: r.collapsed ? "M9 6l6 6-6 6" : "M6 9l6 6 6-6";
-                                        tint: Theme.text-2;
-                                        sz: 12px;
-                                        sw: 2.3px;
-                                    }
-                                    Text {
-                                        text: r.label;
-                                        font-size: 12.5px;
-                                        font-weight: 700;
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: r.collapsed ? "展开" : "收起";
-                                        font-size: 10.5px;
-                                        color: Theme.text-3;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                                card-touch := TouchArea {
-                                    x: 0;
-                                    y: 0;
-                                    width: 100%;
-                                    height: 100%;
-                                    z: 1;
-                                    mouse-cursor: pointer;
-                                    clicked => { root.setup-card-toggle(r.id); }
-                                }
-                                // UI-04：collapse-head 键盘焦点环（outline 2px accent offset -2px）
-                                ch-focus := FocusScope {
-                                    x: 0; y: 0; width: parent.width; height: parent.height;
-                                    z: 2;
-                                    focus-on-click: false;
-                                    key-pressed(e) => {
-                                        if e.text == Key.Return || e.text == " " { root.setup-card-toggle(r.id); return EventResult.accept; }
-                                        return EventResult.reject;
-                                    }
-                                }
-                                if ch-focus.has-focus : Rectangle {
-                                    x: -2px; y: -2px; width: parent.width + 4px; height: parent.height + 4px;
-                                    border-radius: 12px; border-width: 2px; border-color: Theme.accent; background: transparent;
+                                    text: r.label;
+                                    font-size: 12.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
 
@@ -6158,6 +6297,57 @@ component SetupPage inherits Rectangle {
                                 font-size: 11.5px;
                                 color: Theme.text-3;
                                 wrap: word-wrap;
+                            }
+
+                            // 23 · 分段选择行（V1.1.4：对齐 v39.7.5 Segmented —— 界面语言 / 界面缩放 / 主题 / 起始位置）
+                            if r.kind == 23 : Rectangle {
+                                border-radius: 8px;
+                                background: Theme.bg-hover;
+                                HorizontalLayout {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    spacing: 10px;
+                                    alignment: stretch; cross-axis-alignment: center;
+                                    Text {
+                                        text: r.label;
+                                        font-size: 12.5px;
+                                        font-weight: 500;
+                                        color: Theme.text;
+                                        width: 104px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 28px;
+                                        border-radius: 8px;
+                                        background: Theme.seg-bg;
+                                        if r.id == "seg_lang" : HorizontalLayout {
+                                            x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
+                                            SegOpt { label: "简体中文"; active: r.value == "zh-CN"; horizontal-stretch: 1; clicked => { root.setup-action("lang_zh", ""); } }
+                                            SegOpt { label: "English"; active: r.value != "zh-CN"; horizontal-stretch: 1; clicked => { root.setup-action("lang_en", ""); } }
+                                        }
+                                        if r.id == "seg_zoom" : HorizontalLayout {
+                                            x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
+                                            SegOpt { label: "80%"; active: r.value == "80"; horizontal-stretch: 1; clicked => { root.setup-action("set_zoom_80", ""); } }
+                                            SegOpt { label: "90%"; active: r.value == "90"; horizontal-stretch: 1; clicked => { root.setup-action("set_zoom_90", ""); } }
+                                            SegOpt { label: "100%"; active: r.value == "100"; horizontal-stretch: 1; clicked => { root.setup-action("set_zoom_100", ""); } }
+                                            SegOpt { label: "110%"; active: r.value == "110"; horizontal-stretch: 1; clicked => { root.setup-action("set_zoom_110", ""); } }
+                                            SegOpt { label: "125%"; active: r.value == "125"; horizontal-stretch: 1; clicked => { root.setup-action("set_zoom_125", ""); } }
+                                        }
+                                        if r.id == "seg_theme" : HorizontalLayout {
+                                            x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
+                                            SegOpt { label: "浅色"; active: r.value != "dark"; horizontal-stretch: 1; clicked => { root.setup-action("set_theme_light", ""); } }
+                                            SegOpt { label: "深色"; active: r.value == "dark"; horizontal-stretch: 1; clicked => { root.setup-action("set_theme_dark", ""); } }
+                                        }
+                                        if r.id == "seg_win_pos" : HorizontalLayout {
+                                            x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
+                                            SegOpt { label: "自动居中"; active: r.value == "center"; horizontal-stretch: 1; clicked => { root.setup-action("kn_win_pos_center", ""); } }
+                                            SegOpt { label: "手动 X / Y"; active: r.value == "manual"; horizontal-stretch: 1; clicked => { root.setup-action("kn_win_pos_manual", ""); } }
+                                        }
+                                    }
+                                }
                             }
 
                             // 2 · 开关行
@@ -7024,7 +7214,7 @@ component MailPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.3";
+    title: "Alan Slint V1.1.4";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -7091,7 +7281,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.3";
+    in property <string> version-label: "Alan Slint V1.1.4";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -7198,6 +7388,7 @@ export component MainWindow inherits Window {
     callback slot-activated(int);
     callback slot-close(int);
     callback slot-maximize(int);
+    callback slot-menu(int, length, length);
     callback mode-clicked(int, string);
     callback web-open(int);
     callback web-sleep(int);
@@ -7330,6 +7521,7 @@ export component MainWindow inherits Window {
                 row-op(k, kind, op) => { root.row-op(k, kind, op); }
                 sidebar-go-contacts => { root.sidebar-go-contacts(); }
                 side-resized(w) => { root.sidebar-resized(w); }
+                sidebar-toggle => { root.toggle-sidebar(); }
             }
 
             if root.rail-index == 4 : MailPage {
@@ -7390,6 +7582,7 @@ export component MainWindow inherits Window {
                 slot-activated(sl) => { root.slot-activated(sl); }
                 slot-close(sl) => { root.slot-close(sl); }
                 slot-maximize(sl) => { root.slot-maximize(sl); }
+                slot-menu(sl, x, y) => { root.slot-menu(sl, x, y); }
                 mode-clicked(sl, m) => { root.mode-clicked(sl, m); }
                 web-open(sl) => { root.web-open(sl); }
                 web-sleep(sl) => { root.web-sleep(sl); }
@@ -7480,7 +7673,7 @@ export component MainWindow inherits Window {
         title: root.rail-index == 2 ? "同步" : "设置";
         subtitle: root.rail-index == 2
             ? "Cloudflare Worker 实时同步 · Google Drive · 配置码 · .maam 加密备份 · 允许补回本机已删内容"
-            : "常规 · 外观与聊天字体 · 指纹内核 · 代理池 · 后台优化 · 协议缓存 · 关于（Alan Slint V1.1.3）";
+            : "常规 · 外观与聊天字体 · 指纹内核 · 代理池 · 后台优化 · 协议缓存 · 关于（Alan Slint V1.1.4）";
         status: root.setup-status;
         sync-on: root.rail-index == 2 && root.sync-on;
         rows: root.rail-index == 2 ? root.sync-rows : root.settings-rows;
@@ -7491,6 +7684,19 @@ export component MainWindow inherits Window {
         setup-close => { root.setup-close(); }
         setup-section-clicked(id) => { root.setup-section-clicked(id); }
         setup-card-toggle(id) => { root.setup-card-toggle(id); }
+    }
+
+    // V1.1.4：折叠后左上角常显的苹果风格展开按钮（圆角矩形 + 左竖线）
+    if (root.rail-index == 0 || root.rail-index == 1) && root.sidebar-collapsed : Rectangle {
+        x: 58px;
+        y: 46px;
+        width: 30px;
+        height: 30px;
+        border-radius: 8px;
+        z: 45;
+        background: expand-touch.has-hover ? Theme.bg-hover : transparent;
+        GlyphIcon { d: "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M9 5v14"; tint: Theme.text-2; sz: 16px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+        expand-touch := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-sidebar(); } }
     }
 
     // 侧栏边缘 18×46 折叠 / 展开胶囊（v39.7.5 .sb-edge-btn：展开时 hover 才显，折叠后常显在 left 3px）
@@ -8112,7 +8318,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.3 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.4 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
