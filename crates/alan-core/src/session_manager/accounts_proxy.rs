@@ -1686,6 +1686,29 @@ impl SessionManager {
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let pid_str = provider_id.as_str().to_string();
+    let probe_entry_url: String = resolve_provider(&provider_id)
+      .map(|spec| spec.info.entry_url.to_string())
+      .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
+    // V1.1.10：出口地区 / 时区探针 —— 成功节点补上 exitIp / exitLocation / timezone，界面展示 JP/US/SG 等地区并联动时区/语言。
+    async fn probe_exit_geo(proxy: &str) -> (Option<String>, Option<String>, Option<String>) {
+      match tokio::time::timeout(std::time::Duration::from_secs(6), platform::probe_proxy_exit_ip(proxy)).await {
+        Ok(Some((ip, loc, tz))) => (Some(ip), loc, tz),
+        _ => (None, None, None),
+      }
+    }
+    fn append_geo_msg(msg: &str, exit_ip: &Option<String>, exit_location: &Option<String>, tz: &Option<String>) -> String {
+      let mut out = msg.to_string();
+      if let Some(loc) = exit_location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(" · 出口 {loc}"));
+      }
+      if let Some(ip) = exit_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(" ({ip})"));
+      }
+      if let Some(tz) = tz.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(" · 时区 {tz}"));
+      }
+      out
+    }
     // v25.2：手动节点同样并发 8、单节点 6s 截止，避免个别死节点卡住整批
     let sem = Arc::new(tokio::sync::Semaphore::new(8));
     let mut tasks = Vec::with_capacity(proxies.len());
@@ -1704,19 +1727,37 @@ impl SessionManager {
           Err(_) => Err("测速超时".to_string()),
         };
         match probe_res {
-          Ok(res) => ProxyPoolNodeTestResult {
-            node_id: None,
-            proxy,
-            ok: res.ok,
-            latency_ms: res.latency_ms,
-            message: res.message,
-          },
+          Ok(res) => {
+            let (exit_ip, exit_location, timezone) = if res.ok {
+              probe_exit_geo(&resolved).await
+            } else {
+              (None, None, None)
+            };
+            let message = if res.ok {
+              append_geo_msg(&res.message, &exit_ip, &exit_location, &timezone)
+            } else {
+              res.message
+            };
+            ProxyPoolNodeTestResult {
+              node_id: None,
+              proxy,
+              ok: res.ok,
+              latency_ms: res.latency_ms,
+              message,
+              exit_ip,
+              exit_location,
+              timezone,
+            }
+          }
           Err(err) => ProxyPoolNodeTestResult {
             node_id: None,
             proxy,
             ok: false,
             latency_ms: 0,
             message: err,
+            exit_ip: None,
+            exit_location: None,
+            timezone: None,
           },
         }
       }));
@@ -1736,21 +1777,65 @@ impl SessionManager {
         effective_ipv6,
       )
       .await?;
+      // V1.1.10：对测速成功的订阅节点补探出口地区 / 时区（复用单节点探针，最多 6 路并行，避免拖慢整批）。
+      let node_map: HashMap<String, SubscriptionNode> = sub_nodes.iter().map(|n| (n.id.clone(), n.clone())).collect();
+      let geo_sem = Arc::new(tokio::sync::Semaphore::new(6));
+      let mut geo_tasks = Vec::new();
+      for (node_id, _label, outcome) in &sub_res {
+        if outcome.is_err() {
+          continue;
+        }
+        let Some(node) = node_map.get(node_id).cloned() else { continue };
+        let permit_sem = Arc::clone(&geo_sem);
+        let app_c = app.clone();
+        let entry = probe_entry_url.clone();
+        let tag = format!("节点({})", node.name);
+        let nid = node_id.clone();
+        geo_tasks.push(tokio::spawn(async move {
+          let _permit = permit_sem.acquire_owned().await;
+          let geo = match tokio::time::timeout(
+            std::time::Duration::from_secs(9),
+            crate::singbox_sidecar::probe_subscription_node_temp(&app_c, &node, &entry, bypass_tun, effective_ipv6, &tag),
+          )
+          .await
+          {
+            Ok(Ok(pr)) => Some((pr.exit_ip, pr.exit_location, pr.timezone)),
+            _ => None,
+          };
+          (nid, geo)
+        }));
+      }
+      let mut geo_map: HashMap<String, (Option<String>, Option<String>, Option<String>)> = HashMap::new();
+      for t in geo_tasks {
+        if let Ok((nid, Some(g))) = t.await {
+          geo_map.insert(nid, g);
+        }
+      }
       for (node_id, label, outcome) in sub_res {
         match outcome {
-          Ok((ms, msg)) => results.push(ProxyPoolNodeTestResult {
-            node_id: Some(node_id),
-            proxy: label,
-            ok: true,
-            latency_ms: ms,
-            message: msg,
-          }),
+          Ok((ms, msg)) => {
+            let (exit_ip, exit_location, timezone) = geo_map.remove(&node_id).unwrap_or((None, None, None));
+            let message = append_geo_msg(&msg, &exit_ip, &exit_location, &timezone);
+            results.push(ProxyPoolNodeTestResult {
+              node_id: Some(node_id),
+              proxy: label,
+              ok: true,
+              latency_ms: ms,
+              message,
+              exit_ip,
+              exit_location,
+              timezone,
+            });
+          }
           Err(err) => results.push(ProxyPoolNodeTestResult {
             node_id: Some(node_id),
             proxy: label,
             ok: false,
             latency_ms: 0,
             message: err,
+            exit_ip: None,
+            exit_location: None,
+            timezone: None,
           }),
         }
       }
