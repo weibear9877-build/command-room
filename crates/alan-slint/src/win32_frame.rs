@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
   MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP, SetWindowSubclass};
 use slint::winit_030::WinitWindowAccessor;
 use windows::Win32::UI::WindowsAndMessaging::{
   FindWindowW, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindowVisible, IsZoomed, MessageBoxW,
@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
   SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
   SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_GETMINMAXINFO,
   WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
-  MINMAXINFO, WM_SYSCOMMAND, WM_RBUTTONUP, WM_KEYDOWN,
+  MINMAXINFO, WM_SYSCOMMAND, WM_RBUTTONUP, WM_KEYDOWN, WM_DROPFILES,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -297,6 +297,40 @@ unsafe extern "system" fn subclass_proc(
       }
       DefSubclassProc(hwnd, msg, wparam, lparam)
     }
+    // V1.1.4：外部文件拖拽进窗口（资源管理器 → 协议聊天区 / 输入框）：
+    // DragQueryFileW 取全部拖入路径 + DragQueryPoint 取落点坐标 → 映射逻辑坐标后命中 2/4 分屏具体槽位。
+    WM_DROPFILES => {
+      let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+      let dpi = GetDpiForWindow(hwnd);
+      let scale = if dpi == 0 { 1.0f32 } else { dpi as f32 / 96.0 };
+      let mut files: Vec<std::path::PathBuf> = Vec::new();
+      unsafe {
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        for i in 0..count.min(64) {
+          let len = DragQueryFileW(hdrop, i, None);
+          if len == 0 {
+            continue;
+          }
+          let mut buf = vec![0u16; (len + 1) as usize];
+          let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+          if got > 0 {
+            let path = String::from_utf16_lossy(&buf[..got as usize]);
+            files.push(std::path::PathBuf::from(path));
+          }
+        }
+        let mut pt = POINT::default();
+        let has_pt = DragQueryPoint(hdrop, &mut pt).as_bool();
+        let _ = DragFinish(hdrop);
+        if !files.is_empty() {
+          let lx = if has_pt { pt.x as f32 / scale } else { -1.0 };
+          let ly = if has_pt { pt.y as f32 / scale } else { -1.0 };
+          let _ = slint::invoke_from_event_loop(move || {
+            crate::app::handle_os_file_drop(lx, ly, files);
+          });
+        }
+      }
+      LRESULT(0)
+    }
     // V1.1.2：Ctrl+C 兜底复制——StyledText 失焦时也能把当前选中片段写入剪贴板
     WM_KEYDOWN => {
       let vk = wparam.0 as u32;
@@ -357,6 +391,8 @@ pub fn install_frame(hwnd: isize) -> bool {
       std::mem::size_of::<i32>() as u32,
     );
     let _ = SetWindowSubclass(h, Some(subclass_proc), 1, 0);
+    // V1.1.4：接受资源管理器拖入的文件（WM_DROPFILES）
+    DragAcceptFiles(h, true);
     let dpi = GetDpiForWindow(h);
     if dpi != 0 {
       set_scale(dpi as f32 / 96.0);
@@ -446,7 +482,7 @@ pub fn acquire_single_instance() -> SingleInstanceState {
 pub fn activate_existing_window() {
   unsafe {
     let mut hwnd = HWND::default();
-    for title in ["Alan Slint V1.1.3", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
+    for title in ["Alan Slint V1.1.4", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
       let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
       if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), windows::core::PCWSTR(wide.as_ptr())) {
         if !h.0.is_null() {
@@ -470,11 +506,11 @@ pub fn activate_existing_window() {
 /// 旧版 Alan 正在运行时给出原生提示（release 版是 windows 子系统，没有控制台）。
 pub fn show_legacy_running_warning() {
   unsafe {
-    let text: Vec<u16> = "检测到旧版 Alan（v39.7.x）正在运行。\n\n为避免两个版本同时读写同一份账号数据（%APPDATA%\\com.commandroom.app），\n请先完全退出旧版 Alan（托盘 → 退出），再启动 Alan Slint V1.1.3。"
+    let text: Vec<u16> = "检测到旧版 Alan（v39.7.x）正在运行。\n\n为避免两个版本同时读写同一份账号数据（%APPDATA%\\com.commandroom.app），\n请先完全退出旧版 Alan（托盘 → 退出），再启动 Alan Slint V1.1.4。"
       .encode_utf16()
       .chain(std::iter::once(0))
       .collect();
-    let cap: Vec<u16> = "Alan Slint V1.1.3".encode_utf16().chain(std::iter::once(0)).collect();
+    let cap: Vec<u16> = "Alan Slint V1.1.4".encode_utf16().chain(std::iter::once(0)).collect();
     let _ = MessageBoxW(
       None,
       windows::core::PCWSTR(text.as_ptr()),

@@ -718,7 +718,7 @@ pub fn boot(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       media_imgs: HashMap::new(),
     });
   });
-  let st = ctx.state.lock().unwrap();
+  let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   let dark = st.prefs.theme.as_deref() == Some("dark");
   ui.set_dark(dark);
   ui.global::<crate::Theme>().set_dark(dark);
@@ -2191,7 +2191,7 @@ where
 }
 
 fn toast_on_ui(ctx: &Arc<AppCtx>, msg: &str) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.toast = Some((msg.to_string(), Instant::now()));
 }
 
@@ -2248,7 +2248,7 @@ fn run_cmd_snapshot(ctx: &Arc<AppCtx>, cmd: &'static str, args: Value) {
 // 快照应用
 // ---------------------------------------------------------------------------
 pub fn apply_snapshot(ctx: &Arc<AppCtx>, snap: Value) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   let version = snap.get("stateVersion").and_then(Value::as_u64).unwrap_or(0);
   if version != 0 && version < st.version {
     return;
@@ -3631,6 +3631,23 @@ fn build_slot_messages(
   let mut all: Vec<Value> = Vec::new();
   all.extend(older);
   all.extend(msgs.iter().cloned());
+  // V1.1.4：公用渲染层排序兜底 —— 渲染前按 createdAtMs 稳定升序排序。
+  // createdAtMs 为 0 的消息沿用「它前面最近一条的有效时间」作为排序键（保持原有相对位置，不跑到最前也不倒挂）。
+  {
+    let mut key_ts: Vec<u64> = Vec::with_capacity(all.len());
+    let mut carry: u64 = 0;
+    for m in &all {
+      let t = m.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0);
+      if t > 0 {
+        carry = t;
+      }
+      key_ts.push(if t > 0 { t } else { carry });
+    }
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by(|&a, &b| key_ts[a].cmp(&key_ts[b]).then(a.cmp(&b)));
+    let sorted: Vec<Value> = order.into_iter().map(|i| all[i].clone()).collect();
+    all = sorted;
+  }
   let mut last_divider_ts: u64 = 0;
   let mut prev_ts: u64 = 0;
   let cue_agents: Vec<Value> = match kind {
@@ -3645,12 +3662,12 @@ fn build_slot_messages(
     let role = jstr(m, "role");
     let is_own = role == "user";
     let raw_ts = m.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0);
-    let base_ts = if raw_ts > 0 { raw_ts } else { fallback_now };
-    let ts = base_ts.max(prev_ts);
+    // V1.1.4：时间分隔线跟随真实排序后的时间生成；0 时间戳沿用前一条有效时间（没有则用当前时间），
+    // 不再用 max(prev_ts) 掩盖倒挂（排序已在上方稳定完成）。
+    let ts = if raw_ts > 0 { raw_ts } else if prev_ts > 0 { prev_ts } else { fallback_now };
     prev_ts = ts;
-    // 时间分隔线（单调时间戳，绝不倒挂）
-    if last_divider_ts == 0 || ts - last_divider_ts >= 5 * 60_000 || !same_day(last_divider_ts, ts) {
-      let div_ts = ts.max(last_divider_ts);
+    if last_divider_ts == 0 || ts.saturating_sub(last_divider_ts) >= 5 * 60_000 || !same_day(last_divider_ts, ts) {
+      let div_ts = ts;
       last_divider_ts = div_ts;
       out.push(MsgItem {
         id: SharedString::default(),
@@ -4235,7 +4252,6 @@ fn sig_slots(slots: &[SlotItem]) -> u64 {
     hash_mix(&mut h, r.cue_agent_name.as_str());
     hash_i(&mut h, r.cue_agent_count as i64);
     hash_mix(&mut h, r.typing_line.as_str());
-    hash_mix(&mut h, r.draft_seed.as_str());
     hash_b(&mut h, r.has_quote);
     hash_mix(&mut h, r.quote_sender.as_str());
     hash_mix(&mut h, r.quote_text.as_str());
@@ -4511,11 +4527,12 @@ fn prune_optimistic(st: &mut AppState) {
 
 /// V1.1.3：分屏格落点统一处理（Slint 指针拖拽经 App.drag-drop 进来，或旧 DropArea 回调进来）
 fn apply_slot_drop(ctx: &Arc<AppCtx>, s: usize, d: &str) {
+  let s = s.min(3);
   if let Some(from_s) = d.strip_prefix("slot:") {
     if let Ok(from) = from_s.parse::<usize>() {
       if from < 4 && from != s {
         {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           let a = st.slots[from].clone();
           st.slots[from] = st.slots[s].clone();
           st.slots[s] = a;
@@ -4553,16 +4570,237 @@ pub fn drag_drop(ctx: &Arc<AppCtx>, slot: i32, key: &str) {
   apply_slot_drop(ctx, s, key);
 }
 
+// V1.1.4：分屏格绝对几何（逻辑像素，由 Slint Pane 定时回报）—— 外部文件拖拽落点 → 命中具体槽位
+static SLOT_GEOM: Mutex<[(f32, f32, f32, f32); 4]> = Mutex::new([(0.0, 0.0, 0.0, 0.0); 4]);
+
+pub fn set_slot_geom(slot: i32, x: f32, y: f32, w: f32, h: f32) {
+  let i = slot.clamp(0, 3) as usize;
+  if let Ok(mut g) = SLOT_GEOM.lock() {
+    if w > 1.0 && h > 1.0 {
+      g[i] = (x, y, w, h);
+    }
+  }
+}
+
+/// V1.1.4：外部文件从资源管理器拖到窗口（WM_DROPFILES）—— 按落点 (lx, ly) 命中 2/4 分屏具体槽位，
+/// 直接把文件挂入对应槽位的附件队列；单屏命中整窗即当前槽位。
+pub fn handle_os_file_drop(lx: f32, ly: f32, files: Vec<PathBuf>) {
+  if files.is_empty() {
+    return;
+  }
+  let ctx = CTX_FOR_MEDIA.lock().ok().and_then(|g| g.clone()).and_then(|w| w.upgrade());
+  let Some(ctx) = ctx else { return };
+  let (layout_mode, active_slot, mut target): (i32, usize, Option<usize>) = {
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hit: Option<usize> = None;
+    if let Ok(g) = SLOT_GEOM.lock() {
+      for i in 0..4 {
+        let (gx, gy, gw, gh) = g[i];
+        if gw > 1.0 && gh > 1.0 && lx >= gx && lx < gx + gw && ly >= gy && ly < gy + gh {
+          hit = Some(i);
+          break;
+        }
+      }
+    }
+    (st.layout_mode, st.active_slot.min(3), hit)
+  };
+  if target.is_none() {
+    // 没命中任何已回报几何：单屏回落到当前槽位；分屏用最近中心点或当前激活槽位
+    target = Some(active_slot);
+  }
+  let slot = target.unwrap_or(0).min(3);
+  // 若命中的槽位为空且当前在单屏，仍挂当前激活槽位
+  let slot = if layout_mode <= 1 { active_slot } else { slot };
+  let ctx2 = Arc::clone(&ctx);
+  let rt = ctx.rt.clone();
+  rt.spawn(async move {
+    let (atts, skipped) = tokio::task::spawn_blocking(move || read_files_as_attachments(files))
+      .await
+      .unwrap_or_default();
+    let _ = slint::invoke_from_event_loop(move || {
+      add_pending_attachments(&ctx2, slot, atts);
+      if let Some(first) = skipped.first() {
+        toast_on_ui(&ctx2, first);
+      }
+      refresh_now(&ctx2);
+    });
+  });
+}
+
+/// V1.1.4：为指定槽位打开「选择账号或群聊」弹窗
+fn open_split_picker_for(ctx: &Arc<AppCtx>, s: usize) {
+  let s = s.min(3);
+  let items: Vec<DlgItem> = {
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(snap) = st.snapshot.as_ref() else { return };
+    let mut out: Vec<DlgItem> = Vec::new();
+    if let Some(groups) = snap.get("groupChats").and_then(Value::as_array) {
+      for grp in groups {
+        let gid = jstr(grp, "id");
+        let name = {
+          let n = jstr(grp, "name");
+          if n.is_empty() { "群聊".to_string() } else { n.to_string() }
+        };
+        let key = group_key(gid);
+        let mut sub = "群聊".to_string();
+        for (i, slotk) in st.slots.iter().enumerate() {
+          if slotk.as_deref() == Some(key.as_str()) {
+            sub = format!("群聊 · 已在第 {} 格", i + 1);
+          }
+        }
+        out.push(DlgItem {
+          id: SharedString::from(key),
+          label: SharedString::from(name.clone()),
+          sub: SharedString::from(sub),
+          glyph: SharedString::from(initial_of(&name)),
+          color: group_color(gid),
+          removable: false,
+          checked: false,
+          danger: false,
+        });
+      }
+    }
+    if let Some(accounts) = snap.get("accounts").and_then(Value::as_array) {
+      for acc in accounts {
+        let pid = jstr(acc, "providerId");
+        let uuid = jstr(acc, "uuid");
+        let key = account_key(pid, uuid);
+        let alias = alias_of(acc);
+        let mut sub = provider_short(snap, pid);
+        for (i, slotk) in st.slots.iter().enumerate() {
+          if slotk.as_deref() == Some(key.as_str()) {
+            sub = format!("{} · 已在第 {} 格", sub, i + 1);
+          }
+        }
+        out.push(DlgItem {
+          id: SharedString::from(key),
+          label: SharedString::from(alias.clone()),
+          sub: SharedString::from(sub),
+          glyph: SharedString::from(initial_of(&alias)),
+          color: avatar_color(pid),
+          removable: false,
+          checked: false,
+          danger: false,
+        });
+      }
+    }
+    out
+  };
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+  st.dlg = DialogState {
+    kind: 3,
+    title: format!("第 {} 格 · 选择账号或群聊", s + 1),
+    hint: "点选一个账号 / 群聊放入当前分屏格".into(),
+    items,
+    ..Default::default()
+  };
+  st.dlg_action = DlgAction::SplitPicker(s);
+  drop(st);
+  refresh_now(ctx);
+}
+
+/// V1.1.4：把指定槽位最大化到单屏（与顶栏最大化按钮同逻辑）
+fn slot_maximize_to_single(ctx: &Arc<AppCtx>, s: usize) {
+  let s = s.min(3);
+  {
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let key = st.slots[s].clone();
+    if s != 0 {
+      let first = st.slots[0].clone();
+      st.slots[0] = key;
+      st.slots[s] = first;
+    }
+    st.active_slot = 0;
+    st.layout_mode = 1;
+    st.prefs_dirty = true;
+  }
+  refresh_now(ctx);
+}
+
+/// V1.1.4：分屏格顶栏「···」更多操作菜单（单屏 / 2分屏 / 4分屏 都有）
+fn open_slot_menu(ctx: &Arc<AppCtx>, slot: usize, x: f32, y: f32) {
+  let s = slot.min(3);
+  let (has_key, multi, layout_mode, busy) = {
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    (
+      st.slots[s].is_some(),
+      st.multi_mode[s],
+      st.layout_mode,
+      st.slot_busy[s],
+    )
+  };
+  let mut items: Vec<MenuItem> = Vec::new();
+  items.push(menu_item("新对话", &format!("slotm:new:{s}"), "\u{E710}", false));
+  items.push(menu_item(if multi { "退出多选" } else { "多选消息" }, &format!("slotm:multi:{s}"), "\u{E73E}", false));
+  items.push(menu_item("选择账号 / 群聊…", &format!("slotm:pick:{s}"), "\u{E77B}", false));
+  if layout_mode > 1 && has_key {
+    items.push(menu_item("最大化到单屏", &format!("slotm:max:{s}"), "\u{E740}", false));
+  }
+  if has_key {
+    items.push(menu_item("查看账号状态卡", &format!("slotm:detail:{s}"), "\u{E946}", false));
+  }
+  items.push(menu_item("刷新当前会话", &format!("slotm:refresh:{s}"), "\u{E72C}", false));
+  items.push(menu_item("关闭该格", &format!("slotm:close:{s}"), "\u{E8BB}", has_key));
+  let _ = busy;
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+  st.menu = MenuState {
+    kind: 1,
+    x,
+    y,
+    title: format!("第 {} 格 · 更多操作", s + 1),
+    items,
+    target_key: String::new(),
+    msg_id: String::new(),
+    slot: s,
+    wide: false,
+  };
+  drop(st);
+  refresh_now(ctx);
+}
+
 pub fn refresh_now(ctx: &Arc<AppCtx>) {
+  // V1.1.4（P0 闪退修复）：快速连点会话/群聊时，若 UI 句柄正被占用（回调重入）绝不能用 borrow_mut() 直接 panic；
+  // 改用 try_borrow_mut()，占用时延后一帧重试（带 pending 去重，避免疯狂重排）。
+  let mut won = false;
   UI.with(|cell| {
-    let mut borrow = cell.borrow_mut();
+    if cell.try_borrow_mut().is_ok() {
+      won = true;
+    }
+  });
+  if !won {
+    REFRESH_RETRY_PENDING.with(|f| {
+      if !f.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let ctx2 = Arc::clone(ctx);
+        let _ = slint::invoke_from_event_loop(move || {
+          REFRESH_RETRY_PENDING.with(|f| f.store(false, std::sync::atomic::Ordering::SeqCst));
+          refresh_now(&ctx2);
+        });
+      }
+    });
+    return;
+  }
+  // 任何 UI 刷新里的逻辑 panic 都被捕获并记日志，绝不让 panic 穿过 winit 的 FFI 边界直接崩掉整个进程
+  let ctx_c = Arc::clone(ctx);
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || refresh_now_inner(&ctx_c)));
+  if res.is_err() {
+    eprintln!("[alan-slint] refresh_now caught panic (ignored to keep UI alive)");
+  }
+}
+
+thread_local! {
+  static REFRESH_RETRY_PENDING: std::sync::atomic::AtomicBool = const { std::sync::atomic::AtomicBool::new(false) };
+}
+
+fn refresh_now_inner(ctx: &Arc<AppCtx>) {
+  UI.with(|cell| {
+    let Ok(mut borrow) = cell.try_borrow_mut() else { return };
     let Some(h) = borrow.as_mut() else { return };
     let Some(ui) = h.ui.upgrade() else { return };
     {
-      let mut st0 = ctx.state.lock().unwrap();
+      let mut st0 = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       prune_optimistic(&mut st0);
     }
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(snap) = st.snapshot.clone() else {
       // 尚无快照：先给出空模型，避免界面空白无响应
       let app = ui.global::<App>();
@@ -4710,7 +4948,19 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
     let dlg_input = st.dlg.input.clone();
     let dlg_ok_text = st.dlg.ok_text.clone();
     let dlg_danger = st.dlg.danger;
-    let dlg_items = st.dlg.items.clone();
+    // V1.1.4：列表弹窗头像兜底 —— glyph 为空时只显示单首字母（绝不把整段名称塞进圆头像截断）
+    let dlg_items: Vec<DlgItem> = st
+      .dlg
+      .items
+      .iter()
+      .map(|it| {
+        let mut c = it.clone();
+        if c.glyph.is_empty() && !c.label.is_empty() {
+          c.glyph = SharedString::from(initial_of(c.label.as_str()));
+        }
+        c
+      })
+      .collect();
     let dlg_sig = format!("{}:{}:{}:{}:{}:{}", dlg_kind, dlg_title, dlg_text, dlg_hint, dlg_input, dlg_items.len()).to_string();
     let picker_items: Vec<DlgItem> = if dlg_kind == 4 {
       CUE_AVATAR_PRESETS
@@ -4891,6 +5141,7 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
       })
       .collect();
     let mascot_glyph = mascot_shape_glyph(mascot_shape).to_string();
+    let sync_flags_v = sync_flags_of(&st, &snap);
     drop(st);
 
     // ===== 应用到 UI（带签名 diff，未变化绝不重建 VecModel）=====
@@ -4899,6 +5150,7 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
       ui.set_rows(ModelRc::new(VecModel::from(rows)));
     }
     let app = ui.global::<App>();
+    app.set_sync_flags(sync_flags_v);
     app.set_layout_mode(layout_mode);
     app.set_split_ratio(split_ratio);
     app.set_grid_ratio(grid_ratio);
@@ -4989,15 +5241,20 @@ pub fn refresh_now(ctx: &Arc<AppCtx>) {
     // 消息模型：同一槽位且 id 序列一致 → 仅增量更新变化的行（流式顺滑）
     let new_ids: Vec<String> = all_msgs.iter().map(|m| m.id.to_string()).collect();
     let new_ticks: Vec<i32> = all_msgs.iter().map(|m| m.tick).collect();
+    let model_rows = h.msg_model.as_ref().map(|m| m.row_count()).unwrap_or(0);
     let same_shape = msg_slot == h.msg_slot
       && h.msg_ids.len() == new_ids.len()
+      && h.msg_ticks.len() == new_ticks.len()
+      && model_rows == all_msgs.len()
       && h.msg_ids == new_ids
       && h.msg_model.is_some();
     if same_shape {
       for (idx, m) in all_msgs.into_iter().enumerate() {
-        if h.msg_ticks.get(idx).copied().unwrap_or(i32::MIN) != new_ticks[idx] {
+        if h.msg_ticks.get(idx).copied().unwrap_or(i32::MIN) != new_ticks.get(idx).copied().unwrap_or(i32::MIN) {
           if let Some(model) = h.msg_model.as_ref() {
-            model.set_row_data(idx, m);
+            if idx < model.row_count() {
+              model.set_row_data(idx, m);
+            }
           }
         }
       }
@@ -5075,7 +5332,8 @@ fn settings_summary(snap: &Value) -> String {
 // 交互动作
 // ---------------------------------------------------------------------------
 fn set_slot_key(ctx: &Arc<AppCtx>, slot: usize, key: Option<String>) {
-  let mut st = ctx.state.lock().unwrap();
+  let slot = slot.min(3);
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.slots[slot] = key.clone();
   st.active_slot = slot;
   st.multi_mode[slot] = false;
@@ -5157,10 +5415,11 @@ fn conv_messages(snap: &Value, conv_key: &str) -> Vec<Value> {
 }
 
 pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
+  let slot = slot.min(3);
   let (kind, pid, uuid) = split_slot_key(key);
   // 若该账号已在别格：与目标格互换（对齐 v39.7.5 store.ts placeFpSplitAccount）
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = st.slots.iter().position(|k| k.as_deref() == Some(key)) {
       if existing != slot {
         let target = st.slots[slot].clone();
@@ -5175,7 +5434,7 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
       run_cmd_snapshot(ctx, "select_group_chat", json!({ "groupId": pid }));
     }
     'a' => {
-      let snap_opt = ctx.state.lock().unwrap().snapshot.clone();
+      let snap_opt = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone();
       let Some(snap) = snap_opt else { return };
       let platform = jstr(&snap, "platform").to_string();
       let Some(acc) = snap_account(&snap, &pid, &uuid) else { return };
@@ -5183,7 +5442,7 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
       if native {
         // 协议舞台：通知 core 激活（写入 active_slot，刷新状态）
         {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.switching = Some((key.to_string(), std::time::Instant::now()));
         }
         refresh_now(ctx);
@@ -5197,7 +5456,7 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
     }
     _ => {}
   }
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   if st.prefs_dirty {
     st.persist(&ctx.app_data_dir);
   }
@@ -5207,7 +5466,7 @@ fn refresh_fp_state(ctx: &Arc<AppCtx>, uuid: &str) {
   let uuid_s = uuid.to_string();
   run_cmd(ctx, "get_fp_account_state", json!({ "uuid": uuid_s }), move |ctx, res| {
     if let Ok(v) = res {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.fp_states.insert(uuid_s.clone(), v);
     }
     refresh_now(ctx);
@@ -5216,7 +5475,7 @@ fn refresh_fp_state(ctx: &Arc<AppCtx>, uuid: &str) {
 
 fn start_fp_launch(ctx: &Arc<AppCtx>, slot: usize, pid: &str, uuid: &str) {
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.slot_busy[slot] = true;
     st.slot_hint[slot] = Some((true, "正在拉起独立原生指纹浏览器窗口…".to_string()));
   }
@@ -5230,7 +5489,7 @@ fn start_fp_launch(ctx: &Arc<AppCtx>, slot: usize, pid: &str, uuid: &str) {
     json!({ "providerId": pid_s, "uuid": uuid_s, "singleScreen": true }),
     move |ctx, res| {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.slot_busy[slot_i] = false;
         match &res {
           Ok(_) => {
@@ -5248,7 +5507,7 @@ fn start_fp_launch(ctx: &Arc<AppCtx>, slot: usize, pid: &str, uuid: &str) {
       let uuid2 = uuid_s.clone();
       run_cmd(ctx, "get_fp_account_state", json!({ "uuid": uuid2 }), move |ctx, res2| {
         if let Ok(v) = res2 {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           let running = jb(&v, "running");
           if running {
             st.fp_running.insert(uuid2.clone());
@@ -5335,7 +5594,7 @@ fn mention_match_tail(text: &str) -> Option<(usize, String)> {
 }
 
 fn mention_update(ctx: &Arc<AppCtx>, text: &str) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   let slot = st.active_slot;
   let Some(key) = st.slots[slot].clone() else { st.mention_open = false; return };
   let Some(snap) = st.snapshot.clone() else { st.mention_open = false; return };
@@ -5368,11 +5627,15 @@ fn mention_update(ctx: &Arc<AppCtx>, text: &str) {
 }
 
 fn mention_accept_label(ctx: &Arc<AppCtx>, label: &str) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   let slot = st.active_slot;
   let Some(key) = st.slots[slot].clone() else { return };
   let cur = st.drafts.get(&key).cloned().unwrap_or_default();
-  let start = st.mention_start.min(cur.len());
+  // V1.1.4：mention_start 可能来自上一次文本（快速输入后已变），必须夹到合法 UTF-8 字符边界，绝不按字节下标切片 panic
+  let mut start = st.mention_start.min(cur.len());
+  while start > 0 && !cur.is_char_boundary(start) {
+    start -= 1;
+  }
   let before = &cur[..start];
   let after = &cur[start..];
   // after 形如 @query
@@ -5381,10 +5644,25 @@ fn mention_accept_label(ctx: &Arc<AppCtx>, label: &str) {
     None => "",
   };
   let next = format!("{before}@{label} {after_rest}");
-  st.drafts.insert(key, next);
+  let next2 = next.clone();
+  st.drafts.insert(key.clone(), next);
   st.mention_open = false;
   st.mention_items.clear();
+  let slot_idx = st.slots.iter().position(|k| k.as_deref() == Some(key.as_str())).unwrap_or(0).min(3) as i32;
   drop(st);
+  // V1.1.4：@ 补全结果单向同步到输入框（不重建 slots 模型，避免打断 IME / 光标）
+  UI.with(|c| {
+    if let Ok(h) = c.try_borrow() {
+      if let Some(h) = h.as_ref() {
+        if let Some(ui) = h.ui.upgrade() {
+          let app = ui.global::<App>();
+          app.set_draft_set_slot(slot_idx);
+          app.set_draft_set_text(SharedString::from(next2));
+          app.set_draft_set_tick(app.get_draft_set_tick().wrapping_add(1));
+        }
+      }
+    }
+  });
   refresh_now(ctx);
 }
 
@@ -5479,7 +5757,7 @@ fn xd_poll_loop(ctx: &Arc<AppCtx>, uuid: String, token: String, mygen: u64) {
     loop {
       tokio::time::sleep(Duration::from_millis(2000)).await;
       let (gen_now, open) = {
-        let st = ctx2.state.lock().unwrap();
+        let st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
         (st.xd_poll_gen, st.dlg.kind == 8)
       };
       if gen_now != mygen || !open {
@@ -5493,7 +5771,7 @@ fn xd_poll_loop(ctx: &Arc<AppCtx>, uuid: String, token: String, mygen: u64) {
           let snap = v.get("snapshot").cloned();
           let ctx3 = Arc::clone(&ctx2);
           let _ = slint::invoke_from_event_loop(move || {
-            let gen_chk = { ctx3.state.lock().unwrap().xd_poll_gen };
+            let gen_chk = { ctx3.state.lock().unwrap_or_else(|e| e.into_inner()).xd_poll_gen };
             if gen_chk != mygen {
               return;
             }
@@ -5503,7 +5781,7 @@ fn xd_poll_loop(ctx: &Arc<AppCtx>, uuid: String, token: String, mygen: u64) {
                   apply_snapshot(&ctx3, snap);
                 }
                 {
-                  let mut st = ctx3.state.lock().unwrap();
+                  let mut st = ctx3.state.lock().unwrap_or_else(|e| e.into_inner());
                   st.dlg = DialogState::default();
                   st.dlg_action = DlgAction::None;
                   st.xd_poll_gen += 1;
@@ -5512,25 +5790,25 @@ fn xd_poll_loop(ctx: &Arc<AppCtx>, uuid: String, token: String, mygen: u64) {
                 toast_on_ui(&ctx3, "小豆登录成功");
               }
               "scanned" => {
-                ctx3.state.lock().unwrap().xd_status = "已扫码，请在手机上确认".into();
+                ctx3.state.lock().unwrap_or_else(|e| e.into_inner()).xd_status = "已扫码，请在手机上确认".into();
               }
               "expired" => {
-                let mut st = ctx3.state.lock().unwrap();
+                let mut st = ctx3.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.xd_status = "二维码已过期，请刷新".into();
                 st.xd_poll_gen += 1;
               }
               "refused" => {
-                let mut st = ctx3.state.lock().unwrap();
+                let mut st = ctx3.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.xd_status = "已取消登录".into();
                 st.xd_poll_gen += 1;
               }
               "error" => {
-                let mut st = ctx3.state.lock().unwrap();
+                let mut st = ctx3.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.xd_status = if message.is_empty() { "登录失败".into() } else { message };
                 st.xd_poll_gen += 1;
               }
               _ => {
-                ctx3.state.lock().unwrap().xd_status = "请使用小豆 App 扫码登录".into();
+                ctx3.state.lock().unwrap_or_else(|e| e.into_inner()).xd_status = "请使用小豆 App 扫码登录".into();
               }
             }
             refresh_now(&ctx3);
@@ -5541,7 +5819,7 @@ fn xd_poll_loop(ctx: &Arc<AppCtx>, uuid: String, token: String, mygen: u64) {
           let ctx3 = Arc::clone(&ctx2);
           let _ = slint::invoke_from_event_loop(move || {
             {
-              let mut st = ctx3.state.lock().unwrap();
+              let mut st = ctx3.state.lock().unwrap_or_else(|e| e.into_inner());
               if st.xd_poll_gen == mygen {
                 st.xd_status = format!("登录失败：{msg}");
                 st.xd_poll_gen += 1;
@@ -5558,7 +5836,7 @@ fn xd_poll_loop(ctx: &Arc<AppCtx>, uuid: String, token: String, mygen: u64) {
 
 fn xd_refresh_qr(ctx: &Arc<AppCtx>) {
   let (uuid, mygen) = {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.xd_poll_gen += 1;
     let mygen = st.xd_poll_gen;
     st.xd_status = "正在获取二维码…".into();
@@ -5580,7 +5858,7 @@ fn xd_refresh_qr(ctx: &Arc<AppCtx>) {
         let qr_path = ctx.app_data_dir.join("xd-login-qr.png");
         let wrote = !bytes.is_empty() && std::fs::write(&qr_path, &bytes).is_ok();
         {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           if st.xd_poll_gen != mygen {
             return;
           }
@@ -5596,7 +5874,7 @@ fn xd_refresh_qr(ctx: &Arc<AppCtx>) {
       Err(e) => {
         let msg: String = e.chars().take(140).collect();
         {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           if st.xd_poll_gen == mygen {
             st.xd_status = format!("获取二维码失败：{msg}");
             st.xd_busy = false;
@@ -5610,7 +5888,7 @@ fn xd_refresh_qr(ctx: &Arc<AppCtx>) {
 
 fn open_xiaodou_dialog(ctx: &Arc<AppCtx>, uuid: &str) {
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.dlg = DialogState { kind: 8, title: "小豆登录".into(), ..Default::default() };
     st.dlg_action = DlgAction::XiaodouAuth("xiaodou".into(), uuid.to_string());
     st.xd_uuid = uuid.to_string();
@@ -5628,7 +5906,7 @@ fn open_xiaodou_dialog(ctx: &Arc<AppCtx>, uuid: &str) {
 }
 
 fn open_pool_editor(ctx: &Arc<AppCtx>, pool_id: &str) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   let snap = st.snapshot.clone().unwrap_or(Value::Null);
   let pool = snap
     .get("proxyPools")
@@ -5703,7 +5981,7 @@ fn open_pool_editor(ctx: &Arc<AppCtx>, pool_id: &str) {
 
 fn pool_editor_save(ctx: &Arc<AppCtx>) {
   let (id, name, manual, tz, sub, filter, bind, mut nodes, bypass, rotate, ipv6) = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let g = |k: &str| st.pool_edit_fields.get(k).cloned().unwrap_or_default();
     let tg = |k: &str, d: bool| st.pool_edit_toggles.get(k).copied().unwrap_or(d);
     let mut nodes = st.pool_edit_nodes.clone();
@@ -5731,7 +6009,7 @@ fn pool_editor_save(ctx: &Arc<AppCtx>) {
   }
   let proxies: Vec<String> = manual.lines().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
   // 绑定账号：逗号/分号/换行分隔，支持 "pid:uuid" 或备注名
-  let snap = ctx.state.lock().unwrap().snapshot.clone().unwrap_or(Value::Null);
+  let snap = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone().unwrap_or(Value::Null);
   let mut keys: Vec<Value> = Vec::new();
   for tok in bind.split(|c| c == ',' || c == '，' || c == ';' || c == '；' || c == '\n' || c == ' ') {
     let t = tok.trim();
@@ -5789,7 +6067,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_smart_switch(move |slot| {
       let s = slot.clamp(0, 3) as usize;
       let (pid, uuid) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(key) = st.slots[s].clone() else { return };
         let (k, pid, uuid) = split_slot_key(&key);
         if k != 'a' {
@@ -5798,7 +6076,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         (pid, uuid)
       };
       let best = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         find_best_available_account(snap, &pid, &uuid)
       };
@@ -5819,7 +6097,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_mention_move(move |delta| {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.mention_open && !st.mention_items.is_empty() {
           let n = st.mention_items.len() as i32;
           let mut idx = st.mention_index as i32 + delta;
@@ -5834,7 +6112,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_mention_accept(move || {
       let label = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mention_items.get(st.mention_index).map(|x| x.1.clone())
       };
       if let Some(l) = label {
@@ -5846,7 +6124,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_mention_pick(move |id| {
       let label = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mention_items.iter().find(|x| x.0 == id.as_str()).map(|x| x.1.clone())
       };
       if let Some(l) = label {
@@ -5858,7 +6136,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_mention_close(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mention_open = false;
       }
       refresh_now(&ctx);
@@ -5870,7 +6148,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let app = ui.global::<App>();
     app.on_chat_search_toggle(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.chat_search_open = !st.chat_search_open;
         if !st.chat_search_open {
           st.chat_search.clear();
@@ -5883,7 +6161,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     let app = ui.global::<App>();
     app.on_chat_search_input(move |q| {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.chat_search = q.to_string();
       st.chat_search_open = true;
       drop(st);
@@ -5895,7 +6173,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let app = ui.global::<App>();
     app.on_chat_search_close(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.chat_search_open = false;
         st.chat_search.clear();
       }
@@ -5911,7 +6189,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let next = !ui.get_dark();
       ui.set_dark(next);
       ui.global::<crate::Theme>().set_dark(next);
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.prefs.theme = Some(if next { "dark".into() } else { "light".into() });
       st.prefs_dirty = true;
     });
@@ -5953,7 +6231,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let size_before = ui_now.as_ref().map(|u| u.window().size());
       let was_maximized = ui_now.as_ref().map(|u| u.window().is_maximized()).unwrap_or(false);
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if (idx == 2 || idx == 3) && (st.rail == 0 || st.rail == 1) {
           st.prev_rail = st.rail;
         }
@@ -5978,7 +6256,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         let ctx2 = Arc::clone(&ctx);
         run_cmd(&ctx2, "check_fp_kernel_status", json!({}), move |ctx, res| {
           if let Ok(v) = res {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.kernel_info = format_kernel_status(&v);
           }
           refresh_now(ctx);
@@ -5997,7 +6275,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_search_edited(move |text| {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.search = text.to_string();
       drop(st);
       refresh_now(&ctx);
@@ -6008,7 +6286,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_group_clicked(move |key| {
       let k = key.to_string();
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.collapsed.remove(&k) {
           st.collapsed.insert(k);
         }
@@ -6022,14 +6300,22 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_row_clicked(move |key, kind| {
       let key_s = key.to_string();
       let (slot, batch, toggled_check, to_open) = {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.batch_mode && kind == 1 {
           if !st.checked.remove(&key_s) {
             st.checked.insert(key_s.clone());
           }
           (st.active_slot, true, true, None)
         } else {
-          let slot = st.active_slot.min(3);
+          // V1.1.4：2/4 分屏时点击/打开其他账号或会话 → 顺位填进下一个空槽位（不清空已有槽位）
+          let already = st.slots.iter().position(|k| k.as_deref() == Some(key_s.as_str()));
+          let slot = if let Some(e) = already {
+            e
+          } else if st.layout_mode > 1 {
+            (0..4).find(|&i| st.slots[i].is_none()).unwrap_or(st.active_slot.min(3))
+          } else {
+            st.active_slot.min(3)
+          };
           (slot, false, false, Some(key_s.clone()))
         }
       };
@@ -6056,7 +6342,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_tool_check(move || {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.batch_mode = !st.batch_mode;
       if !st.batch_mode {
         st.checked.clear();
@@ -6069,7 +6355,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_tool_refresh(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.latency_loading {
           return;
         }
@@ -6086,7 +6372,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         run_cmd(&ctx3, "get_account_proxy_latencies", json!({ "force": true }), move |ctx, res| {
           if let Ok(v) = res {
             if let Some(arr) = v.as_array() {
-              let mut st = ctx.state.lock().unwrap();
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
               for it in arr {
                 let pid = jstr(it, "providerId");
                 let uuid = jstr(it, "uuid");
@@ -6095,7 +6381,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
             }
           }
           {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.latency_loading = false;
           }
           refresh_now(ctx);
@@ -6106,7 +6392,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       run_cmd(&ctx4, "list_fp_running_uuids", json!({}), move |ctx, res| {
         if let Ok(v) = res {
           if let Some(arr) = v.as_array() {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.fp_running = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
           }
         }
@@ -6124,7 +6410,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_batch_all(move || {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let snap = st.snapshot.clone();
       let q = st.search.trim().to_lowercase();
       st.checked.clear();
@@ -6151,7 +6437,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_batch_cancel(move || {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.batch_mode = false;
       st.checked.clear();
       drop(st);
@@ -6163,7 +6449,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_batch_action(move |action| {
       let act = action.to_string();
       let checked: Vec<String> = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.checked.iter().cloned().collect()
       };
       if checked.is_empty() {
@@ -6171,7 +6457,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       }
       match act.as_str() {
         "pin" => {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           for k in &checked {
             if !st.prefs.pinned.contains(k) {
               st.prefs.pinned.push(k.clone());
@@ -6182,7 +6468,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           refresh_now(&ctx);
         }
         "unpin" => {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.prefs.pinned.retain(|k| !checked.contains(k));
           st.prefs_dirty = true;
           drop(st);
@@ -6205,7 +6491,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           }
         }
         "remove" => {
-          let snap = ctx.state.lock().unwrap().snapshot.clone();
+          let snap = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone();
           let mut aliases: Vec<String> = Vec::new();
           if let Some(snap) = snap {
             for k in &checked {
@@ -6217,7 +6503,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               }
             }
           }
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.dlg = DialogState {
             kind: 1,
             title: "批量移除账号".into(),
@@ -6249,7 +6535,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         return;
       }
       let ordered: Option<Vec<String>> = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         let mut uuids: Vec<String> = snap
           .get("accounts")
@@ -6290,7 +6576,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_menu_close(move || {
-      ctx.state.lock().unwrap().menu.kind = 0;
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).menu.kind = 0;
       refresh_now(&ctx);
     });
   }
@@ -6301,7 +6587,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       // V1.1.3：延后一帧再关闭菜单 —— 不在菜单项 TouchArea 自己的 clicked 回调里同步销毁 ContextMenu
       let ctx2 = Arc::clone(&ctx);
       let _ = slint::invoke_from_event_loop(move || {
-        ctx2.state.lock().unwrap().menu.kind = 0;
+        ctx2.state.lock().unwrap_or_else(|e| e.into_inner()).menu.kind = 0;
         refresh_now(&ctx2);
       });
     });
@@ -6312,7 +6598,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_slot_activated(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.active_slot = s;
       st.stage_cleared = false;
       drop(st);
@@ -6327,7 +6613,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_slot_close(move |slot| {
       let s = slot.clamp(0, 3) as usize;
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.slots[s] = None;
         st.slot_hint[s] = None;
         st.prefs_dirty = true;
@@ -6343,7 +6629,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_slot_maximize(move |slot| {
       let s = slot.clamp(0, 3) as usize;
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = st.slots[s].clone();
         if s != 0 {
           let first = st.slots[0].clone();
@@ -6359,10 +6645,16 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   }
   {
     let ctx = Arc::clone(ctx);
+    ui.on_slot_menu(move |slot, x, y| {
+      open_slot_menu(&ctx, slot.clamp(0, 3) as usize, x as f32, y as f32);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
     ui.on_layout_mode_clicked(move |mode| {
       let new_mode: u8 = if mode == 2 { 2 } else if mode == 4 { 4 } else { 1 };
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let old = st.layout_mode;
         if old != new_mode {
           if new_mode > 1 && old == 1 {
@@ -6425,7 +6717,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_split_ratio_changed(move |r| {
       let ratio = r.clamp(0.15, 0.85);
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.split_ratio = ratio;
         st.prefs.split_ratio = Some(ratio);
         st.prefs_dirty = true;
@@ -6440,7 +6732,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_grid_ratio_changed(move |r| {
       let ratio = r.clamp(0.2, 0.8);
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.grid_ratio = ratio;
         st.prefs.grid_ratio = Some(ratio);
         st.prefs_dirty = true;
@@ -6455,7 +6747,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_mode_clicked(move |slot, mode| {
       let s = slot.clamp(0, 3) as usize;
       let mode_s = mode.to_string();
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind != 'a' {
@@ -6470,7 +6762,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if !to_proto {
         // 切到网页 → 弹出独立大窗（路线 B）
         {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.slot_hint[s] = Some((true, "已切到网页模式".to_string()));
         }
         start_fp_launch(&ctx, s, &pid, &uuid);
@@ -6482,7 +6774,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_open(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind != 'a' {
@@ -6508,14 +6800,14 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_sleep(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, _, uuid) = split_slot_key(&key);
       if kind != 'a' {
         return;
       }
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.fp_running.remove(&uuid);
         st.slot_hint[s] = Some((true, "已休眠释放内存".to_string()));
       }
@@ -6532,7 +6824,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_rotate(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind == 'a' {
@@ -6546,7 +6838,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_new_node(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind == 'a' {
@@ -6559,7 +6851,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_sync_login(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind != 'a' {
@@ -6577,12 +6869,12 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               }
               let logged_in = jb(&v, "loggedIn");
               let message = jstr(&v, "message").to_string();
-              let mut st = ctx.state.lock().unwrap();
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
               st.slot_hint[s] = Some((logged_in, if message.is_empty() { "已同步".to_string() } else { message }));
             }
             Err(e) => {
               let msg: String = e.chars().take(140).collect();
-              let mut st = ctx.state.lock().unwrap();
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
               st.slot_hint[s] = Some((false, msg));
             }
           }
@@ -6595,7 +6887,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_switch_proto(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind == 'a' {
@@ -6607,27 +6899,27 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_wait_input_changed(move |t| {
-      ctx.state.lock().unwrap().wait_input = t.to_string();
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).wait_input = t.to_string();
     });
   }
   {
     let ctx = Arc::clone(ctx);
     ui.on_web_verify_invite(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let (kind, _, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      let (kind, _, uuid) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
       if kind != 'a' { return; }
-      let input = ctx.state.lock().unwrap().wait_input.trim().to_string();
+      let input = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).wait_input.trim().to_string();
       if input.is_empty() { toast(&ctx, "请先粘贴邀请链接或邀请码"); return; }
       run_cmd(&ctx, "verify_pickle_invite", json!({ "uuid": uuid, "input": input }), move |ctx, res| {
         match res {
           Ok(v) => {
             let ok = jb(&v, "ok");
             let msg = jstr(&v, "message").to_string();
-            ctx.state.lock().unwrap().slot_hint[s] = Some((ok, if msg.is_empty() { if ok { "邀请有效".into() } else { "邀请无效".into() } } else { msg }));
+            ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slot_hint[s] = Some((ok, if msg.is_empty() { if ok { "邀请有效".into() } else { "邀请无效".into() } } else { msg }));
           }
           Err(e) => {
             let m: String = e.chars().take(140).collect();
-            ctx.state.lock().unwrap().slot_hint[s] = Some((false, m));
+            ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slot_hint[s] = Some((false, m));
           }
         }
         refresh_now(ctx);
@@ -6638,20 +6930,20 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_invite_window(move |slot, mobile| {
       let s = slot.clamp(0, 3) as usize;
-      let (kind, _, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      let (kind, _, uuid) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
       if kind != 'a' { return; }
-      let input = ctx.state.lock().unwrap().wait_input.trim().to_string();
+      let input = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).wait_input.trim().to_string();
       let url_arg = if input.is_empty() { Value::Null } else { Value::String(input) };
       run_cmd(&ctx, "open_pickle_invite_window", json!({ "uuid": uuid, "url": url_arg, "mobile": mobile }), move |ctx, res| {
         match res {
           Ok(v) => {
             let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
             let msg = if mobile { "已用「📱 手机环境」临时打开邀请链接（不改平台设置）。" } else { "已在指纹浏览器打开邀请链接：用对应手机号登录并接受邀请。" };
-            ctx.state.lock().unwrap().slot_hint[s] = Some((true, msg.to_string()));
+            ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slot_hint[s] = Some((true, msg.to_string()));
           }
           Err(e) => {
             let m: String = e.chars().take(140).collect();
-            ctx.state.lock().unwrap().slot_hint[s] = Some((false, m));
+            ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slot_hint[s] = Some((false, m));
           }
         }
         refresh_now(ctx);
@@ -6662,7 +6954,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_recheck(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let (kind, _, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      let (kind, _, uuid) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
       if kind != 'a' { return; }
       run_cmd(&ctx, "refresh_pickle_account_status", json!({ "uuid": uuid }), move |ctx, res| {
         match res {
@@ -6675,11 +6967,11 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               .map(|a| jstr(a, "authState") == "authenticated" && a.get("pickleWaitState").and_then(Value::as_str).unwrap_or("").is_empty())
               .unwrap_or(false);
             let msg = if activated { "邀请已接受，账号已激活并进入 Pickle 协议聊天" } else { "仍在等待激活，系统会继续自动复查。" };
-            ctx.state.lock().unwrap().slot_hint[s] = Some((true, msg.to_string()));
+            ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slot_hint[s] = Some((true, msg.to_string()));
           }
           Err(e) => {
             let m: String = e.chars().take(140).collect();
-            ctx.state.lock().unwrap().slot_hint[s] = Some((false, m));
+            ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slot_hint[s] = Some((false, m));
           }
         }
         refresh_now(ctx);
@@ -6690,7 +6982,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_cancel_wait(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
       if kind != 'a' { return; }
       let cmd = match pid.as_str() {
         "cue" => "cancel_cue_browser_waiting",
@@ -6709,23 +7001,23 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_callback_submit(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
+      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); let Some(k) = st.slots.get(s).cloned().flatten() else { return }; split_slot_key(&k) };
       if kind != 'a' { return; }
-      let raw = ctx.state.lock().unwrap().wait_input.trim().to_string();
+      let raw = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).wait_input.trim().to_string();
       if raw.is_empty() { toast(&ctx, "请粘贴回调 URL / Token"); return; }
       if pid == "pickle" {
         run_cmd_snapshot(&ctx, "import_pickle_callback_or_token", json!({ "uuid": uuid, "rawInput": raw }));
       } else {
         run_cmd_snapshot(&ctx, "import_account_cookies", json!({ "providerId": pid, "uuid": uuid, "rawCookies": raw }));
       }
-      ctx.state.lock().unwrap().wait_input.clear();
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).wait_input.clear();
     });
   }
   // ===== C-15 代理池编辑器 =====
   {
     let ctx = Arc::clone(ctx);
     ui.on_pool_field(move |key, val| {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.pool_edit_fields.insert(key.to_string(), val.to_string());
       drop(st);
       refresh_now(&ctx);
@@ -6734,7 +7026,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_pool_toggle(move |key, on| {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.pool_edit_toggles.insert(key.to_string(), on);
       drop(st);
       refresh_now(&ctx);
@@ -6749,7 +7041,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_pool_cancel(move || {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.pool_edit_id.clear();
       drop(st);
       close_dlg(&ctx);
@@ -6790,7 +7082,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_cache_preview_save(move || {
-      let fname = { let st = ctx.state.lock().unwrap(); st.cache_preview_file.clone() };
+      let fname = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); st.cache_preview_file.clone() };
       if fname.is_empty() {
         return;
       }
@@ -6814,7 +7106,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_cue_tab_pick(move |uid| {
-      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(st.active_slot).cloned().flatten() else { return }; split_slot_key(&k) };
+      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); let Some(k) = st.slots.get(st.active_slot).cloned().flatten() else { return }; split_slot_key(&k) };
       if kind == 'a' && pid == "cue" {
         run_cmd_snapshot(&ctx, "select_cue_agent", json!({ "uuid": uuid, "agentUid": uid.to_string() }));
       }
@@ -6824,11 +7116,11 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_cue_tab_close(move |uid| {
       let uid_s = uid.to_string();
-      let (slot_idx, kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let s = st.active_slot; let Some(k) = st.slots.get(s).cloned().flatten() else { return }; let (kd, p, u) = split_slot_key(&k); (s, kd, p, u) };
+      let (slot_idx, kind, pid, uuid) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); let s = st.active_slot; let Some(k) = st.slots.get(s).cloned().flatten() else { return }; let (kd, p, u) = split_slot_key(&k); (s, kd, p, u) };
       if kind != 'a' || pid != "cue" { return; }
       let key = format!("cue:{uuid}");
       let fallback: Option<String> = {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = st.snapshot.clone().unwrap_or(Value::Null);
         let active_uid = snap_account(&snap, "cue", &uuid).and_then(|a| a.get("activeCueAgentUid")).and_then(Value::as_str).unwrap_or("").to_string();
         let tabs = st.prefs.cue_tabs.get(&key).cloned().unwrap_or_default();
@@ -6847,7 +7139,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           None
         }
       };
-      ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
       if let Some(fb) = fallback {
         let _ = slot_idx;
         run_cmd_snapshot(&ctx, "select_cue_agent", json!({ "uuid": uuid, "agentUid": fb }));
@@ -6858,10 +7150,10 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_cue_tab_add(move || {
-      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(st.active_slot).cloned().flatten() else { return }; split_slot_key(&k) };
+      let (kind, pid, uuid) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); let Some(k) = st.slots.get(st.active_slot).cloned().flatten() else { return }; split_slot_key(&k) };
       if kind != 'a' || pid != "cue" { return; }
       let items: Vec<DlgItem> = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = st.snapshot.clone().unwrap_or(Value::Null);
         let Some(acc) = snap_account(&snap, "cue", &uuid) else { return };
         let existing: HashSet<String> = st.prefs.cue_tabs.get(&format!("cue:{uuid}")).map(|v| v.iter().map(|t| t.uid.clone()).collect()).unwrap_or_default();
@@ -6885,7 +7177,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         toast(&ctx, "所有 Agent 都已在标签页中；可用「同步 Agent」拉取新列表");
         return;
       }
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState { kind: 3, title: "新建 Cue 标签页（选择 Agent / 群聊）".into(), hint: "点选即打开并加入标签页".into(), items, ..Default::default() };
       st.dlg_action = DlgAction::CueTabAdd(uuid);
       drop(st);
@@ -6895,18 +7187,18 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   // ===== C-12 吉祥物 DIY =====
   {
     let ctx = Arc::clone(ctx);
-    ui.global::<App>().on_mascot_shape_set(move |n| { ctx.state.lock().unwrap().mascot_shape = n.clamp(1, 10); refresh_now(&ctx); });
+    ui.global::<App>().on_mascot_shape_set(move |n| { ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mascot_shape = n.clamp(1, 10); refresh_now(&ctx); });
   }
   {
     let ctx = Arc::clone(ctx);
-    ui.global::<App>().on_mascot_face_set(move |n| { ctx.state.lock().unwrap().mascot_face = n.clamp(1, 10); refresh_now(&ctx); });
+    ui.global::<App>().on_mascot_face_set(move |n| { ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mascot_face = n.clamp(1, 10); refresh_now(&ctx); });
   }
   {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_mascot_color_set(move |c| {
       let cs = c.to_string();
       if parse_hex_color(&cs).is_some() {
-        ctx.state.lock().unwrap().mascot_color = cs;
+        ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mascot_color = cs;
         refresh_now(&ctx);
       }
     });
@@ -6915,15 +7207,15 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_mascot_apply(move || {
       let pref = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         format!("mascot:{}:{}:{}", st.mascot_color, st.mascot_shape, st.mascot_face)
       };
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let Some(agent_key) = st.avatar_ctx.clone() else { return };
       st.prefs.cue_avatars.insert(agent_key, pref);
       st.prefs_dirty = true;
       drop(st);
-      ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
       toast(&ctx, "已应用自定义吉祥物头像");
       refresh_now(&ctx);
     });
@@ -6933,9 +7225,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.global::<App>().on_group_member_kick(move |id| {
       let id_s = id.to_string();
-      let gid = { let st = ctx.state.lock().unwrap(); let Some(k) = st.slots.get(st.active_slot).cloned().flatten() else { return }; let (kd, a, _) = split_slot_key(&k); if kd != 'g' { return; } a };
+      let gid = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); let Some(k) = st.slots.get(st.active_slot).cloned().flatten() else { return }; let (kd, a, _) = split_slot_key(&k); if kd != 'g' { return; } a };
       let (count, name) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = st.snapshot.clone().unwrap_or(Value::Null);
         let Some(g) = snap_group(&snap, &gid) else { return };
         (g.get("members").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0), jstr(g, "name").to_string())
@@ -6955,7 +7247,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       app.on_xd_tab_set(move |tab| {
         let t = tab.to_string();
         {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.xd_poll_gen += 1;
           st.xd_tab = t.clone();
           if t == "qr" {
@@ -6979,7 +7271,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     {
       let ctx = Arc::clone(ctx);
       app.on_xd_field(move |k, v| {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         match k.as_str() {
           "mobile" => st.xd_mobile = v.to_string(),
           "code" => st.xd_code = v.to_string(),
@@ -6990,13 +7282,13 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     {
       let ctx = Arc::clone(ctx);
       app.on_xd_send_sms(move || {
-        let (uuid, mobile) = { let st = ctx.state.lock().unwrap(); (st.xd_uuid.clone(), st.xd_mobile.trim().to_string()) };
+        let (uuid, mobile) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); (st.xd_uuid.clone(), st.xd_mobile.trim().to_string()) };
         if mobile.is_empty() { toast(&ctx, "请先输入手机号"); return; }
-        ctx.state.lock().unwrap().xd_busy = true;
+        ctx.state.lock().unwrap_or_else(|e| e.into_inner()).xd_busy = true;
         refresh_now(&ctx);
         let c2 = Arc::clone(&ctx);
         run_cmd(&c2, "send_xiaodou_sms_code", json!({ "uuid": uuid, "mobile": mobile }), move |ctx, res| {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.xd_busy = false;
           st.xd_status = match res {
             Ok(v) => {
@@ -7013,16 +7305,16 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     {
       let ctx = Arc::clone(ctx);
       app.on_xd_login_sms(move || {
-        let (uuid, mobile, code) = { let st = ctx.state.lock().unwrap(); (st.xd_uuid.clone(), st.xd_mobile.trim().to_string(), st.xd_code.trim().to_string()) };
+        let (uuid, mobile, code) = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); (st.xd_uuid.clone(), st.xd_mobile.trim().to_string(), st.xd_code.trim().to_string()) };
         if mobile.is_empty() || code.is_empty() { toast(&ctx, "请输入手机号和短信验证码"); return; }
-        ctx.state.lock().unwrap().xd_busy = true;
+        ctx.state.lock().unwrap_or_else(|e| e.into_inner()).xd_busy = true;
         refresh_now(&ctx);
         let c2 = Arc::clone(&ctx);
         run_cmd(&c2, "login_xiaodou_sms_code", json!({ "uuid": uuid, "mobile": mobile, "code": code }), move |ctx, res| {
           match res {
             Ok(v) => {
               let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
-              let mut st = ctx.state.lock().unwrap();
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
               st.xd_busy = false;
               st.dlg = DialogState::default();
               st.dlg_action = DlgAction::None;
@@ -7030,7 +7322,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               toast_on_ui(ctx, "小豆登录成功");
             }
             Err(e) => {
-              let mut st = ctx.state.lock().unwrap();
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
               st.xd_busy = false;
               st.xd_status = format!("登录失败：{}", e.chars().take(120).collect::<String>());
             }
@@ -7042,10 +7334,10 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     {
       let ctx = Arc::clone(ctx);
       app.on_xd_sso(move || {
-        let uuid = ctx.state.lock().unwrap().xd_uuid.clone();
+        let uuid = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).xd_uuid.clone();
         let c2 = Arc::clone(&ctx);
         run_cmd(&c2, "open_xiaodou_sso_login", json!({ "uuid": uuid }), move |ctx, res| {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           match res {
             Ok(v) => {
               let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
@@ -7062,20 +7354,20 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let ctx = Arc::clone(ctx);
       app.on_xd_cookie_import(move |raw| {
         let raw_s = raw.to_string();
-        let uuid = { let st = ctx.state.lock().unwrap(); st.xd_uuid.clone() };
+        let uuid = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); st.xd_uuid.clone() };
         if raw_s.trim().is_empty() { toast(&ctx, "请粘贴小豆 Cookie"); return; }
         let c2 = Arc::clone(&ctx);
         run_cmd(&c2, "import_account_cookies", json!({ "providerId": "xiaodou", "uuid": uuid, "rawCookies": raw_s }), move |ctx, res| {
           match res {
             Ok(v) => {
               let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
-              let mut st = ctx.state.lock().unwrap();
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
               st.dlg = DialogState::default();
               st.dlg_action = DlgAction::None;
               toast_on_ui(ctx, "小豆 Cookie 已导入并登录");
             }
             Err(e) => {
-              ctx.state.lock().unwrap().xd_status = format!("导入失败：{}", e.chars().take(120).collect::<String>());
+              ctx.state.lock().unwrap_or_else(|e| e.into_inner()).xd_status = format!("导入失败：{}", e.chars().take(120).collect::<String>());
             }
           }
           refresh_now(ctx);
@@ -7087,7 +7379,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_new_chat(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       match kind {
@@ -7109,14 +7401,14 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_cue_agent_menu(move |slot, x, y| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind != 'a' || pid != "cue" {
         return;
       }
       let items: Vec<MenuItem> = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         let Some(acc) = snap_account(snap, &pid, &uuid) else { return };
         let active_uid = acc.get("activeCueAgentUid").and_then(Value::as_str).unwrap_or("").to_string();
@@ -7144,7 +7436,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       };
       let mut items = items;
       let (active_uid, active_channel_uid) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = st.snapshot.as_ref();
         let acc = snap.and_then(|sn| snap_account(sn, &pid, &uuid));
         let auid = acc.and_then(|a| a.get("activeCueAgentUid")).and_then(Value::as_str).unwrap_or("").to_string();
@@ -7176,7 +7468,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         items.push(mk("删除当前自定义 Agent…", format!("cue:delagent:{uuid}:{active_uid}"), "仅删除自定义 Agent（官方内置不可删）", true));
       }
       items.push(mk("刷新 Cue 账号状态", format!("cue:refresh:{uuid}"), "", false));
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.menu = MenuState {
         kind: 1,
         x,
@@ -7196,7 +7488,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_topic_menu(move |slot, x, y| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind != 'a' {
@@ -7204,7 +7496,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       }
       let mut items: Vec<MenuItem> = Vec::new();
       {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         if let Some(chat) = snap_direct_chat(snap, &pid, &uuid) {
           let active_id = jstr(chat, "activeTopicId").to_string();
@@ -7259,7 +7551,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         toast(&ctx, "暂无历史话题");
         return;
       }
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.menu = MenuState {
         kind: 1,
         x,
@@ -7280,7 +7572,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_detail_open(move |slot| {
       let s = slot.clamp(0, 3) as usize;
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let same = st.drawer_open && st.drawer_slot == s;
         st.drawer_open = !same;
         st.drawer_slot = s;
@@ -7292,14 +7584,14 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_pane_avatar_clicked(move |slot, _id| {
       let s = slot.clamp(0, 3) as usize;
-      let key = ctx.state.lock().unwrap().slots[s].clone();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind != 'a' || pid != "cue" {
         return;
       }
       let agent = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         let Some(acc) = snap_account(snap, &pid, &uuid) else { return };
         let agents = acc.get("cueAgents").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -7330,7 +7622,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_msg_avatar_clicked(move |msg_id| {
       let mid = msg_id.to_string();
       let (slot, uid, name) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let slot = st.active_slot;
         let Some(m) = find_message_in_state(&st, slot, &mid) else { return };
         let sender = jstr(&m, "senderName").to_string();
@@ -7369,7 +7661,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_toggle_check(move |msg_id| {
       let mid = msg_id.to_string();
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let slot = st.active_slot;
       if st.multi_checked[slot].contains(&mid) {
         st.multi_checked[slot].remove(&mid);
@@ -7384,7 +7676,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_multi_toggle(move |slot| {
       let s = slot.clamp(0, 3) as usize;
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.multi_mode[s] = !st.multi_mode[s];
       if !st.multi_mode[s] {
         st.multi_checked[s].clear();
@@ -7398,14 +7690,14 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_delete_selected(move |slot| {
       let s = slot.clamp(0, 3) as usize;
       let (ids, key) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<String> = st.multi_checked[s].iter().cloned().collect();
         (ids, st.slots[s].clone().unwrap_or_default())
       };
       if ids.is_empty() || key.is_empty() {
         return;
       }
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState {
         kind: 1,
         title: "删除聊天消息".into(),
@@ -7427,7 +7719,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_retry(move |msg_id| {
       let mid = msg_id.to_string();
       let (slot, key, is_own, content) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let slot = st.active_slot;
         let key = st.slots[slot].clone().unwrap_or_default();
         let m = find_message_in_state(&st, slot, &mid);
@@ -7466,7 +7758,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_cancel(move |msg_id| {
       let mid = msg_id.to_string();
       let key = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.slots[st.active_slot].clone().unwrap_or_default()
       };
       let (kind, a, b) = split_slot_key(&key);
@@ -7486,7 +7778,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_sync_msg(move |msg_id| {
       let mid = msg_id.to_string();
       let key = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.slots[st.active_slot].clone().unwrap_or_default()
       };
       let (kind, a, _) = split_slot_key(&key);
@@ -7502,7 +7794,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let dec = decision.to_string();
       let input_s = input.to_string();
       let key = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.slots[st.active_slot].clone().unwrap_or_default()
       };
       let (kind, a, b) = split_slot_key(&key);
@@ -7526,7 +7818,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_quote_msg(move |msg_id| {
       let mid = msg_id.to_string();
       let (slot, quote) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let slot = st.active_slot;
         let Some(m) = find_message_in_state(&st, slot, &mid) else { return };
         let sender = {
@@ -7558,7 +7850,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           },
         )
       };
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.quotes[slot] = Some(quote);
       drop(st);
       refresh_now(&ctx);
@@ -7569,7 +7861,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_copy_msg(move |msg_id| {
       let mid = msg_id.to_string();
       let text = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let slot = st.active_slot;
         find_message_in_state(&st, slot, &mid).map(|m| jstr(&m, "content").to_string()).unwrap_or_default()
       };
@@ -7588,7 +7880,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       // m1_url 编码格式为 "<url>\u{1}<src>"
       let real_url = url_field.split('\u{1}').next().unwrap_or("").to_string();
       let (pid, uuid) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = st.slots[st.active_slot].clone().unwrap_or_default();
         let (k, pid, uuid) = split_slot_key(&key);
         if k == 'a' { (pid, uuid) } else { (String::new(), String::new()) }
@@ -7664,7 +7956,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_load_older(move |slot| {
       let s_idx = slot.clamp(0, 3) as usize;
       let (key, owner, cursor) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(key) = st.slots[s_idx].clone() else { return };
         let snap_opt = st.snapshot.clone();
         let Some(snap) = snap_opt else { return };
@@ -7693,7 +7985,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         match res {
           Ok(v) => {
             let page: Vec<Value> = v.as_array().cloned().unwrap_or_default();
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             let entry = st.older.entry(key2.clone()).or_default();
             let mut merged = page.clone();
             merged.append(entry);
@@ -7722,7 +8014,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_draft_changed(move |slot, text| {
       let s_idx = slot.clamp(0, 3) as usize;
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       if let Some(key) = st.slots[s_idx].clone() {
         let t = text.to_string();
         if t.is_empty() {
@@ -7738,7 +8030,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_composer_quote_clear(move |slot| {
       let s_idx = slot.clamp(0, 3) as usize;
-      ctx.state.lock().unwrap().quotes[s_idx] = None;
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).quotes[s_idx] = None;
       refresh_now(&ctx);
     });
   }
@@ -7787,12 +8079,12 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               }
               // IX-22：先挂「读取中…」占位，逐帧读取（每读完一个基于最新草稿合并，防并发覆盖）
               let max_take = pending.len().min(6usize.saturating_sub({
-                let st = ctx.state.lock().unwrap();
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.attachments[s_idx].iter().filter(|a| a.kind != "reading").count()
               }));
               let mut placeholders: Vec<String> = Vec::new();
               {
-                let mut st = ctx.state.lock().unwrap();
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 for a in pending.iter().take(max_take) {
                   st.att_seq += 1;
                   let pid = format!("rd-{}", st.att_seq);
@@ -7819,7 +8111,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
                   let ph = placeholders[i].clone();
                   let _ = slint::invoke_from_event_loop(move || {
                     {
-                      let mut st = ctx4.state.lock().unwrap();
+                      let mut st = ctx4.state.lock().unwrap_or_else(|e| e.into_inner());
                       if let Some(pos) = st.attachments[s_idx].iter().position(|x| x.id == ph) {
                         st.attachments[s_idx].remove(pos);
                       }
@@ -7833,7 +8125,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
                     refresh_now(&ctx4);
                     // 全部读取完成且有待发送文本 → 自动继续发送
                     let ready = {
-                      let mut st = ctx4.state.lock().unwrap();
+                      let mut st = ctx4.state.lock().unwrap_or_else(|e| e.into_inner());
                       let still = st.attachments[s_idx].iter().any(|x| x.kind == "reading");
                       if !still {
                         st.pending_send[s_idx].take()
@@ -7862,7 +8154,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_composer_attach_remove(move |att_id| {
       let id = att_id.to_string();
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       for s in 0..4 {
         st.attachments[s].retain(|a| a.id != id);
       }
@@ -7972,7 +8264,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_dlg_cancel(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.dlg.kind == 9 {
           st.cache_preview_text.clear();
           st.cache_preview_img_path = None;
@@ -7987,7 +8279,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_dlg_input_edited(move |text| {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg.input = text.to_string();
     });
   }
@@ -8007,35 +8299,35 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_picker_pick(move |id| {
       let pref_id = id.to_string();
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       if let Some(agent_key) = st.avatar_ctx.clone() {
         st.prefs.cue_avatars.insert(agent_key, pref_id);
         st.prefs_dirty = true;
       }
       st.dlg = DialogState::default();
       drop(st);
-      ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
       refresh_now(&ctx);
     });
   }
   {
     let ctx = Arc::clone(ctx);
     ui.on_picker_reset(move || {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       if let Some(agent_key) = st.avatar_ctx.clone() {
         st.prefs.cue_avatars.remove(&agent_key);
         st.prefs_dirty = true;
       }
       st.dlg = DialogState::default();
       drop(st);
-      ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
       refresh_now(&ctx);
     });
   }
   {
     let ctx = Arc::clone(ctx);
     ui.on_picker_custom(move || {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let Some(agent_key) = st.avatar_ctx.clone() else { return };
       st.dlg = DialogState {
         kind: 2,
@@ -8079,7 +8371,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_mail_acc_clicked(move |idx| {
       let i = idx.max(0) as usize;
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(a) = st.mail_accounts.get(i).cloned() else { return };
         st.mail_active = a.id.clone();
         st.mail_summaries = mailbox::load_cache(&a.id);
@@ -8092,7 +8384,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_mail_acc_add(move || {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.mail_form_open = true;
       st.mail_form_mode = "new".into();
       st.mail_form_id.clear();
@@ -8113,7 +8405,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_mail_acc_edit_proxy(move |idx| {
       let i = idx.max(0) as usize;
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let Some(a) = st.mail_accounts.get(i).cloned() else { return };
       st.mail_form_open = true;
       st.mail_form_mode = "proxy".into();
@@ -8130,13 +8422,13 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_mail_acc_delete(move |idx| {
       let i = idx.max(0) as usize;
       let email = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_accounts.get(i).map(|a| a.email.clone()).unwrap_or_default()
       };
       if email.is_empty() {
         return;
       }
-      let id = ctx.state.lock().unwrap().mail_accounts[i].id.clone();
+      let id = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_accounts[i].id.clone();
       open_confirm(
         &ctx,
         "删除邮箱",
@@ -8151,10 +8443,10 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_mail_acc_test(move |idx| {
       let i = idx.max(0) as usize;
-      let acc = { ctx.state.lock().unwrap().mail_accounts.get(i).cloned() };
+      let acc = { ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_accounts.get(i).cloned() };
       let Some(acc) = acc else { return };
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_status = format!("正在测试 {} 的连接…", acc.email);
         st.mail_busy = true;
       }
@@ -8165,7 +8457,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         let res = alan_core::mailbox::test_imap(&acc).await;
         let _ = slint::invoke_from_event_loop(move || {
           {
-            let mut st = ctx2.state.lock().unwrap();
+            let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
             st.mail_busy = false;
             match res {
               Ok(()) => {
@@ -8196,7 +8488,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_mail_search_edited(move |t| {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.mail_search = t.to_string();
       drop(st);
       refresh_now(&ctx);
@@ -8207,7 +8499,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_mail_open(move |idx| {
       let i = idx.max(0) as usize;
       let (acc_id, uid) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let view = mail_filtered(&st);
         let Some(si) = view.get(i).copied() else { return };
         let Some(m) = st.mail_summaries.get(si) else { return };
@@ -8217,7 +8509,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         return;
       }
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_selected = uid;
         st.mail_summaries = mailbox::mark_read(&acc_id, uid);
         st.mail_accounts = mailbox::load_accounts();
@@ -8240,7 +8532,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_mail_polling_toggled(move |on| {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_polling = on;
         st.prefs_dirty = true;
         st.mail_status = if on { format!("后台轮询已开启（每 {} 秒）", st.mail_poll_secs) } else { "后台轮询已关闭".to_string() };
@@ -8252,7 +8544,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_mail_notify_toggled(move |on| {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_notify = on;
         st.prefs_dirty = true;
       }
@@ -8262,14 +8554,14 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_mail_body_close(move || {
-      ctx.state.lock().unwrap().mail_selected = 0;
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_selected = 0;
       refresh_now(&ctx);
     });
   }
   {
     let ctx = Arc::clone(ctx);
     ui.on_mail_compose_open_new(move || {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.mail_compose_open = true;
       st.mail_compose_to.clear();
       st.mail_compose_subject.clear();
@@ -8284,7 +8576,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_mail_compose_open_reply(move || {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let sel = st.mail_summaries.iter().find(|m| m.uid == st.mail_selected).cloned();
       let Some(m) = sel else { return };
       st.mail_compose_open = true;
@@ -8301,7 +8593,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_mail_compose_close(move || {
-      ctx.state.lock().unwrap().mail_compose_open = false;
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_compose_open = false;
       refresh_now(&ctx);
     });
   }
@@ -8310,7 +8602,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_mail_compose_field(move |field, value| {
       let f = field.to_string();
       let v = value.to_string();
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       match f.as_str() {
         "to" => st.mail_compose_to = v,
         "subject" => st.mail_compose_subject = v,
@@ -8323,7 +8615,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_mail_compose_send(move || {
       let (acc_id, to, subject, body, parent) = {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.mail_compose_busy {
           return;
         }
@@ -8331,7 +8623,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         st.mail_compose_status = "正在通过独立代理 SMTP 发送…".to_string();
         drop(st);
         refresh_now(&ctx);
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         (
           st.mail_active.clone(),
           st.mail_compose_to.clone(),
@@ -8344,7 +8636,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       ctx.rt.spawn(async move {
         let res = mailbox::send_mail(&acc_id, &to, &subject, &body, if parent.is_empty() { None } else { Some(parent.as_str()) }).await;
         let _ = slint::invoke_from_event_loop(move || {
-          let mut st = ctx2.state.lock().unwrap();
+          let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
           st.mail_compose_busy = false;
           match res {
             Ok(()) => {
@@ -8367,7 +8659,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_mail_form_close(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_form_open = false;
         st.mail_form_busy = false;
       }
@@ -8379,7 +8671,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_mail_form_field(move |field, value| {
       let f = field.to_string();
       let v = value.to_string();
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       match f.as_str() {
         "email" => st.mail_form_email = v,
         "alias" => st.mail_form_alias = v,
@@ -8394,7 +8686,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_mail_form_set_provider(move |p| {
-      ctx.state.lock().unwrap().mail_form_provider = p.to_string();
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_form_provider = p.to_string();
       refresh_now(&ctx);
     });
   }
@@ -8403,7 +8695,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_mail_form_submit(move |action| {
       let act = action.to_string();
       let info = {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.mail_form_busy {
           return;
         }
@@ -8423,7 +8715,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if mode == "proxy" {
         match mailbox::set_account_proxy(&id, &proxy) {
           Ok(()) => {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.mail_form_open = false;
             drop(st);
             mail_set_accounts_refresh(&ctx);
@@ -8431,7 +8723,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
             toast(&ctx, "代理已保存");
           }
           Err(e) => {
-            ctx.state.lock().unwrap().mail_form_status = e;
+            ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_form_status = e;
             refresh_now(&ctx);
           }
         }
@@ -8440,7 +8732,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if act == "save" {
         match mailbox::add_account(&provider, &email, &alias, &proxy, "oauth", &cid, &csec) {
           Ok(acc) => {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.mail_form_open = false;
             st.mail_active = acc.id.clone();
             st.mail_summaries.clear();
@@ -8454,7 +8746,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
             toast(&ctx, "已添加邮箱，点「浏览器授权（OAuth2）」完成首次授权");
           }
           Err(e) => {
-            ctx.state.lock().unwrap().mail_form_status = e;
+            ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_form_status = e;
             refresh_now(&ctx);
           }
         }
@@ -8465,7 +8757,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         match mailbox::add_account(&provider, &email, &alias, &proxy, if act == "password" { "password" } else { "oauth" }, &cid, &csec) {
           Ok(a) => a,
           Err(e) => {
-            ctx.state.lock().unwrap().mail_form_status = e;
+            ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_form_status = e;
             refresh_now(&ctx);
             return;
           }
@@ -8477,7 +8769,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         }
       };
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_form_id = acc.id.clone();
         st.mail_form_busy = true;
         st.mail_form_status = "正在启动独立 Moltskin 159 指纹授权大窗…".into();
@@ -8492,7 +8784,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           let res = mailbox::connect_with_app_password(&acc_id, &pwd).await;
           let _ = slint::invoke_from_event_loop(move || {
             {
-              let mut st = ctx2.state.lock().unwrap();
+              let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
               st.mail_form_busy = false;
               match res {
                 Ok(()) => {
@@ -8519,7 +8811,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         let res = mailbox::oauth_login_flow(&acc_id).await;
         let _ = slint::invoke_from_event_loop(move || {
           {
-            let mut st = ctx2.state.lock().unwrap();
+            let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
             st.mail_form_busy = false;
             match res {
               Ok(msg) => {
@@ -8546,7 +8838,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_split_confirm(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let mode = st.layout_mode;
         let mut order: Vec<usize> = st.split_sel_order.iter().copied().filter(|&i| st.split_selected[i] && st.slots[i].is_some()).collect();
         if order.is_empty() {
@@ -8584,7 +8876,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_slot_pick(move |slot| {
       let s = slot.clamp(0, 3) as usize;
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let mode = st.layout_mode;
         if mode <= 1 || st.slots[s].is_none() {
           return;
@@ -8623,7 +8915,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_split_picker_open(move |slot| {
       let s = slot.clamp(0, 3) as usize;
       let items: Vec<DlgItem> = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         let mut out: Vec<DlgItem> = Vec::new();
         if let Some(accounts) = snap.get("accounts").and_then(Value::as_array) {
@@ -8677,7 +8969,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         }
         out
       };
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState {
         kind: 3,
         title: format!("第 {} 格 · 选择账号或群聊", s + 1),
@@ -8702,16 +8994,16 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         }
         match op_s.as_str() {
           "proto" => {
-            let slot = ctx.state.lock().unwrap().active_slot.clamp(0, 3) as usize;
+            let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot.clamp(0, 3) as usize;
             open_key_in_slot(&ctx, slot, &key_s);
           }
           "web" => {
-            let slot = ctx.state.lock().unwrap().active_slot.clamp(0, 3) as usize;
+            let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot.clamp(0, 3) as usize;
             start_fp_launch(&ctx, slot, &pid, &uuid);
           }
           "pin" => {
             {
-              let mut st = ctx.state.lock().unwrap();
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
               if let Some(pos) = st.prefs.pinned.iter().position(|x| x == &key_s) {
                 st.prefs.pinned.remove(pos);
               } else {
@@ -8735,7 +9027,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         }
       } else if op_s == "pin" {
         {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           if let Some(pos) = st.prefs.pinned.iter().position(|x| x == &key_s) {
             st.prefs.pinned.remove(pos);
           } else {
@@ -8748,15 +9040,15 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         // IX-02 消息视图「移出消息列表」：写入 hiddenConversations（key → 隐藏时最新 ts；有新消息自动复现）
         let conv_key = conv_key_of_slot_key(&key_s);
         let last_ts = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.snapshot.as_ref().map(|snap| conv_last_ts(snap, &conv_key)).unwrap_or(0)
         };
         {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.prefs.hidden_convs.insert(conv_key, last_ts.max(1));
           st.prefs_dirty = true;
         }
-        ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+        ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
         refresh_now(&ctx);
       }
     });
@@ -8765,7 +9057,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_sidebar_go_contacts(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.rail = 1;
         st.prefs.sidebar_mode = Some("contacts".into());
         st.prefs_dirty = true;
@@ -8794,7 +9086,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let size_before = ui_now.as_ref().map(|u| u.window().size());
       let was_maximized = ui_now.as_ref().map(|u| u.window().is_maximized()).unwrap_or(false);
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.rail = st.prev_rail.clamp(0, 1);
       }
       refresh_now(&ctx);
@@ -8809,7 +9101,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_setup_section_clicked(move |id| {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.setup_section = id.to_string();
       }
       if id.as_str() == "kernel" {
@@ -8823,7 +9115,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_setup_card_toggle(move |id| {
       let k = id.to_string();
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.setup_collapsed.remove(&k) {
           st.setup_collapsed.insert(k);
         }
@@ -8835,7 +9127,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_edit(move |slot| {
       let key = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.slots[slot.clamp(0, 3) as usize].clone().unwrap_or_default()
       };
       if key.starts_with("a:") {
@@ -8848,7 +9140,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_copy_fp(move |slot| {
       let fp = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = st.slots[slot.clamp(0, 3) as usize].clone().unwrap_or_default();
         let (kind, pid, uuid) = split_slot_key(&key);
         if kind != 'a' {
@@ -8882,7 +9174,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_sidebar_resized(move |w| {
       let ww = w.clamp(120.0, 420.0);
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.prefs.sidebar_width = Some(ww);
         st.prefs_dirty = true;
       }
@@ -8895,17 +9187,17 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let id_s = id.to_string();
       match id_s.as_str() {
         "settings" => {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           if st.rail != 2 && st.rail != 3 {
             st.prev_rail = st.rail;
           }
           st.rail = 3;
         }
         "all" => {
-          ctx.state.lock().unwrap().platform_filter = None;
+          ctx.state.lock().unwrap_or_else(|e| e.into_inner()).platform_filter = None;
         }
         other => {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           if st.platform_filter.as_deref() == Some(other) {
             st.platform_filter = None;
           } else {
@@ -8930,7 +9222,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_drawer_close(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.drawer_open = false;
       }
       refresh_now(&ctx);
@@ -8950,7 +9242,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_toggle_sidebar(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = st.prefs.sidebar_collapsed.unwrap_or(false);
         st.prefs.sidebar_collapsed = Some(!now);
         st.prefs_dirty = true;
@@ -8962,7 +9254,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_app_toast_close(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.app_toast = None;
       }
       refresh_now(&ctx);
@@ -8972,7 +9264,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_boot_reload(move || {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.boot_error.clear();
         st.boot_loading = true;
       }
@@ -8988,7 +9280,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_web_auth(move |slot| {
       let key = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.slots[slot.clamp(0, 3) as usize].clone().unwrap_or_default()
       };
       if key.starts_with("a:") {
@@ -9032,7 +9324,7 @@ fn open_quick_add_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
   let mut items: Vec<MenuItem> = Vec::new();
   items.push(menu_item("发起多 AI 群聊", "qa:new-group", "\u{E716}", false));
   let providers: Vec<(String, String)> = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(snap) = st.snapshot.as_ref() else { return };
     snap.get("providers")
       .and_then(Value::as_array)
@@ -9061,7 +9353,7 @@ fn open_quick_add_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
   items.push(menu_item("新增自定义平台…", "qa:custom-provider", "\u{E710}", false));
   items.push(menu_item("管理账号与平台…", "qa:manage", "\u{E713}", false));
   items.push(menu_item("内置隔离邮箱（Gmail/Outlook）", "qa:mail", "\u{E715}", false));
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.menu = MenuState {
     kind: 4,
     x,
@@ -9082,7 +9374,7 @@ fn open_row_menu(ctx: &Arc<AppCtx>, key: &str, kind: i32, x: f32, y: f32) {
       return;
     }
     let (alias, native, pinned, supports) = {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let Some(snap) = st.snapshot.as_ref() else { return };
       let Some(acc) = snap_account(snap, &pid, &uuid) else { return };
       let platform = jstr(snap, "platform");
@@ -9134,7 +9426,7 @@ fn open_row_menu(ctx: &Arc<AppCtx>, key: &str, kind: i32, x: f32, y: f32) {
       return;
     }
     let (name, pinned) = {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let Some(snap) = st.snapshot.as_ref() else { return };
       let Some(g) = snap_group(snap, &gid) else { return };
       (jstr(g, "name").to_string(), st.prefs.pinned.iter().any(|x| x.as_str() == key))
@@ -9154,7 +9446,7 @@ fn open_row_menu(ctx: &Arc<AppCtx>, key: &str, kind: i32, x: f32, y: f32) {
       return;
     }
     let (alias, pinned, conv_key) = {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let Some(snap) = st.snapshot.as_ref() else { return };
       let Some(acc) = snap_account(snap, &pid, &uuid) else { return };
       (alias_of(acc), st.prefs.pinned.iter().any(|x| x.as_str() == key), format!("direct:{pid}:{uuid}"))
@@ -9166,7 +9458,7 @@ fn open_row_menu(ctx: &Arc<AppCtx>, key: &str, kind: i32, x: f32, y: f32) {
   } else {
     return;
   }
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.menu = MenuState {
     kind: 2,
     x,
@@ -9181,9 +9473,9 @@ fn open_row_menu(ctx: &Arc<AppCtx>, key: &str, kind: i32, x: f32, y: f32) {
 }
 
 fn open_bubble_menu(ctx: &Arc<AppCtx>, msg_id: &str, x: f32, y: f32) {
-  let slot = ctx.state.lock().unwrap().active_slot;
+  let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot;
   let info = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.multi_mode[slot] {
       return;
     }
@@ -9209,7 +9501,7 @@ fn open_bubble_menu(ctx: &Arc<AppCtx>, msg_id: &str, x: f32, y: f32) {
   }
   items.push(menu_item("多选", "b:multi", "", false));
   items.push(menu_item("删除", "b:delete", "", true));
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.menu = MenuState {
     kind: 3,
     x,
@@ -9224,13 +9516,74 @@ fn open_bubble_menu(ctx: &Arc<AppCtx>, msg_id: &str, x: f32, y: f32) {
 }
 
 fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
+  if let Some(rest) = value.strip_prefix("slotm:") {
+    let mut parts = rest.splitn(2, ':');
+    let act = parts.next().unwrap_or("");
+    let sidx = parts.next().and_then(|x| x.parse::<usize>().ok()).unwrap_or(0).min(3);
+    let key_opt = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[sidx].clone();
+    match act {
+      "new" => {
+        if let Some(key) = key_opt {
+          let (kind, pid, uuid) = split_slot_key(&key);
+          match kind {
+            'g' => {
+              run_cmd_snapshot(ctx, "start_group_new_topic", json!({ "groupId": pid, "keepSharedContext": true }));
+            }
+            'a' => {
+              if pid == "cue" {
+                run_cmd_snapshot(ctx, "clear_cue_direct_chat", json!({ "uuid": uuid }));
+              } else {
+                run_cmd_snapshot(ctx, "clear_direct_chat", json!({ "providerId": pid, "uuid": uuid }));
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      "multi" => {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = !st.multi_mode[sidx];
+        st.multi_mode[sidx] = now;
+        st.multi_checked[sidx].clear();
+        if now { st.active_slot = sidx; }
+        drop(st);
+        refresh_now(ctx);
+      }
+      "pick" => {
+        open_split_picker_for(ctx, sidx);
+      }
+      "max" => {
+        slot_maximize_to_single(ctx, sidx);
+      }
+      "detail" => {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.drawer_open = true;
+        st.drawer_slot = sidx;
+        drop(st);
+        refresh_now(ctx);
+      }
+      "refresh" => {
+        {
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          st.active_slot = sidx;
+        }
+        run_cmd_snapshot(ctx, "get_manager_state", json!({}));
+      }
+      "close" => {
+        set_slot_key(ctx, sidx, None);
+        refresh_now(ctx);
+      }
+      _ => {}
+    }
+    return;
+  }
   if value == "noop" {
     return;
   }
   if let Some(rest) = value.strip_prefix("qa:add:") {
     let pid = rest.to_string();
-    let short = { ctx.state.lock().unwrap().snapshot.clone().map(|s| provider_short(&s, &pid)).unwrap_or_default() };
-    let mut st = ctx.state.lock().unwrap();
+    let short = { ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone().map(|s| provider_short(&s, &pid)).unwrap_or_default() };
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.dlg = DialogState {
       kind: 2,
       title: format!("新增 {short} 账号"),
@@ -9248,7 +9601,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
     return;
   }
   if value == "qa:new-group" {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.dlg = DialogState {
       kind: 2,
       title: "发起多 AI 群聊".into(),
@@ -9263,7 +9616,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
     return;
   }
   if value == "qa:custom-provider" {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.dlg = DialogState {
       kind: 2,
       title: "新增自定义平台".into(),
@@ -9279,16 +9632,16 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
   }
   if value == "qa:mail" {
     {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.mail_accounts = mailbox::load_accounts();
       if st.rail != 2 && st.rail != 3 {
         st.prev_rail = st.rail;
       }
       st.rail = 4;
     }
-    let mes = ctx.state.lock().unwrap().mail_accounts.first().map(|a| a.id.clone()).unwrap_or_default();
+    let mes = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_accounts.first().map(|a| a.id.clone()).unwrap_or_default();
     if !mes.is_empty() {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.mail_active = mes.clone();
       st.mail_summaries = mailbox::load_cache(&mes);
       st.mail_selected = 0;
@@ -9311,7 +9664,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         toast(ctx, "正在刷新 Cue 账号状态…");
       }
       "newagent" => {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg = DialogState {
           kind: 2,
           title: "增加 Cue Agent".into(),
@@ -9329,7 +9682,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         open_confirm(ctx, "删除自定义 Agent", &format!("确定删除 Cue 自定义 Agent「{}」吗？官方内置 Agent 不能删除。", if name.is_empty() { uid_s.as_str() } else { name.as_str() }), "删除", true, DlgAction::CueAgentDelete(a, b));
       }
       "renamegroup" => {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg = DialogState {
           kind: 2,
           title: "修改 Agent 群聊名称".into(),
@@ -9362,7 +9715,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
                 danger: false,
               })
               .collect();
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.dlg = DialogState {
               kind: 3,
               title: "Agent 群聊成员".into(),
@@ -9379,7 +9732,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       }
       "avatar" => {
         let items: Vec<DlgItem> = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           let snap = st.snapshot.as_ref();
           let acc = snap.and_then(|sn| snap_account(sn, &a, &b));
           let auid = acc.and_then(|x| x.get("activeCueAgentUid")).and_then(Value::as_str).unwrap_or("").to_string();
@@ -9406,7 +9759,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
           toast(ctx, "尚未同步到 Cue Agent，请先点「同步 Agent」");
           return;
         }
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg = DialogState { kind: 3, title: "选择要换头像的 Cue Agent".into(), hint: "每个 Agent 的头像相互独立，只改所选 Agent。".into(), items, ..Default::default() };
         st.dlg_action = DlgAction::CueAgentPick(a, b);
         drop(st);
@@ -9418,7 +9771,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
   }
   if value == "qa:manage" {
     let items: Vec<DlgItem> = {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let Some(snap) = st.snapshot.as_ref() else { return };
       let mut out: Vec<DlgItem> = Vec::new();
       for p in snap.get("providers").and_then(Value::as_array).cloned().unwrap_or_default() {
@@ -9446,7 +9799,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       }
       out
     };
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.dlg = DialogState {
       kind: 3,
       title: "管理账号与平台".into(),
@@ -9468,14 +9821,14 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
     if k != 'a' {
       return;
     }
-    let slot = ctx.state.lock().unwrap().active_slot;
+    let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot;
     match action {
       "open-win" => start_fp_launch(ctx, slot, &pid, &uuid),
       "open" => open_key_in_slot(ctx, slot, key),
       "reload" => run_cmd_snapshot(ctx, "reload_account", json!({ "providerId": pid, "uuid": uuid })),
       "mode" => {
         let native = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           let Some(snap) = st.snapshot.as_ref() else { return };
           let platform = jstr(snap, "platform");
           snap_account(snap, &pid, &uuid).map(|a| uses_native_direct_stage(a, platform)).unwrap_or(false)
@@ -9495,7 +9848,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       }
       "sleep" => {
         run_cmd_snapshot(ctx, "sleep_fp_account", json!({ "uuid": uuid }));
-        ctx.state.lock().unwrap().fp_running.remove(&uuid);
+        ctx.state.lock().unwrap_or_else(|e| e.into_inner()).fp_running.remove(&uuid);
       }
       "cookie" => {
         run_cmd(ctx, "copy_account_cookie", json!({ "providerId": pid, "uuid": uuid }), move |ctx, res| {
@@ -9511,7 +9864,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       }
       "edit" => {
         let items: Vec<DlgItem> = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           let Some(snap) = st.snapshot.as_ref() else { return };
           let Some(acc) = snap_account(snap, &pid, &uuid) else { return };
           let alias = alias_of(acc);
@@ -9544,7 +9897,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
           ]
         };
         let title = format!("账号设置 · {}", items.first().map(|i| i.sub.to_string()).unwrap_or_default());
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg = DialogState {
           kind: 3,
           title,
@@ -9560,7 +9913,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         open_auth_menu(ctx, &pid, &uuid);
       }
       "pin" => {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.prefs.pinned.contains(&key.to_string()) {
           st.prefs.pinned.retain(|x| x != key);
         } else {
@@ -9568,15 +9921,15 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         }
         st.prefs_dirty = true;
         drop(st);
-        ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+        ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
       }
       "remove" => {
         let alias = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           let Some(snap) = st.snapshot.as_ref() else { return };
           snap_account(snap, &pid, &uuid).map(alias_of).unwrap_or_default()
         };
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg = DialogState {
           kind: 1,
           title: "移除账号".into(),
@@ -9598,16 +9951,16 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       None => return,
     };
     let (_, gid, _) = split_slot_key(key);
-    let slot = ctx.state.lock().unwrap().active_slot;
+    let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot;
     match action {
       "open" => open_key_in_slot(ctx, slot, key),
       "detail" => open_group_detail(ctx, &gid),
       "rename" => {
         let name = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.snapshot.as_ref().and_then(|s| snap_group(s, &gid)).map(|g| jstr(g, "name").to_string()).unwrap_or_default()
         };
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg = DialogState {
           kind: 2,
           title: "编辑群名".into(),
@@ -9622,7 +9975,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       }
       "clear" => {
         let name = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.snapshot.as_ref().and_then(|s| snap_group(s, &gid)).map(|g| jstr(g, "name").to_string()).unwrap_or_default()
         };
         open_confirm(
@@ -9636,7 +9989,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       }
       "workflow" => {
         let cur = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.snapshot
             .as_ref()
             .and_then(|s| snap_group(s, &gid))
@@ -9664,7 +10017,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
             danger: false,
           })
           .collect();
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg = DialogState {
           kind: 3,
           title: "切换群聊工作流".into(),
@@ -9677,7 +10030,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         refresh_now(ctx);
       }
       "pin" => {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.prefs.pinned.contains(&key.to_string()) {
           st.prefs.pinned.retain(|x| x != key);
         } else {
@@ -9685,14 +10038,14 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         }
         st.prefs_dirty = true;
         drop(st);
-        ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+        ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
       }
       "delete" => {
         let name = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.snapshot.as_ref().and_then(|s| snap_group(s, &gid)).map(|g| jstr(g, "name").to_string()).unwrap_or_default()
         };
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg = DialogState {
           kind: 1,
           title: "删除群聊".into(),
@@ -9714,10 +10067,10 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       None => return,
     };
     if action == "open" {
-      let slot = ctx.state.lock().unwrap().active_slot;
+      let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot;
       open_key_in_slot(ctx, slot, key);
     } else if action == "pin" {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       if st.prefs.pinned.contains(&key.to_string()) {
         st.prefs.pinned.retain(|x| x != key);
       } else {
@@ -9725,19 +10078,19 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       }
       st.prefs_dirty = true;
       drop(st);
-      ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
     } else if action == "hide" {
       // rest after "hide:" is the conv_key
       let conv_key = key.to_string();
       let last_ts = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.snapshot.as_ref().map(|snap| conv_last_ts(snap, &conv_key)).unwrap_or(0)
       };
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.prefs.hidden_convs.insert(conv_key, last_ts.max(1));
       st.prefs_dirty = true;
       drop(st);
-      ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
     }
     return;
   }
@@ -9769,12 +10122,12 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
     return;
   }
   // 气泡菜单
-  let menu = ctx.state.lock().unwrap().menu.clone();
+  let menu = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
   let slot = menu.slot.min(3);
   match value {
     "b:copy" => {
       let has_body = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         find_message_in_state(&st, slot, &menu.msg_id).map(|m| !jstr(&m, "content").trim().is_empty()).unwrap_or(false)
       };
       if has_body {
@@ -9791,7 +10144,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         });
       } else {
         let text = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           find_message_in_state(&st, slot, &menu.msg_id).map(|m| jstr(&m, "content").to_string()).unwrap_or_default()
         };
         if !text.is_empty() {
@@ -9814,7 +10167,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
     }
     "b:quote" => {
       let quote = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         find_message_in_state(&st, slot, &menu.msg_id).map(|m| {
           let sender = if jstr(&m, "role") == "user" {
             "我".to_string()
@@ -9842,18 +10195,18 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         })
       };
       if let Some(q) = quote {
-        ctx.state.lock().unwrap().quotes[slot] = Some(q);
+        ctx.state.lock().unwrap_or_else(|e| e.into_inner()).quotes[slot] = Some(q);
       }
     }
     "b:resend" => {
       let content = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         find_message_in_state(&st, slot, &menu.msg_id).map(|m| jstr(&m, "content").to_string()).unwrap_or_default()
       };
       if content.trim().is_empty() {
         return;
       }
-      let key = ctx.state.lock().unwrap().slots[slot].clone().unwrap_or_default();
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[slot].clone().unwrap_or_default();
       let (kind, a, b) = split_slot_key(&key);
       match kind {
         'a' => {
@@ -9866,14 +10219,14 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       }
     }
     "b:multi" => {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.multi_mode[slot] = true;
       st.multi_checked[slot].clear();
       // R8：进入多选时预勾选当前条
       st.multi_checked[slot].insert(menu.msg_id.clone());
     }
     "b:delete" => {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let key = st.slots[slot].clone().unwrap_or_default();
       st.dlg = DialogState {
         kind: 1,
@@ -9892,7 +10245,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
 
 fn open_group_detail(ctx: &Arc<AppCtx>, gid: &str) {
   let items = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(snap) = st.snapshot.as_ref() else { return };
     let Some(g) = snap_group(snap, gid) else { return };
     let members = g.get("members").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -9924,10 +10277,10 @@ fn open_group_detail(ctx: &Arc<AppCtx>, gid: &str) {
       .collect()
   };
   let name = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.snapshot.as_ref().and_then(|s| snap_group(s, gid)).map(|g| jstr(g, "name").to_string()).unwrap_or_default()
   };
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.dlg = DialogState {
     kind: 3,
     title: format!("详情信息 · 群成员（{name}）"),
@@ -9946,7 +10299,7 @@ fn open_avatar_picker(ctx: &Arc<AppCtx>, agent_uid: &str, agent_name: &str) {
   } else {
     format!("name:{}", agent_name.trim())
   };
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.avatar_ctx = Some(key.clone());
   // C-12：读取该 Agent 当前头像偏好，若是 DIY 吉祥物则回填三组选择
   if let Some(pref) = st.prefs.cue_avatars.get(&key).cloned() {
@@ -9976,13 +10329,13 @@ fn open_avatar_picker(ctx: &Arc<AppCtx>, agent_uid: &str, agent_name: &str) {
 
 fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
   let (action, dlg_kind) = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     (st.dlg_action.clone(), st.dlg.kind)
   };
   // 群成员多选（新群）确认
   if dlg_kind == 5 {
     let (name, members) = {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let mut members: Vec<Value> = Vec::new();
       for key in &st.group_pick_selected {
         let (_, pid, uuid) = split_slot_key(key);
@@ -9995,7 +10348,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       return;
     }
     {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState::default();
       st.dlg_action = DlgAction::None;
     }
@@ -10015,7 +10368,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
           run_cmd_snapshot(ctx, "remove_account", json!({ "providerId": pid, "uuid": uuid }));
         }
       }
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.batch_mode = false;
       st.checked.clear();
     }
@@ -10026,7 +10379,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
         None => return,
       };
       let new_members: Option<Vec<Value>> = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         let Some(g) = snap_group(snap, &gid) else { return };
         let members = g.get("members").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -10039,7 +10392,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       };
       if let Some(ms) = new_members {
         let name = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.snapshot.as_ref().and_then(|sn| snap_group(sn, &gid)).map(|g| jstr(g, "name").to_string()).unwrap_or_default()
         };
         run_cmd_snapshot(ctx, "update_group_chat", json!({ "groupId": gid, "name": name, "members": ms }));
@@ -10066,7 +10419,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
         }
         _ => {}
       }
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       for s in 0..4 {
         st.multi_checked[s].clear();
         st.multi_mode[s] = false;
@@ -10088,8 +10441,8 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
     }
     DlgAction::AddAccount(pid) => {
       let alias = input.trim().to_string();
-      let short = ctx.state.lock().unwrap().snapshot.clone().map(|s| provider_short(&s, &pid)).unwrap_or_default();
-      let mut st = ctx.state.lock().unwrap();
+      let short = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone().map(|s| provider_short(&s, &pid)).unwrap_or_default();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState {
         kind: 2,
         title: format!("新增 {short} 账号 · 代理"),
@@ -10137,7 +10490,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
               Ok(v) => {
                 let info = format_kernel_status(&v);
                 set_setup_status(ctx, &format!("指纹内核安装完成：{info}"));
-                ctx.state.lock().unwrap().kernel_info = info;
+                ctx.state.lock().unwrap_or_else(|e| e.into_inner()).kernel_info = info;
               }
               Err(e) => set_setup_status(ctx, &format!("安装内核失败：{}", e.chars().take(140).collect::<String>())),
             }
@@ -10228,7 +10581,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
     DlgAction::AccountEditField(pid, uuid, field) => {
       let val = input.trim().to_string();
       close_dlg(ctx);
-      let snap = ctx.state.lock().unwrap().snapshot.clone().unwrap_or(Value::Null);
+      let snap = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone().unwrap_or(Value::Null);
       let Some(acc) = snap_account(&snap, &pid, &uuid).cloned() else { return };
       let alias = acc.get("alias").and_then(Value::as_str).unwrap_or("").to_string();
       let proxy_url = acc.get("proxyUrl").and_then(Value::as_str).unwrap_or("").to_string();
@@ -10321,7 +10674,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       // 进入成员多选
       let items: Vec<DlgItem> = {
         let snap = {
-          let st = ctx.state.lock().unwrap();
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.snapshot.clone()
         };
         let Some(snap) = snap else { return };
@@ -10347,7 +10700,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
               .collect()
           })
           .unwrap_or_default();
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.group_new_name = name.clone();
         st.group_pick_selected.clear();
         st.group_pick = list.iter().map(|it| {
@@ -10359,7 +10712,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
         }).collect();
         list
       };
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState {
         kind: 5,
         title: format!("选择群成员 · {name}"),
@@ -10376,7 +10729,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
         toast(ctx, "请输入站点名称");
         return;
       }
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState {
         kind: 2,
         title: "新增自定义平台".into(),
@@ -10409,11 +10762,11 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       } else {
         format!("glyph:{}", raw.chars().take(4).collect::<String>())
       };
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.prefs.cue_avatars.insert(agent_key, pref);
       st.prefs_dirty = true;
       drop(st);
-      ctx.state.lock().unwrap().persist(&ctx.app_data_dir);
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).persist(&ctx.app_data_dir);
       refresh_now(ctx);
     }
     DlgAction::CueNewAgent(uuid) => {
@@ -10438,7 +10791,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
     DlgAction::ProtoFontCustom => {
       let name = input.trim().to_string();
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.prefs.proto_font_custom = Some(name);
         st.prefs.proto_font_family = Some("custom".into());
         st.prefs_dirty = true;
@@ -10459,7 +10812,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       run_cmd(&ctx2, "send_pickle_sms_code", json!({ "uuid": uuid2, "phone": phone2 }), move |ctx, res| match res {
         Ok(v) => {
           let msg = v.get("message").and_then(Value::as_str).unwrap_or("验证码已发送").to_string();
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.dlg = DialogState {
             kind: 2,
             title: "输入 Pickle 短信验证码".into(),
@@ -10493,7 +10846,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       run_cmd(ctx, "verify_pickle_invite", json!({ "uuid": uuid, "input": raw }), move |ctx, res| match res {
         Ok(v) => {
           let text: String = v.to_string().chars().take(300).collect();
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.dlg = DialogState { kind: 1, title: "Pickle 邀请验证结果".into(), text, ok_text: "知道了".into(), ..Default::default() };
           st.dlg_action = DlgAction::None;
           drop(st);
@@ -10518,7 +10871,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
         return;
       }
       let pool = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.snapshot
           .as_ref()
           .and_then(|sn| sn.get("proxyPools").and_then(Value::as_array))
@@ -10595,7 +10948,7 @@ fn cache_cat_label(cat: &str) -> &'static str {
 /// 其他二进制提示不支持内嵌预览（点「保存 / 分享」用系统应用打开）。
 fn open_media_cache_preview(ctx: &Arc<AppCtx>, filename: &str) {
   let (cat, size, mime) = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let it = st.cache_files.iter().find(|x| jstr(x, "filename") == filename).cloned().unwrap_or(Value::Null);
     (
       jstr(&it, "category").to_string(),
@@ -10609,7 +10962,7 @@ fn open_media_cache_preview(ctx: &Arc<AppCtx>, filename: &str) {
   };
   let mime_show = if mime.is_empty() { "-".to_string() } else { mime };
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.cache_preview_file = filename.to_string();
     st.cache_preview_text = "正在读取缓存文件…".to_string();
     st.cache_preview_img_path = None;
@@ -10632,7 +10985,7 @@ fn open_media_cache_preview(ctx: &Arc<AppCtx>, filename: &str) {
     move |ctx, res| {
       // 用户可能已关掉弹窗或点了别的文件：只在仍预览同一个文件时写入
       let still = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg.kind == 9 && st.cache_preview_file == fname
       };
       if !still {
@@ -10664,7 +11017,7 @@ fn open_media_cache_preview(ctx: &Arc<AppCtx>, filename: &str) {
             let p = ctx.app_data_dir.join(format!("cache-preview-{}.{ext}", now_ms()));
             if std::fs::write(&p, &bytes).is_ok() {
               let old = {
-                let mut st = ctx.state.lock().unwrap();
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 let old = std::mem::replace(&mut st.cache_preview_img_path, Some(p));
                 st.cache_preview_text.clear();
                 old
@@ -10673,7 +11026,7 @@ fn open_media_cache_preview(ctx: &Arc<AppCtx>, filename: &str) {
                 let _ = std::fs::remove_file(old);
               }
             } else {
-              ctx.state.lock().unwrap().cache_preview_text = "预览图片写入临时文件失败，请点「保存 / 分享」".to_string();
+              ctx.state.lock().unwrap_or_else(|e| e.into_inner()).cache_preview_text = "预览图片写入临时文件失败，请点「保存 / 分享」".to_string();
             }
           } else if let Some(t) = text_content {
             let clipped = if t.chars().count() > 200000 {
@@ -10681,21 +11034,21 @@ fn open_media_cache_preview(ctx: &Arc<AppCtx>, filename: &str) {
             } else {
               t
             };
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.cache_preview_img_path = None;
             st.cache_preview_text = clipped;
           } else if let Ok(t) = String::from_utf8(bytes) {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.cache_preview_img_path = None;
             st.cache_preview_text = t;
           } else {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.cache_preview_img_path = None;
             st.cache_preview_text = "该文件类型不支持内嵌预览，可点下方「保存 / 分享」用系统应用打开。".to_string();
           }
         }
         Err(e) => {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.cache_preview_img_path = None;
           st.cache_preview_text = format!("读取缓存文件失败：{}", e.chars().take(160).collect::<String>());
         }
@@ -10706,7 +11059,7 @@ fn open_media_cache_preview(ctx: &Arc<AppCtx>, filename: &str) {
 }
 
 fn close_dlg(ctx: &Arc<AppCtx>) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   if st.dlg.kind == 9 {
     // 关闭预览弹窗时释放内存里的预览文本 / 图片
     st.cache_preview_text.clear();
@@ -10720,7 +11073,7 @@ fn close_dlg(ctx: &Arc<AppCtx>) {
 }
 
 fn open_auth_menu(ctx: &Arc<AppCtx>, pid: &str, uuid: &str) {
-  let short = ctx.state.lock().unwrap().snapshot.clone().map(|s| provider_short(&s, pid)).unwrap_or_default();
+  let short = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone().map(|s| provider_short(&s, pid)).unwrap_or_default();
   let mk = |id: &str, label: &str, sub: &str, danger: bool| DlgItem {
     id: SharedString::from(id.to_string()),
     label: SharedString::from(label.to_string()),
@@ -10759,7 +11112,7 @@ fn open_auth_menu(ctx: &Arc<AppCtx>, pid: &str, uuid: &str) {
     _ => {}
   }
   items.push(mk("logout", "退出登录", "清除该账号登录态（保留账号与数据）", true));
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.dlg = DialogState {
     kind: 3,
     title: format!("{short} 授权登录 · {pid}"),
@@ -10774,7 +11127,7 @@ fn open_auth_menu(ctx: &Arc<AppCtx>, pid: &str, uuid: &str) {
 
 fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
   let (dlg_kind, dlg_action) = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     (st.dlg.kind, st.dlg_action.clone())
   };
   match &dlg_action {
@@ -10785,7 +11138,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     }
     DlgAction::PoolEditor(pid) if action == "toggle" => {
       let idx = id.parse::<usize>().ok();
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let Some(i) = idx else { return };
       let turning_on = st.dlg.items.get(i).map(|x| !x.checked).unwrap_or(false);
       if turning_on {
@@ -10811,7 +11164,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
       let uid = id.to_string();
       let (pid, uuid) = ("cue".to_string(), uuid.clone());
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = st.snapshot.clone().unwrap_or(Value::Null);
         let mut name = uid.clone();
         let mut ch = false;
@@ -10844,7 +11197,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     }
     DlgAction::CueAgentPick(_, _) if action == "pick" => {
       let label = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg.items.iter().find(|it| it.id == id).map(|it| it.label.to_string()).unwrap_or_default()
       };
       close_dlg(ctx);
@@ -10859,7 +11212,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
         Ok(v) => {
           let ov = v.get("overrides").cloned().unwrap_or(json!({}));
           let pretty = serde_json::to_string_pretty(&ov).unwrap_or_else(|_| "{}".into());
-          ctx.state.lock().unwrap().setup_inputs.insert("ui_json".into(), pretty);
+          ctx.state.lock().unwrap_or_else(|e| e.into_inner()).setup_inputs.insert("ui_json".into(), pretty);
           set_setup_status(ctx, "已读取模板到界面样式 JSON（点「仅保存」或「保存并应用到全部账号」生效）");
         }
         Err(e) => set_setup_status(ctx, &format!("读取模板失败：{}", e.chars().take(140).collect::<String>())),
@@ -10869,7 +11222,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     DlgAction::ProtoFontPick if action == "pick" => {
       let fid = id.to_string();
       if fid == "custom" {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let cur = st.prefs.proto_font_custom.clone().unwrap_or_default();
         st.dlg = DialogState {
           kind: 2,
@@ -10885,7 +11238,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
         return;
       }
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.prefs.proto_font_family = Some(fid);
         st.prefs_dirty = true;
       }
@@ -10894,7 +11247,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     }
     DlgAction::ProtoSizePick if action == "pick" => {
       if let Ok(n) = id.parse::<u8>() {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.prefs.proto_font_size = Some(n.clamp(12, 24));
         st.prefs_dirty = true;
       }
@@ -10903,7 +11256,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     }
     DlgAction::SoundPick if action == "pick" => {
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.setup_inputs.insert("set_sound_preset".to_string(), id.to_string());
         st.prefs.sound_preset = Some(id.to_string());
         st.prefs_dirty = true;
@@ -10926,7 +11279,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     }
     DlgAction::AccountEdit(pid, uuid) if action == "pick" && id == "proxy_test" => {
       let (proxy_url, pool_id, pool_node, via_relay, acc_uuid) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         let Some(acc) = snap_account(snap, &pid, &uuid) else { return };
         (
@@ -10972,14 +11325,14 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     }
     DlgAction::AccountEdit(pid, uuid) if action == "pick" && id == "fp_copy" => {
       let fp = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         snap_account(snap, &pid, &uuid).map(|a| {
           jstr(a, "fpSeed").to_string()
         }).unwrap_or_default()
       };
       let (label, cur) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st
           .dlg
           .items
@@ -10996,7 +11349,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     }
     DlgAction::AccountEdit(pid, uuid) if action == "pick" => {
       let (label, cur) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st
           .dlg
           .items
@@ -11006,7 +11359,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
           .unwrap_or((id.to_string(), String::new()))
       };
       let cur = if cur == "（未设置）" { String::new() } else { cur };
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState {
         kind: 2,
         title: format!("修改 · {label}"),
@@ -11033,7 +11386,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     }
     DlgAction::GroupWorkflow(gid) if action == "pick" => {
       let mode = id.to_string();
-      let snap = ctx.state.lock().unwrap().snapshot.clone().unwrap_or(Value::Null);
+      let snap = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone().unwrap_or(Value::Null);
       let g = snap_group(&snap, gid).cloned().unwrap_or(Value::Null);
       let max_hops = g.get("maxRelayHops").and_then(Value::as_u64).unwrap_or(6).min(255) as u8;
       let max_revisits = g.get("maxRevisitsPerMember").and_then(Value::as_u64).unwrap_or(2).min(255) as u8;
@@ -11068,7 +11421,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
       let pid_c = pid.clone();
       match action {
         "pkl_sms" => {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.dlg = DialogState {
             kind: 2,
             title: "Pickle 短信登录 · 输入手机号".into(),
@@ -11082,7 +11435,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
           refresh_now(ctx);
         }
         "pkl_invite" => {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.dlg = DialogState {
             kind: 2,
             title: "Pickle 邀请验证".into(),
@@ -11119,7 +11472,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
               } else {
                 items.push(DlgItem { id: "raw".into(), label: "请求头预览".into(), sub: SharedString::from(v.to_string().chars().take(600).collect::<String>()), glyph: SharedString::default(), color: avatar_color("pickle"), removable: false, checked: false, danger: false });
               }
-              let mut st = ctx.state.lock().unwrap();
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
               st.dlg = DialogState { kind: 3, title: "Pickle 生效请求头（实时预览）".into(), hint: "UA 动态对齐官方 App 版本；含 moltskin 的 UA / 头值一律被核心拒绝。点空白关闭。".into(), items, ..Default::default() };
               st.dlg_action = DlgAction::PickleHeadersView(uuid_h.clone());
               drop(st);
@@ -11129,7 +11482,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
           });
         }
         "pkl_headers_edit" => {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.dlg = DialogState {
             kind: 2,
             title: "编辑 Pickle 自定义请求头".into(),
@@ -11185,7 +11538,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
             "dot" => ("dot", "粘贴回调 URL / OpenAI Token", "示例：http://localhost:1455/auth/callback?code=..."),
             _ => ("cookie", "粘贴 Cookie", "Header / JSON / Netscape 均可"),
           };
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.dlg = DialogState {
             kind: 2,
             title: title.into(),
@@ -11234,7 +11587,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
       let uuid = parts.next().unwrap_or("");
       account_key(pid, uuid)
     };
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let mut now_selected = false;
     if st.group_pick_selected.contains(&key) {
       st.group_pick_selected.remove(&key);
@@ -11266,7 +11619,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
         None => return,
       };
       let (name, new_members) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(snap) = st.snapshot.as_ref() else { return };
         let Some(g) = snap_group(snap, &gid) else { return };
         let members: Vec<Value> = g.get("members").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -11298,7 +11651,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
 // 发送消息 / 附件
 // ---------------------------------------------------------------------------
 fn add_pending_attachments(ctx: &Arc<AppCtx>, slot: usize, mut new_atts: Vec<PendingAtt>) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   for a in new_atts.drain(..) {
     if st.attachments[slot].len() >= 6 {
       toast_on_ui(ctx, "最多添加 6 个附件");
@@ -11495,7 +11848,7 @@ fn read_files_as_attachments(paths: Vec<PathBuf>) -> (Vec<PendingAtt>, Vec<Strin
 fn send_message(ctx: &Arc<AppCtx>, slot: usize, text: &str) {
   // IX-22 submitGate：附件仍在读取 → 记住待发送文本，读完后自动发送（防重复点击）
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let reading = st.attachments[slot].iter().any(|x| x.kind == "reading");
     if reading {
       st.pending_send[slot] = Some(text.to_string());
@@ -11506,7 +11859,7 @@ fn send_message(ctx: &Arc<AppCtx>, slot: usize, text: &str) {
     }
   }
   let (key, quote, atts, draft_cleared) = {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(key) = st.slots[slot].clone() else { return };
     let text_trim = text.trim();
     let atts: Vec<PendingAtt> = st.attachments[slot].drain(..).collect();
@@ -11557,7 +11910,7 @@ fn send_message(ctx: &Arc<AppCtx>, slot: usize, text: &str) {
   // IX-23 乐观上屏：先插入我方气泡 + 思考中占位，正式快照回显后自动移除；失败回滚草稿与附件
   let opt_id = format!("optim-{}", now_ms());
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.optimistic.entry(key.clone()).or_default().push(Optimistic {
       id: opt_id.clone(),
       content: content.clone(),
@@ -11608,7 +11961,7 @@ fn run_send_with_rollback(ctx: &Arc<AppCtx>, cmd: &'static str, args: Value, key
       Err(e) => {
         let msg = e.chars().take(120).collect::<String>();
         {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           if let Some(list) = st.optimistic.get_mut(&key) {
             list.retain(|o| o.id != opt_id);
             if list.is_empty() {
@@ -11647,7 +12000,7 @@ pub fn play_notify_sound(preset: &str) {
 /// `ai-reply-notify` 事件：本地消息提醒 / 提示音开关打开时播放提示音（与 v39.7.5 store.ts 一致）
 pub fn handle_ai_reply_notify(ctx: &Arc<AppCtx>, payload: &Value) {
   let (local_on, notify_on, sound_on, preset, hide_detail) = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let s = st.snapshot.as_ref().and_then(|sn| sn.get("settings")).cloned().unwrap_or(Value::Null);
     let preset = sound_preset_of(&st, &s);
     (
@@ -11679,7 +12032,7 @@ pub fn handle_ai_reply_notify(ctx: &Arc<AppCtx>, payload: &Value) {
   let uuid = jstr(payload, "accountUuid").to_string();
   let gid = jstr(payload, "groupId").to_string();
   let (conv_name, body_snip) = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let snap = st.snapshot.clone().unwrap_or(Value::Null);
     let name = if !gid.is_empty() {
       snap_group(&snap, &gid).map(|g| jstr(g, "name").to_string()).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "群聊".to_string())
@@ -11717,7 +12070,7 @@ pub fn handle_ai_reply_notify(ctx: &Arc<AppCtx>, payload: &Value) {
     (name, snip)
   };
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.notify_batch.push((conv_name, body_snip));
     if st.notify_armed {
       return;
@@ -11729,7 +12082,7 @@ pub fn handle_ai_reply_notify(ctx: &Arc<AppCtx>, payload: &Value) {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let _ = slint::invoke_from_event_loop(move || {
       let (batch, skip) = {
-        let mut st = ctx2.state.lock().unwrap();
+        let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
         st.notify_armed = false;
         let b = std::mem::take(&mut st.notify_batch);
         let skip = st.notify_last.map(|t| t.elapsed() < Duration::from_millis(1200)).unwrap_or(false);
@@ -11804,7 +12157,7 @@ pub fn on_stream_text(ctx: &Arc<AppCtx>, payload: &Value) {
     return;
   }
   let due = {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if !st.stream.contains_key(&msg_id) {
       st.stream_keys.push(msg_id.clone());
     }
@@ -11842,7 +12195,7 @@ pub fn on_snapshot_event(ctx: &Arc<AppCtx>, payload: Value) {
     payload
   };
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.boot_loading = false;
     st.boot_error.clear();
   }
@@ -11856,7 +12209,7 @@ pub fn push_app_toast(ctx: &Arc<AppCtx>, msg: &str) {
   let ctx2 = Arc::clone(ctx);
   let _ = slint::invoke_from_event_loop(move || {
     {
-      let mut st = ctx2.state.lock().unwrap();
+      let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
       // V1.1.3：同一条错误 1.5s 内重复到达不再重置计时（避免键入/刷新时同一条提示闪跳）
       if let Some((prev, at)) = &st.app_toast {
         if prev == &m && at.elapsed() < Duration::from_millis(1500) {
@@ -11881,7 +12234,7 @@ pub fn refresh_latencies(ctx: &Arc<AppCtx>) {
   run_cmd(ctx, "get_account_proxy_latencies", json!({ "force": false }), move |ctx, res| {
     if let Ok(v) = res {
       if let Some(arr) = v.as_array() {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         for it in arr {
           let pid = jstr(it, "providerId");
           let uuid = jstr(it, "uuid");
@@ -11906,7 +12259,7 @@ pub fn handle_notification_open(ctx: &Arc<AppCtx>, payload: &Value) {
   if key.is_empty() {
     return;
   }
-  let slot = ctx.state.lock().unwrap().active_slot.min(3);
+  let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot.min(3);
   open_key_in_slot(ctx, slot, &key);
 }
 
@@ -11926,7 +12279,7 @@ pub fn on_fp_running(ctx: &Arc<AppCtx>, payload: &Value) {
   let mut newly_running: Vec<String> = Vec::new();
   if let Some(arr) = payload.get("uuids").and_then(Value::as_array) {
     let set: HashSet<String> = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     for u in &set {
       if !st.fp_running.contains(u) {
         newly_running.push(u.clone());
@@ -11950,7 +12303,7 @@ pub fn tick_ui(ctx: &Arc<AppCtx>) {
   // 250ms 节拍：清理过期 toast、持久化 dirty 偏好
   let mut changed = false;
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, at)) = &st.toast {
       if at.elapsed() >= Duration::from_millis(1400) {
         st.toast = None;
@@ -12080,6 +12433,30 @@ fn cloud_pass(st: &AppState, snap: &Value, key: &str) -> String {
     .to_string()
 }
 
+/// V1.1.4：同步内容 10 项勾选位图（bit0=文字, bit1..9=图片/视频/音频/Word/PPT/Excel/PDF/压缩包/其他附件）
+fn sync_flags_of(st: &AppState, snap: &Value) -> i32 {
+  let content = snap.pointer("/settings/cfSync/content").cloned().unwrap_or(Value::Null);
+  let chat_media_on = content.get("chatMedia").and_then(Value::as_bool).unwrap_or(true);
+  let kinds = content.get("chatMediaKinds").cloned().unwrap_or(Value::Null);
+  let chat_text_on = st
+    .setup_toggles
+    .get("cfc:chatText")
+    .copied()
+    .unwrap_or_else(|| content.get("chatText").and_then(Value::as_bool).unwrap_or(true));
+  let mut flags: i32 = if chat_text_on { 1 } else { 0 };
+  for (i, (k, _)) in PROTO_SYNC_MEDIA_KINDS.iter().enumerate() {
+    let on = st
+      .setup_toggles
+      .get(&format!("cfc:{k}"))
+      .copied()
+      .unwrap_or_else(|| chat_media_on && kinds.get(*k).and_then(Value::as_bool).unwrap_or(true));
+    if on {
+      flags |= 1 << (i + 1);
+    }
+  }
+  flags
+}
+
 fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   let mut r: Vec<SetupRow> = Vec::new();
   let cf = snap.get("cfSyncStatus").cloned().unwrap_or(Value::Null);
@@ -12133,11 +12510,7 @@ fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
       sel_count += 1;
     }
   }
-  r.push(srow_g("cf", 1, "", "", &format!("同步内容（已选 {sel_count}/10 项，推送 / 拉取共用）"), "", false, false));
-  r.push(srow_g("cf", 8, "cfc:chatText", "文字", "协议聊天记录的纯文字消息（单聊 / 群聊）", "", chat_text_on, false));
-  for &(k, label) in PROTO_SYNC_MEDIA_KINDS {
-    r.push(srow_g("cf", 8, &format!("cfc:{k}"), label, "", "", kind_on(k), false));
-  }
+  r.push(srow_g("cf", 1, "", "", &format!("同步内容（已选 {sel_count}/10 项，推送 / 拉取共用）：下方 2×5 网格勾选"), "", false, false));
   r.push(srow_g("cf", 1, "", "", "填 Worker 地址 + 房间加密口令：内容 AES-256-GCM 加密后按 2MB 分段实时互通，Windows 与手机填同一个口令即可。", "", false, false));
   r.push(srow_g("cf", 5, "cf_url", "Worker 地址", "", st.setup_inputs.get("cf_url").map(|s| s.as_str()).unwrap_or(""), false, false));
   r.push(srow_g("cf", 5, "cf_pass", "房间加密口令", "", st.setup_inputs.get("cf_pass").map(|s| s.as_str()).unwrap_or(""), false, false));
@@ -12164,10 +12537,10 @@ fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("gdrive", 5, "gd_pass", "同步加密口令（至少 10 个字符）", "", "", false, false));
   r.push(srow_g("gdrive", 2, "gd_inc_proxy", "包含代理配置", "上传 / 拉取包含代理与代理池配置", "", tog("gd_inc_proxy", true), false));
   r.push(srow_g("gdrive", 2, "gd_inc_full", "包含完整配置", "上传 / 拉取包含完整浏览器环境配置", "", tog("gd_inc_full", true), false));
-  r.push(srow_g("gdrive", 7, "gd_oauth", "浏览器授权登录 Google Drive", "", "", false, false));
+  r.push(srow_g("gdrive", 4, "gd_oauth", "浏览器授权登录 Google Drive", "", "", false, false));
   r.push(srow_g("gdrive", 4, "gd_save", "保存云盘同步配置", "", "", false, false));
-  r.push(srow_g("gdrive", 7, "gd_push", "上传到谷歌云盘", "", "", false, false));
-  r.push(srow_g("gdrive", 7, "gd_pull", "从谷歌云盘拉取并合并", "", "", false, false));
+  r.push(srow_g("gdrive", 4, "gd_push", "上传到谷歌云盘", "", "", false, false));
+  r.push(srow_g("gdrive", 4, "gd_pull", "从谷歌云盘拉取并合并", "", "", false, false));
   r.push(srow_g("gdrive", 4, "gd_test", "测试连接", "", "", false, false));
   let wd_status = wd.get("lastSyncStatus").and_then(Value::as_str).unwrap_or("");
   if !wd_status.is_empty() {
@@ -12261,7 +12634,7 @@ fn count_json_keys(raw: &str) -> usize {
 
 fn load_kernel_extra(ctx: &Arc<AppCtx>) {
   let go = {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.ui_prefs_loaded {
       false
     } else {
@@ -12275,7 +12648,7 @@ fn load_kernel_extra(ctx: &Arc<AppCtx>) {
   let ctx2 = Arc::clone(ctx);
   run_cmd(&ctx2, "get_fp_window_layout_pref", json!({}), move |ctx, res| {
     if let Ok(v) = res {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.win_layout = Some(v.clone());
       st.setup_toggles.insert("kn_win_force".into(), v.get("forceLayout").and_then(Value::as_bool).unwrap_or(true));
       st.setup_toggles.insert("kn_win_stagger".into(), v.get("stagger").and_then(Value::as_bool).unwrap_or(true));
@@ -12293,7 +12666,7 @@ fn load_kernel_extra(ctx: &Arc<AppCtx>) {
     if let Ok(v) = res {
       let overrides = v.get("overrides").cloned().unwrap_or(json!({}));
       let pretty = serde_json::to_string_pretty(&overrides).unwrap_or_else(|_| "{}".to_string());
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.setup_inputs.insert("ui_json".into(), pretty);
       let has_quick = overrides.get("tab_search.pinned_to_tabstrip").and_then(Value::as_bool) == Some(false);
       st.setup_toggles.insert("ui_quick_toggle".into(), has_quick);
@@ -12325,76 +12698,79 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
     .unwrap_or_else(|| "经典嘀".to_string());
 
   // ================= 常规 =================
-  r.push(srow_g("general", 0, "hdr", "常规设置", "", "", false, false));
-  r.push(srow_g("general", 2, "set_min_tray", "关闭主窗口时最小化到系统托盘", "", "", flag("minimizeToTray", "set_min_tray", true), false));
-  r.push(srow_g("general", 2, "set_prevent_sleep", "防止电脑休眠（运行期间保持系统唤醒）", "", "", flag("preventSleep", "set_prevent_sleep", false), false));
+  // V1.1.4：按 v39.7.5 GeneralPane 分组（界面与语言 / 消息提醒 / 系统与托盘），无意义折叠壳全部去掉
+  r.push(srow_g("general", 0, "grp_general_ui", "界面与语言", "", "", false, false));
+  r.push(srow_g("general", 23, "seg_lang", "界面语言", "", &lang_now, false, false));
+  r.push(srow_g("general", 23, "seg_zoom", "界面缩放", "", &zoom_now, false, false));
+  r.push(srow_g("general", 5, "set_shortcut", "全局呼出 / 隐藏快捷键", "", st.setup_inputs.get("set_shortcut").cloned().unwrap_or_else(|| sval("globalShortcut", "")).as_str(), false, false));
+  r.push(srow_g("general", 5, "set_download_dir", "文件下载位置（留空 = 系统默认下载目录）", "", st.setup_inputs.get("set_download_dir").cloned().unwrap_or_else(|| sval("downloadDirectory", "")).as_str(), false, false));
+  r.push(srow_g("general", 4, "set_pick_dir", "选择下载文件夹…", "", "", false, false));
+  r.push(srow_g("general", 4, "set_reset_dir", "恢复默认下载目录", "", "", false, false));
+
+  r.push(srow_g("general", 0, "grp_general_notify", "消息提醒与提示音", "", "", false, false));
   r.push(srow_g("general", 2, "set_local_notify", "本地消息提醒（回复到达本地提示 / 通知）", "", "", flag("localReplyNotifyEnabled", "set_local_notify", true), false));
   r.push(srow_g("general", 2, "set_reply_notify", "消息提醒：本地通知", "", "", flag("replyNotificationEnabled", "set_reply_notify", true), false));
   r.push(srow_g("general", 2, "set_notify_bg", "仅后台时弹通知", "", "", flag("notifyOnlyWhenBackground", "set_notify_bg", false), false));
-  r.push(srow_g("general", 2, "set_notify_hide", "隐藏通知内容（通知只显示「发来一条新消息」）", "", "", flag("", "set_notify_hide", false), false));
-  r.push(srow_g("general", 2, "set_sound_on", "收到回复时播放提示音", "", "", flag("replySoundEnabled", "set_sound_on", true), false));
+  r.push(srow_g("general", 2, "set_notify_hide", "隐藏通知内容（类似微信）", "开启后通知只显示发件人/账号名，正文固定为「发来一条新消息」", "", flag("", "set_notify_hide", false), false));
+  r.push(srow_g("general", 2, "set_sound_on", "收到回复时播放提示音", "选择 AI 回复到达时的提示音音色，切换后立即生效", "", flag("replySoundEnabled", "set_sound_on", true), false));
   r.push(srow_g("general", 4, "sound_pick", "提示音音色", "", &sound_preset_label, false, false));
   r.push(srow_g("general", 4, "sound_test", "试听当前提示音", "", "", false, false));
+
+  r.push(srow_g("general", 0, "grp_general_sys", "系统与托盘", "", "", false, false));
+  r.push(srow_g("general", 2, "set_min_tray", "关闭主窗口时最小化到系统托盘", "", "", flag("minimizeToTray", "set_min_tray", true), false));
+  r.push(srow_g("general", 2, "set_prevent_sleep", "防止电脑休眠（运行期间保持系统唤醒）", "", "", flag("preventSleep", "set_prevent_sleep", false), false));
   r.push(srow_g("general", 2, "set_proto_transport", "启用内置协议传输（纯协议收发，不依赖网页）", "", "", flag("enableProtocolTransport", "set_proto_transport", true), false));
-  r.push(srow_g("general", 5, "set_shortcut", "全局呼出 / 隐藏快捷键", "", st.setup_inputs.get("set_shortcut").cloned().unwrap_or_else(|| sval("globalShortcut", "")).as_str(), false, false));
   let shortcut_note = if jb(snap, "globalShortcutActive") {
     format!("快捷键已注册生效 · 语言 {} · 主题 {}", lang_now, st.prefs.theme.clone().unwrap_or_else(|| "light".into()))
   } else {
     format!("快捷键未注册：{}", snap.get("globalShortcutError").and_then(Value::as_str).unwrap_or("（保存后生效）"))
   };
   r.push(srow_g("general", 3, "set_status", "当前状态", "", &shortcut_note, false, false));
-  r.push(srow_g("general", 4, "lang_zh", "界面语言：简体中文", "", if lang_now == "zh-CN" { "当前" } else { "" }, false, lang_now == "zh-CN"));
-  r.push(srow_g("general", 4, "lang_en", "界面语言：English", "", if lang_now != "zh-CN" { "当前" } else { "" }, false, lang_now != "zh-CN"));
-  r.push(srow_g("general", 4, "set_zoom_80", "界面缩放 80%", "", if zoom_now == "80" { "当前" } else { "" }, false, false));
-  r.push(srow_g("general", 4, "set_zoom_90", "界面缩放 90%", "", if zoom_now == "90" { "当前" } else { "" }, false, false));
-  r.push(srow_g("general", 4, "set_zoom_100", "界面缩放 100%", "", if zoom_now == "100" { "当前" } else { "" }, false, false));
-  r.push(srow_g("general", 4, "set_zoom_110", "界面缩放 110%", "", if zoom_now == "110" { "当前" } else { "" }, false, false));
-  r.push(srow_g("general", 4, "set_zoom_125", "界面缩放 125%", "", if zoom_now == "125" { "当前" } else { "" }, false, false));
-  r.push(srow_g("general", 5, "set_download_dir", "文件下载位置（留空 = 系统默认下载目录）", "", st.setup_inputs.get("set_download_dir").cloned().unwrap_or_else(|| sval("downloadDirectory", "")).as_str(), false, false));
-  r.push(srow_g("general", 4, "set_pick_dir", "选择下载文件夹…", "", "", false, false));
-  r.push(srow_g("general", 4, "set_reset_dir", "恢复默认下载目录", "", "", false, false));
   r.push(srow_g("general", 7, "set_save", "保存设置（写入并生效）", "", "", false, false));
 
-  // ================= 外观与聊天字体 =================
-  r.push(srow_g("appearance", 0, "hdr", "外观与协议聊天字体", "", "", false, false));
-  r.push(srow_g("appearance", 10, "proto_preview", "你好，这是协议聊天的字体预览。The quick brown fox jumps over the lazy dog 0123456789", "", "", false, false));
+  // ================= 外观 =================
   let dark_now = st.prefs.theme.as_deref() == Some("dark");
-  r.push(srow_g("appearance", 4, "set_theme_light", "浅色主题", "", if !dark_now { "当前" } else { "" }, false, false));
-  r.push(srow_g("appearance", 4, "set_theme_dark", "深色主题", "", if dark_now { "当前" } else { "" }, false, false));
+  r.push(srow_g("appearance", 0, "grp_appearance_theme", "外观主题", "", "", false, false));
+  r.push(srow_g("appearance", 23, "seg_theme", "主题", "macOS 风格极简界面：纯实底不透明（零毛玻璃），浅色 / 深色两套配色。", if dark_now { "dark" } else { "light" }, false, false));
+  r.push(srow_g("appearance", 0, "grp_appearance_dock", "底部 Dock", "", "", false, false));
   r.push(srow_g("appearance", 2, "set_show_dock", "显示底部 Dock", "关闭后为聊天与分屏腾出更多高度（设置入口在左侧竖栏）", "", st.prefs.show_dock.unwrap_or(true), false));
+  r.push(srow_g("appearance", 0, "grp_appearance_font", "协议聊天字体格式与字号", "", "", false, false));
+  r.push(srow_g("appearance", 10, "proto_preview", "你好，这是协议聊天的字体预览。The quick brown fox jumps over the lazy dog 0123456789", "", "", false, false));
   r.push(srow_g("appearance", 4, "proto_font_pick", "协议聊天字体", "作用于协议聊天 / 群聊所有气泡正文（对齐 v39.7.5 15 种预设 + 自定义字体）", &proto_font_family_label(st), false, false));
   r.push(srow_g("appearance", 4, "proto_size_pick", "协议聊天字号", "12 – 24px（默认 14px）", &format!("{}px", proto_font_size_clamped(st)), false, false));
-  // V1.1.3：删除冗余的「字号 −1 / +1（步进 26×26）」两行（上方滑块 + −/+ 已足够）
 
   // ================= 电脑指纹内核 =================
-  r.push(srow_g("kernel", 0, "hdr", "电脑指纹内核管理（v115 / v118 / v120 等）", "", "", false, false));
+  r.push(srow_g("kernel", 0, "grp_kernel_current", "当前内核", "", "", false, false));
   let kinfo = if st.kernel_info.is_empty() { "点下方「检查当前内核状态」读取".to_string() } else { st.kernel_info.clone() };
   r.push(srow_g("kernel", 3, "kn_info", "当前内核", "", &kinfo, false, false));
   r.push(srow_g("kernel", 4, "kn_status", "检查当前内核状态", "", "", false, false));
-  r.push(srow_g("kernel", 7, "kn_list", "切换 / 替换内核（扫描已安装内核）", "", "", false, false));
-  r.push(srow_g("kernel", 4, "kn_install", "自动下载指纹内核", "", "", false, false));
+  r.push(srow_g("kernel", 0, "grp_kernel_switch", "切换 / 替换内核", "", "", false, false));
+  r.push(srow_g("kernel", 4, "kn_list", "扫描已安装内核", "", "", false, false));
+  r.push(srow_g("kernel", 7, "kn_install", "自动下载指纹内核", "", "", false, false));
   r.push(srow_g("kernel", 4, "kn_import", "手动导入内核 zip", "", "", false, false));
   r.push(srow_g("kernel", 4, "kn_check", "检查内核更新", "", "", false, false));
   r.push(srow_g("kernel", 4, "kn_update_install", "下载并安装已发现的内核更新", "", "", false, false));
+  r.push(srow_g("kernel", 0, "grp_kernel_clean", "内核清理与维护", "", "", false, false));
   r.push(srow_g("kernel", 4, "kn_cache", "一键清内核缓存", "", "", false, false));
-  // UI-31：窗口布局子卡（wl-grid / wl-row / wl-num）
+  r.push(srow_g("kernel", 4, "kn_old_scan", "扫描旧内核残留", "", "", false, false));
+  r.push(srow_g("kernel", 6, "kn_old_remove", "一键清理旧内核", "", "", false, false));
+  // 默认窗口位置与大小（v39.7.5 KernelModal：强制排布 / 宽高 / 起始位置 / 多窗阶梯错位）
   let tog_k = |id: &str, def: bool| -> bool { st.setup_toggles.get(id).copied().unwrap_or(def) };
   let inp_k = |id: &str, def: &str| -> String { st.setup_inputs.get(id).cloned().unwrap_or_else(|| def.to_string()) };
-  r.push(srow_g("kernel", 11, "kn_win_hdr", "窗口布局（独立指纹浏览器窗口 · 默认位置与大小）", "", "", false, false));
-  r.push(srow_g("kernel", 2, "kn_win_force", "每次打开强制按此样式排布（含老账号）", "", "", tog_k("kn_win_force", true), false));
-  r.push(srow_g("kernel", 12, "kn_win_grid", "宽 × 高（DIP）", "1280 × 820", &format!("{} × {}", inp_k("kn_win_w", "1280"), inp_k("kn_win_h", "820")), false, false));
+  r.push(srow_g("kernel", 0, "grp_kernel_win", "默认窗口位置与大小（独立指纹浏览器窗口）", "", "", false, false));
+  r.push(srow_g("kernel", 1, "", "", "独立原生浏览器窗口打开时的默认位置与大小。只作用于新打开的窗口，不会移动正在使用的窗口，也绝不改账号资料、Cookie、代理、时区与 FP # 种子。", "", false, false));
+  r.push(srow_g("kernel", 2, "kn_win_force", "每次打开强制按此样式排布（含老账号）", "开启：所有账号每次打开都按下面的宽高、起始位置与阶梯排布；关闭：仅新账号用默认 1280×820 + 阶梯，老账号沿用 Chrome 自己记住的位置。", "", tog_k("kn_win_force", true), false));
   r.push(srow_g("kernel", 5, "kn_win_w", "默认宽度（DIP）", "", &inp_k("kn_win_w", "1280"), false, false));
   r.push(srow_g("kernel", 5, "kn_win_h", "默认高度（DIP）", "", &inp_k("kn_win_h", "820"), false, false));
   let pos_mode = inp_k("kn_win_pos", "center");
-  r.push(srow_g("kernel", 4, "kn_win_pos_center", "起始位置：自动居中", "", if pos_mode == "center" { "当前" } else { "" }, false, pos_mode == "center"));
-  r.push(srow_g("kernel", 4, "kn_win_pos_manual", "起始位置：手动 X / Y", "", if pos_mode == "manual" { "当前" } else { "" }, false, pos_mode == "manual"));
+  r.push(srow_g("kernel", 23, "seg_win_pos", "起始位置", "", &pos_mode, false, false));
   r.push(srow_g("kernel", 5, "kn_win_x", "手动起始 X（屏幕坐标 DIP）", "", &inp_k("kn_win_x", "0"), false, pos_mode != "manual"));
   r.push(srow_g("kernel", 5, "kn_win_y", "手动起始 Y（屏幕坐标 DIP）", "", &inp_k("kn_win_y", "0"), false, pos_mode != "manual"));
-  r.push(srow_g("kernel", 2, "kn_win_stagger", "多窗自动阶梯错开", "", "", tog_k("kn_win_stagger", true), false));
-  r.push(srow_g("kernel", 5, "kn_win_step", "阶梯步长（DIP）", "", &inp_k("kn_win_step", "28"), false, false));
+  r.push(srow_g("kernel", 2, "kn_win_stagger", "多窗自动阶梯错开", "超过屏幕工作区右边/底边会自动换行并回绕，绝不超出屏幕与任务栏", "", tog_k("kn_win_stagger", true), false));
+  r.push(srow_g("kernel", 5, "kn_win_step", "阶梯步长（DIP）", "", &inp_k("kn_win_step", "36"), false, false));
   r.push(srow_g("kernel", 7, "kn_win_save", "保存窗口布局设置", "", "", false, false));
-  // UI-31：界面样式子卡（ui-quick-toggle / ui-quick-panel / ui-rows / ui-warn）
-  r.push(srow_g("kernel", 11, "ui_style_hdr", "统一浏览器界面样式（界面模板 / JSON）", "", "", false, false));
+  // 统一浏览器界面样式
+  r.push(srow_g("kernel", 0, "grp_kernel_ui", "统一浏览器界面样式", "", "", false, false));
   r.push(srow_g("kernel", 2, "ui_quick_toggle", "快捷开关：隐藏左上角「标签页搜索」按钮", "", "", tog_k("ui_quick_toggle", true), false));
   r.push(srow_g("kernel", 15, "ui_json", "界面样式 JSON（overrides 键值对）", "", st.setup_inputs.get("ui_json").map(|s| s.as_str()).unwrap_or(""), false, false));
   r.push(srow_g("kernel", 12, "ui_kv_count", "当前自定义覆盖项", "", &format!("{} 项", count_json_keys(st.setup_inputs.get("ui_json").map(|s| s.as_str()).unwrap_or(""))), false, false));
@@ -12402,14 +12778,11 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("kernel", 4, "ui_tpl_pick", "读取某账号界面为模板…", "", "", false, false));
   r.push(srow_g("kernel", 4, "ui_save", "仅保存界面样式", "", "", false, false));
   r.push(srow_g("kernel", 7, "ui_apply_all", "保存并应用到全部账号", "", "", false, false));
-  // UI-31：旧内核残留子卡（顶部细分隔线）
-  r.push(srow_g("kernel", 11, "kn_old_hdr", "旧内核残留（归类折叠）", "", "", false, false));
-  r.push(srow_g("kernel", 4, "kn_old_scan", "扫描旧内核残留（归类折叠）", "", "", false, false));
-  r.push(srow_g("kernel", 6, "kn_old_remove", "一键清理旧内核", "", "", false, false));
   r.push(srow_g("kernel", 1, "", "", "所有内核操作都保留全部指纹、Cookie、登录态与配置；切换内核只改当前内核选择。", "", false, false));
 
   // ================= 手机指纹内核 =================
-  r.push(srow_g("mobile", 0, "hdr", "手机指纹内核（iOS / Android 手机画像）", "", "", false, false));
+  r.push(srow_g("mobile", 0, "grp_mobile_preset", "当前默认手机预设", "", "", false, false));
+  r.push(srow_g("mobile", 1, "", "", "全软件唯一集中管理手机型号、预设与参数的地方：所有设为「手机」的平台或账号，打开网页时都套用这里「当前默认手机预设」的参数。", "", false, false));
   let mob_info = st.setup_inputs.get("mobile_status").cloned().unwrap_or_else(|| "点「读取当前手机内核配置」查看当前 5 套预设 / 机型参数。".to_string());
   r.push(srow_g("mobile", 1, "", "", &mob_info, "", false, false));
   r.push(srow_g("mobile", 4, "mob_load", "读取当前手机内核配置", "", "", false, false));
@@ -12429,13 +12802,14 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
       }
     }
   }
+  r.push(srow_g("mobile", 0, "grp_mobile_edit", "手机内核配置", "", "", false, false));
   r.push(srow_g("mobile", 15, "mob_json", "手机内核配置 JSON（可改后保存）", "", st.setup_inputs.get("mob_json").map(|s| s.as_str()).unwrap_or(""), false, false));
   r.push(srow_g("mobile", 7, "mob_save", "保存手机内核配置", "", "", false, false));
   r.push(srow_g("mobile", 6, "mob_reset", "恢复默认手机内核配置", "", "", false, false));
 
   // ================= 代理池 =================
-  r.push(srow_g("proxy", 0, "hdr", "全局代理池管理", "", "", false, false));
   let pools = snap.get("proxyPools").and_then(Value::as_array).cloned().unwrap_or_default();
+  r.push(srow_g("proxy", 0, "grp_proxy_list", "代理池列表", "", "", false, false));
   r.push(srow_g("proxy", 1, "", "", &format!("共 {} 个代理池 · 自动健康检查与轮询隔离（每张卡片横排：测速 / 节点 / 编辑 / 导入 / 删除）", pools.len()), "", false, false));
   // V1.1.3：对齐 v39.7.5 —— 每个代理池归纳为 1 张紧凑卡片（不再每池竖铺 6 条长条）
   for p in &pools {
@@ -12449,19 +12823,20 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
     r.push(srow_g("proxy", 19, &pid, name.as_str(), &status, &format!("{nodes} 节点"), false, false));
     let _ = tz;
   }
+  r.push(srow_g("proxy", 0, "grp_proxy_new", "新建代理池", "", "", false, false));
   r.push(srow_g("proxy", 5, "pool_name", "新建代理池名称", "", st.setup_inputs.get("pool_name").map(|s| s.as_str()).unwrap_or(""), false, false));
   r.push(srow_g("proxy", 5, "pool_sub", "订阅链接（可留空，稍后导入节点）", "", st.setup_inputs.get("pool_sub").map(|s| s.as_str()).unwrap_or(""), false, false));
   r.push(srow_g("proxy", 7, "pool_save", "保存新建代理池", "", "", false, false));
   r.push(srow_g("proxy", 4, "proxy_health", "检查全部账号代理健康状态", "", "", false, false));
 
   // ================= 后台优化 =================
-  r.push(srow_g("optimize", 0, "hdr", "后台优化（Chromium 后台降耗）", "", "", false, false));
+  r.push(srow_g("optimize", 0, "grp_optimize", "后台优化（Chromium 后台降耗）", "", "", false, false));
   r.push(srow_g("optimize", 1, "", "", "把网页账号一键转为协议模式 / 优化后台 Chromium 资源占用（关闭后台计时器节流、GPU 降级等）。只改浏览器内核启动参数，绝不动指纹。", "", false, false));
   r.push(srow_g("optimize", 4, "opt_all", "一键全转协议 / 全优化（全部网页账号）", "", "", false, false));
   r.push(srow_g("optimize", 4, "opt_health", "检查账号代理健康状态", "", "", false, false));
 
   // ================= 协议缓存 =================
-  r.push(srow_g("cache", 0, "hdr", "协议缓存（媒体 / 图片 / 附件本地缓存）", "", "", false, false));
+  r.push(srow_g("cache", 0, "grp_cache_overview", "容量总览与上限设置", "", "", false, false));
   let cov = st.setup_inputs.get("cache_overview").cloned().unwrap_or_else(|| "点「刷新缓存概览」查看占用与上限。".to_string());
   // UI-32：mc-stats 三张统计卡（文件数 / 占用 / 上限）
   if let Some(ov) = st.setup_inputs.get("cache_stats").cloned() {
@@ -12472,16 +12847,17 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
     }
   }
   r.push(srow_g("cache", 1, "", "", &cov, "", false, false));
-  // V1.1.3：刷新/列表/选目录 与 清理四类缓存 各自收纳为一排紧凑小按钮（不再 4 条通栏红字）
-  r.push(srow_g("cache", 20, "cache_top_actions", "", "", "", false, false));
   r.push(srow_g("cache", 5, "cache_max_files", "缓存文件数上限", "", st.setup_inputs.get("cache_max_files").map(|s| s.as_str()).unwrap_or("2000"), false, false));
   r.push(srow_g("cache", 5, "cache_max_mb", "缓存体积上限（MB）", "", st.setup_inputs.get("cache_max_mb").map(|s| s.as_str()).unwrap_or("2048"), false, false));
   r.push(srow_g("cache", 4, "cache_save_limits", "保存缓存上限", "", "", false, false));
+  r.push(srow_g("cache", 0, "grp_cache_actions", "分类清理与缓存文件", "", "", false, false));
+  // V1.1.3：刷新/列表/选目录 与 清理四类缓存 各自收纳为一排紧凑小按钮（不再 4 条通栏红字）
+  r.push(srow_g("cache", 20, "cache_top_actions", "", "", "", false, false));
   r.push(srow_g("cache", 20, "cache_clear_actions", "", "", "", false, false));
 
   // ================= 关于 =================
-  r.push(srow_g("about", 0, "hdr", "关于 Alan Slint V1.1.3", "", "", false, false));
-  r.push(srow_g("about", 3, "about_ver", "版本", "", "Alan Slint V1.1.3 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("about", 0, "grp_about", "关于 Alan Slint V1.1.4", "", "", false, false));
+  r.push(srow_g("about", 3, "about_ver", "版本", "", "Alan Slint V1.1.4 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("about", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("about", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("about", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
@@ -12492,13 +12868,13 @@ fn shape_setup_rows(all: Vec<SetupRow>, section: &str, st: &AppState) -> Vec<Set
   let mut out: Vec<SetupRow> = Vec::new();
   let mut cur_group = String::new();
   let mut collapsed = false;
+  let _ = st;
   for mut r in all {
     if r.kind == 0 {
       cur_group = r.group.to_string();
-      let key = format!("{}:{}", r.group, r.id);
-      collapsed = st.setup_collapsed.contains(&key);
-      r.id = SharedString::from(key);
-      r.collapsed = collapsed;
+      // V1.1.4：全部改为一览式分组标题（不再有单条「展开/收起」折叠壳）
+      collapsed = false;
+      r.collapsed = false;
       if section == "all" || cur_group == section {
         out.push(r);
       }
@@ -12728,7 +13104,7 @@ fn cue_img_pending() -> &'static Mutex<HashSet<String>> {
 
 /// 给 Cue 头像 pref 字符串分配一个图片槽位（0..8），返回 None 表示槽位已满。
 fn cue_img_slot_for(spec: &str) -> Option<usize> {
-  let mut slots = cue_img_slots().lock().unwrap();
+  let mut slots = cue_img_slots().lock().unwrap_or_else(|e| e.into_inner());
   if let Some(i) = slots.iter().position(|s| s == spec) {
     return Some(i);
   }
@@ -12740,7 +13116,7 @@ fn cue_img_slot_for(spec: &str) -> Option<usize> {
 }
 
 fn sync_cue_avatar_images(ui: &MainWindow) {
-  let slots: Vec<String> = cue_img_slots().lock().unwrap().clone();
+  let slots: Vec<String> = cue_img_slots().lock().unwrap_or_else(|e| e.into_inner()).clone();
   let app = ui.global::<App>();
   CUE_IMG_CACHE.with(|cache_cell| {
     let mut cache = cache_cell.borrow_mut();
@@ -12803,7 +13179,7 @@ fn load_cue_avatar_image(spec: &str) -> Option<slint::Image> {
       return slint::Image::load_from_path(&path).ok();
     }
     // 后台下载一次（需要 tokio runtime + 刷新事件循环）
-    if cue_img_pending().lock().unwrap().insert(spec.to_string()) {
+    if cue_img_pending().lock().unwrap_or_else(|e| e.into_inner()).insert(spec.to_string()) {
       let spec_owned = spec.to_string();
       let path_owned = path.clone();
       if let Some(handle) = RT.get() {
@@ -12811,9 +13187,9 @@ fn load_cue_avatar_image(spec: &str) -> Option<slint::Image> {
           let res = alan_core::mailbox::http_fetch_bytes(&spec_owned, None).await;
           if let Ok(bytes) = res {
             let _ = std::fs::write(&path_owned, &bytes);
-            cue_img_pending().lock().unwrap().remove(&spec_owned);
+            cue_img_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&spec_owned);
           } else {
-            cue_img_pending().lock().unwrap().remove(&spec_owned);
+            cue_img_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&spec_owned);
           }
         });
       }
@@ -12911,18 +13287,18 @@ fn fold_legacy_binary_garbage(content: &str) -> String {
 // 第 3 回合：设置 / 同步 动作处理
 // ---------------------------------------------------------------------------
 fn set_setup_status(ctx: &Arc<AppCtx>, msg: &str) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.setup_status = msg.chars().take(160).collect();
   drop(st);
 }
 
 fn handle_setup_input(ctx: &Arc<AppCtx>, id: &str, text: &str) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.setup_inputs.insert(id.to_string(), text.to_string());
 }
 
 fn handle_setup_toggle(ctx: &Arc<AppCtx>, id: &str, on: bool) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.setup_toggles.insert(id.to_string(), on);
   if id == "set_notify_hide" {
     st.prefs.notify_hide_detail = Some(on);
@@ -12948,7 +13324,7 @@ fn handle_setup_toggle(ctx: &Arc<AppCtx>, id: &str, on: bool) {
 }
 
 fn open_confirm(ctx: &Arc<AppCtx>, title: &str, text: &str, ok_text: &str, danger: bool, action: DlgAction) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.dlg = DialogState {
     kind: 1,
     title: title.to_string(),
@@ -13019,13 +13395,13 @@ fn alias_or_group_name(snap: &Value, conv_key: &str) -> String {
 }
 
 fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
-  let snap = ctx.state.lock().unwrap().snapshot.clone().unwrap_or(Value::Null);
+  let snap = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone().unwrap_or(Value::Null);
   let s = snap.get("settings").cloned().unwrap_or(Value::Null);
   match id {
     // ---------------- Cloudflare ----------------
     "cf_start" => {
       let (url, pass) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         (
           st.setup_inputs.get("cf_url").cloned().unwrap_or_default(),
           st.setup_inputs.get("cf_pass").cloned().unwrap_or_default(),
@@ -13093,7 +13469,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     // ---------------- Google Drive ----------------
     "gd_oauth" => {
-      let cfg = cloud_cfg(&snap, &ctx.state.lock().unwrap());
+      let cfg = cloud_cfg(&snap, &ctx.state.lock().unwrap_or_else(|e| e.into_inner()));
       let cid = cfg.get("gdriveClientId").and_then(Value::as_str).unwrap_or("").to_string();
       let csec = cfg.get("gdriveClientSecret").and_then(Value::as_str).unwrap_or("").to_string();
       if cid.trim().is_empty() {
@@ -13110,7 +13486,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       refresh_now(&ctx2);
     }
     "gd_save" => {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let cfg = cloud_cfg(&snap, &st);
       let pass = cloud_pass(&st, &snap, "gd_pass");
       drop(st);
@@ -13119,7 +13495,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         return;
       }
       let (gd_inc_proxy, gd_inc_full) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         (
           st.setup_toggles.get("gd_inc_proxy").copied().unwrap_or(true),
           st.setup_toggles.get("gd_inc_full").copied().unwrap_or(true),
@@ -13139,7 +13515,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       set_setup_status(ctx, "已保存云盘同步配置");
     }
     "gd_push" | "gd_pull" | "gd_test" => {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let cfg = cloud_cfg(&snap, &st);
       let pass = cloud_pass(&st, &snap, "gd_pass");
       drop(st);
@@ -13156,7 +13532,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           return;
         }
         let (gp, gf) = {
-          let stg = ctx.state.lock().unwrap();
+          let stg = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           (
             stg.setup_toggles.get("gd_inc_proxy").copied().unwrap_or(true),
             stg.setup_toggles.get("gd_inc_full").copied().unwrap_or(true),
@@ -13195,7 +13571,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       }
     }
     "cfg_qr" => {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let cfg = cloud_cfg(&snap, &st);
       let pass = cloud_pass(&st, &snap, "gd_pass");
       drop(st);
@@ -13225,7 +13601,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
                 Err(e) => eprintln!("[sync-qr] 生成二维码 PNG 失败: {e}"),
               }
             }
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             if !uri.is_empty() {
               st.setup_inputs.insert("cfg_uri".to_string(), uri.clone());
             }
@@ -13235,7 +13611,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
             if let Some(old) = prev_qr {
               let _ = std::fs::remove_file(old);
             }
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.setup_status = if st.sync_qr_path.is_some() {
               "已生成同步配置码与二维码（148×148 PNG），可扫码或复制给手机导入".to_string()
             } else {
@@ -13249,7 +13625,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       );
     }
     "cfg_import" => {
-      let uri = ctx.state.lock().unwrap().setup_inputs.get("cfg_uri").cloned().unwrap_or_default();
+      let uri = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).setup_inputs.get("cfg_uri").cloned().unwrap_or_default();
       if uri.trim().is_empty() {
         toast(ctx, "请先粘贴同步配置码");
         return;
@@ -13261,14 +13637,14 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     // ---------------- .maam 备份 ----------------
     "bk_export" => {
       let pass = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.setup_inputs.get("bk_pass").cloned().unwrap_or_default()
       };
       if pass.trim().len() < 10 {
         toast(ctx, "备份口令至少 10 个字符");
         return;
       }
-      let bk_inc_proxy = { ctx.state.lock().unwrap().setup_toggles.get("bk_inc_proxy").copied().unwrap_or(true) };
+      let bk_inc_proxy = { ctx.state.lock().unwrap_or_else(|e| e.into_inner()).setup_toggles.get("bk_inc_proxy").copied().unwrap_or(true) };
       let ctx2 = Arc::clone(ctx);
       run_cmd(
         &ctx2,
@@ -13290,7 +13666,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "bk_import" => {
       let pass = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.setup_inputs.get("bk_pass").cloned().unwrap_or_default()
       };
       if pass.trim().len() < 10 {
@@ -13338,7 +13714,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     // ---------------- 导出 Markdown ----------------
     "md_export" => {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let built = markdown_for_slot(&st, &snap);
       let name_in = st.setup_inputs.get("md_name").cloned().unwrap_or_default();
       drop(st);
@@ -13374,7 +13750,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     // ---------------- 设置页 ----------------
     "set_zoom_80" | "set_zoom_90" | "set_zoom_100" | "set_zoom_110" | "set_zoom_125" => {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.setup_inputs.insert("set_zoom".to_string(), value.to_string());
       drop(st);
       refresh_now(ctx);
@@ -13382,7 +13758,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "set_pick_dir" => {
       let cur = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.setup_inputs.get("set_download_dir").cloned().unwrap_or_default()
       };
       let ctx2 = Arc::clone(ctx);
@@ -13390,7 +13766,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         Ok(v) => {
           let p = v.as_str().map(|s| s.to_string()).or_else(|| v.get("path").and_then(Value::as_str).map(|s| s.to_string())).unwrap_or_default();
           if !p.is_empty() {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.setup_inputs.insert("set_download_dir".to_string(), p);
             drop(st);
             refresh_now(ctx);
@@ -13400,12 +13776,12 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       });
     }
     "set_reset_dir" => {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.setup_inputs.insert("set_download_dir".to_string(), String::new());
       drop(st);
     }
     "set_save" => {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let s = snap.get("settings").cloned().unwrap_or(Value::Null);
       let tog = |id: &str, key: &str, def: bool| -> bool { st.setup_toggles.get(id).copied().unwrap_or_else(|| s.get(key).and_then(Value::as_bool).unwrap_or(def)) };
       let minimize_to_tray = tog("set_min_tray", "minimizeToTray", true);
@@ -13455,7 +13831,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           "download_directory": dl,
         }),
       );
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.setup_inputs.remove("set_zoom");
       st.setup_toggles.clear();
       drop(st);
@@ -13463,7 +13839,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "set_theme_light" | "set_theme_dark" => {
       let dark = id == "set_theme_dark";
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.prefs.theme = Some(if dark { "dark".into() } else { "light".into() });
       st.prefs_dirty = true;
       drop(st);
@@ -13491,7 +13867,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       let ctx2 = Arc::clone(ctx);
       run_cmd(&ctx2, "check_fp_kernel_status", json!({}), move |ctx, res| {
         if let Ok(v) = res {
-          ctx.state.lock().unwrap().kernel_info = format_kernel_status(&v);
+          ctx.state.lock().unwrap_or_else(|e| e.into_inner()).kernel_info = format_kernel_status(&v);
         }
         refresh_now(ctx);
       });
@@ -13524,7 +13900,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
               }
             })
             .collect();
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.dlg = DialogState {
             kind: 3,
             title: "切换 / 替换内核（点击选择一个内核）".into(),
@@ -13609,7 +13985,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "pool_save" => {
       let (name, sub) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         (
           st.setup_inputs.get("pool_name").cloned().unwrap_or_default(),
           st.setup_inputs.get("pool_sub").cloned().unwrap_or_default(),
@@ -13627,7 +14003,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           "node_filter": "", "bypass_tun": false, "dynamic_rotating": false, "enable_ipv6": false
         }),
       );
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.setup_inputs.remove("pool_name");
       st.setup_inputs.remove("pool_sub");
       drop(st);
@@ -13657,8 +14033,8 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           danger: false,
         })
         .collect();
-      let cur_label = { let st = ctx.state.lock().unwrap(); proto_font_family_label(&st) };
-      let mut st = ctx.state.lock().unwrap();
+      let cur_label = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); proto_font_family_label(&st) };
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState {
         kind: 3,
         title: "协议聊天字体".into(),
@@ -13671,10 +14047,10 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       refresh_now(ctx);
     }
     "proto_size_dec" | "proto_size_inc" => {
-      let cur = { let st = ctx.state.lock().unwrap(); proto_font_size_clamped(&st) as i32 };
+      let cur = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); proto_font_size_clamped(&st) as i32 };
       let next = if id == "proto_size_inc" { (cur + 1).min(24) } else { (cur - 1).max(12) } as u8;
       {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.prefs.proto_font_size = Some(next);
         st.prefs_dirty = true;
       }
@@ -13683,7 +14059,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "proto_size_set" => {
       if let Ok(n) = value.parse::<u8>() {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.prefs.proto_font_size = Some(n.clamp(12, 24));
         st.prefs_dirty = true;
         drop(st);
@@ -13692,7 +14068,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       return;
     }
     "kn_win_pos_center" | "kn_win_pos_manual" => {
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.setup_inputs.insert("kn_win_pos".into(), if id == "kn_win_pos_manual" { "manual".into() } else { "center".into() });
       let kf = st.setup_toggles.get("kn_win_force").copied().unwrap_or(true);
       st.setup_toggles.insert("kn_win_force".into(), kf);
@@ -13702,7 +14078,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "kn_win_save" => {
       let (force, stagger, w, h, x, y, step, pos) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let g = |k: &str, d: i64| st.setup_inputs.get(k).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(d);
         (
           st.setup_toggles.get("kn_win_force").copied().unwrap_or(true),
@@ -13727,7 +14103,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       return;
     }
     "ui_save" | "ui_apply_all" => {
-      let raw = ctx.state.lock().unwrap().setup_inputs.get("ui_json").cloned().unwrap_or_else(|| "{}".into());
+      let raw = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).setup_inputs.get("ui_json").cloned().unwrap_or_else(|| "{}".into());
       let parsed: Value = match serde_json::from_str::<Value>(&raw) {
         Ok(v) if v.is_object() => v,
         _ => { toast(ctx, "界面样式 JSON 格式错误（需要 JSON 对象）"); return; }
@@ -13763,7 +14139,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "ui_tpl_pick" => {
       let items: Vec<DlgItem> = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = st.snapshot.clone().unwrap_or(Value::Null);
         snap.get("accounts").and_then(Value::as_array).map(|arr| arr.iter().filter(|a| jstr(a, "providerId") != "pickle").map(|a| DlgItem {
           id: SharedString::from(jstr(a, "uuid").to_string()),
@@ -13777,7 +14153,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         }).collect()).unwrap_or_default()
       };
       if items.is_empty() { toast(ctx, "暂无可用账号"); return; }
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState { kind: 3, title: "读取某账号界面为模板".into(), hint: "从该账号的独立浏览器偏好中提取安全界面键".into(), items, ..Default::default() };
       st.dlg_action = DlgAction::KernelUiTemplatePick(String::new());
       drop(st);
@@ -13786,7 +14162,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "ui_quick_toggle" => { return; }
     "proto_size_pick" => {
-      let cur = { let st = ctx.state.lock().unwrap(); proto_font_size_clamped(&st) };
+      let cur = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); proto_font_size_clamped(&st) };
       let items: Vec<DlgItem> = (12u8..=24u8)
         .map(|n| DlgItem {
           id: SharedString::from(n.to_string()),
@@ -13799,7 +14175,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           danger: false,
         })
         .collect();
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState { kind: 3, title: "协议聊天字号".into(), hint: "12–24px，默认 14px · 气泡正文实时生效".into(), items, ..Default::default() };
       st.dlg_action = DlgAction::ProtoSizePick;
       drop(st);
@@ -13819,7 +14195,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           danger: false,
         })
         .collect();
-      let mut st = ctx.state.lock().unwrap();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.dlg = DialogState { kind: 3, title: "提示音音色".into(), hint: "收到回复且开启「收到回复时播放提示音」时播放".into(), items, ..Default::default() };
       st.dlg_action = DlgAction::SoundPick;
       drop(st);
@@ -13827,7 +14203,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "sound_test" => {
       let preset = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         sound_preset_of(&st, &s)
       };
       if preset == "silent" {
@@ -13838,7 +14214,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       }
     }
     "sound_apply" => {
-      let st = ctx.state.lock().unwrap();
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let tog = |id: &str, key: &str, def: bool| -> bool { st.setup_toggles.get(id).copied().unwrap_or_else(|| s.get(key).and_then(Value::as_bool).unwrap_or(def)) };
       let preset = sound_preset_of(&st, &s);
       let shortcut = s.get("globalShortcut").and_then(Value::as_str).unwrap_or("CommandOrControl+Shift+M").to_string();
@@ -13873,7 +14249,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
             "default": def,
             "presets": v.get("presets").cloned().unwrap_or(json!([])),
           });
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.setup_inputs.insert("mob_json".to_string(), pretty);
           st.setup_inputs.insert("mob_presets_list".to_string(), serde_json::to_string(&list).unwrap_or_default());
           st.setup_inputs.insert("mobile_status".to_string(), format!("已读取当前手机内核配置：{presets} 套预设 · 默认预设 {def}"));
@@ -13889,7 +14265,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         Ok(v) => {
           let presets = v.get("presets").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
           let note = v.get("note").and_then(Value::as_str).unwrap_or("");
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.setup_inputs.insert("mobile_status".to_string(), format!("Moltskin 官方预设：{presets} 套 · {note}"));
           st.setup_inputs.insert("mob_presets_json".to_string(), serde_json::to_string(&v).unwrap_or_default());
           drop(st);
@@ -13899,7 +14275,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       });
     }
     "mob_save" => {
-      let raw = ctx.state.lock().unwrap().setup_inputs.get("mob_json").cloned().unwrap_or_default();
+      let raw = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).setup_inputs.get("mob_json").cloned().unwrap_or_default();
       match serde_json::from_str::<Value>(&raw) {
         Ok(cfg) => {
           run_cmd_snapshot(ctx, "save_mobile_kernel_config", json!({ "config": cfg }));
@@ -13943,7 +14319,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           let dir = v.get("dir").and_then(Value::as_str).unwrap_or("");
           let max_files = v.get("maxFiles").and_then(Value::as_u64).unwrap_or(0);
           let max_mb = v.get("maxSizeMb").and_then(Value::as_u64).unwrap_or(0);
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.setup_inputs.insert("cache_overview".to_string(), format!("共 {files} 个文件 · {} / 上限 {max_files} 个 · {max_mb} MB · 目录 {dir}", format_bytes(bytes)));
           st.setup_inputs.insert("cache_max_files".to_string(), max_files.to_string());
           st.setup_inputs.insert("cache_max_mb".to_string(), max_mb.to_string());
@@ -13977,7 +14353,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
               danger: false,
             })
             .collect();
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.cache_files = arr.clone();
           st.dlg = DialogState { kind: 3, title: format!("缓存文件列表（{} 个）", arr.len()), hint: "点任意文件可预览（UI-32 单文件预览弹窗）".into(), items, ..Default::default() };
           st.dlg_action = DlgAction::MediaCacheList;
@@ -13989,7 +14365,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "cache_save_limits" => {
       let (mf, mb) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         (
           st.setup_inputs.get("cache_max_files").cloned().unwrap_or_else(|| "2000".into()).parse::<u32>().unwrap_or(2000),
           st.setup_inputs.get("cache_max_mb").cloned().unwrap_or_else(|| "2048".into()).parse::<u32>().unwrap_or(2048),
@@ -14025,7 +14401,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       if let Some(k) = other.strip_prefix("cfc:") {
         let key = k.to_string();
         let (payload, any_media, chat_text) = {
-          let mut st = ctx.state.lock().unwrap();
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           let fresh = st.snapshot.clone().unwrap_or(Value::Null);
           let content = fresh.pointer("/settings/cfSync/content").cloned().unwrap_or(Value::Null);
           let cur_ct = st.setup_toggles.get("cfc:chatText").copied().unwrap_or_else(|| content.get("chatText").and_then(Value::as_bool).unwrap_or(true));
@@ -14061,7 +14437,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       }
       if let Some(new_id) = other.strip_prefix("mob_preset:") {
         let new_id = new_id.to_string();
-        let raw = ctx.state.lock().unwrap().setup_inputs.get("mob_json").cloned().unwrap_or_default();
+        let raw = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).setup_inputs.get("mob_json").cloned().unwrap_or_default();
         if let Ok(mut cfg) = serde_json::from_str::<Value>(&raw) {
           if cfg.is_object() {
             cfg["defaultPresetId"] = Value::String(new_id.clone());
@@ -14072,7 +14448,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
                 let pretty = serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string());
                 let def = v.get("defaultPresetId").and_then(Value::as_str).unwrap_or("").to_string();
                 let list = json!({ "default": def, "presets": v.get("presets").cloned().unwrap_or(json!([])) });
-                let mut st = ctx.state.lock().unwrap();
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.setup_inputs.insert("mob_json".to_string(), pretty);
                 st.setup_inputs.insert("mob_presets_list".to_string(), serde_json::to_string(&list).unwrap_or_default());
                 drop(st);
@@ -14121,7 +14497,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
             danger: false,
           })
           .collect();
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dlg = DialogState { kind: 3, title: format!("代理池节点列表（{} 个）", nodes.len()), hint: if nodes.is_empty() { "还没有节点：请先编辑代理池填写订阅链接，或从节点文件导入".into() } else { "关闭即可返回".into() }, items, ..Default::default() };
         st.dlg_action = DlgAction::None;
         drop(st);
@@ -14171,7 +14547,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
 // 第 3 回合：邮箱交互
 // ---------------------------------------------------------------------------
 fn mail_set_accounts_refresh(ctx: &Arc<AppCtx>) {
-  let mut st = ctx.state.lock().unwrap();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.mail_accounts = mailbox::load_accounts();
   if st.mail_active.is_empty() || !st.mail_accounts.iter().any(|a| a.id == st.mail_active) {
     st.mail_active = st.mail_accounts.first().map(|a| a.id.clone()).unwrap_or_default();
@@ -14181,7 +14557,7 @@ fn mail_set_accounts_refresh(ctx: &Arc<AppCtx>) {
 }
 
 fn mail_notify_new(ctx: &Arc<AppCtx>, acc: &MailAccount, items: &[MailSummary]) {
-  let notify = ctx.state.lock().unwrap().mail_notify;
+  let notify = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_notify;
   if !notify || items.is_empty() {
     return;
   }
@@ -14201,7 +14577,7 @@ fn mail_notify_new(ctx: &Arc<AppCtx>, acc: &MailAccount, items: &[MailSummary]) 
 
 fn handle_mail_refresh(ctx: &Arc<AppCtx>, only_new: bool) {
   let (acc_id, polling) = {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.mail_busy {
       return;
     }
@@ -14221,7 +14597,7 @@ fn handle_mail_refresh(ctx: &Arc<AppCtx>, only_new: bool) {
     let res = mailbox::fetch_inbox(&acc_id, only_new).await;
     let _ = slint::invoke_from_event_loop(move || {
       {
-        let mut st = ctx2.state.lock().unwrap();
+        let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_busy = false;
         match res {
           Ok(out) => {
@@ -14259,7 +14635,7 @@ fn handle_mail_refresh(ctx: &Arc<AppCtx>, only_new: bool) {
 
 fn mail_poll_tick(ctx: &Arc<AppCtx>) {
   let (due, accs) = {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
     let interval_ms = st.mail_poll_secs.saturating_mul(1000).max(10_000);
     let due = st.mail_polling && !st.mail_busy && now.saturating_sub(st.mail_last_poll) >= interval_ms && !st.mail_accounts.is_empty();
@@ -14269,7 +14645,7 @@ fn mail_poll_tick(ctx: &Arc<AppCtx>) {
     return;
   }
   {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.mail_last_poll = now_ms();
     st.mail_busy = true;
   }
@@ -14284,7 +14660,7 @@ fn mail_poll_tick(ctx: &Arc<AppCtx>) {
     let _ = slint::invoke_from_event_loop(move || {
       let mut notify_list: Vec<(MailAccount, Vec<MailSummary>)> = Vec::new();
       {
-        let mut st = ctx2.state.lock().unwrap();
+        let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_busy = false;
         for (id, r) in results {
           if let Ok(out) = r {

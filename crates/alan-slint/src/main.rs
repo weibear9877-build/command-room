@@ -130,7 +130,59 @@ fn current_hwnd(ui: &MainWindow) -> isize {
   out
 }
 
+/// V1.1.4（P0 闪退定位）：启动最前面装 panic 钩子 —— 把 panic 信息 + 位置 + backtrace 追加写入
+/// %LOCALAPPDATA%\AlanNative\crash.log（不可写时退回 %TEMP%\alan-slint-crash.log），无任何副作用。
+fn install_panic_log_hook() {
+  use std::io::Write as _;
+  let default_hook = std::panic::take_hook();
+  std::panic::set_hook(Box::new(move |info| {
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let mut msg = String::new();
+    msg.push_str(&format!("\n===== [{ts}] panic =====\n"));
+    if let Some(loc) = info.location() {
+      msg.push_str(&format!("location: {}:{}:{}\n", loc.file(), loc.line(), loc.column()));
+    }
+    let payload = info.payload();
+    let text = if let Some(s) = payload.downcast_ref::<&str>() {
+      (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+      s.clone()
+    } else {
+      "(non-string panic payload)".to_string()
+    };
+    msg.push_str(&format!("message: {text}\n"));
+    let thread = std::thread::current();
+    msg.push_str(&format!("thread: {}\n", thread.name().unwrap_or("unnamed")));
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    msg.push_str(&bt);
+    msg.push('\n');
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+      candidates.push(std::path::PathBuf::from(local).join("AlanNative").join("crash.log"));
+    }
+    candidates.push(std::env::temp_dir().join("alan-slint-crash.log"));
+    let mut wrote = false;
+    for path in candidates {
+      if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+      }
+      if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if f.write_all(msg.as_bytes()).is_ok() {
+          wrote = true;
+          break;
+        }
+      }
+    }
+    if !wrote {
+      eprintln!("{msg}");
+    }
+    default_hook(info);
+  }));
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+  // V1.1.4（P0）：最先安装 panic 日志钩子，万一再遇闪退能 1 秒锁定行号（不影响正常流程）
+  install_panic_log_hook();
   // 0) 渲染后端：默认软件渲染（winit-software）——远程桌面 / 核显 / 高缩放下不做 OpenGL 上下文与着色器编译，
   //    避免 femtovg 卡死或无限期建不出首帧；可用环境变量 SLINT_BACKEND 覆盖（如 winit-femtovg）。
   if std::env::var_os("SLINT_BACKEND").is_none() {
@@ -176,7 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // 5) Slint 主窗
   let ui = MainWindow::new()?;
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1.1.3"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1.4"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]
@@ -232,6 +284,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx_drag = Arc::clone(&ctx);
     app_global.on_drag_drop(move |slot, key| {
       app::drag_drop(&ctx_drag, slot, &key.to_string());
+    });
+    // V1.1.4：分屏格几何回报（外部文件拖拽落点命中槽位用）
+    app_global.on_slot_geom(move |slot, x, y, w, h| {
+      app::set_slot_geom(slot, x as f32, y as f32, w as f32, h as f32);
     });
   }
 
@@ -423,7 +479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let ctx4 = Arc::clone(&ctx3);
                 let _ = slint::invoke_from_event_loop(move || {
                   if let Some(arr) = v.as_array() {
-                    let mut st = ctx4.state.lock().unwrap();
+                    let mut st = ctx4.state.lock().unwrap_or_else(|e| e.into_inner());
                     for it in arr {
                       let pid = it.get("providerId").and_then(|x| x.as_str()).unwrap_or("");
                       let uuid = it.get("uuid").and_then(|x| x.as_str()).unwrap_or("");
