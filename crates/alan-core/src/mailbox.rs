@@ -252,7 +252,9 @@ pub fn add_account(
     return Err("仅支持 Outlook（outlook）与 Gmail（gmail）".to_string());
   }
   let email = email.trim().to_string();
-  if email.is_empty() || !email.contains('@') {
+  // V1.1.10：统一账号弹窗（AccountModal）新增 Outlook / Gmail 时不再强制先填邮箱地址（留空则用指纹浏览器登录后再补全）；
+  // 若填了地址则仍校验 @ 格式。
+  if !email.is_empty() && !email.contains('@') {
     return Err("请填写完整的邮箱地址".to_string());
   }
   let proxy_url = normalize_proxy(proxy_url)?;
@@ -274,7 +276,15 @@ pub fn add_account(
     id: id.clone(),
     provider,
     email: email.clone(),
-    alias: if alias.trim().is_empty() { email } else { alias.trim().to_string() },
+    alias: if alias.trim().is_empty() {
+      if email.is_empty() {
+        if provider == PROVIDER_GMAIL { "Gmail 邮箱".to_string() } else { "Outlook 邮箱".to_string() }
+      } else {
+        email
+      }
+    } else {
+      alias.trim().to_string()
+    },
     proxy_url,
     auth_kind: auth_kind.to_string(),
     client_id: client_id.trim().to_string(),
@@ -1768,6 +1778,30 @@ pub async fn oauth_login_flow(account_id: &str) -> Result<String, String> {
   }
   finish_oauth_exchange(account_id, &code).await?;
   Ok("授权成功，已保存独立加密令牌并连接成功".to_string())
+}
+
+/// V1.1.10：取代理池某节点在当前 sing-box 运行时的本地转发地址（订阅节点也能用于邮箱浏览器 / IMAP 代理）。
+pub fn pool_local_proxy_for_node(pool_id: &str, node_id: &str) -> Option<String> {
+  crate::singbox_sidecar::get_pool_local_nodes(pool_id)
+    .into_iter()
+    .find(|n| n.node_id == node_id)
+    .map(|n| n.url.to_string())
+}
+
+/// V1.1.10：统一新增邮箱后自动拉起该邮箱专属 Moltskin 独立指纹浏览器窗口，打开 Outlook / Gmail 网页登录页，
+/// 用户登录后 Cookie 自动持久化在该邮箱独立资料目录（account-mail-<id>），与所有 AI 账号完全同一套指纹隔离。
+pub fn open_web_login_window(account_id: &str) -> Result<bool, String> {
+  let acc = find_account(account_id).ok_or_else(|| "邮箱账号不存在".to_string())?;
+  let url = if acc.provider == PROVIDER_GMAIL {
+    "https://accounts.google.com/ServiceLogin?service=mail&continue=https%3A%2F%2Fmail.google.com%2Fmail%2F"
+  } else {
+    "https://login.live.com/login.srf?wa=wsignin1.0&rpsnv=13&rver=7.0.6737.0&wp=MBI_SSL&wreply=https%3A%2F%2Foutlook.live.com%2Fmail%2F0%2F&lc=2052&id=64855&mkt=zh-CN&cbc=0&bk=1&uaid="
+  };
+  let uuid_key = format!("mail-{account_id}");
+  let profile = PathBuf::from(&acc.profile_dir);
+  let _ = std::fs::create_dir_all(&profile);
+  let proxy = proxy_url_opt(&acc);
+  crate::fp_browser::open_url_with_kernel(url, Some(&uuid_key), Some(&profile), proxy.as_ref())
 }
 
 /// 用授权码换取 refresh_token / access_token，并做一次 IMAP 连接测试。
