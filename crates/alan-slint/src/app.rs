@@ -5428,7 +5428,10 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     }
     ui.set_toast_text(SharedString::from(toast_text));
     apply_round3(&ui, h, r3);
-    push_v115_props(&ui, &st, &snap);
+    {
+      let st2 = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      push_v115_props(&ui, &st2, &snap);
+    }
   });
 }
 
@@ -14288,10 +14291,8 @@ struct R3Models {
     String,
     String,
     String,
-    String,
     bool,
-  ),
-  mail_compose: (bool, String, String, String, String, bool),
+  ),  mail_compose: (bool, String, String, String, String, bool),
 }
 
 fn mail_filtered(st: &AppState) -> Vec<usize> {
@@ -14837,7 +14838,7 @@ fn start_proxy_health_check(ctx: &Arc<AppCtx>) {
   set_setup_status(ctx, "正在检查账号代理健康状态…");
   refresh_now(ctx);
   let ctx2 = Arc::clone(ctx);
-  ctx2.rt.spawn(async move {
+  ctx2.rt.clone().spawn(async move {
     let mut total = 0usize;
     let mut ok = 0usize;
     let mut bad = 0usize;
