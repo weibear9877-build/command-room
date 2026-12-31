@@ -406,6 +406,14 @@ export global App {
     callback wait-input-changed(string);
     // TL-16 语言（zh / en，常用界面词条框架）
     in-out property <string> lang: "zh";
+    // V1.1.1 UI-15：同步配置码二维码（148×148 PNG 位图，由 Rust 端用 qrcode 生成）+ 配置码原文
+    in-out property <image> sync-qr-img;
+    in-out property <string> sync-qr-uri: "";
+    // V1.1.1 UI-32：协议缓存单文件预览弹窗（860px）
+    in-out property <image> cache-preview-img;
+    in-out property <string> cache-preview-text: "";
+    in-out property <string> cache-preview-src: "";
+    callback cache-preview-save();
 
     pure callback to-transfer(string) -> data-transfer;
     pure callback transfer-key(data-transfer) -> string;
@@ -5666,7 +5674,7 @@ component SetupPage inherits Rectangle {
                         spacing: 3px;
 
                         for r in root.rows : Rectangle {
-                            height: (r.kind == 10 ? 108px : (r.kind == 0 ? 44px : (r.kind == 1 ? (meas.preferred-height + 10px) : (r.kind == 2 ? (r.sub != "" ? 46px : 38px) : (r.kind == 3 ? (r.value != "" && r.sub == "" ? 34px : 38px) : (r.kind == 5 ? 44px : (r.kind == 7 ? 36px : (r.kind == 8 ? 30px : (r.kind == 9 ? 46px : (r.kind == 15 ? 136px : (r.kind == 11 ? 36px : (r.kind == 13 ? 66px : (r.kind == 14 ? (meas.preferred-height + 12px) : (r.kind == 12 ? 28px : (r.kind == 4 || r.kind == 6 ? 32px : 30px))))))))))))))); // kind 4/6 按钮行
+                            height: (r.kind == 10 ? 108px : (r.kind == 0 ? 44px : (r.kind == 1 ? (meas.preferred-height + 10px) : (r.kind == 2 ? (r.sub != "" ? 46px : 38px) : (r.kind == 3 ? (r.value != "" && r.sub == "" ? 34px : 38px) : (r.kind == 5 ? 44px : (r.kind == 7 ? 36px : (r.kind == 8 ? 30px : (r.kind == 9 ? 46px : (r.kind == 15 ? 136px : (r.kind == 11 ? 36px : (r.kind == 13 ? 66px : (r.kind == 14 ? (meas.preferred-height + 12px) : (r.kind == 12 ? 28px : (r.kind == 16 ? 170px : (r.kind == 17 ? 78px : (r.kind == 4 || r.kind == 6 ? 32px : 30px))))))))))))))))); // kind 4/6 按钮行
                             background: transparent;
                             meas := Text { visible: false; width: parent.width - 16px; text: r.kind == 1 ? (r.sub != "" ? r.sub : r.label) : r.sub; font-size: 11px; wrap: word-wrap; }
 
@@ -5797,6 +5805,81 @@ component SetupPage inherits Rectangle {
                                             single-line: false;
                                             wrap: word-wrap;
                                             edited => { root.setup-input(r.id, ui-json-in.text); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 16 · 同步配置码二维码（V1.1.1 UI-15：148×148 PNG 位图，白底圆角卡片 + padding 6）
+                            if r.kind == 16 : HorizontalLayout {
+                                x: 0;
+                                y: 2px;
+                                width: parent.width;
+                                height: parent.height - 4px;
+                                spacing: 12px;
+                                Rectangle {
+                                    width: 148px;
+                                    height: 148px;
+                                    border-radius: 12px;
+                                    background: #ffffff;
+                                    border-width: 1px;
+                                    border-color: Theme.divider;
+                                    if App.sync-qr-img.width > 0 : Image {
+                                        x: 6px; y: 6px;
+                                        width: parent.width - 12px; height: parent.height - 12px;
+                                        source: App.sync-qr-img;
+                                        image-fit: contain;
+                                    }
+                                    if App.sync-qr-img.width == 0 : Text {
+                                        x: 8px; width: parent.width - 16px; height: parent.height;
+                                        text: "尚未生成二维码";
+                                        font-size: 11px;
+                                        color: #8e8e93;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: start;
+                                    spacing: 4px;
+                                    Text {
+                                        width: 100%;
+                                        text: "用 iPhone 版 Alan 的「扫描同步配置码」扫这个二维码；或在手机端粘贴下方的配置码：";
+                                        font-size: 11px;
+                                        color: Theme.text-2;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // 17 · 同步配置码文本框（V1.1.1 UI-15 sync-uri-text：10.5px 等宽多行）
+                            if r.kind == 17 : Rectangle {
+                                border-radius: 8px;
+                                background: Theme.bg-hover;
+                                VerticalLayout {
+                                    x: 8px; y: 4px;
+                                    width: parent.width - 16px;
+                                    height: parent.height - 8px;
+                                    spacing: 2px;
+                                    Text { text: r.label; font-size: 10.5px; font-weight: 600; color: Theme.text-2; overflow: elide; }
+                                    Rectangle {
+                                        vertical-stretch: 1;
+                                        border-radius: 7px;
+                                        background: Theme.input-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.input-border;
+                                        sync-uri-in := TextInput {
+                                            x: 6px; y: 3px;
+                                            width: parent.width - 12px;
+                                            height: parent.height - 6px;
+                                            text: r.value;
+                                            font-family: "Cascadia Mono";
+                                            font-size: 10.5px;
+                                            color: Theme.text;
+                                            single-line: false;
+                                            wrap: word-wrap;
+                                            edited => { root.setup-input(r.id, sync-uri-in.text); }
                                         }
                                     }
                                 }
@@ -6626,7 +6709,7 @@ component MailPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1";
+    title: "Alan Slint V1.1.1";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -6687,7 +6770,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1";
+    in property <string> version-label: "Alan Slint V1.1.1";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -7060,7 +7143,7 @@ export component MainWindow inherits Window {
         title: root.rail-index == 2 ? "同步" : "设置";
         subtitle: root.rail-index == 2
             ? "Cloudflare Worker 实时同步 · Google Drive · 配置码 · .maam 加密备份 · 允许补回本机已删内容"
-            : "常规 · 外观与聊天字体 · 指纹内核 · 代理池 · 后台优化 · 协议缓存 · 关于（Alan Slint V1.1）";
+            : "常规 · 外观与聊天字体 · 指纹内核 · 代理池 · 后台优化 · 协议缓存 · 关于（Alan Slint V1.1.1）";
         status: root.setup-status;
         sync-on: root.rail-index == 2 && root.sync-on;
         rows: root.rail-index == 2 ? root.sync-rows : root.settings-rows;
@@ -7316,7 +7399,7 @@ export component MainWindow inherits Window {
                 alignment: center;
 
                 Rectangle {
-                    width: root.dlg-kind == 4 ? 560px : (root.dlg-kind == 3 ? 520px : (root.dlg-kind == 7 ? 640px : (root.dlg-kind == 8 ? 480px : 380px)));
+                    width: root.dlg-kind == 9 ? 860px : (root.dlg-kind == 4 ? 560px : (root.dlg-kind == 3 ? 520px : (root.dlg-kind == 7 ? 640px : (root.dlg-kind == 8 ? 480px : 380px))));
                     border-radius: 14px;
                     background: Theme.menu-bg;
                     border-width: 1px;
@@ -7536,6 +7619,63 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                // V1.1.1 UI-32：协议缓存单文件预览弹窗（mc-preview-modal · 860px）
+                if root.dlg-kind == 9 : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: root.dlg-text;
+                        font-size: 11px;
+                        color: Theme.text-3;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: Math.min(520px, root.height * 0.62);
+                        border-radius: 14px;
+                        background: Theme.bg-canvas;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        clip: true;
+                        if App.cache-preview-img.width > 0 : Image {
+                            x: 12px; y: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height - 24px;
+                            source: App.cache-preview-img;
+                            image-fit: contain;
+                        }
+                        if App.cache-preview-img.width == 0 : ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-width: self.width;
+                            VerticalLayout {
+                                width: parent.width;
+                                padding: 12px;
+                                Text {
+                                    width: parent.width - 24px;
+                                    text: App.cache-preview-text;
+                                    font-family: "Cascadia Mono";
+                                    font-size: 11.5px;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        Text {
+                            text: "预览最大支持 64MB；更大的文件请直接保存";
+                            font-size: 10.5px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        TextBtn { text: "关闭"; clicked => { root.dlg-cancel(); } }
+                        TextBtn { text: "保存 / 分享"; primary: true; clicked => { App.cache-preview-save(); } }
+                    }
+                }
+
                 if root.dlg-busy-text != "" : Text {
                     text: root.dlg-busy-text;
                     font-size: 11px;
@@ -7616,7 +7756,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.1 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
