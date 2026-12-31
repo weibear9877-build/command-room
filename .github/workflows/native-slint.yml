@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   windows-slint:
-    name: Windows x64 · Alan Slint V1.1.7 (NSIS installer)
+    name: Windows x64 · Alan Slint V1.1.8 (NSIS installer)
     runs-on: windows-2025
     timeout-minutes: 70
     steps:
@@ -73,7 +73,7 @@ jobs:
           fi
           ls -la out
 
-      - name: Package NSIS installer (Alan_Slint_V1.1.7_x64-setup.exe)
+      - name: Package NSIS installer (Alan_Slint_V1.1.8_x64-setup.exe)
         shell: bash
         run: |
           set -euo pipefail
@@ -140,6 +140,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: windows-x64-slint
-          path: out/Alan_Slint_V1.1.7_x64-setup.exe
+          path: out/Alan_Slint_V1.1.8_x64-setup.exe
           if-no-files-found: error
           retention-days: 14
