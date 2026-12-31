@@ -4926,6 +4926,9 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       prune_optimistic(&mut st0);
     }
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    // V1.1.6：同步 / 设置弹窗或任意模态对话框打开时，通知 win32_frame 把标题栏交还 Slint（弹窗按钮不被 HTCAPTION 吞）
+    #[cfg(windows)]
+    crate::win32_frame::set_modal_open(st.rail == 2 || st.rail == 3 || st.dlg.kind != 0);
     let Some(snap) = st.snapshot.clone() else {
       // 尚无快照：先给出空模型，避免界面空白无响应
       let app = ui.global::<App>();
@@ -14219,8 +14222,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 20, "cache_clear_actions", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.5", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.5 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.6", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.6 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));

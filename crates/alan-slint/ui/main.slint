@@ -7415,7 +7415,7 @@ component MailPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.5";
+    title: "Alan Slint V1.1.6";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -7488,7 +7488,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.5";
+    in property <string> version-label: "Alan Slint V1.1.6";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -7931,16 +7931,17 @@ export component MainWindow inherits Window {
     }
 
     // 同步 / 设置：v39.7.5 860px 弹窗（左侧分类导航 + 可折叠卡片）
+    // V1.1.6：同步 / 设置弹窗让出左侧 52px DesktopRail（消息/通讯录/同步/设置永远可点）与顶部 38px TitleBar 拖动栏（弹窗控件不再撞进 HTCAPTION）
     if root.rail-index == 2 || root.rail-index == 3 : SetupPage {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
+        x: 52px;
+        y: 38px;
+        width: root.width - 52px;
+        height: root.height - 38px;
         z: 45;
         title: root.rail-index == 2 ? "同步" : "设置";
         subtitle: root.rail-index == 2
             ? "Cloudflare Worker 实时同步 · Google Drive · 配置码 · .maam 加密备份 · 允许补回本机已删内容"
-            : "常规 · 外观 · 电脑指纹内核 · 手机指纹内核 · 代理池 · 后台优化 · 协议缓存（Alan Slint V1.1.5）";
+            : "常规 · 外观 · 电脑指纹内核 · 手机指纹内核 · 代理池 · 后台优化 · 协议缓存（Alan Slint V1.1.6）";
         status: root.setup-status;
         sync-on: root.rail-index == 2 && root.sync-on;
         rows: root.rail-index == 2 ? root.sync-rows : root.settings-rows;
@@ -7958,14 +7959,14 @@ export component MainWindow inherits Window {
     // 侧栏边缘 18×46 折叠 / 展开胶囊（v39.7.5 .sb-edge-btn：展开时悬停胶囊/右缘条才显，折叠后常显在 left 3px）
     edge-hover := TouchArea {
         visible: !root.sidebar-collapsed && (root.rail-index == 0 || root.rail-index == 1);
-        x: root.sidebar-width - 24px;
+        x: 52px + root.sidebar-width - 12px;
         y: (root.height - 120px) / 2;
         width: 24px;
         height: 120px;
         z: 43;
     }
     if root.rail-index == 0 || root.rail-index == 1 : Rectangle {
-        x: root.sidebar-collapsed ? 3px : root.sidebar-width - 9px;
+        x: root.sidebar-collapsed ? 55px : (52px + root.sidebar-width - 9px);
         y: (root.height - 46px) / 2;
         width: 18px;
         height: 46px;
@@ -8879,7 +8880,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.5 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.6 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;

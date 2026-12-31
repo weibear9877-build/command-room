@@ -50,6 +50,13 @@ static SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// 标题栏右侧「分屏分段条 + 转入确认钮」占用的逻辑宽度（由 app.rs 随状态写入，
 /// WM_NCHITTEST 据此把该区域交还给 Slint 处理点击，而不是当作拖拽标题栏）。
 static TITLEBAR_EXTRA_BITS: AtomicU32 = AtomicU32::new(0);
+/// V1.1.6：同步 / 设置弹窗或任意模态对话框打开中（由 app.rs 随状态写入）。
+/// WM_NCHITTEST 据此把标题栏（左竖栏右侧）交还 Slint，弹窗控件/关闭按钮绝不会被 HTCAPTION 吞掉。
+static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_modal_open(open: bool) {
+  MODAL_OPEN.store(open, Ordering::SeqCst);
+}
 /// V1.1.2：主窗口弱引用（右键气泡菜单 / Ctrl+C 兜底复制 需要从 Win32 子类化回调派发到 Slint 事件循环）
 static UI_WEAK: Mutex<Option<slint::Weak<MainWindow>>> = Mutex::new(None);
 
@@ -75,6 +82,8 @@ const RIGHT_PAD: f32 = 8.0;
 const BTN_GAP: f32 = 2.0;
 const THEME_GAP: f32 = 8.0;
 const RESIZE_BORDER: f32 = 6.0;
+/// 左侧竖栏宽度（与 ui/main.slint 的 DesktopRail width: 52px 一致）
+const MODAL_RAIL_W: f32 = 52.0;
 
 pub fn scale_factor() -> f32 {
   f32::from_bits(SCALE_BITS.load(Ordering::SeqCst))
@@ -225,6 +234,12 @@ unsafe extern "system" fn subclass_proc(
         if bottom {
           return LRESULT(HTBOTTOM as isize);
         }
+      }
+
+      // V1.1.6：模态弹窗打开时，标题栏上位于弹窗覆盖区（左竖栏 52px 以右）的部分交还 Slint 响应点击，
+      // 不再返回 HTCAPTION；仅保留最左侧竖栏宽度的标题栏仍可拖动窗口。
+      if MODAL_OPEN.load(Ordering::SeqCst) && y < TITLEBAR_H * scale && x >= MODAL_RAIL_W * scale {
+        return LRESULT(HTCLIENT as isize);
       }
 
       // 顶栏其余部分：原生拖动 + 双击最大化 + Win+←/→ 贴靠
@@ -482,7 +497,7 @@ pub fn acquire_single_instance() -> SingleInstanceState {
 pub fn activate_existing_window() {
   unsafe {
     let mut hwnd = HWND::default();
-    for title in ["Alan Slint V1.1.5", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
+    for title in ["Alan Slint V1.1.6", "Alan Slint V1.1.5", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
       let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
       if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), windows::core::PCWSTR(wide.as_ptr())) {
         if !h.0.is_null() {
@@ -506,11 +521,11 @@ pub fn activate_existing_window() {
 /// 旧版 Alan 正在运行时给出原生提示（release 版是 windows 子系统，没有控制台）。
 pub fn show_legacy_running_warning() {
   unsafe {
-    let text: Vec<u16> = "检测到旧版 Alan（v39.7.x）正在运行。\n\n为避免两个版本同时读写同一份账号数据（%APPDATA%\\com.commandroom.app），\n请先完全退出旧版 Alan（托盘 → 退出），再启动 Alan Slint V1.1.5。"
+    let text: Vec<u16> = "检测到旧版 Alan（v39.7.x）正在运行。\n\n为避免两个版本同时读写同一份账号数据（%APPDATA%\\com.commandroom.app），\n请先完全退出旧版 Alan（托盘 → 退出），再启动 Alan Slint V1.1.6。"
       .encode_utf16()
       .chain(std::iter::once(0))
       .collect();
-    let cap: Vec<u16> = "Alan Slint V1.1.5".encode_utf16().chain(std::iter::once(0)).collect();
+    let cap: Vec<u16> = "Alan Slint V1.1.6".encode_utf16().chain(std::iter::once(0)).collect();
     let _ = MessageBoxW(
       None,
       windows::core::PCWSTR(text.as_ptr()),
