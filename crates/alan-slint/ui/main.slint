@@ -225,6 +225,7 @@ export struct SlotItem {
     topic-title: string,
     cue-agent-uid: string,
     cue-agent-name: string,
+    cue-agent-is-channel: bool,
     cue-agent-count: int,
     typing-line: string,
     draft-seed: string,
@@ -420,6 +421,10 @@ export global App {
     in-out property <length> rclick-y: 0px;
     in-out property <int> rclick-tick: 0;
     in-out property <string> selected-msg-id: "";
+    // V1.1.6：右击瞬间缓存的精确选中子串（StyledText2 在 rclick 时 self.copy() 写入剪贴板并记账；
+    // Rust 侧 b:copy 校对 sel-cache-id / sel-cache-tick 后用剪贴板里的子串，不再依赖焦点仍留在 StyledText）
+    in-out property <string> sel-cache-id: "";
+    in-out property <int> sel-cache-tick: 0;
     // V1.1.3：跨区域指针拖拽状态（左侧账号/群聊/会话 → 分屏格；分屏格标题 → 互换位置）
     in-out property <bool> dragging: false;
     in-out property <string> drag-key: "";
@@ -817,20 +822,24 @@ component ScrollView inherits Rectangle {
         @children
     }
 
+    // V1.1.6：滚动条改为「默认隐藏，鼠标移到右侧边缘区域/滑块上才浮现」，可按住上下拖动（所有列表/消息区共用）
     if root.max-y > 1px && root.height > 50px : Rectangle {
-        x: parent.width - 10px;
+        x: parent.width - 14px;
         y: 2px;
-        width: 10px;
+        width: 14px;
         height: parent.height - 4px;
         background: transparent;
         z: 5;
         Rectangle {
-            x: 3px;
-            width: 4px;
+            x: (14px - self.width) / 2;
+            width: (sb-touch.has-hover || sb-touch.pressed) ? 6px : 4px;
             height: root.thumb-h;
             border-radius: 99px;
-            background: sb-touch.has-hover || sb-touch.pressed ? Theme.scroll-thumb-hover : Theme.scroll-thumb;
+            background: Theme.scroll-thumb-hover;
             y: (root.height - 4px - self.height) * Math.max(0, Math.min(1, -flick.content-y / root.max-y));
+            opacity: (sb-touch.has-hover || sb-touch.pressed) ? 0.9 : 0;
+            animate opacity { duration: 160ms; }
+            animate width { duration: 140ms; }
         }
         sb-touch := TouchArea {
             x: 0;
@@ -2817,6 +2826,15 @@ component StyledText2 inherits StyledText {
             App.selected-msg-id = "";
         }
     }
+    // V1.1.6：右键按下（rclick-tick 变化）那一刻选区还在——立即 self.copy() 把精确选中子串写进剪贴板并记账
+    property <int> sel-rclick-tick: App.rclick-tick;
+    changed sel-rclick-tick => {
+        if (self.has-selection && App.rclick-x >= self.absolute-position.x && App.rclick-x < self.absolute-position.x + self.width && App.rclick-y >= self.absolute-position.y && App.rclick-y < self.absolute-position.y + self.height) {
+            self.copy();
+            App.sel-cache-id = root.in-msg-id;
+            App.sel-cache-tick = App.rclick-tick;
+        }
+    }
 }
 
 component MsgRow inherits Rectangle {
@@ -3353,6 +3371,7 @@ component Pane inherits Rectangle {
     callback web-callback-submit(int);
     callback new-chat(int);
     callback cue-agent-menu(int, length, length);
+    callback cue-group-menu(int, length, length);
     callback topic-menu(int, length, length);
     callback workflow-menu(int, length, length);
     callback detail-open(int);
@@ -3687,20 +3706,22 @@ component Pane inherits Rectangle {
                         clicked => { root.smart-switch(); }
                     }
                 }
-                if root.s.kind == 1 && root.s.is-cue && root.show-agent-pill : Rectangle {
+                // V1.1.6：Cue 顶栏对齐 v39.7.5 CueHeaderBar —— 拆成「Agent ▾」与「Agent群聊 ▾」两个胶囊（当前激活的那个高亮）
+                if root.s.kind == 1 && root.s.is-cue && !root.s.cue-agent-is-channel && root.show-agent-pill : Rectangle {
                     height: 24px;
                     width: cue-agent-txt.preferred-width + 30px;
                     border-radius: 8px;
-                    background: Theme.bg-hover;
+                    background: root.s.cue-agent-name != "" ? Theme.bg-active : Theme.bg-hover;
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
                         spacing: 4px;
                         alignment: center;
                         cue-agent-txt := Text {
-                            text: root.s.cue-agent-name != "" ? "Agent · " + root.s.cue-agent-name : "选择 Agent";
+                            text: root.s.cue-agent-name != "" ? "Agent · " + root.s.cue-agent-name : "Agent · 选择";
                             font-size: 11px;
-                            color: Theme.text-2;
+                            font-weight: 600;
+                            color: root.s.cue-agent-name != "" ? Theme.accent : Theme.text-2;
                             vertical-alignment: center;
                             overflow: elide;
                         }
@@ -3709,6 +3730,31 @@ component Pane inherits Rectangle {
                     TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.cue-agent-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
+                    }
+                }
+                if root.s.kind == 1 && root.s.is-cue && root.show-agent-pill : Rectangle {
+                    height: 24px;
+                    width: cue-group-txt.preferred-width + 30px;
+                    border-radius: 8px;
+                    background: root.s.cue-agent-is-channel ? Theme.bg-active : Theme.bg-hover;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 4px;
+                        alignment: center;
+                        cue-group-txt := Text {
+                            text: root.s.cue-agent-is-channel && root.s.cue-agent-name != "" ? "Agent群聊 · " + root.s.cue-agent-name : "Agent群聊";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: root.s.cue-agent-is-channel ? Theme.accent : Theme.text-2;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        GlyphIcon { d: "M6 9l6 6 6-6"; tint: Theme.text-3; sz: 9px; sw: 2.2px; }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.cue-group-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
                     }
                 }
                 if root.s.kind == 1 && root.s.has-topic && root.show-agent-pill : Rectangle {
@@ -4715,8 +4761,12 @@ component Pane inherits Rectangle {
 
                 // 消息列表：只实例化本格消息（不再 all-visible:false 占位），多段重钉底（90ms / 260ms）
                 Rectangle {
+                    id: msg-box;
                     vertical-stretch: 1;
                     background: Theme.bg-canvas;
+                    // V1.1.6：消息区滚动几何（供悬浮滚动条 / 回到最新 / 回到顶部使用）
+                    property <length> msg-max-y: Math.max(0px, flick.content-height - flick.height);
+                    property <length> msg-thumb-h: Math.max(36px, (self.height - 8px) * flick.height / Math.max(1px, flick.content-height));
                     property <int> chat-tick: App.chat-rev;
                     changed chat-tick => {
                         if (root.stick) {
@@ -4762,6 +4812,141 @@ component Pane inherits Rectangle {
                                 avatar-clicked(id) => { root.msg-avatar-clicked(id); }
                                 load-older => { root.load-older(root.slot-index); }
                             }
+                        }
+                    }
+
+                    // V1.1.6：消息区右侧悬浮滚动条（默认隐藏，鼠标移到右侧边缘/滑块上才浮现，可按住上下拖动；单屏 / 2分屏 / 4分屏共用）
+
+                    if msg-box.msg-max-y > 1px && parent.height > 60px : Rectangle {
+                        x: parent.width - 14px;
+                        y: 4px;
+                        width: 14px;
+                        height: parent.height - 8px;
+                        background: transparent;
+                        z: 12;
+                        Rectangle {
+                            x: (14px - self.width) / 2;
+                            y: (parent.height - self.height) * Math.max(0, Math.min(1, -flick.content-y / msg-box.msg-max-y));
+                            width: (msb-touch.has-hover || msb-touch.pressed) ? 6px : 4px;
+                            height: msg-box.msg-thumb-h;
+                            border-radius: 99px;
+                            background: Theme.scroll-thumb-hover;
+                            opacity: (msb-touch.has-hover || msb-touch.pressed) ? 0.9 : 0;
+                            animate opacity { duration: 160ms; }
+                            animate width { duration: 140ms; }
+                        }
+                        msb-touch := TouchArea {
+                            x: 0;
+                            y: 0;
+                            width: 100%;
+                            height: 100%;
+                            z: 1;
+                            property <length> grab-y: 0px;
+                            property <length> grab-val: 0px;
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down) {
+                                    self.grab-y = msb-touch.mouse-y;
+                                    self.grab-val = flick.content-y;
+                                }
+                            }
+                            moved => {
+                                if (msb-touch.pressed && parent.height - msg-box.msg-thumb-h > 1px) {
+                                    flick.content-y = Math.max(-msg-box.msg-max-y, Math.min(0px, msb-touch.grab-val + (msb-touch.mouse-y - msb-touch.grab-y) * msg-box.msg-max-y / (parent.height - msg-box.msg-thumb-h)));
+                                    root.stick = flick.content-y <= -(flick.content-height - flick.height) + 56px;
+                                }
+                            }
+                        }
+                    }
+
+                    // V1.1.6：回到最新 ∨（离开底部时右下角浮现的圆形浮钮 + 中文 tooltip「回到最新」）
+                    if msg-box.msg-max-y > 1px : Rectangle {
+                        visible: !root.stick;
+                        x: parent.width - 54px;
+                        y: parent.height - 54px;
+                        width: 36px;
+                        height: 36px;
+                        border-radius: 18px;
+                        z: 16;
+                        background: Theme.dark ? #2c2c2eee : #ffffffee;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        drop-shadow-blur: 12px;
+                        drop-shadow-color: #0000002a;
+                        drop-shadow-offset-y: 3px;
+                        GlyphIcon { d: "M6 9l6 6 6-6"; tint: Theme.text-2; sz: 13px; sw: 2.2px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                        bt-latest := TouchArea {
+                            x: 0;
+                            y: 0;
+                            width: 100%;
+                            height: 100%;
+                            z: 2;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.stick = true;
+                                flick.scroll-to({ x: 0px, y: Math.max(0px, flick.content-height - flick.height) }, ScrollBehavior.instant);
+                                root.pin-left = Math.max(root.pin-left, 3);
+                                root.pin-pending = true;
+                            }
+                        }
+                        if bt-latest.has-hover : Rectangle {
+                            x: 36px - bt-latest-tip.preferred-width - 18px;
+                            y: -34px;
+                            width: bt-latest-tip.preferred-width + 18px;
+                            height: 26px;
+                            border-radius: 8px;
+                            z: 17;
+                            background: Theme.dark ? #3a3a3cf2 : #fffffff8;
+                            border-width: 1px;
+                            border-color: Theme.divider;
+                            drop-shadow-blur: 10px;
+                            drop-shadow-color: #00000026;
+                            drop-shadow-offset-y: 2px;
+                            bt-latest-tip := Text { x: 9px; y: 0; height: parent.height; text: "回到最新"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                        }
+                    }
+
+                    // V1.1.6：回到顶部 ∧（滑离顶部较远时出现；不在底部时浮在「回到最新」上方，在底部时占右下位 + tooltip「回到顶部」）
+                    if msg-box.msg-max-y > 1px : Rectangle {
+                        visible: -flick.content-y > 120px;
+                        x: parent.width - 54px;
+                        y: root.stick ? parent.height - 54px : parent.height - 98px;
+                        width: 36px;
+                        height: 36px;
+                        border-radius: 18px;
+                        z: 16;
+                        background: Theme.dark ? #2c2c2eee : #ffffffee;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        drop-shadow-blur: 12px;
+                        drop-shadow-color: #0000002a;
+                        drop-shadow-offset-y: 3px;
+                        GlyphIcon { d: "M6 15l6-6 6 6"; tint: Theme.text-2; sz: 13px; sw: 2.2px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                        bt-top := TouchArea {
+                            x: 0;
+                            y: 0;
+                            width: 100%;
+                            height: 100%;
+                            z: 2;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.stick = false;
+                                flick.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.instant);
+                            }
+                        }
+                        if bt-top.has-hover : Rectangle {
+                            x: 36px - bt-top-tip.preferred-width - 18px;
+                            y: -34px;
+                            width: bt-top-tip.preferred-width + 18px;
+                            height: 26px;
+                            border-radius: 8px;
+                            z: 17;
+                            background: Theme.dark ? #3a3a3cf2 : #fffffff8;
+                            border-width: 1px;
+                            border-color: Theme.divider;
+                            drop-shadow-blur: 10px;
+                            drop-shadow-color: #00000026;
+                            drop-shadow-offset-y: 2px;
+                            bt-top-tip := Text { x: 9px; y: 0; height: parent.height; text: "回到顶部"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
                         }
                     }
 
@@ -5160,6 +5345,7 @@ component Workspace inherits Rectangle {
     callback web-switch-proto(int);
     callback new-chat(int);
     callback cue-agent-menu(int, length, length);
+    callback cue-group-menu(int, length, length);
     callback topic-menu(int, length, length);
     callback workflow-menu(int, length, length);
     callback detail-open(int);
@@ -5262,6 +5448,7 @@ component Workspace inherits Rectangle {
         web-switch-proto(sl) => { root.web-switch-proto(sl); }
         new-chat(sl) => { root.new-chat(sl); }
         cue-agent-menu(sl, mx, my) => { root.cue-agent-menu(sl, mx, my); }
+        cue-group-menu(sl, mx, my) => { root.cue-group-menu(sl, mx, my); }
         topic-menu(sl, mx, my) => { root.topic-menu(sl, mx, my); }
         workflow-menu(sl, mx, my) => { root.workflow-menu(sl, mx, my); }
         detail-open(sl) => { root.detail-open(sl); }
@@ -5409,53 +5596,55 @@ component ContextMenu inherits Rectangle {
                 border-radius: root.wide ? 8px : 7px;
                 background: it.checked ? Theme.bg-active : (mi-touch.has-hover && !it.disabled ? (it.danger ? #ff3b301f : Theme.bg-active) : transparent);
                 opacity: it.disabled ? 0.4 : 1;
-                // V1.1.3：TouchArea 包住整行内容（不再是兄弟节点），点击必达；hover 变色由 TouchArea 驱动
+                // V1.1.6：内容层与点击层改为兄弟——HorizontalLayout 不再嵌套在 TouchArea 里，
+                // 置顶 TouchArea 占满 100% 保证点击必达且不依赖子元素命中测试
+                HorizontalLayout {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    spacing: 8px;
+                    alignment: stretch; cross-axis-alignment: center;
+                    Text {
+                        visible: it.glyph != "";
+                        text: it.glyph;
+                        font-family: "Segoe MDL2 Assets";
+                        font-size: 12px;
+                        color: it.danger ? Theme.red : Theme.text-2;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: it.checked ? "\u{E73E}" : "";
+                        font-family: "Segoe MDL2 Assets";
+                        font-size: 9px;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: it.label;
+                        font-size: 12.5px;
+                        font-weight: mi-touch.has-hover && !it.disabled ? 600 : 500;
+                        color: it.danger ? Theme.red : (it.disabled ? Theme.text-3 : (mi-touch.has-hover ? Theme.accent : Theme.text));
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Text {
+                        visible: it.sub != "";
+                        text: it.sub;
+                        font-size: 11px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+                }
                 mi-touch := TouchArea {
                     x: 0;
                     y: 0;
                     width: 100%;
                     height: 100%;
+                    z: 1;
                     mouse-cursor: it.disabled ? default : pointer;
                     enabled: !it.disabled;
                     clicked => { root.item-clicked(it.value); }
-                    HorizontalLayout {
-                        x: 8px;
-                        width: parent.width - 16px;
-                        height: parent.height;
-                        spacing: 8px;
-                        alignment: stretch; cross-axis-alignment: center;
-                        Text {
-                            visible: it.glyph != "";
-                            text: it.glyph;
-                            font-family: "Segoe MDL2 Assets";
-                            font-size: 12px;
-                            color: it.danger ? Theme.red : Theme.text-2;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: it.checked ? "\u{E73E}" : "";
-                            font-family: "Segoe MDL2 Assets";
-                            font-size: 9px;
-                            color: Theme.accent;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: it.label;
-                            font-size: 12.5px;
-                            font-weight: mi-touch.has-hover && !it.disabled ? 600 : 500;
-                            color: it.danger ? Theme.red : (it.disabled ? Theme.text-3 : (mi-touch.has-hover ? Theme.accent : Theme.text));
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-                        Text {
-                            visible: it.sub != "";
-                            text: it.sub;
-                            font-size: 11px;
-                            color: Theme.text-3;
-                            vertical-alignment: center;
-                        }
-                    }
                 }
             }
         }
@@ -7645,6 +7834,7 @@ export component MainWindow inherits Window {
     callback web-switch-proto(int);
     callback new-chat(int);
     callback cue-agent-menu(int, length, length);
+    callback cue-group-menu(int, length, length);
     callback topic-menu(int, length, length);
     callback workflow-menu(int, length, length);
     callback detail-open(int);
@@ -7856,6 +8046,7 @@ export component MainWindow inherits Window {
                 web-switch-proto(sl) => { root.web-switch-proto(sl); }
                 new-chat(sl) => { root.new-chat(sl); }
                 cue-agent-menu(sl, x, y) => { root.cue-agent-menu(sl, x, y); }
+                cue-group-menu(sl, x, y) => { root.cue-group-menu(sl, x, y); }
                 topic-menu(sl, x, y) => { root.topic-menu(sl, x, y); }
                 workflow-menu(sl, x, y) => { root.workflow-menu(sl, x, y); }
                 detail-open(sl) => { root.detail-open(sl); }
@@ -8152,52 +8343,6 @@ export component MainWindow inherits Window {
             color: Theme.text;
             vertical-alignment: center;
         }
-    }
-
-    // 右键菜单浮层（点击空白关闭 / Esc 关闭）
-    if root.menu-kind != 0 : Rectangle {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-        background: transparent;
-        z: 30;
-        FocusScope {
-            x: 0;
-            y: 0;
-            width: 1px;
-            height: 1px;
-            init => { self.focus(); }
-            key-pressed(e) => {
-                if (e.text == Key.Escape) { root.menu-close(); return EventResult.accept; }
-                return EventResult.reject;
-            }
-        }
-        TouchArea {
-            x: 0;
-            y: 0;
-            width: parent.width;
-            height: parent.height;
-            clicked => { root.menu-close(); }
-            pointer-event(e) => {
-                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
-                    root.menu-close();
-                }
-            }
-        }
-    }
-    // V1.1.3：z 必须写在调用点（组件根上的 z 在实例化后不保证高于遮罩）——严格高于遮罩 z:30、低于对话框 z:50
-    if root.menu-kind != 0 : ContextMenu {
-        z: 48;
-        items: root.menu-items;
-        menu-x: root.menu-x * 1px;
-        menu-y: root.menu-y * 1px;
-        title: root.menu-title;
-        wide: root.menu-wide;
-        avail-w: root.width;
-        avail-h: root.height;
-        item-clicked(v) => { root.menu-item-clicked(v); }
-        close => { root.menu-close(); }
     }
 
     // 对话框浮层
@@ -8894,6 +9039,42 @@ export component MainWindow inherits Window {
             width: parent.width;
             height: parent.height;
             clicked => { root.about-open = false; App.about-open = false; }
+        }
+    }
+    // V1.1.6：右键菜单浮层挪到 MainWindow 最末统一置顶（遮罩 z:95 / 菜单 z:96，高于 SetupPage(45)、Dialog(50)、edge-hover(44)、Toast(70)，低于 lightbox(100)）。
+    // 不再用 FocusScope 抢焦点：抢焦点会让气泡 StyledText 触发 FocusOut 清空选区，导致右击「复制」退化成复制整条气泡。
+    // Esc 关闭改由 win32_frame 的 WM_KEYDOWN(VK_ESCAPE) 派发 root.menu-close()。
+    if root.menu-kind != 0 : Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: transparent;
+        z: 95;
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.menu-close(); }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                    root.menu-close();
+                }
+            }
+        }
+        // V1.1.6：z 必须写在调用点——严格高于遮罩 z:95、低于 lightbox z:100
+        ContextMenu {
+            z: 96;
+            items: root.menu-items;
+            menu-x: root.menu-x * 1px;
+            menu-y: root.menu-y * 1px;
+            title: root.menu-title;
+            wide: root.menu-wide;
+            avail-w: root.width;
+            avail-h: root.height;
+            item-clicked(v) => { root.menu-item-clicked(v); }
+            close => { root.menu-close(); }
         }
     }
 }

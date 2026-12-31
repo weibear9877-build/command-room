@@ -2622,6 +2622,7 @@ fn slot_item_default(slot: i32) -> SlotItem {
     topic_title: SharedString::default(),
     cue_agent_uid: SharedString::default(),
     cue_agent_name: SharedString::default(),
+    cue_agent_is_channel: false,
     cue_agent_count: 0,
     typing_line: SharedString::default(),
     draft_seed: SharedString::default(),
@@ -2929,6 +2930,7 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
           if let Some(a) = active {
             item.cue_agent_uid = SharedString::from(jstr(a, "agentUid").to_string());
             item.cue_agent_name = SharedString::from(jstr(a, "name").to_string());
+            item.cue_agent_is_channel = jb(a, "isChannel");
             let (glyph, color) = resolve_cue_avatar_full(&g.state.prefs.cue_avatars, jstr(a, "agentUid"), jstr(a, "name"), Some(a));
             item.avatar_glyph = SharedString::from(glyph);
             item.avatar_color = color;
@@ -3598,6 +3600,275 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
   rows
 }
 
+/// V1.1.6：把 LLM 常见的扩展 Markdown（标题 / 围栏代码块 / 引用 / 表格 / 分隔线 / 任务列表 / 图片 / HTML / Setext 标题）
+/// 归一化为 Slint StyledText 支持的子集（段落 / 粗体 / 斜体 / 删除线 / 链接 / 列表 / 行内代码）。
+/// 根因：Slint 的 from_markdown 碰到 headings / code blocks / tables / block quotes / hr / html 会报错，
+/// 旧逻辑一整条 Err 就退化成 from_plain_text，把 `##` `**` 裸符号原样吐出来。
+fn normalize_markdown_for_slint(content: &str) -> String {
+  fn is_hr_line(t: &str) -> bool {
+    let core: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    if core.len() < 3 {
+      return false;
+    }
+    let first = core.chars().next().unwrap();
+    matches!(first, '-' | '*' | '_') && core.chars().all(|c| c == first)
+  }
+  fn strip_tags(line: &str) -> String {
+    let mut s = line.to_string();
+    for br in ["<br>", "<br/>", "<br />", "<BR>", "<BR/>", "<BR />"] {
+      s = s.replace(br, " ");
+    }
+    // 自动链接 <https://...> / <a@b.c> 去尖括号
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+      if chars[i] == '<' {
+        if let Some(rel) = chars[i..].iter().position(|c| *c == '>') {
+          let inner: String = chars[i + 1..i + rel].iter().collect();
+          let il = inner.trim();
+          let looks_like_tag = il.starts_with('/')
+            || il.ends_with('/')
+            || il.contains("=")
+            || il.split_whitespace().next().map(|w| w.chars().all(|c| c.is_ascii_alphanumeric() && !c.is_ascii_uppercase()) && !w.is_empty()).unwrap_or(false);
+          let looks_link = il.starts_with("http://") || il.starts_with("https://") || (il.contains('@') && !il.contains(' ') && !il.contains('<'));
+          if looks_link {
+            out.push_str(il);
+          } else if looks_like_tag {
+            // 丢弃 HTML 标签
+          } else {
+            out.push('＜');
+            out.push_str(&inner);
+            out.push('＞');
+          }
+          i += rel + 1;
+          continue;
+        }
+      }
+      out.push(chars[i]);
+      i += 1;
+    }
+    out
+  }
+  fn strip_images(line: &str) -> String {
+    // ![alt](url) → alt（无 alt 写「图片」）
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+      if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
+        if let Some(close) = chars[i + 2..].iter().position(|c| *c == ']') {
+          let alt: String = chars[i + 2..i + 2 + close].iter().collect();
+          let after = i + 2 + close + 1;
+          if after < chars.len() && chars[after] == '(' {
+            if let Some(pclose) = chars[after + 1..].iter().position(|c| *c == ')') {
+              let label = if alt.trim().is_empty() { "图片".to_string() } else { format!("[图片: {}]", alt.trim()) };
+              out.push_str(&label);
+              i = after + 1 + pclose + 1;
+              continue;
+            }
+          }
+        }
+      }
+      out.push(chars[i]);
+      i += 1;
+    }
+    out
+  }
+
+  let src = content.replace("\r\n", "\n").replace('\r', "\n");
+  let raw_lines: Vec<&str> = src.split('\n').collect();
+  let mut out: Vec<String> = Vec::new();
+  let mut in_fence = false;
+  let mut fence_ch = '`';
+  let mut i = 0;
+  while i < raw_lines.len() {
+    let raw = raw_lines[i];
+    let line = raw.trim_end();
+    let trimmed = line.trim_start();
+    // 围栏代码块：去掉 ``` / ~~~ 行，内容行加全角空格前缀避免被当成列表/引用等块语法
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+      let ch = trimmed.chars().next().unwrap_or('`');
+      if !in_fence {
+        in_fence = true;
+        fence_ch = ch;
+        if out.last().map(|l| !l.trim().is_empty()).unwrap_or(false) {
+          out.push(String::new());
+        }
+        i += 1;
+        continue;
+      } else if ch == fence_ch {
+        in_fence = false;
+        out.push(String::new());
+        i += 1;
+        continue;
+      }
+    }
+    if in_fence {
+      out.push(format!("\u{2003}{}", raw));
+      i += 1;
+      continue;
+    }
+    // 缩进 ≥4 空格的代码/续行：用全角空格替代，避免被 pulldown 判成 indented code block
+    let lead: usize = line
+      .chars()
+      .take_while(|c| *c == ' ' || *c == '\t')
+      .map(|c| if c == '\t' { 4 } else { 1 })
+      .sum();
+    if lead >= 4 {
+      let body = line.trim_start();
+      let em = "\u{2003}".repeat(lead / 4);
+      out.push(format!("{em}{body}"));
+      i += 1;
+      continue;
+    }
+    let t = trimmed;
+    if t.is_empty() {
+      out.push(String::new());
+      i += 1;
+      continue;
+    }
+    // 分隔线
+    if is_hr_line(t) {
+      out.push("────────────────".to_string());
+      i += 1;
+      continue;
+    }
+    // Setext 标题：下一行是 ==== 或 ---- 时，本行加粗
+    let next_trim = raw_lines.get(i + 1).map(|x| x.trim()).unwrap_or("");
+    let next_is_setext = !next_trim.is_empty()
+      && (next_trim.chars().all(|c| c == '=') && next_trim.len() >= 2 || next_trim.chars().all(|c| c == '-') && next_trim.len() >= 2);
+    if next_is_setext {
+      let clean = strip_images(&strip_tags(t));
+      if out.last().map(|l| !l.trim().is_empty()).unwrap_or(false) {
+        out.push(String::new());
+      }
+      out.push(format!("**{}**", clean.trim().trim_matches('*').trim()));
+      out.push(String::new());
+      i += 2;
+      continue;
+    }
+    // ATX 标题：## 标题 → 加粗独立段落（前后空行），绝不吐裸 #
+    let hashes = t.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) && (t.len() == hashes || t[hashes..].starts_with(' ')) {
+      let clean = strip_images(&strip_tags(t[hashes..].trim()));
+      let clean = clean.trim();
+      if clean.is_empty() {
+        out.push(String::new());
+      } else {
+        if out.last().map(|l| !l.trim().is_empty()).unwrap_or(false) {
+          out.push(String::new());
+        }
+        let body = clean.trim_matches('*').trim();
+        out.push(format!("**{}**", body));
+        out.push(String::new());
+      }
+      i += 1;
+      continue;
+    }
+    // 引用：> 内容 → ▎ 内容
+    if t.starts_with('>') {
+      let mut rest = t;
+      while rest.starts_with('>') {
+        rest = rest[1..].trim_start();
+      }
+      out.push(format!("▎{}", strip_images(&strip_tags(rest))));
+      i += 1;
+      continue;
+    }
+    // 表格：| a | b | → a  │  b；分隔行跳过
+    if t.starts_with('|') {
+      let cells: Vec<String> = t
+        .trim_matches('|')
+        .split('|')
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+      let is_sep = !cells.is_empty()
+        && cells.iter().all(|c| {
+          let cc = c.trim_matches(':');
+          !cc.is_empty() && cc.chars().all(|x| x == '-')
+        });
+      if is_sep || cells.is_empty() {
+        i += 1;
+        continue;
+      }
+      let row = cells.join(" │ ");
+      out.push(strip_images(&strip_tags(&row)));
+      i += 1;
+      continue;
+    }
+    // 任务列表：- [ ] / - [x] → - ☐ / - ☑（TaskListMarker 在 Slint 解析器里会报错）
+    let mut work = t.to_string();
+    for marker in ["- ", "* ", "+ ", "-  ", "*  "] {
+      if let Some(rest) = work.strip_prefix(marker) {
+        let r = rest.trim_start();
+        let low = r.to_ascii_lowercase();
+        if low.starts_with("[ ]") {
+          work = format!("- ☐ {}", r[3..].trim_start());
+        } else if low.starts_with("[x]") {
+          work = format!("- ☑ {}", r[3..].trim_start());
+        }
+        break;
+      }
+    }
+    // 脚注引用 [^1] → [1]
+    while let Some(pos) = work.find("[^") {
+      work.replace_range(pos..pos + 2, "[");
+    }
+    let processed = strip_images(&strip_tags(&work));
+    out.push(processed);
+    i += 1;
+  }
+  // 收敛连续空行（最多 2 个）
+  let mut joined: Vec<String> = Vec::new();
+  for l in out {
+    if l.trim().is_empty() && joined.last().map(|p| p.trim().is_empty()).unwrap_or(false) {
+      continue;
+    }
+    joined.push(l);
+  }
+  while joined.last().map(|p| p.trim().is_empty()).unwrap_or(false) {
+    joined.pop();
+  }
+  joined.join("\n")
+}
+
+/// 最终兜底：纯文本模式剥离裸 Markdown 标记，绝不把 `##` / `**` 显示给用户
+fn strip_markdown_markers(text: &str) -> String {
+  let mut out: Vec<String> = Vec::new();
+  for line in text.split('\n') {
+    let mut l = line.to_string();
+    loop {
+      let t = l.trim_start();
+      let hashes = t.chars().take_while(|c| *c == '#').count();
+      if (1..=6).contains(&hashes) && (t.len() == hashes || t[hashes..].starts_with(' ')) {
+        l = t[hashes..].trim_start().to_string();
+      } else {
+        break;
+      }
+    }
+    l = l.replace("**", "").replace("__", "").replace('`', "");
+    out.push(l);
+  }
+  out.join("\n")
+}
+
+fn styled_markdown(content: &str) -> slint::StyledText {
+  let norm = normalize_markdown_for_slint(content);
+  if let Ok(st) = slint::StyledText::from_markdown(&norm) {
+    return st;
+  }
+  // 第二道：把残留的尖括号换成全角再试一次
+  let safe: String = norm.chars().map(|c| match c { '<' => '＜', '>' => '＞', _ => c }).collect();
+  if let Ok(st) = slint::StyledText::from_markdown(&safe) {
+    return st;
+  }
+  // 最终兜底：纯文本但剥掉裸 Markdown 标记
+  let plain = strip_markdown_markers(&norm);
+  slint::StyledText::from_plain_text(&plain)
+}
+
 /// TL-07 Markdown 渲染映射与缓存：keyPrefix "md:"，LRU 最多 120 条；
 /// 正文 > 16384 UTF-16 字符不缓存（每次直接解析，避免占内存）
 fn styled_for(h: &mut UiHandles, id: &str, content: &str) -> slint::StyledText {
@@ -3610,8 +3881,8 @@ fn styled_for(h: &mut UiHandles, id: &str, content: &str) -> slint::StyledText {
       }
     }
   }
-  let parsed = slint::StyledText::from_markdown(content)
-    .unwrap_or_else(|_| slint::StyledText::from_plain_text(content));
+  // V1.1.6：先归一化扩展 Markdown 再交给 Slint 解析（heading/bold/list 真渲染，不再整条 fallback 成裸符号纯文本）
+  let parsed = styled_markdown(content);
   if cacheable {
     h.styled.insert(key.clone(), (content.to_string(), parsed.clone()));
     // LRU / 容量上限 120：超过时淘汰最旧的一批
@@ -3681,6 +3952,44 @@ fn split_user_inline_attachments(text: &str) -> (String, Vec<(String, String)>) 
   let cleaned = kept.join("\n");
   let cleaned = cleaned.trim().to_string();
   (cleaned, atts)
+}
+
+/// V1.1.6：Cue 等协议回读图片时会把图片转成 `data:image/...;base64,...` 存进 message.media.url
+/// （无 localPath）。Slint 无法直接渲染 data URL，旧逻辑只在 https/http 时才落盘，导致 Cue 图片气泡永远灰占位。
+/// 这里把 data URL 解码写到 slint-media-cache 临时文件并返回本地路径。
+fn data_url_image_to_file(url: &str) -> Option<String> {
+  use base64::Engine as _;
+  let rest = url.strip_prefix("data:")?;
+  let (meta, b64) = rest.split_once(",")?;
+  if !meta.to_ascii_lowercase().contains("base64") {
+    return None;
+  }
+  let payload: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+  let bytes = base64::engine::general_purpose::STANDARD
+    .decode(payload.as_bytes())
+    .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload.as_bytes()))
+    .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload.as_bytes()))
+    .ok()?;
+  if bytes.is_empty() {
+    return None;
+  }
+  let tmp_dir = MEDIA_TMP_DIR
+    .lock()
+    .ok()
+    .and_then(|g| g.clone())
+    .unwrap_or_else(|| std::env::temp_dir().join("alan-slint-media"));
+  let _ = std::fs::create_dir_all(&tmp_dir);
+  let mut hasher = std::collections::hash_map::DefaultHasher::new();
+  std::hash::Hash::hash(&url, &mut hasher);
+  let path = tmp_dir.join(format!("d{:x}.img", std::hash::Hasher::finish(&hasher)));
+  if !path.exists() && std::fs::write(&path, &bytes).is_err() {
+    return None;
+  }
+  let pstr = path.to_string_lossy().to_string();
+  if let Ok(mut g) = MEDIA_URL_LOCAL.lock() {
+    g.get_or_insert_with(HashMap::new).insert(url.to_string(), pstr.clone());
+  }
+  Some(pstr)
 }
 
 fn media_image(h: &mut UiHandles, path: &str) -> slint::Image {
@@ -3886,6 +4195,12 @@ fn build_slot_messages(
             if let Some(p) = map.get(&url0) {
               local = p.clone();
             }
+          }
+        }
+        // V1.1.6：Cue 图片（data:image/...;base64）落盘后直接内联渲染，不再停在灰占位框
+        if local.is_empty() && url0.starts_with("data:image/") {
+          if let Some(p) = data_url_image_to_file(&url0) {
+            local = p;
           }
         }
         if !local.is_empty() && Path::new(&local).exists() {
@@ -4373,6 +4688,7 @@ fn sig_slots(slots: &[SlotItem]) -> u64 {
     hash_mix(&mut h, r.topic_title.as_str());
     hash_mix(&mut h, r.cue_agent_uid.as_str());
     hash_mix(&mut h, r.cue_agent_name.as_str());
+    hash_i(&mut h, if r.cue_agent_is_channel { 1 } else { 0 });
     hash_i(&mut h, r.cue_agent_count as i64);
     hash_mix(&mut h, r.typing_line.as_str());
     hash_b(&mut h, r.has_quote);
@@ -4710,11 +5026,15 @@ pub fn set_slot_geom(slot: i32, x: f32, y: f32, w: f32, h: f32) {
 /// V1.1.4：外部文件从资源管理器拖到窗口（WM_DROPFILES）—— 按落点 (lx, ly) 命中 2/4 分屏具体槽位，
 /// 直接把文件挂入对应槽位的附件队列；单屏命中整窗即当前槽位。
 pub fn handle_os_file_drop(lx: f32, ly: f32, files: Vec<PathBuf>) {
+  click_log("drop-in", &format!("files={} lx={lx:.1} ly={ly:.1}", files.len()));
   if files.is_empty() {
     return;
   }
   let ctx = CTX_FOR_MEDIA.lock().ok().and_then(|g| g.clone()).and_then(|w| w.upgrade());
-  let Some(ctx) = ctx else { return };
+  let Some(ctx) = ctx else {
+    click_log("drop-err", "ctx missing");
+    return;
+  };
   let (layout_mode, active_slot, mut target): (i32, usize, Option<usize>) = {
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let mut hit: Option<usize> = None;
@@ -4727,6 +5047,12 @@ pub fn handle_os_file_drop(lx: f32, ly: f32, files: Vec<PathBuf>) {
         }
       }
     }
+    // V1.1.6：落点命中的槽位若为空（无打开的聊天）则不作数 → 兜底挂到当前激活槽位，绝不静默地挂到空槽位没人看见
+    if let Some(h) = hit {
+      if st.slots[h].is_none() {
+        hit = None;
+      }
+    }
     (st.layout_mode as i32, st.active_slot.min(3), hit)
   };
   if target.is_none() {
@@ -4736,6 +5062,18 @@ pub fn handle_os_file_drop(lx: f32, ly: f32, files: Vec<PathBuf>) {
   let slot = target.unwrap_or(0).min(3);
   // 若命中的槽位为空且当前在单屏，仍挂当前激活槽位
   let slot = if layout_mode <= 1 { active_slot } else { slot };
+  // 最终兑底：目标槽位没打开会话时，找第一个有会话的槽位（单屏也适用）
+  let slot = {
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.slots[slot].is_some() {
+      slot
+    } else if st.slots[active_slot].is_some() {
+      active_slot
+    } else {
+      (0..4).find(|i| st.slots[*i].is_some()).unwrap_or(slot)
+    }
+  };
+  click_log("drop-slot", &format!("layout={layout_mode} active={active_slot} target={slot}"));
   let ctx2 = Arc::clone(&ctx);
   let rt = ctx.rt.clone();
   rt.spawn(async move {
@@ -5187,7 +5525,7 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
               ct.push(DlgItem {
                 id: SharedString::from(t.uid.clone()),
                 label: SharedString::from(if t.name.is_empty() { t.uid.clone() } else { t.name.clone() }),
-                sub: SharedString::from(if t.channel { "频道".to_string() } else { String::new() }),
+                sub: SharedString::from(if t.channel { "群聊".to_string() } else { String::new() }),
                 glyph: SharedString::default(),
                 color: slint::Color::from_rgb_u8(61, 139, 255),
                 removable: true,
@@ -6550,6 +6888,33 @@ fn copy_text(text: &str) {
   let _ = text;
 }
 
+/// V1.1.6：读剪贴板纯文本（右击选区缓存命中时核对剪贴板仍是那段选中子串）
+fn clipboard_text() -> String {
+  #[cfg(windows)]
+  {
+    crate::win32_frame::clipboard_text_get()
+  }
+  #[cfg(not(windows))]
+  {
+    String::new()
+  }
+}
+
+/// V1.1.6：点击/菜单/弹窗/拖拽轻量追加日志 → %LOCALAPPDATA%\AlanNative\click.log（时间 + 动作 + 值），
+/// 以后真遇到「点了没反应」1 秒定位是哪一步没进来。
+pub fn click_log(action: &str, value: &str) {
+  use std::io::Write as _;
+  let base = std::env::var_os("LOCALAPPDATA")
+    .map(PathBuf::from)
+    .unwrap_or_else(std::env::temp_dir);
+  let dir = base.join("AlanNative");
+  let _ = std::fs::create_dir_all(&dir);
+  if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("click.log")) {
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let _ = writeln!(f, "[{now}] {action} {value}");
+  }
+}
+
 fn find_message_in_state(st: &AppState, slot: usize, msg_id: &str) -> Option<Value> {
   let snap = st.snapshot.as_ref()?;
   let key = st.slots[slot].clone()?;
@@ -7246,12 +7611,14 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let w = ui.as_weak();
     ui.on_rail_clicked(move |idx| {
       let idx = idx.clamp(0, 3);
+      click_log("rail", &idx.to_string());
       // V1.1.3：记住切换前的窗口尺寸（同步 / 设置覆盖层出现时绝不让主窗口缩小）
       let ui_now = w.upgrade();
       let size_before = ui_now.as_ref().map(|u| u.window().size());
       let was_maximized = ui_now.as_ref().map(|u| u.window().is_maximized()).unwrap_or(false);
       {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.menu.kind = 0; // V1.1.6：切 rail 前同步关菜单，杜绝残留遮罩吞点击
         if (idx == 2 || idx == 3) && (st.rail == 0 || st.rail == 1) {
           st.prev_rail = st.rail;
         }
@@ -7600,6 +7967,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_menu_close(move || {
+      click_log("menu-close", "");
       ctx.state.lock().unwrap_or_else(|e| e.into_inner()).menu.kind = 0;
       refresh_now(&ctx);
     });
@@ -7607,13 +7975,16 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_menu_item_clicked(move |value| {
-      handle_menu_item(&ctx, &value.to_string());
-      // V1.1.3：延后一帧再关闭菜单 —— 不在菜单项 TouchArea 自己的 clicked 回调里同步销毁 ContextMenu
-      let ctx2 = Arc::clone(&ctx);
-      let _ = slint::invoke_from_event_loop(move || {
-        ctx2.state.lock().unwrap_or_else(|e| e.into_inner()).menu.kind = 0;
-        refresh_now(&ctx2);
-      });
+      let val = value.to_string();
+      click_log("menu-item", &val);
+      // V1.1.6（P0）：同步先关闭菜单 —— 不再延后一帧，杜绝 z:30/95 透明遮罩残留吞掉全屏左键点击；
+      // 只清 kind，保留 target_key / msg_id / slot 供 handle_menu_item 读取。
+      {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.menu.kind = 0;
+      }
+      handle_menu_item(&ctx, &val);
+      refresh_now(&ctx);
     });
   }
 
@@ -8455,9 +8826,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           .and_then(Value::as_array)
           .map(|arr| {
             arr.iter()
+              .filter(|a| !jb(a, "isChannel"))
               .map(|a| {
                 let uid = jstr(a, "agentUid").to_string();
-                let is_channel = jb(a, "isChannel");
                 MenuItem {
                   label: SharedString::from(jstr(a, "name").to_string()),
                   value: SharedString::from(format!("select-cue-agent:{uuid}:{uid}")),
@@ -8466,7 +8837,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
                   disabled: false,
                   checked: uid == active_uid,
                   color: slint::Color::default(),
-                  sub: SharedString::from(if is_channel { "频道群聊".to_string() } else { String::new() }),
+                  sub: SharedString::from(if jb(a, "isManus") { "Manus".to_string() } else if jb(a, "isCustom") { "自定义".to_string() } else { String::new() }),
                 }
               })
               .collect()
@@ -8474,7 +8845,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           .unwrap_or_default()
       };
       let mut items = items;
-      let (active_uid, active_channel_uid) = {
+      let (active_uid, _active_channel_uid) = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = st.snapshot.as_ref();
         let acc = snap.and_then(|sn| snap_account(sn, &pid, &uuid));
@@ -8498,10 +8869,6 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       }
       items.push(mk("同步 Agent（拉取最新 Agent 列表）", format!("cue:sync:{uuid}"), "", false));
       items.push(mk("＋ 增加 Agent…", format!("cue:newagent:{uuid}"), "创建远程 Agent 并切换", false));
-      if !active_channel_uid.is_empty() {
-        items.push(mk("管理当前 Agent 群聊成员…", format!("cue:group:{uuid}:{active_channel_uid}"), "", false));
-        items.push(mk("修改当前 Agent 群聊名称…", format!("cue:renamegroup:{uuid}:{active_channel_uid}"), "", false));
-      }
       items.push(mk("换头像（选择该账号下的 Agent）…", format!("cue:avatar:{pid}:{uuid}"), "", false));
       if !active_uid.is_empty() {
         items.push(mk("删除当前自定义 Agent…", format!("cue:delagent:{uuid}:{active_uid}"), "仅删除自定义 Agent（官方内置不可删）", true));
@@ -8513,6 +8880,90 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         x,
         y,
         title: "Cue Agent · 切换 / 管理".into(),
+        items,
+        target_key: key,
+        msg_id: String::new(),
+        slot: s,
+        wide: false,
+      };
+      drop(st);
+      refresh_now(&ctx);
+    });
+  }
+  // V1.1.6：Cue「Agent群聊」菜单（对齐 v39.7.5 CueHeaderBar 的 Agent群聊 胶囊：列出全部 isChannel 群聊 + 行内管理入口）
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_cue_group_menu(move |slot, x, y| {
+      let s = slot.clamp(0, 3) as usize;
+      let key = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).slots[s].clone();
+      let Some(key) = key else { return };
+      let (kind, pid, uuid) = split_slot_key(&key);
+      if kind != 'a' || pid != "cue" {
+        return;
+      }
+      let mut items: Vec<MenuItem> = Vec::new();
+      let mut active_channel_uid = String::new();
+      {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(snap) = st.snapshot.as_ref() else { return };
+        let Some(acc) = snap_account(snap, &pid, &uuid) else { return };
+        let active_uid = acc.get("activeCueAgentUid").and_then(Value::as_str).unwrap_or("").to_string();
+        if let Some(arr) = acc.get("cueAgents").and_then(Value::as_array) {
+          for a in arr.iter().filter(|a| jb(a, "isChannel")) {
+            let uid = jstr(a, "agentUid").to_string();
+            let name = jstr(a, "name").to_string();
+            if uid == active_uid {
+              active_channel_uid = uid.clone();
+            }
+            items.push(MenuItem {
+              label: SharedString::from(if name.is_empty() { "群聊".to_string() } else { name.clone() }),
+              value: SharedString::from(format!("select-cue-agent:{uuid}:{uid}")),
+              glyph: SharedString::default(),
+              danger: false,
+              disabled: false,
+              checked: uid == active_uid,
+              color: slint::Color::default(),
+              sub: SharedString::from("群聊".to_string()),
+            });
+            items.push(MenuItem {
+              label: SharedString::from(format!("管理群成员：{name}…")),
+              value: SharedString::from(format!("cue:group:{uuid}:{uid}")),
+              glyph: SharedString::default(),
+              danger: false,
+              disabled: false,
+              checked: false,
+              color: slint::Color::default(),
+              sub: SharedString::from("添加 / 移出成员".to_string()),
+            });
+          }
+        }
+      }
+      let mk = |label: &str, value: String, sub: &str, danger: bool| MenuItem {
+        label: SharedString::from(label.to_string()),
+        value: SharedString::from(value),
+        glyph: SharedString::default(),
+        danger,
+        disabled: false,
+        checked: false,
+        color: slint::Color::default(),
+        sub: SharedString::from(sub.to_string()),
+      };
+      if !items.is_empty() {
+        items.push(mk("──────────", "noop".into(), "", false));
+      } else {
+        items.push(mk("还没有建好的群聊（点下方同步 Agent 与群聊列表拉取）", "noop".into(), "", false));
+      }
+      if !active_channel_uid.is_empty() {
+        items.push(mk("管理当前群聊成员…", format!("cue:group:{uuid}:{active_channel_uid}"), "", false));
+        items.push(mk("修改当前群聊名称…", format!("cue:renamegroup:{uuid}:{active_channel_uid}"), "", false));
+      }
+      items.push(mk("同步 Agent 与群聊列表", format!("cue:sync:{uuid}"), "", false));
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      st.menu = MenuState {
+        kind: 1,
+        x,
+        y,
+        title: "Cue Agent群聊".into(),
         items,
         target_key: key,
         msg_id: String::new(),
@@ -9302,8 +9753,10 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_dlg_cancel(move || {
+      click_log("dlg-cancel", "");
       {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.menu.kind = 0;
         if st.dlg.kind == 9 {
           st.cache_preview_text.clear();
           st.cache_preview_img_path = None;
@@ -9325,6 +9778,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_dlg_ok(move |input| {
+      click_log("dlg-ok", &input.to_string());
       handle_dlg_ok(&ctx, &input.to_string());
     });
   }
@@ -10154,11 +10608,13 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_setup_close(move || {
+      click_log("setup-close", "");
       let ui_now = UI.with(|c| c.borrow().as_ref().and_then(|h| h.ui.upgrade()));
       let size_before = ui_now.as_ref().map(|u| u.window().size());
       let was_maximized = ui_now.as_ref().map(|u| u.window().is_maximized()).unwrap_or(false);
       {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.menu.kind = 0; // V1.1.6：关闭设置同步关菜单
         st.rail = st.prev_rail.clamp(0, 1);
       }
       refresh_now(&ctx);
@@ -10780,7 +11236,7 @@ fn open_bubble_menu(ctx: &Arc<AppCtx>, msg_id: &str, x: f32, y: f32) {
   }
   let mut items: Vec<MenuItem> = Vec::new();
   if has_text {
-    items.push(menu_item("选择", "b:select", "", false));
+    // V1.1.6：删除气泡右键菜单里多余的「选择」项（划选直接用左键，Ctrl+A 仍可用）
     items.push(menu_item("复制", "b:copy", "", false));
   }
   items.push(menu_item("引用", "b:quote", "", false));
@@ -11321,11 +11777,34 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
   let slot = menu.slot.min(3);
   match value {
     "b:copy" => {
-      let has_body = {
+      let content = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        find_message_in_state(&st, slot, &menu.msg_id).map(|m| !jstr(&m, "content").trim().is_empty()).unwrap_or(false)
+        find_message_in_state(&st, slot, &menu.msg_id).map(|m| jstr(&m, "content").to_string()).unwrap_or_default()
       };
+      let has_body = !content.trim().is_empty();
       if has_body {
+        // V1.1.6（P0）：右击瞬间 StyledText2 已把精确选中的子串写入剪贴板并标记 sel-cache-id / sel-cache-tick。
+        // 若命中缓存、且剪贴板内容确为该消息正文的子串，直接沿用并 toast「已复制」；
+        // 不再依赖焦点还在 StyledText 上（焦点丢失时旧逻辑会 fallback 成复制整条气泡）。
+        let cache_hit = UI.with(|c| {
+          c.borrow()
+            .as_ref()
+            .and_then(|h| h.ui.upgrade())
+            .map(|ui| {
+              let app = ui.global::<App>();
+              app.get_sel_cache_id().to_string() == menu.msg_id && app.get_sel_cache_tick() == app.get_rclick_tick()
+            })
+            .unwrap_or(false)
+        });
+        if cache_hit {
+          let clip = clipboard_text();
+          let sel = clip.trim_end_matches(['\r', '\n']);
+          if !sel.is_empty() && content.contains(sel) {
+            copy_text(sel);
+            toast(ctx, "已复制");
+            return;
+          }
+        }
         // 交给 Slint 气泡：有选区复制选区，无选区回调 copy-msg
         UI.with(|c| {
           if let Some(h) = c.borrow().as_ref() {
@@ -11338,10 +11817,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
           }
         });
       } else {
-        let text = {
-          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-          find_message_in_state(&st, slot, &menu.msg_id).map(|m| jstr(&m, "content").to_string()).unwrap_or_default()
-        };
+        let text = content;
         if !text.is_empty() {
           copy_text(&text);
           toast(ctx, "已复制");

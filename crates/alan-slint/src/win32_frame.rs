@@ -25,8 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
   SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
   SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_GETMINMAXINFO,
   WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
-  MINMAXINFO, WM_SYSCOMMAND, WM_RBUTTONUP, WM_KEYDOWN, WM_DROPFILES,
+  MINMAXINFO, WM_SYSCOMMAND, WM_RBUTTONUP, WM_KEYDOWN, WM_DROPFILES, WM_COPYDATA,
+  ChangeWindowMessageFilterEx, MSGFLT_ALLOW,
 };
+use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::System::Threading::CreateMutexW;
 
@@ -336,9 +338,21 @@ unsafe extern "system" fn subclass_proc(
         let mut pt = POINT::default();
         let has_pt = DragQueryPoint(hdrop, &mut pt).as_bool();
         let _ = DragFinish(hdrop);
+        let lx = if has_pt { pt.x as f32 / scale } else { -1.0 };
+        let ly = if has_pt { pt.y as f32 / scale } else { -1.0 };
+        crate::app::click_log(
+          "drop",
+          &format!(
+            "WM_DROPFILES files={} pt=({:.1},{:.1}) logical=({:.1},{:.1}) scale={:.2}",
+            files.len(),
+            pt.x,
+            pt.y,
+            lx,
+            ly,
+            scale
+          ),
+        );
         if !files.is_empty() {
-          let lx = if has_pt { pt.x as f32 / scale } else { -1.0 };
-          let ly = if has_pt { pt.y as f32 / scale } else { -1.0 };
           let _ = slint::invoke_from_event_loop(move || {
             crate::app::handle_os_file_drop(lx, ly, files);
           });
@@ -349,6 +363,19 @@ unsafe extern "system" fn subclass_proc(
     // V1.1.2：Ctrl+C 兜底复制——StyledText 失焦时也能把当前选中片段写入剪贴板
     WM_KEYDOWN => {
       let vk = wparam.0 as u32;
+      // V1.1.6：Esc 关闭右键菜单（菜单遮罩不再用 FocusScope 抢焦点，避免清空气泡选区）
+      if vk == 0x1B {
+        let weak = UI_WEAK.lock().ok().and_then(|g| g.clone());
+        if let Some(weak) = weak {
+          let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+              if ui.get_menu_kind() != 0 {
+                ui.invoke_menu_close();
+              }
+            }
+          });
+        }
+      }
       if vk == 0x43 {
         let ctrl_down = unsafe { GetKeyState(0x11) } < 0;
         if ctrl_down {
@@ -406,8 +433,15 @@ pub fn install_frame(hwnd: isize) -> bool {
       std::mem::size_of::<i32>() as u32,
     );
     let _ = SetWindowSubclass(h, Some(subclass_proc), 1, 0);
-    // V1.1.4：接受资源管理器拖入的文件（WM_DROPFILES）
+    // V1.1.6（P0 文件拖拽根治）：winit 0.30 在创建窗口时会 RegisterDragDrop 注册 OLE IDropTarget，
+    // 但 Slint 的 winit 后端丢弃了 HoveredFile/DroppedFile 事件 → 资源管理器走 OLE 根本不会发 WM_DROPFILES。
+    // 这里撤销 winit 的 OLE 目标，改走经典 DragAcceptFiles(WM_DROPFILES) 路线，并放行 UIPI 消息过滤。
+    let _ = RevokeDragDrop(h);
     DragAcceptFiles(h, true);
+    let _ = ChangeWindowMessageFilterEx(h, WM_DROPFILES, MSGFLT_ALLOW, None);
+    let _ = ChangeWindowMessageFilterEx(h, 0x0049, MSGFLT_ALLOW, None); // WM_COPYGLOBALDATA
+    let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
+    crate::app::click_log("frame", &format!("install_frame hwnd=0x{hwnd:x} drag_accept=true ole_revoked"));
     let dpi = GetDpiForWindow(h);
     if dpi != 0 {
       set_scale(dpi as f32 / 96.0);
@@ -710,6 +744,32 @@ pub fn clipboard_text_set(text: &str) {
     }
     let _ = CloseClipboard();
   }
+}
+
+pub fn clipboard_text_get() -> String {
+  use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+  use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+  let mut out = String::new();
+  unsafe {
+    if OpenClipboard(None).is_err() {
+      return out;
+    }
+    // CF_UNICODETEXT = 13
+    if let Ok(handle) = GetClipboardData(13) {
+      let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
+      let ptr = GlobalLock(hglobal);
+      if !ptr.is_null() {
+        let size = GlobalSize(hglobal);
+        let n = (size / 2) as usize;
+        let slice = std::slice::from_raw_parts(ptr as *const u16, n);
+        let end = slice.iter().position(|c| *c == 0).unwrap_or(slice.len());
+        out = String::from_utf16_lossy(&slice[..end]);
+        let _ = GlobalUnlock(hglobal);
+      }
+    }
+    let _ = CloseClipboard();
+  }
+  out
 }
 
 pub fn clipboard_file_paths() -> Vec<std::path::PathBuf> {

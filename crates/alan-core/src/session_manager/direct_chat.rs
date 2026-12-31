@@ -4402,6 +4402,23 @@ impl SessionManager {
             .is_some_and(|m| m.content.trim() == crate::protocol_client::DELIVERED_NO_REPLY_TEXT);
           let mut anchor_replaced = false;
           for (remote_id, clean_text, cached_media, created_ms) in prepared {
+            // V1.1.6（P0）：替换/追加前先做通用去重（特别是 created_ms == 0 的历史候选）——
+            // remote_id 已存在于其他消息，或正文与已有助手消息相同/互相包含，均跳过，绝不用旧回复盖掉锚点。
+            let rid_known = remote_id.as_deref().is_some_and(|rid| {
+              live_msgs.iter().any(|m| m.id != assistant_msg_id && m.remote_id.as_deref() == Some(rid))
+            });
+            let norm_cand: String = clean_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text_known = !norm_cand.is_empty()
+              && live_msgs.iter().any(|m| {
+                if m.role != "assistant" || m.id == assistant_msg_id {
+                  return false;
+                }
+                let norm_old: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                !norm_old.is_empty() && (norm_old == norm_cand || norm_old.contains(&norm_cand) || norm_cand.contains(&norm_old))
+              });
+            if rid_known || text_known {
+              continue;
+            }
             if anchor_is_fallback && !anchor_replaced && !clean_text.trim().is_empty() {
               if let Some(am) = live_msgs.iter_mut().find(|m| m.id == assistant_msg_id) {
                 am.content = clean_text;
@@ -4565,9 +4582,10 @@ impl SessionManager {
       .await
       {
         for (id, text, created_at_ms) in list {
-          // V1.1.4：严格过滤——只补拉真实晚于本次锚点（since_ms）的回复；
-          // 无有效时间戳（0）时绝不把历史旧消息当新回复塞入，且把真实 created_at_ms 写入 out（不再填 0）。
-          if created_at_ms == 0 || created_at_ms.saturating_add(3_000) < since_ms {
+          // V1.1.6（P0）：只有时间戳可信（>0）才按 since_ms 过滤；缺时间戳（0）时不再一律丢弃——
+          // Hark 结构化卡片等真实新回复经常不带时间字段，旧逻辑会把它们误筛掉，锚点永远卡在「收到，主人」。
+          // 0 时间戳候选交给调用方：先按 remote_id / 正文与已有消息去重，只允许替换「收到，主人」或追加新气泡。
+          if created_at_ms > 0 && created_at_ms.saturating_add(3_000) < since_ms {
             continue;
           }
           out.push((Some(id), text, Vec::new(), created_at_ms));

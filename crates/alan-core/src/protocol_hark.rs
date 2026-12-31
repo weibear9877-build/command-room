@@ -1069,7 +1069,7 @@ fn hark_extract_message_text(m: &Value) -> String {
         parts.join("\n")
       }
       Value::Object(map) => {
-        for k in ["text", "content", "value", "body", "message", "delta"] {
+        for k in ["text", "content", "value", "body", "message", "delta", "markdown", "caption"] {
           if let Some(sub) = map.get(k) {
             let t = from_val(sub, depth - 1);
             if !t.trim().is_empty() {
@@ -1077,20 +1077,27 @@ fn hark_extract_message_text(m: &Value) -> String {
             }
           }
         }
-        for k in ["parts", "segments", "blocks", "data", "items", "children"] {
+        // V1.1.6：结构化卡片（如「增持结果公告校对意见」嵌套卡）：依次展开 title / description / items / rows / sections 等
+        let mut parts: Vec<String> = Vec::new();
+        for k in [
+          "title", "headline", "subtitle", "description", "summary", "label",
+          "parts", "segments", "blocks", "data", "items", "children", "elements",
+          "sections", "fields", "rows", "cells", "columns", "card", "cards", "richCard", "rich_card", "payload", "metadata", "result", "output",
+        ] {
           if let Some(sub) = map.get(k) {
             let t = from_val(sub, depth - 1);
-            if !t.trim().is_empty() {
-              return t;
+            let t = t.trim();
+            if !t.is_empty() && !parts.iter().any(|p| p == t) {
+              parts.push(t.to_string());
             }
           }
         }
-        String::new()
+        parts.join("\n")
       }
       _ => String::new(),
     }
   }
-  for key in ["content", "text", "message", "body", "parts", "blocks"] {
+  for key in ["content", "text", "message", "body", "parts", "blocks", "cards", "card", "richCard", "rich_card", "metadata", "payload"] {
     if let Some(v) = m.get(key) {
       let t = from_val(v, 4);
       if !t.trim().is_empty() {
