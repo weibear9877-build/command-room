@@ -6213,7 +6213,7 @@ fn pool_nodes_for(snap: &Value, pool_id: &str, query: &str, selected: &str, allo
           continue;
         }
         let id = jstr(n, "id").to_string();
-        out.push(mk(&id, &label, jstr(n, "protocol").to_string(), selected == id));
+        out.push(mk(&id, &label, jstr(n, "protocol"), selected == id));
       }
     }
   }
