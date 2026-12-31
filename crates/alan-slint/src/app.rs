@@ -13792,9 +13792,10 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
     DlgAction::PoolEditor(_) if action == "all" || action == "none" => {
       let on = action == "all";
       let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-      for (i, it) in st.dlg.items.iter_mut().enumerate() {
+      let n_items = st.dlg.items.len();
+      for i in 0..n_items {
         let v = on && i < 64;
-        it.checked = v;
+        st.dlg.items[i].checked = v;
         if let Some(n) = st.pool_edit_nodes.get_mut(i) {
           n["enabled"] = Value::Bool(v);
         }
@@ -13835,14 +13836,17 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
               lat_map.insert(nid, (ok, lms));
             }
           }
-          for (i, n) in st.pool_edit_nodes.iter_mut().enumerate() {
-            let nid = jstr(n, "id").to_string();
+          let n_nodes = st.pool_edit_nodes.len();
+          for i in 0..n_nodes {
+            let nid = jstr(&st.pool_edit_nodes[i], "id").to_string();
             if let Some((ok, lms)) = lat_map.get(&nid) {
-              n["_lat"] = Value::from(*lms);
-              n["_ok"] = Value::Bool(*ok);
+              let ok = *ok;
+              let lms = *lms;
+              let ty = jstr(&st.pool_edit_nodes[i], "type").to_string();
+              st.pool_edit_nodes[i]["_lat"] = Value::from(lms);
+              st.pool_edit_nodes[i]["_ok"] = Value::Bool(ok);
               if let Some(it) = st.dlg.items.get_mut(i) {
-                let ty = jstr(n, "type").to_string();
-                it.sub = SharedString::from(if *ok { format!("{} ms · {}", lms, ty) } else { format!("超时 · {}", ty) });
+                it.sub = SharedString::from(if ok { format!("{} ms · {}", lms, ty) } else { format!("超时 · {}", ty) });
               }
             }
           }
