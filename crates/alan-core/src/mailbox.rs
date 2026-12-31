@@ -91,6 +91,19 @@ pub struct MailAccount {
   pub smtp_host: String,
   #[serde(default)]
   pub smtp_port: u16,
+  /// V1.1.8：添加邮箱弹窗的代理方式 / 代理池 / 节点 / 时区 / 语言 / 浏览器环境（仅记录偏好，不改变 OAuth2 / IMAP / SMTP 隔离逻辑）
+  #[serde(default)]
+  pub proxy_mode: String,
+  #[serde(default)]
+  pub pool_id: String,
+  #[serde(default)]
+  pub pool_node: String,
+  #[serde(default)]
+  pub timezone: String,
+  #[serde(default)]
+  pub lang: String,
+  #[serde(default)]
+  pub browser_env: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -276,6 +289,12 @@ pub fn add_account(
     imap_port: 0,
     smtp_host: String::new(),
     smtp_port: 0,
+    proxy_mode: if proxy_url.is_empty() { String::new() } else { "manual".to_string() },
+    pool_id: String::new(),
+    pool_node: String::new(),
+    timezone: String::new(),
+    lang: "system".to_string(),
+    browser_env: "follow".to_string(),
   };
   let mut list = load_accounts();
   list.push(acc.clone());
@@ -296,6 +315,40 @@ pub fn normalize_proxy(raw: &str) -> Result<String, String> {
     "socks5" | "socks5h" | "http" | "https" => Ok(parsed.to_string()),
     other => Err(format!("邮箱代理仅支持 socks5 / http 代理（收到 {other}）")),
   }
+}
+
+/// V1.1.8：记录添加邮箱弹窗里的代理方式 / 代理池 / 时区 / 语言 / 浏览器环境偏好（幂等，仅写账号 JSON）。
+pub fn set_account_prefs(
+  id: &str,
+  proxy_mode: &str,
+  pool_id: &str,
+  pool_node: &str,
+  timezone: &str,
+  lang: &str,
+  browser_env: &str,
+) -> Result<(), String> {
+  let pm = proxy_mode.trim().to_string();
+  let pid = pool_id.trim().to_string();
+  let pn = pool_node.trim().to_string();
+  let tz = timezone.trim().to_string();
+  let lg = lang.trim().to_string();
+  let env = browser_env.trim().to_string();
+  update_account(id, |a| {
+    if !pm.is_empty() {
+      a.proxy_mode = pm.clone();
+    }
+    a.pool_id = pid.clone();
+    a.pool_node = pn.clone();
+    a.timezone = tz.clone();
+    if !lg.is_empty() {
+      a.lang = lg.clone();
+    }
+    if !env.is_empty() {
+      a.browser_env = env.clone();
+    }
+  })
+  .ok_or_else(|| "账号不存在".to_string())?;
+  Ok(())
 }
 
 pub fn set_account_proxy(id: &str, proxy_url: &str) -> Result<(), String> {
@@ -633,6 +686,12 @@ pub fn add_custom_account(
     imap_port: if imap_port == 0 { 993 } else { imap_port },
     smtp_host: smtp_host.trim().to_string(),
     smtp_port: if smtp_port == 0 { 465 } else { smtp_port },
+    proxy_mode: if proxy_url.is_empty() { String::new() } else { "manual".to_string() },
+    pool_id: String::new(),
+    pool_node: String::new(),
+    timezone: String::new(),
+    lang: "system".to_string(),
+    browser_env: "follow".to_string(),
   };
   let mut list = load_accounts();
   list.push(acc.clone());
