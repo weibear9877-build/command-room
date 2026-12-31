@@ -69,16 +69,46 @@ impl SessionManager {
     }
     #[cfg(windows)]
     {
-      let specs = self
-        .read_windows_cookie_specs_for_hosts(app, key, hosts)
-        .await?;
-      return Ok(
-        specs
-          .into_iter()
-          .filter(|c| !c.name.trim().is_empty())
-          .map(|c| format!("{}={}", c.name.trim(), c.value))
-          .collect::<Vec<_>>()
-          .join("; "),
+      // V1.1.5：Cue / 小豆改与 Hark / Muse / Dot / Gemini 同源——直接从本地磁盘（profiles/{uuid}/fp-chromium）
+      // 解密读取登录 Cookie，零 WebView2、零隐藏 Chrome。读到认证 Cookie 就写入协议 Cookie 缓存并返回；
+      // 读不到先看缓存，仍没有则返回清晰中文引导，绝不再拉起内嵌 WebView2 报错。
+      let _ = hosts;
+      let base_key = base_account_key(key);
+      let entry_url = if key.provider_id.is_cue() {
+        "https://cue.im/login".to_string()
+      } else if key.provider_id.is_xiaodou() {
+        "https://www.doubao.com/".to_string()
+      } else {
+        resolve_provider(&key.provider_id)
+          .map(|s| s.info.entry_url.clone())
+          .unwrap_or_default()
+      };
+      crate::fp_browser::set_app_handle(app);
+      let fresh = crate::fp_browser::protocol_cookie_header(
+        &base_key.uuid,
+        base_key.provider_id.as_str(),
+        &entry_url,
+      )
+      .await;
+      if let Some(header) = fresh
+        .filter(|h| !h.trim().is_empty() && crate::protocol_client::cookie_header_has_auth(h))
+      {
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          cache.insert(base_key.clone(), (header.clone(), now_ms()));
+        }
+        crate::protocol_client::register_protocol_cookie_owner(&header, &base_key.uuid);
+        return Ok(header);
+      }
+      let now = now_ms();
+      if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+        if let Some((cached, ts)) = cache.get(&base_key) {
+          if now.saturating_sub(*ts) < PROTOCOL_COOKIE_CACHE_TTL_MS && !cached.trim().is_empty() {
+            return Ok(cached.clone());
+          }
+        }
+      }
+      return Err(
+        "未在本地磁盘读取到登录态，请在外部指纹浏览器登录后点「同步 Cookie」".to_string(),
       );
     }
     #[cfg(mobile)]
