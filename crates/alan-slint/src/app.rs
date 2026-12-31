@@ -623,7 +623,53 @@ thread_local! {
   static UI: RefCell<Option<UiHandles>> = RefCell::new(None);
 }
 
+// ---------------------------------------------------------------------------
+// V1.1.2：协议图片消息异步缓存（只有远程 url、没有 localPath 时后台拉取后内联显示）
+// ---------------------------------------------------------------------------
+static MEDIA_URL_LOCAL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static MEDIA_FETCH_TRIED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static MEDIA_TMP_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static CTX_FOR_MEDIA: Mutex<Option<std::sync::Weak<AppCtx>>> = Mutex::new(None);
+
+async fn fetch_and_store_media(url: String, name: String, pid: String, uuid: String, tmp_dir: std::path::PathBuf) {
+  let args = serde_json::json!({
+    "url": url,
+    "suggested_name": if name.is_empty() { Value::Null } else { Value::String(name) },
+    "provider_id": if pid.is_empty() { Value::Null } else { Value::String(pid) },
+    "account_uuid": if uuid.is_empty() { Value::Null } else { Value::String(uuid) },
+  });
+  let Ok(v) = alan_core::dispatch("cache_media_url_to_cache", args).await else { return };
+  let b64 = v.get("dataBase64").and_then(Value::as_str).unwrap_or("");
+  if b64.is_empty() {
+    return;
+  }
+  use base64::Engine as _;
+  let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else { return };
+  let _ = std::fs::create_dir_all(&tmp_dir);
+  let mut hasher = std::collections::hash_map::DefaultHasher::new();
+  std::hash::Hash::hash(&url, &mut hasher);
+  let path = tmp_dir.join(format!("m{:x}.img", std::hash::Hasher::finish(&hasher)));
+  if std::fs::write(&path, &bytes).is_err() {
+    return;
+  }
+  let pstr = path.to_string_lossy().to_string();
+  if let Ok(mut g) = MEDIA_URL_LOCAL.lock() {
+    g.get_or_insert_with(HashMap::new).insert(url, pstr);
+  }
+  if let Some(ctx) = CTX_FOR_MEDIA.lock().ok().and_then(|g| g.as_ref().and_then(|w| w.upgrade())) {
+    let _ = slint::invoke_from_event_loop(move || {
+      refresh_now(&ctx);
+    });
+  }
+}
+
 pub fn boot(ui: &MainWindow, ctx: &Arc<AppCtx>) {
+  if let Ok(mut g) = CTX_FOR_MEDIA.lock() {
+    *g = Some(Arc::downgrade(ctx));
+  }
+  if let Ok(mut g) = MEDIA_TMP_DIR.lock() {
+    *g = Some(ctx.app_data_dir.join("slint-media-cache"));
+  }
   UI.with(|c| {
     *c.borrow_mut() = Some(UiHandles {
       mention_sig: String::new(),
@@ -3665,9 +3711,35 @@ fn build_slot_messages(
     let mut media_img_list: [slint::Image; 3] = [slint::Image::default(), slint::Image::default(), slint::Image::default()];
     for mi in 0..3 {
       if media_fields[mi].0 == "image" {
-        let local = media_fields[mi].3.clone();
+        let mut local = media_fields[mi].3.clone();
+        let url0 = media_fields[mi].5.split('\u{1}').next().unwrap_or("").to_string();
+        if local.is_empty() {
+          if let Some(map) = MEDIA_URL_LOCAL.lock().ok().and_then(|g| g.clone()) {
+            if let Some(p) = map.get(&url0) {
+              local = p.clone();
+            }
+          }
+        }
         if !local.is_empty() && Path::new(&local).exists() {
           media_img_list[mi] = media_image(h, &local);
+        } else if local.is_empty() && (url0.starts_with("http://") || url0.starts_with("https://")) {
+          let first = MEDIA_FETCH_TRIED
+            .lock()
+            .ok()
+            .map(|mut g| g.get_or_insert_with(HashSet::new).insert(url0.clone()))
+            .unwrap_or(false);
+          if first {
+            let name = media_fields[mi].1.clone();
+            let pid = if kind == 'a' { a.clone() } else { String::new() };
+            let uuid = if kind == 'a' { b.clone() } else { String::new() };
+            let tmp_dir = MEDIA_TMP_DIR
+              .lock()
+              .ok()
+              .and_then(|g| g.clone())
+              .unwrap_or_else(|| std::env::temp_dir().join("alan-slint-media"));
+            let url_sp = url0.clone();
+            let _ = tauri::async_runtime::spawn(fetch_and_store_media(url_sp, name, pid, uuid, tmp_dir));
+          }
         }
       }
     }
@@ -8924,7 +8996,13 @@ fn open_quick_add_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
       })
       .unwrap_or_default()
   };
+  // V1.1.2：去重（快照 providers 里可能同时出现两个同名/id 的 Pickle 条目）
+  let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+  let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
   for (pid, name) in providers {
+    if !seen_ids.insert(pid.to_lowercase()) || !seen_names.insert(name.trim().to_lowercase()) {
+      continue;
+    }
     items.push(menu_item(&format!("新增 {name} 账号"), &format!("qa:add:{pid}"), "\u{E710}", false));
   }
   items.push(menu_item("新增自定义平台…", "qa:custom-provider", "\u{E710}", false));
@@ -9128,6 +9206,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
     };
     st.dlg_action = DlgAction::NewGroupName;
     drop(st);
+    refresh_now(ctx);
     return;
   }
   if value == "qa:custom-provider" {
@@ -12223,7 +12302,7 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   let dark_now = st.prefs.theme.as_deref() == Some("dark");
   r.push(srow_g("appearance", 4, "set_theme_light", "浅色主题", "", if !dark_now { "当前" } else { "" }, false, false));
   r.push(srow_g("appearance", 4, "set_theme_dark", "深色主题", "", if dark_now { "当前" } else { "" }, false, false));
-  r.push(srow_g("appearance", 2, "set_show_dock", "显示底部 Dock 栏", "底部 72px 浮动 Dock：全部 / 平台过滤 / 更多 / 设置", "", st.prefs.show_dock.unwrap_or(true), false));
+  r.push(srow_g("appearance", 2, "set_show_dock", "显示底部 Dock", "关闭后为聊天与分屏腾出更多高度，左下角保留一个 ⚙ 设置入口", "", st.prefs.show_dock.unwrap_or(true), false));
   r.push(srow_g("appearance", 4, "proto_font_pick", "协议聊天字体", "作用于协议聊天 / 群聊所有气泡正文（对齐 v39.7.5 15 种预设 + 自定义字体）", &proto_font_family_label(st), false, false));
   r.push(srow_g("appearance", 4, "proto_size_pick", "协议聊天字号", "12 – 24px（默认 14px）", &format!("{}px", proto_font_size_clamped(st)), false, false));
   r.push(srow_g("appearance", 4, "proto_size_dec", "字号 −1（步进 26×26）", "", "", false, proto_font_size_clamped(st) <= 12));
@@ -12334,8 +12413,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 6, "cache_clear_all", "全部清空", "", "", false, false));
 
   // ================= 关于 =================
-  r.push(srow_g("about", 0, "hdr", "关于 Alan Slint V1.1.1", "", "", false, false));
-  r.push(srow_g("about", 3, "about_ver", "版本", "", "Alan Slint V1.1.1 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("about", 0, "hdr", "关于 Alan Slint V1.1.2", "", "", false, false));
+  r.push(srow_g("about", 3, "about_ver", "版本", "", "Alan Slint V1.1.2 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("about", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("about", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("about", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));

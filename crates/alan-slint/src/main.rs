@@ -176,11 +176,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // 5) Slint 主窗
   let ui = MainWindow::new()?;
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1.1.1"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1.2"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]
   host::set_window_ops(Arc::new(win32_frame::MainWindowOps { ui: ui.as_weak() }));
+  #[cfg(windows)]
+  win32_frame::set_ui_weak(ui.as_weak());
   host::set_main_thread_dispatcher(Arc::new(|f| {
     let _ = slint::invoke_from_event_loop(move || f());
   }));

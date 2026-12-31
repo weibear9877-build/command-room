@@ -25,8 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
   SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
   SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_GETMINMAXINFO,
   WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
-  MINMAXINFO, WM_SYSCOMMAND,
+  MINMAXINFO, WM_SYSCOMMAND, WM_RBUTTONUP, WM_KEYDOWN,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::MainWindow;
@@ -49,6 +50,14 @@ static SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// 标题栏右侧「分屏分段条 + 转入确认钮」占用的逻辑宽度（由 app.rs 随状态写入，
 /// WM_NCHITTEST 据此把该区域交还给 Slint 处理点击，而不是当作拖拽标题栏）。
 static TITLEBAR_EXTRA_BITS: AtomicU32 = AtomicU32::new(0);
+/// V1.1.2：主窗口弱引用（右键气泡菜单 / Ctrl+C 兜底复制 需要从 Win32 子类化回调派发到 Slint 事件循环）
+static UI_WEAK: Mutex<Option<slint::Weak<MainWindow>>> = Mutex::new(None);
+
+pub fn set_ui_weak(w: slint::Weak<MainWindow>) {
+  if let Ok(mut g) = UI_WEAK.lock() {
+    *g = Some(w);
+  }
+}
 
 pub fn set_titlebar_extra_width(w: f32) {
   let w = w.max(0.0);
@@ -267,6 +276,51 @@ unsafe extern "system" fn subclass_proc(
       MAXIMIZED.store(kind == SIZE_MAXIMIZED, Ordering::SeqCst);
       DefSubclassProc(hwnd, msg, wparam, lparam)
     }
+    // V1.1.2：气泡右键菜单——Slint 的 StyledText 会吞掉右键事件，这里在 Win32 层捕获后带坐标派发给 Slint。
+    WM_RBUTTONUP => {
+      let dpi = GetDpiForWindow(hwnd);
+      let scale = if dpi == 0 { 1.0f32 } else { dpi as f32 / 96.0 };
+      let px = (lparam.0 & 0xffff) as i16 as f32;
+      let py = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+      let lx = px / scale;
+      let ly = py / scale;
+      let weak = UI_WEAK.lock().ok().and_then(|g| g.clone());
+      if let Some(weak) = weak {
+        let _ = slint::invoke_from_event_loop(move || {
+          if let Some(ui) = weak.upgrade() {
+            let app = ui.global::<crate::App>();
+            app.set_rclick_x(lx);
+            app.set_rclick_y(ly);
+            app.set_rclick_tick(app.get_rclick_tick().wrapping_add(1));
+          }
+        });
+      }
+      DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+    // V1.1.2：Ctrl+C 兜底复制——StyledText 失焦时也能把当前选中片段写入剪贴板
+    WM_KEYDOWN => {
+      let vk = wparam.0 as u32;
+      if vk == 0x43 {
+        let ctrl_down = unsafe { GetKeyState(0x11) } < 0;
+        if ctrl_down {
+          let weak = UI_WEAK.lock().ok().and_then(|g| g.clone());
+          if let Some(weak) = weak {
+            let _ = slint::invoke_from_event_loop(move || {
+              if let Some(ui) = weak.upgrade() {
+                let app = ui.global::<crate::App>();
+                let mid = app.get_selected_msg_id().to_string();
+                if !mid.is_empty() {
+                  app.set_action_msg_id(slint::SharedString::from(mid));
+                  app.set_action_kind(1);
+                  app.set_action_tick(app.get_action_tick().wrapping_add(1));
+                }
+              }
+            });
+          }
+        }
+      }
+      DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
     _ => DefSubclassProc(hwnd, msg, wparam, lparam),
   }
 }
@@ -392,7 +446,7 @@ pub fn acquire_single_instance() -> SingleInstanceState {
 pub fn activate_existing_window() {
   unsafe {
     let mut hwnd = HWND::default();
-    for title in ["Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
+    for title in ["Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
       let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
       if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), windows::core::PCWSTR(wide.as_ptr())) {
         if !h.0.is_null() {
@@ -416,11 +470,11 @@ pub fn activate_existing_window() {
 /// 旧版 Alan 正在运行时给出原生提示（release 版是 windows 子系统，没有控制台）。
 pub fn show_legacy_running_warning() {
   unsafe {
-    let text: Vec<u16> = "检测到旧版 Alan（v39.7.x）正在运行。\n\n为避免两个版本同时读写同一份账号数据（%APPDATA%\\com.commandroom.app），\n请先完全退出旧版 Alan（托盘 → 退出），再启动 Alan Slint V1.1.1。"
+    let text: Vec<u16> = "检测到旧版 Alan（v39.7.x）正在运行。\n\n为避免两个版本同时读写同一份账号数据（%APPDATA%\\com.commandroom.app），\n请先完全退出旧版 Alan（托盘 → 退出），再启动 Alan Slint V1.1.2。"
       .encode_utf16()
       .chain(std::iter::once(0))
       .collect();
-    let cap: Vec<u16> = "Alan Slint V1.1.1".encode_utf16().chain(std::iter::once(0)).collect();
+    let cap: Vec<u16> = "Alan Slint V1.1.2".encode_utf16().chain(std::iter::once(0)).collect();
     let _ = MessageBoxW(
       None,
       windows::core::PCWSTR(text.as_ptr()),
