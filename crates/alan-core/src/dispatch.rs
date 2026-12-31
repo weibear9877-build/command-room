@@ -2186,15 +2186,43 @@ async fn dispatch_chunk_7(cmd: &str, __args: &serde_json::Value) -> Result<serde
   }
 }
 
+/// 8 个分片函数在 COMMAND_NAMES 中的真实起止索引（闭区间，顺序即分片编号）。
+/// V1.1.3 修复：此前 dispatch() 用 `i / 29` 推算分片号，而 chunk_0 实际有 41 条
+/// （1..=7 号分片各 29 / 29 / 29 / 29 / 29 / 29 / 25 条），导致 92 个命令被路由到
+/// 不含该命令的分片函数、全部报「未知命令」。这里按真实区间精确路由，并由单测锁定。
+pub const CHUNK_RANGES: &[(usize, usize)] = &[
+  (0, 40),    // dispatch_chunk_0 · 41 条（0..=40）
+  (41, 69),   // dispatch_chunk_1 · 29 条
+  (70, 98),   // dispatch_chunk_2 · 29 条
+  (99, 127),  // dispatch_chunk_3 · 29 条
+  (128, 156), // dispatch_chunk_4 · 29 条
+  (157, 185), // dispatch_chunk_5 · 29 条
+  (186, 214), // dispatch_chunk_6 · 29 条
+  (215, 239), // dispatch_chunk_7 · 25 条
+];
+
+/// 命令名 → 分片编号（0..=7）；不在 COMMAND_NAMES 或不在任何区间时返回 None。
+#[inline]
+fn chunk_of(cmd: &str) -> Option<usize> {
+  let i = COMMAND_NAMES.iter().position(|name| *name == cmd)?;
+  chunk_of_index(i)
+}
+
+/// 索引 → 分片编号（真实区间，绝不能用除法估算）。
+#[inline]
+fn chunk_of_index(i: usize) -> Option<usize> {
+  CHUNK_RANGES
+    .iter()
+    .position(|&(start, end)| i >= start && i <= end)
+}
+
 pub async fn dispatch(cmd: &str, __args: serde_json::Value) -> Result<serde_json::Value, String> {
   let __args = if __args.is_null() {
     serde_json::Value::Object(serde_json::Map::new())
   } else {
     __args
   };
-  let first = COMMAND_NAMES.partition_point(|_| true);
-  let _ = first;
-  match COMMAND_NAMES.iter().position(|name| *name == cmd).map(|i| i / 29) {
+  match chunk_of(cmd) {
     Some(0) => dispatch_chunk_0(cmd, &__args).await,
     Some(1) => dispatch_chunk_1(cmd, &__args).await,
     Some(2) => dispatch_chunk_2(cmd, &__args).await,
@@ -2210,8 +2238,51 @@ pub async fn dispatch(cmd: &str, __args: serde_json::Value) -> Result<serde_json
 #[cfg(test)]
 mod tests {
   use super::*;
+
   #[test]
   fn command_table_len() {
     assert_eq!(COMMAND_NAMES.len(), COMMAND_COUNT);
+  }
+
+  /// 240/240：每个命令都能命中一个分片，且 0..COMMAND_COUNT 无空洞、无重复。
+  #[test]
+  fn every_command_routes_to_a_chunk() {
+    let mut hit = vec![0usize; CHUNK_RANGES.len()];
+    let mut seen = vec![false; COMMAND_NAMES.len()];
+    for name in COMMAND_NAMES {
+      let i = COMMAND_NAMES.iter().position(|n| n == name).expect("name in table");
+      assert!(!seen[i], "COMMAND_NAMES 存在重复项: {name}");
+      seen[i] = true;
+      let c = chunk_of(name).unwrap_or_else(|| panic!("命令未命中任何分片: {name} (index {i})"));
+      assert!(c < 8);
+      hit[c] += 1;
+    }
+    assert!(seen.iter().all(|&x| x), "存在未覆盖的索引");
+    assert_eq!(hit, vec![41, 29, 29, 29, 29, 29, 29, 25]);
+    assert_eq!(hit.iter().sum::<usize>(), COMMAND_COUNT);
+  }
+
+  /// 分片边界：每个分片的首尾命令必须路由到自己（回归 i/29 错位）。
+  #[test]
+  fn chunk_boundaries_route_correctly() {
+    let expected: &[(usize, &str, &str)] = &[
+      (0, "get_manager_state", "start_xiaodou_qr_login"),
+      (1, "poll_xiaodou_qr_login", "export_chat_markdown"),
+      (2, "set_protocol_capture_enabled", "upsert_note"),
+      (3, "delete_note", "delete_group_messages"),
+      (4, "clear_local_deleted_items", "download_and_install_update"),
+      (5, "get_community_qr", "self_hosted_sync_list_devices"),
+      (6, "self_hosted_sync_revoke_device", "clear_fp_browser_cache"),
+      (7, "scan_old_fp_kernels", "clear_media_cache_category"),
+    ];
+    for &(chunk, first, last) in expected {
+      assert_eq!(chunk_of(first), Some(chunk), "首条 {first}");
+      assert_eq!(chunk_of(last), Some(chunk), "尾条 {last}");
+    }
+    // 之前被 i/29 打挂的典型命令
+    for name in ["send_direct_message", "cache_media_url_to_cache", "pick_local_attachment_files", "get_media_cache_overview", "list_media_cache_files"] {
+      assert!(chunk_of(name).is_some(), "{name} 必须有路由");
+    }
+    assert_eq!(chunk_of("__no_such_command__"), None);
   }
 }
