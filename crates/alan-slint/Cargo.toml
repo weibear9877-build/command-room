@@ -30,6 +30,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 base64 = "0.22"
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# V1.1.1 UI-15：同步配置码 148×148 PNG 二维码位图（与 alan-core 使用同一锁定版本，复用 Cargo.lock）
+qrcode = { version = "0.14", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
 slint-build = "=1.19.1"

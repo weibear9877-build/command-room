@@ -1,15 +1,15 @@
-; Alan Slint V1.1 · Windows 安装包（NSIS）
+; Alan Slint V1.1.1 · Windows 安装包（NSIS）
 ; 每用户安装（无需管理员）：默认安装到 %LOCALAPPDATA%\Programs\Alan
 ; 绝不读写 %APPDATA%\com.commandroom.app 数据目录（安装/卸载都不动账号数据）。
 Unicode true
 !include "MUI2.nsh"
 
-!define APP_NAME "Alan Slint V1.1"
+!define APP_NAME "Alan Slint V1.1.1"
 !define APP_EXE "AlanNative.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\AlanSlint"
 
-Name "Alan Slint V1.1"
-OutFile "..\..\out\Alan_Slint_V1.1_x64-setup.exe"
+Name "Alan Slint V1.1.1"
+OutFile "..\..\out\Alan_Slint_V1.1.1_x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Alan"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
@@ -24,7 +24,7 @@ ShowUninstDetails show
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-Section "安装 Alan Slint V1.1" SecInstall
+Section "安装 Alan Slint V1.1.1" SecInstall
   SetOutPath "$INSTDIR"
   SetOverwrite on
 
@@ -33,16 +33,20 @@ Section "安装 Alan Slint V1.1" SecInstall
   Sleep 300
 
   File "..\..\out\AlanNative.exe"
+  ; V1.1.1：内置 sing-box 核心随安装包一起装到 $INSTDIR\sing-box.exe（与 AlanNative.exe 同级，
+  ; alan-core 的 resolve_singbox_binary() 优先从 exe 所在目录找 sing-box.exe）。
+  ; 用 /nonfatal：若 CI 拉取 sing-box 失败（网络原因）也不会让 NSIS 打包失败，只是本次不内置。
+  File /nonfatal "..\..\out\sing-box.exe"
 
-  CreateShortCut "$DESKTOP\Alan Slint V1.1.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
-  CreateDirectory "$SMPROGRAMS\Alan Slint V1.1"
-  CreateShortCut "$SMPROGRAMS\Alan Slint V1.1\Alan Slint V1.1.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
-  CreateShortCut "$SMPROGRAMS\Alan Slint V1.1\卸载 Alan Slint V1.1.lnk" "$INSTDIR\uninstall.exe"
+  CreateShortCut "$DESKTOP\Alan Slint V1.1.1.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  CreateDirectory "$SMPROGRAMS\Alan Slint V1.1.1"
+  CreateShortCut "$SMPROGRAMS\Alan Slint V1.1.1\Alan Slint V1.1.1.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  CreateShortCut "$SMPROGRAMS\Alan Slint V1.1.1\卸载 Alan Slint V1.1.1.lnk" "$INSTDIR\uninstall.exe"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "1.1"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "1.1.1"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Alan"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE}"
@@ -56,12 +60,18 @@ Section "Uninstall"
   nsExec::ExecToLog 'taskkill /IM "${APP_EXE}" /F'
   Sleep 300
 
+  Delete "$DESKTOP\Alan Slint V1.1.1.lnk"
+  Delete "$SMPROGRAMS\Alan Slint V1.1.1\Alan Slint V1.1.1.lnk"
+  Delete "$SMPROGRAMS\Alan Slint V1.1.1\卸载 Alan Slint V1.1.1.lnk"
+  RMDir "$SMPROGRAMS\Alan Slint V1.1.1"
+  ; 旧版（V1.1）留下的快捷方式也一并清理
   Delete "$DESKTOP\Alan Slint V1.1.lnk"
   Delete "$SMPROGRAMS\Alan Slint V1.1\Alan Slint V1.1.lnk"
   Delete "$SMPROGRAMS\Alan Slint V1.1\卸载 Alan Slint V1.1.lnk"
   RMDir "$SMPROGRAMS\Alan Slint V1.1"
 
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\sing-box.exe"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
