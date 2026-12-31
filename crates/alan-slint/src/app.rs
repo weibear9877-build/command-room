@@ -6168,17 +6168,19 @@ fn push_v115_props(ui: &MainWindow, st: &AppState, snap: &Value) {
 fn pool_nodes_for(snap: &Value, pool_id: &str, query: &str, selected: &str, allow_auto: bool, allow_sub: bool) -> Vec<DlgItem> {
   let mut out: Vec<DlgItem> = Vec::new();
   let q = query.trim().to_lowercase();
-  let mk = |id: &str, label: &str, sub: &str, checked: bool| DlgItem {
-    id: SharedString::from(id.to_string()),
-    label: SharedString::from(label.to_string()),
-    sub: SharedString::from(sub.to_string()),
-    glyph: SharedString::default(),
-    color: slint::Color::default(),
-    removable: false,
-    checked,
-    danger: false,
-    collapsed: false,
-  };
+  fn mk(id: &str, label: &str, sub: &str, checked: bool) -> DlgItem {
+    DlgItem {
+      id: SharedString::from(id.to_string()),
+      label: SharedString::from(label.to_string()),
+      sub: SharedString::from(sub.to_string()),
+      glyph: SharedString::default(),
+      color: slint::Color::default(),
+      removable: false,
+      checked,
+      danger: false,
+      collapsed: false,
+    }
+  }
   if allow_auto && q.is_empty() {
     out.push(mk("", "自动轮询", "推荐", selected.trim().is_empty()));
   }
@@ -6570,9 +6572,10 @@ fn handle_acct_form_action(ctx: &Arc<AppCtx>, action: &str) {
       }
       refresh_now(ctx);
       let proxy_url = if pmode == "manual" { purl } else { String::new() };
-      let pool_id = if pmode == "pool" && !pool.is_empty() { Some(pool) } else { None };
+      let has_pool = !pool.is_empty();
+      let pool_id = if pmode == "pool" && has_pool { Some(pool) } else { None };
       // V1.1.8：只有确实选了代理池时才带节点（修复清空代理池后仍把旧节点写进保存参数的 bug）
-      let node_id = if pmode == "pool" && !pool.is_empty() && !node.is_empty() { Some(node) } else { None };
+      let node_id = if pmode == "pool" && has_pool && !node.is_empty() { Some(node) } else { None };
       let tz_final = if tzmode == "manual" { tz } else { String::new() };
       if mode == "add" {
         let mut args = json!({
