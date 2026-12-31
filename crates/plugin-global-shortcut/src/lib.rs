@@ -88,6 +88,23 @@ enum HotkeyCmd {
 static REQUESTS: Mutex<Option<mpsc::Sender<HotkeyCmd>>> = Mutex::new(None);
 static HANDLERS: OnceLock<Mutex<HashMap<u32, (HotKey, Handler)>>> = OnceLock::new();
 static START_GUARD: Mutex<bool> = Mutex::new(false);
+/// 热键消息泵线程 ID（Windows：注册/注销入队后用 PostThreadMessage 唤醒阻塞中的 GetMessageW）
+static HOTKEY_TID: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+fn wake_thread() {
+  let tid = HOTKEY_TID.load(Ordering::SeqCst);
+  if tid != 0 {
+    unsafe {
+      use windows::Win32::Foundation::{LPARAM, WPARAM};
+      use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
+      let _ = PostThreadMessageW(tid, WM_APP, WPARAM(0), LPARAM(0));
+    }
+  }
+}
+
+#[cfg(not(windows))]
+fn wake_thread() {}
 
 fn handlers() -> &'static Mutex<HashMap<u32, (HotKey, Handler)>> {
   HANDLERS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -119,6 +136,7 @@ fn run_loop(rx: mpsc::Receiver<HotkeyCmd>, ready: mpsc::SyncSender<Result<()>>) 
     }
   };
   let _ = GlobalHotKeyEvent::set_event_handler(Some(dispatch));
+  HOTKEY_TID.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::SeqCst);
   let _ = ready.send(Ok(()));
 
   // 热键消息泵：GlobalHotKeyManager 已在当前线程注册隐藏窗口，必须在本线程跑消息循环。
@@ -263,6 +281,7 @@ impl<R: Runtime> GlobalShortcut<R> {
       reply: reply_tx,
     })
     .map_err(|_| Error::NoManager)?;
+    wake_thread();
     match reply_rx.recv() {
       Ok(Ok(_id)) => Ok(shortcut_obj),
       Ok(Err(err)) => {
@@ -285,6 +304,7 @@ impl<R: Runtime> GlobalShortcut<R> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     tx.send(HotkeyCmd::UnregisterAll { reply: reply_tx })
       .map_err(|_| Error::NoManager)?;
+    wake_thread();
     let _ = reply_rx.recv();
     Ok(())
   }
@@ -294,6 +314,7 @@ impl<R: Runtime> GlobalShortcut<R> {
     let tx = ensure_thread()?;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let _ = tx.send(HotkeyCmd::UnregisterAll { reply: reply_tx });
+    wake_thread();
     let _ = reply_rx.recv();
     Ok(())
   }
