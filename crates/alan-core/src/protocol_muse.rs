@@ -4736,6 +4736,87 @@ fn history_entry_role(entry: &Value) -> String {
   }
 }
 
+/// V1.1.4：从 Muse 历史事件里尽力读取真实创建时间（毫秒）：兼容 ms / 秒数字、数字串、ISO8601 / RFC2822 / 常见日期时间串。
+fn muse_parse_time_value(v: &Value) -> u64 {
+  match v {
+    Value::Number(n) => {
+      let f = n.as_f64().unwrap_or(0.0);
+      if !f.is_finite() || f <= 0.0 {
+        0
+      } else if f > 1.0e14 {
+        (f / 1000.0) as u64
+      } else if f > 1.0e11 {
+        f as u64
+      } else if f > 1.0e8 {
+        (f * 1000.0) as u64
+      } else {
+        0
+      }
+    }
+    Value::String(s) => {
+      let t = s.trim();
+      if t.is_empty() {
+        return 0;
+      }
+      if let Ok(f) = t.parse::<f64>() {
+        if let Some(n) = serde_json::Number::from_f64(f) {
+          return muse_parse_time_value(&Value::Number(n));
+        }
+      }
+      if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+        return dt.timestamp_millis().max(0) as u64;
+      }
+      if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(t) {
+        return dt.timestamp_millis().max(0) as u64;
+      }
+      for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(t, fmt) {
+          return ndt.and_utc().timestamp_millis().max(0) as u64;
+        }
+      }
+      0
+    }
+    _ => 0,
+  }
+}
+
+fn muse_entry_created_at_ms(entry: &Value) -> u64 {
+  let payload = entry.get("payload").unwrap_or(&Value::Null);
+  for container in [entry, payload] {
+    for key in [
+      "created_at_ms",
+      "createdAtMs",
+      "created_at",
+      "createdAt",
+      "timestampMs",
+      "timestamp_ms",
+      "timestamp",
+      "ts",
+      "time",
+      "created",
+      "sent_at",
+      "sentAt",
+      "at",
+    ] {
+      if let Some(v) = container.get(key) {
+        let t = muse_parse_time_value(v);
+        if t > 0 {
+          return t;
+        }
+      }
+    }
+    if let Some(meta) = container.get("metadata") {
+      if meta.is_object() {
+        let t = muse_entry_created_at_ms(meta);
+        if t > 0 {
+          return t;
+        }
+      }
+    }
+  }
+  0
+}
+
 fn muse_origin(entry: &Value) -> Option<&str> {
   let payload = entry.get("payload").unwrap_or(entry);
   payload.pointer("/chat_context/device_id")
@@ -8496,7 +8577,7 @@ pub async fn sync_session_reply_or_approval(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   session_id: Option<&str>,
-) -> ProtocolOutcome<ProtocolReply> {
+) -> ProtocolOutcome<(ProtocolReply, u64)> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
@@ -8550,6 +8631,16 @@ pub async fn sync_session_reply_or_approval(
   let turn_entries = muse_studio_latest_history_turn(&hist_val);
   let text = extract_muse_reply_text_from_entries(&turn_entries);
   let cands = extract_muse_media_from_entries(&turn_entries);
+  // V1.1.4：本轮历史事件里最新助手回复的真实创建时间（毫秒，0 = 该历史里没有时间字段）
+  let reply_created_at_ms = turn_entries
+    .iter()
+    .filter(|e| history_entry_role(e) == "assistant")
+    .filter_map(|e| {
+      let t = muse_entry_created_at_ms(e);
+      (t > 0).then_some(t)
+    })
+    .max()
+    .unwrap_or(0);
   if text.trim().is_empty() && cands.is_empty() {
     return ProtocolOutcome::FallbackWebView("Muse 服务端暂未生成可同步的回复内容".to_string());
   }
@@ -8591,11 +8682,14 @@ pub async fn sync_session_reply_or_approval(
     resolve_muse_media_candidates(&mut conn, proxy_url, cookie_header, cands, &mut state).await;
   }
   finalize_muse_reply_media(&mut conn, proxy_url, cookie_header, &mut state).await;
-  ProtocolOutcome::Ok(ProtocolReply {
-    text: state.reply_text,
-    media: state.media,
-    thread_url: clean_sid.map(format_muse_session_thread_url),
-  })
+  ProtocolOutcome::Ok((
+    ProtocolReply {
+      text: state.reply_text,
+      media: state.media,
+      thread_url: clean_sid.map(format_muse_session_thread_url),
+    },
+    reply_created_at_ms,
+  ))
 }
 
 #[allow(dead_code)]

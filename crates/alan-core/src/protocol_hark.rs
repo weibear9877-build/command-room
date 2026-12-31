@@ -32,6 +32,8 @@ struct HarkMsgState {
   attachments: Vec<Value>,
   pending_approval: Option<DirectApprovalRequest>,
   first_seen_order: u64,
+  /// V1.1.4：从 Hark 消息帧解析出的真实创建时间（毫秒，0 = 未知）。
+  created_at_ms: u64,
 }
 
 fn allocate_hark_seen_order(messages: &HashMap<String, HarkMsgState>, id: &str) -> u64 {
@@ -46,6 +48,89 @@ fn allocate_hark_seen_order(messages: &HashMap<String, HarkMsgState>, id: &str) 
     .max()
     .unwrap_or(0)
     .saturating_add(1)
+}
+
+/// V1.1.4：把 Hark 帧里各种时间字段（数字毫秒/秒、数字字符串、ISO8601/RFC2822/常见日期时间串）统一解析成毫秒。
+fn hark_parse_time_value(v: &serde_json::Value) -> u64 {
+  use serde_json::Value;
+  match v {
+    Value::Number(n) => {
+      let f = n.as_f64().unwrap_or(0.0);
+      if !f.is_finite() || f <= 0.0 {
+        0
+      } else if f > 1.0e14 {
+        (f / 1000.0) as u64
+      } else if f > 1.0e11 {
+        f as u64
+      } else if f > 1.0e8 {
+        (f * 1000.0) as u64
+      } else {
+        0
+      }
+    }
+    Value::String(s) => {
+      let t = s.trim();
+      if t.is_empty() {
+        return 0;
+      }
+      if let Ok(f) = t.parse::<f64>() {
+        if let Some(n) = serde_json::Number::from_f64(f) {
+          return hark_parse_time_value(&Value::Number(n));
+        }
+      }
+      if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+        return dt.timestamp_millis().max(0) as u64;
+      }
+      if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(t) {
+        return dt.timestamp_millis().max(0) as u64;
+      }
+      for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(t, fmt) {
+          return ndt.and_utc().timestamp_millis().max(0) as u64;
+        }
+      }
+      0
+    }
+    _ => 0,
+  }
+}
+
+/// V1.1.4：从 Hark 消息对象里尽力读取真实创建时间（毫秒）。兼容 camelCase / snake_case / timestamp / ts 等字段，
+/// 也会在 message / payload / data / entry 子对象里再找一层；找不到返回 0（调用方必须把 0 当作「未知」而不是当前时间）。
+fn hark_msg_created_at_ms(m: &serde_json::Value) -> u64 {
+  for key in [
+    "createdAtMs",
+    "created_at_ms",
+    "createdAt",
+    "created_at",
+    "created",
+    "timestampMs",
+    "timestamp_ms",
+    "timestamp",
+    "ts",
+    "time",
+    "sentAt",
+    "sent_at",
+    "updatedAtMs",
+  ] {
+    if let Some(v) = m.get(key) {
+      let t = hark_parse_time_value(v);
+      if t > 0 {
+        return t;
+      }
+    }
+  }
+  for nest in ["message", "payload", "data", "entry", "value"] {
+    if let Some(sub) = m.get(nest) {
+      if sub.is_object() {
+        let t = hark_msg_created_at_ms(sub);
+        if t > 0 {
+          return t;
+        }
+      }
+    }
+  }
+  0
 }
 
 // v34（修改协议聊天机器人特征）：原硬编码 `Chrome/148.0.0.0` 的 `HARK_BROWSER_UA` 已删除，
@@ -745,6 +830,7 @@ fn upsert_hark_approval_state(
       attachments: Vec::new(),
       pending_approval: Some(req),
       first_seen_order: seen_order,
+      created_at_ms: 0,
     },
   );
 }
@@ -825,6 +911,7 @@ fn apply_hark_frame_val_with_ctx(
                     attachments: Vec::new(),
                     pending_approval: None,
                     first_seen_order: seen_order,
+                    created_at_ms: 0,
                   },
                 );
               }
@@ -861,6 +948,10 @@ fn apply_hark_frame_val_with_ctx(
               }
               if let Some(atts) = fields.get("attachments").and_then(|v| v.as_array()) {
                 existing.attachments = atts.clone();
+              }
+              let upd_created = hark_msg_created_at_ms(fields);
+              if upd_created > 0 {
+                existing.created_at_ms = upd_created;
               }
               if let Some(req) = extracted_approval {
                 existing.pending_approval = Some(req);
@@ -1039,6 +1130,10 @@ fn upsert_hark_msg_with_ctx(
     .unwrap_or_default();
   let pending_approval = extract_hark_pending_approval(m, cid, ignored_request_ids);
   let seen_order = allocate_hark_seen_order(messages, id);
+  // V1.1.4：保留真实 created_at_ms（帧里缺失时保留旧值，绝不改成 0 覆盖已有时间）
+  let parsed_created = hark_msg_created_at_ms(m);
+  let prev_created = messages.get(id).map(|p| p.created_at_ms).unwrap_or(0);
+  let created_at_ms = if parsed_created > 0 { parsed_created } else { prev_created };
   messages.insert(
     id.to_string(),
     HarkMsgState {
@@ -1052,6 +1147,7 @@ fn upsert_hark_msg_with_ctx(
       attachments,
       pending_approval,
       first_seen_order: seen_order,
+      created_at_ms,
     },
   );
 }
@@ -1932,7 +2028,7 @@ pub async fn fetch_recent_assistant_messages(
   cookie_header: &str,
   thread_url: Option<&str>,
   timezone: Option<&str>,
-) -> ProtocolOutcome<Vec<(String, String)>> {
+) -> ProtocolOutcome<Vec<(String, String, u64)>> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
   }
@@ -1986,7 +2082,9 @@ pub async fn fetch_recent_assistant_messages(
       }
     }
   }
-  let mut out: Vec<(String, String)> = messages
+  // V1.1.4：返回真实 created_at_ms，并按 (created_at_ms, 首次出现顺序 first_seen_order) 稳定升序排序；
+  // 绝不按 id 字典序排（那是「拉取时间线错乱」的根因）。
+  let mut out: Vec<(String, String, u64, u64)> = messages
     .values()
     .filter(|m| is_hark_assistant_role(&m.role))
     .filter_map(|m| {
@@ -1994,11 +2092,12 @@ pub async fn fetch_recent_assistant_messages(
       if t.is_empty() {
         None
       } else {
-        Some((m.id.clone(), t.to_string()))
+        Some((m.id.clone(), t.to_string(), m.created_at_ms, m.first_seen_order))
       }
     })
     .collect();
-  out.sort_by_key(|(id, _)| id.clone());
+  out.sort_by(|a, b| a.2.cmp(&b.2).then(a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0)));
+  let out: Vec<(String, String, u64)> = out.into_iter().map(|(id, text, ts, _)| (id, text, ts)).collect();
   ProtocolOutcome::Ok(out)
 }
 
@@ -3165,6 +3264,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 1,
+        created_at_ms: 0,
       },
     );
     split_msgs.insert(
@@ -3180,6 +3280,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 2,
+        created_at_ms: 0,
       },
     );
     let mut emitted = String::new();
@@ -3399,6 +3500,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 1,
+        created_at_ms: 0,
       },
     );
     let mut emitted_pre = String::new();
@@ -3428,6 +3530,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 2,
+        created_at_ms: 0,
       },
     );
     let res_match_exp = evaluate_hark_poll_state_inner(
@@ -3456,6 +3559,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 3,
+        created_at_ms: 0,
       },
     );
     let res_multi = evaluate_hark_poll_state_inner(

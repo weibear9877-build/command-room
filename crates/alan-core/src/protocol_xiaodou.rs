@@ -1251,7 +1251,7 @@ pub async fn fetch_followup_assistant_messages(
   cookie_header: &str,
   conv_id: &str,
   since_sec: i64,
-) -> ProtocolOutcome<Vec<(String, String, Vec<GroupMediaAttachment>)>> {
+) -> ProtocolOutcome<Vec<(String, String, Vec<GroupMediaAttachment>, u64)>> {
   if extract_xiaodou_session(cookie_header).is_none() {
     return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
   }
@@ -1268,7 +1268,8 @@ pub async fn fetch_followup_assistant_messages(
     }
   };
   let target = conv_id.trim();
-  let mut out: Vec<(String, String, Vec<GroupMediaAttachment>)> = Vec::new();
+  // V1.1.4：同时带回真实 created_at_ms（create_time 为秒级时间戳）
+  let mut out: Vec<(String, String, Vec<GroupMediaAttachment>, u64)> = Vec::new();
   for msg in &snap.messages {
     if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
       continue;
@@ -1297,7 +1298,8 @@ pub async fn fetch_followup_assistant_messages(
     } else {
       format!("xd-{create_time}")
     };
-    out.push((id, txt.trim().to_string(), media));
+    let created_at_ms = if create_time > 0 { (create_time as u64).saturating_mul(1000) } else { 0 };
+    out.push((id, txt.trim().to_string(), media, created_at_ms));
   }
   ProtocolOutcome::Ok(out)
 }
