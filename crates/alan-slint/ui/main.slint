@@ -4760,8 +4760,7 @@ component Pane inherits Rectangle {
                 }
 
                 // 消息列表：只实例化本格消息（不再 all-visible:false 占位），多段重钉底（90ms / 260ms）
-                Rectangle {
-                    id: msg-box;
+                msg-box := Rectangle {
                     vertical-stretch: 1;
                     background: Theme.bg-canvas;
                     // V1.1.6：消息区滚动几何（供悬浮滚动条 / 回到最新 / 回到顶部使用）
