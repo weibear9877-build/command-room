@@ -48,6 +48,10 @@ fn default_silent_sync_interval_mins() -> u16 {
   15
 }
 
+fn default_protocol_poll_interval_secs() -> u64 {
+  150
+}
+
 fn default_webdav_filename() -> String {
   "maam-sync.maam".to_string()
 }
@@ -775,6 +779,12 @@ pub struct AppSettings {
   pub idle_reclaim_mins: u16,
   #[serde(default = "default_silent_sync_interval_mins")]
   pub silent_sync_interval_mins: u16,
+  /// V1.1.12：全协议主动消息轮询开关（不含 Pickle；不发消息也能收到对方主动发来的消息）
+  #[serde(default = "default_true")]
+  pub protocol_poll_enabled: bool,
+  /// V1.1.12：全协议主动消息轮询间隔（秒，默认 150；界面提供 2 / 3 / 5 分钟档，范围 60–900）
+  #[serde(default = "default_protocol_poll_interval_secs")]
+  pub protocol_poll_interval_secs: u64,
   #[serde(default = "default_true")]
   pub enable_protocol_transport: bool,
   #[serde(default = "default_true")]
@@ -855,6 +865,8 @@ impl Default for AppSettings {
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
+      protocol_poll_enabled: true,
+      protocol_poll_interval_secs: default_protocol_poll_interval_secs(),
       enable_protocol_transport: true,
       reply_notification_enabled: true,
       reply_sound_enabled: true,

@@ -4935,6 +4935,57 @@ async fn delete_media_cache_files(
 }
 
 /// v33.2：按分类一键清理协议缓存（image / document / other / all）。
+/// V1.1.12：立刻与网页端同步拉取一个协议单聊（统一走 proto_poller 去重 + 因果排序，不含 Pickle）
+#[tauri::command]
+async fn refresh_direct_chat_incremental(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<serde_json::Value, String> {
+  let _ = &webview;
+  crate::session_manager::proto_poller::refresh_direct_chat_incremental_cmd(
+    mgr.inner(),
+    &app,
+    &provider_id,
+    &uuid,
+  )
+  .await
+}
+
+/// V1.1.12：立刻与网页端同步拉取一个协议群聊（统一走 proto_poller 去重 + 因果排序，不含 Pickle）
+#[tauri::command]
+async fn refresh_group_chat_incremental(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+) -> Result<serde_json::Value, String> {
+  let _ = &webview;
+  crate::session_manager::proto_poller::refresh_group_chat_incremental_cmd(
+    mgr.inner(),
+    &app,
+    &group_id,
+  )
+  .await
+}
+
+/// V1.1.12：保存全协议主动消息轮询开关与间隔（秒）
+#[tauri::command]
+async fn save_protocol_poll_settings(
+  mgr: State<'_, Arc<SessionManager>>,
+  enabled: bool,
+  interval_secs: Option<u64>,
+) -> Result<serde_json::Value, String> {
+  crate::session_manager::proto_poller::save_protocol_poll_settings_cmd(
+    mgr.inner(),
+    enabled,
+    interval_secs.unwrap_or(150),
+  )
+  .await
+}
+
 #[tauri::command]
 async fn clear_media_cache_category(
   mgr: State<'_, Arc<SessionManager>>,

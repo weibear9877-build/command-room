@@ -300,6 +300,9 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "manus.space".to_string(),
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
+        // V1.1.12：verified_methods 含 google 登录（Cue 支持 Google 登录），补齐 Google 授权域名
+        "accounts.google.com".to_string(),
+        "google.com".to_string(),
       ],
     },
     ProviderSpec {
@@ -372,6 +375,9 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "cdn.oaistatic.com".to_string(),
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
+        // V1.1.12：verified_methods 含 google 登录（Dot 支持 Google 登录），补齐 Google 授权域名
+        "accounts.google.com".to_string(),
+        "google.com".to_string(),
       ],
     },
     ProviderSpec {

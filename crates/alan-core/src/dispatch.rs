@@ -41,7 +41,7 @@ fn finish<T: serde::Serialize, E: std::fmt::Display>(
 }
 
 /// 命令总数（与蓝图附录 B / 旧版 `generate_handler!` 的 228 条一致）。
-pub const COMMAND_COUNT: usize = 240;
+pub const COMMAND_COUNT: usize = 243;
 
 /// 228 条命令名清单（便于静态核对）。
 pub const COMMAND_NAMES: &[&str] = &[
@@ -285,6 +285,9 @@ pub const COMMAND_NAMES: &[&str] = &[
   "update_media_cache_limits",
   "delete_media_cache_files",
   "clear_media_cache_category",
+  "refresh_direct_chat_incremental",
+  "save_protocol_poll_settings",
+  "refresh_group_chat_incremental",
 ];
 
 async fn dispatch_chunk_0(cmd: &str, __args: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -2182,6 +2185,27 @@ async fn dispatch_chunk_7(cmd: &str, __args: &serde_json::Value) -> Result<serde
     let category: String = take::<String>(&__args, "category")?;
       finish(super::clear_media_cache_category(mgr, webview, category).await)
     }
+    "refresh_direct_chat_incremental" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let provider_id: String = take::<String>(&__args, "provider_id")?;
+    let uuid: String = take::<String>(&__args, "uuid")?;
+      finish(super::refresh_direct_chat_incremental(app, mgr, webview, provider_id, uuid).await)
+    }
+    "save_protocol_poll_settings" => {
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let enabled: bool = take::<bool>(&__args, "enabled")?;
+    let interval_secs: Option<u64> = take_opt::<u64>(&__args, "interval_secs")?;
+      finish(super::save_protocol_poll_settings(mgr, enabled, interval_secs).await)
+    }
+    "refresh_group_chat_incremental" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let group_id: String = take::<String>(&__args, "group_id")?;
+      finish(super::refresh_group_chat_incremental(app, mgr, webview, group_id).await)
+    }
     _ => Err(format!("未知命令: {cmd}")),
   }
 }
@@ -2198,7 +2222,7 @@ pub const CHUNK_RANGES: &[(usize, usize)] = &[
   (128, 156), // dispatch_chunk_4 · 29 条
   (157, 185), // dispatch_chunk_5 · 29 条
   (186, 214), // dispatch_chunk_6 · 29 条
-  (215, 239), // dispatch_chunk_7 · 25 条
+  (215, 242), // dispatch_chunk_7 · 28 条
 ];
 
 /// 命令名 → 分片编号（0..=7）；不在 COMMAND_NAMES 或不在任何区间时返回 None。
@@ -2258,7 +2282,7 @@ mod tests {
       hit[c] += 1;
     }
     assert!(seen.iter().all(|&x| x), "存在未覆盖的索引");
-    assert_eq!(hit, vec![41, 29, 29, 29, 29, 29, 29, 25]);
+    assert_eq!(hit, vec![41, 29, 29, 29, 29, 29, 29, 28]);
     assert_eq!(hit.iter().sum::<usize>(), COMMAND_COUNT);
   }
 
@@ -2273,7 +2297,7 @@ mod tests {
       (4, "clear_local_deleted_items", "download_and_install_update"),
       (5, "get_community_qr", "self_hosted_sync_list_devices"),
       (6, "self_hosted_sync_revoke_device", "clear_fp_browser_cache"),
-      (7, "scan_old_fp_kernels", "clear_media_cache_category"),
+      (7, "scan_old_fp_kernels", "refresh_group_chat_incremental"),
     ];
     for &(chunk, first, last) in expected {
       assert_eq!(chunk_of(first), Some(chunk), "首条 {first}");

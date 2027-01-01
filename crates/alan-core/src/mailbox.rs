@@ -602,19 +602,78 @@ pub fn set_all_read(id: &str) -> Vec<MailSummary> {
 // ---------------------------------------------------------------------------
 // 代理
 // ---------------------------------------------------------------------------
-fn proxy_url_opt(acc: &MailAccount) -> Option<url::Url> {
+/// V1.1.12（第 1 项）：统一动态解析邮箱当前生效代理（兼容 pool / manual / direct）：
+/// - 代理池模式：优先按 `pool_id` / `pool_node` 取当前 sing-box 运行时本地转发端口（重启后端口变化也能拿到新端口）；
+/// - 手工模式：用 `proxy_url`；直连 / 未配置：`None`；
+/// - 代理池故障时绝不静默直连，返回清晰报错。
+fn resolve_effective_proxy_opt(acc: &MailAccount) -> Result<Option<url::Url>, String> {
+  let mode = acc.proxy_mode.trim().to_ascii_lowercase();
+  let pool_id = acc.pool_id.trim();
+  let is_pool = mode == "pool" || (mode.is_empty() && !pool_id.is_empty());
+  if is_pool && !pool_id.is_empty() {
+    let node_id = acc.pool_node.trim();
+    if let Some(raw) = node_id.strip_prefix("manual:") {
+      let u = url::Url::parse(raw).map_err(|e| format!("代理池手工节点地址无效：{e}"))?;
+      return Ok(Some(u));
+    }
+    if !node_id.is_empty() {
+      if let Some(local) = pool_local_proxy_for_node(pool_id, node_id) {
+        let u = url::Url::parse(&local).map_err(|e| format!("代理池节点本地代理地址无效：{e}"))?;
+        return Ok(Some(u));
+      }
+      if let Some(reason) = crate::singbox_sidecar::get_skipped_pool_node_reason(pool_id, node_id) {
+        return Err(format!("代理池所选节点不可用（{reason}），已阻止直连"));
+      }
+      return Err("代理池所选节点尚未就绪（本地 sing-box 转发端口未启动），请先启用代理池或稍后重试（已阻止直连）".to_string());
+    }
+    // 自动轮询：优先当前运行时任一可用本地节点，其次保存时的池内手工节点
+    if let Some(node) = crate::singbox_sidecar::get_pool_local_nodes(pool_id).into_iter().next() {
+      if let Ok(u) = url::Url::parse(&node.url.to_string()) {
+        return Ok(Some(u));
+      }
+    }
+    let clean = acc.proxy_url.trim();
+    if clean.is_empty() {
+      return Err("代理池没有可用节点，已阻止直连".to_string());
+    }
+    return url::Url::parse(clean)
+      .map(Some)
+      .map_err(|e| format!("邮箱代理地址无效：{e}"));
+  }
   let clean = acc.proxy_url.trim();
   if clean.is_empty() {
-    return None;
+    return Ok(None);
   }
-  url::Url::parse(clean).ok()
+  url::Url::parse(clean)
+    .map(Some)
+    .map_err(|e| format!("邮箱代理地址无效：{e}"))
+}
+
+/// V1.1.12：异步等待本地 sing-box 节点端口就绪（最多 6 秒）后再解析生效代理。
+async fn ensure_effective_proxy_opt(acc: &MailAccount) -> Result<Option<url::Url>, String> {
+  let pool_id = acc.pool_id.trim();
+  let node_id = acc.pool_node.trim();
+  let mode = acc.proxy_mode.trim().to_ascii_lowercase();
+  let need_wait = (mode == "pool" || (mode.is_empty() && !pool_id.is_empty()))
+    && !pool_id.is_empty()
+    && !node_id.is_empty()
+    && !node_id.starts_with("manual:");
+  if need_wait {
+    for _ in 0..30 {
+      if pool_local_proxy_for_node(pool_id, node_id).is_some() {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+  }
+  resolve_effective_proxy_opt(acc)
 }
 
 fn http_client(acc: &MailAccount, timeout_s: u64) -> Result<reqwest::Client, String> {
   let mut builder = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(12))
     .timeout(Duration::from_secs(timeout_s));
-  if let Some(p) = proxy_url_opt(acc) {
+  if let Some(p) = resolve_effective_proxy_opt(acc)? {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(&p)?;
     let proxy = reqwest::Proxy::all(effective.as_str()).map_err(|e| format!("构造代理客户端失败: {e}"))?;
     builder = builder.proxy(proxy);
@@ -698,7 +757,7 @@ async fn tls_connect(host: &str, stream: TcpStream) -> Result<tokio_rustls::clie
 }
 
 async fn open_tcp(acc: &MailAccount, host: &str, port: u16) -> Result<TcpStream, String> {
-  let proxy = proxy_url_opt(acc);
+  let proxy = ensure_effective_proxy_opt(acc).await?;
   match proxy {
     Some(_) => crate::proxy_bridge::connect_proxied_tcp(proxy.as_ref(), host, port)
       .await
@@ -1756,16 +1815,26 @@ async fn outlook_canary(client: &reqwest::Client, cookie: &str) -> Result<String
       "__type": "GetSessionDataRequest:#Exchange"
     }
   });
-  if let Ok(v) = outlook_service_call(client, cookie, "", "GetSessionData", &body).await {
-    let found = find_canary_in_json(&v);
-    if !found.is_empty() {
-      return Ok(found);
+  // V1.1.12（第 2 项）：不再用 if let Ok 吞掉代理/HTTP/解析报错，保留真实原因并清晰透传给 last_error。
+  match outlook_service_call(client, cookie, "", "GetSessionData", &body).await {
+    Ok(v) => {
+      let found = find_canary_in_json(&v);
+      if !found.is_empty() {
+        return Ok(found);
+      }
+      Err("已读取网页登录 Cookie，但 GetSessionData 未返回 OWA 会话令牌（X-OWA-CANARY）：Cookie 可能已过期或未完整加载邮箱，请切到网页模式打开一次 Outlook 邮箱后重试".to_string())
+    }
+    Err(e) => {
+      let hint = if e.contains("401") || e.contains("403") {
+        "（Cookie 已过期或无权限，请切到网页模式重新登录一次 Outlook 邮箱）"
+      } else if e.contains("代理") || e.contains("timed out") || e.contains("error sending request") || e.contains("超时") {
+        "（代理未通或网络超时，请检查该邮箱的代理池节点/独立代理后重试）"
+      } else {
+        "（请切到网页模式打开一次 Outlook 邮箱后重试）"
+      };
+      Err(format!("获取 OWA 会话令牌（X-OWA-CANARY）失败：{e}{hint}"))
     }
   }
-  Err(
-    "已读取网页登录 Cookie，但缺少 OWA 会话令牌（X-OWA-CANARY，需要在网页端加载一次邮箱）；请切到网页模式打开一次 Outlook 邮箱后重试"
-      .to_string(),
-  )
 }
 
 fn owa_item_to_summary(v: &serde_json::Value) -> Option<MailSummary> {
@@ -2471,7 +2540,7 @@ pub async fn oauth_login_flow(account_id: &str) -> Result<String, String> {
   let uuid_key = format!("mail-{account_id}");
   let profile = PathBuf::from(&acc.profile_dir);
   let _ = std::fs::create_dir_all(&profile);
-  let proxy = proxy_url_opt(&acc);
+  let proxy = ensure_effective_proxy_opt(&acc).await?;
   let opened = crate::fp_browser::open_url_with_kernel(&auth_url, Some(&uuid_key), Some(&profile), proxy.as_ref())?;
   if !opened {
     return Err("未找到 Moltskin 159 指纹内核，无法打开独立授权大窗；请先在「设置 → 电脑指纹内核」安装内核".to_string());
@@ -2564,7 +2633,8 @@ pub async fn open_web_login_window(account_id: &str) -> Result<bool, String> {
     "desktop" => crate::fp_browser::set_temp_browser_env_override(&uuid_key, "desktop"),
     _ => {}
   }
-  let proxy = proxy_url_opt(&acc);
+  // V1.1.12（第 1 项）：动态解析当前生效代理（代理池按所选节点取当前 sing-box 本地端口，端口未就绪先等待；故障绝不静默直连）
+  let proxy = ensure_effective_proxy_opt(&acc).await?;
   let tz = acc.timezone.trim().to_string();
   let lang = acc.lang.trim().to_string();
   let provider = if acc.provider == PROVIDER_GMAIL { "gmail" } else { "outlook" };

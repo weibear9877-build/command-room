@@ -1180,7 +1180,7 @@ async fn fetch_dot_binary_url(
   Err((None, "媒体重定向次数过多".to_string()))
 }
 
-fn extract_dot_room_id_from_thread_url(thread_url: Option<&str>) -> Option<String> {
+pub fn extract_dot_room_id_from_thread_url(thread_url: Option<&str>) -> Option<String> {
   let raw = thread_url?.trim();
   if raw.is_empty() {
     return None;
