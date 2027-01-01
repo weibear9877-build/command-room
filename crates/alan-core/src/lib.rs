@@ -1,5 +1,6 @@
 #[cfg(desktop)]
 mod browser_bridge;
+pub mod cache_guard;
 mod desktop_tools;
 mod display_monitor;
 mod doc_extract;
@@ -4943,6 +4944,7 @@ async fn refresh_direct_chat_incremental(
   webview: tauri::Webview,
   provider_id: String,
   uuid: String,
+  window_ms: Option<u64>,
 ) -> Result<serde_json::Value, String> {
   let _ = &webview;
   crate::session_manager::proto_poller::refresh_direct_chat_incremental_cmd(
@@ -4950,6 +4952,7 @@ async fn refresh_direct_chat_incremental(
     &app,
     &provider_id,
     &uuid,
+    window_ms,
   )
   .await
 }
@@ -4961,12 +4964,14 @@ async fn refresh_group_chat_incremental(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   group_id: String,
+  window_ms: Option<u64>,
 ) -> Result<serde_json::Value, String> {
   let _ = &webview;
   crate::session_manager::proto_poller::refresh_group_chat_incremental_cmd(
     mgr.inner(),
     &app,
     &group_id,
+    window_ms,
   )
   .await
 }

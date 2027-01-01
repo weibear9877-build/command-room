@@ -9397,6 +9397,243 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
   }
 }
 
+/// V1.1.16（第 13 项）：Muse 历史条目里的远端消息 id（message_id / id / metadata.message_id）。
+fn muse_entry_remote_id(entry: &Value) -> Option<String> {
+  let payload = entry.get("payload").unwrap_or(entry);
+  for container in [entry, payload] {
+    for key in ["message_id", "messageId", "id"] {
+      if let Some(v) = container.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(v.to_string());
+      }
+    }
+  }
+  muse_meta_str(entry, "/metadata/message_id")
+    .or_else(|| muse_meta_str(entry, "/metadata/messageId"))
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
+/// V1.1.16（第 13 项）：构造一个「历史同步专用」的 MuseStreamState（与 sync_session_reply_or_approval 同一套初始化）。
+fn new_muse_history_state(reply_text: String, session_id: Option<String>) -> MuseStreamState {
+  MuseStreamState {
+    reply_text,
+    media: Vec::new(),
+    seen_media_keys: HashSet::new(),
+    captured_candidates: Vec::new(),
+    studio_no_thumb: false,
+    expected_media_kind: None,
+    sent_node_id: String::new(),
+    session_id,
+    origin_id: None,
+    execution_id: None,
+    ignored_execution_ids: HashSet::new(),
+    seen_message_ids: HashSet::new(),
+    root_agent_id: None,
+    active_subagent_count: 0,
+    appended_msg_ids: HashSet::new(),
+    last_emit_at: Instant::now(),
+    last_emit_len: 0,
+    last_text_at: Instant::now(),
+    cur_msg_has_text: false,
+    need_paragraph_sep: false,
+    saw_message_done: true,
+    last_activity_code: String::new(),
+    chat_stream_ended: true,
+    last_meaningful_event_at: Instant::now(),
+    settle_deadline: None,
+    root_completed_bubbles: 1,
+    last_status_sig: None,
+    had_progress_event: false,
+    baseline_other_approval_ids: HashSet::new(),
+    baseline_history_seq: None,
+    saw_unmatched_approval_signal: false,
+    post_deny_resume: false,
+  }
+}
+
+/// V1.1.16（第 13 项）：Muse 多条同步 —— 与 sync_session_reply_or_approval 走同一条连接 / 审批 / 历史查询，
+/// 但把本轮（最后一个 user 事件之后）的全部 assistant 消息按「远端消息 id」分组逐条返回，
+/// 不再把多条回复拼成一条、也不再只拿最后 1 条。每条带自己的正文、附件、created_at_ms 与 remote_id（防重）。
+pub async fn sync_session_replies_since(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: Option<&str>,
+  since_ms: u64,
+) -> ProtocolOutcome<Vec<(ProtocolReply, u64, Option<String>)>> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 20) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+  let empty = HashSet::new();
+  if let Some(mut approval) =
+    fetch_matching_pending_approval(&mut conn, &empty, &empty, clean_sid).await
+  {
+    if let Some(sid) = clean_sid {
+      if approval
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|c| c.is_empty())
+      {
+        approval.conversation_id = Some(sid.to_string());
+      }
+    }
+    return ProtocolOutcome::NeedsApproval {
+      partial_text: String::new(),
+      thread_url: clean_sid.map(format_muse_session_thread_url),
+      approval,
+    };
+  }
+  let hist_path = muse_history_path_with_limit(clean_sid, 40);
+  let hist_val = match conn
+    .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
+    .await
+  {
+    Ok((st, val)) if (200..300).contains(&st) => val,
+    Ok((st, _)) if st == 401 || st == 403 => {
+      return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+    }
+    Ok((st, _)) if st == 429 => {
+      let rem = conn.note_rate_limited(None);
+      return ProtocolOutcome::FallbackWebView(muse_cooldown_message(
+        ms_to_secs_ceil(rem.max(MUSE_COOLDOWN_MIN_MS)),
+      ));
+    }
+    Ok((st, val)) => {
+      return ProtocolOutcome::FallbackWebView(format!("Muse 历史查询失败 HTTP {st}: {val}"));
+    }
+    Err(err) => {
+      return ProtocolOutcome::FallbackWebView(format!("Muse 历史查询失败: {err}"));
+    }
+  };
+  let turn_entries = muse_studio_latest_history_turn(&hist_val);
+  // 本轮历史里所有 assistant 事件的最大创建时间（分组自身无时间时兜底用）
+  let turn_max_created_at_ms = turn_entries
+    .iter()
+    .filter(|e| history_entry_role(e) == "assistant")
+    .filter_map(|e| {
+      let t = muse_entry_created_at_ms(e);
+      (t > 0).then_some(t)
+    })
+    .max()
+    .unwrap_or(0);
+
+  // 1) 把 assistant 事件按远端消息 id 分组（流式增量事件同一 id 合并为一条；无 id 的独立事件各自成条）
+  let mut groups: Vec<(Option<String>, Vec<&Value>, u64)> = Vec::new();
+  for e in &turn_entries {
+    let payload = e.get("payload").unwrap_or(e);
+    if history_entry_role(e) != "assistant" || is_muse_subagent_event(e, payload) {
+      continue;
+    }
+    let single_text = extract_muse_reply_text_from_entries(&[*e]);
+    let single_has_media = !collect_muse_media_candidates(e).is_empty();
+    if single_text.trim().is_empty() && !single_has_media {
+      continue;
+    }
+    let created = muse_entry_created_at_ms(e);
+    let eid = muse_entry_remote_id(e);
+    if let Some(ref id) = eid {
+      if let Some(g) = groups.iter_mut().rev().find(|g| g.0.as_deref() == Some(id.as_str())) {
+        g.1.push(e);
+        if created > g.2 {
+          g.2 = created;
+        }
+        continue;
+      }
+      groups.push((Some(id.clone()), vec![e], created));
+    } else {
+      // 无 id：与上一组完全相同文本（重复事件）则合并，否则各自独立成条
+      if let Some(g) = groups.last_mut() {
+        if g.0.is_none() && !single_text.trim().is_empty() {
+          let prev_text = extract_muse_reply_text_from_entries(&g.1);
+          if prev_text == single_text {
+            g.1.push(e);
+            if created > g.2 {
+              g.2 = created;
+            }
+            continue;
+          }
+        }
+      }
+      groups.push((None, vec![e], created));
+    }
+  }
+
+  // 2) 逐组组装 ProtocolReply（文本 + 附件按组解析），按 since_ms 过滤
+  let mut out: Vec<(ProtocolReply, u64, Option<String>)> = Vec::new();
+  let mut last_created_ms = 0u64;
+  let mut seen_texts: HashSet<String> = HashSet::new();
+  for (gid, entries, mut created) in groups {
+    let text = extract_muse_reply_text_from_entries(&entries);
+    let cands = extract_muse_media_from_entries(&entries);
+    if text.trim().is_empty() && cands.is_empty() {
+      continue;
+    }
+    // V1.1.16（第 13 项）：每条消息保留自己真实的远端 created_at_ms（取自该组自身的 assistant 事件）；
+    // 仅当该组事件完全没有时间字段时，才顺延为「上一条 + 1ms」（或本轮最大时间），绝不统一填成 now_ms 或共用同一时间戳；
+    // 同时保证按历史顺序严格递增，确保与 cleared_at_ms 水位线、floor_ms 过滤和因果排序精准对应。
+    if created == 0 {
+      created = if last_created_ms > 0 {
+        last_created_ms.saturating_add(1)
+      } else if turn_max_created_at_ms > 0 {
+        turn_max_created_at_ms.saturating_add(1)
+      } else {
+        0
+      };
+    }
+    if last_created_ms > 0 && created <= last_created_ms {
+      created = last_created_ms.saturating_add(1);
+    }
+    last_created_ms = created;
+    let norm = text.trim().to_string();
+    if cands.is_empty() && !norm.is_empty() && !seen_texts.insert(norm.clone()) {
+      continue;
+    }
+    if created > 0 && created.saturating_add(3_000) < since_ms {
+      continue;
+    }
+    let mut state = new_muse_history_state(text, clean_sid.map(ToString::to_string));
+    if !cands.is_empty() {
+      resolve_muse_media_candidates(&mut conn, proxy_url, cookie_header, cands, &mut state).await;
+    }
+    finalize_muse_reply_media(&mut conn, proxy_url, cookie_header, &mut state).await;
+    if state.reply_text.trim().is_empty() && state.media.is_empty() {
+      continue;
+    }
+    let remote_id = gid.or_else(|| {
+      // 无远端 id 时用「正文 + 时间」生成稳定合成 id，防止同一条被反复插入
+      use std::hash::{Hash, Hasher};
+      let mut h = std::collections::hash_map::DefaultHasher::new();
+      state.reply_text.hash(&mut h);
+      created.hash(&mut h);
+      Some(format!("muse-h{:016x}", h.finish()))
+    });
+    out.push((
+      ProtocolReply {
+        text: state.reply_text,
+        media: state.media,
+        thread_url: clean_sid.map(format_muse_session_thread_url),
+      },
+      created,
+      remote_id,
+    ));
+  }
+  if out.is_empty() {
+    return ProtocolOutcome::FallbackWebView("Muse 服务端暂未生成可同步的回复内容".to_string());
+  }
+  ProtocolOutcome::Ok(out)
+}
+
 pub async fn sync_session_reply_or_approval(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,

@@ -2221,7 +2221,8 @@ async fn dispatch_chunk_7(cmd: &str, __args: &serde_json::Value) -> Result<serde
     let webview = tauri::Webview::new("manager");
     let provider_id: String = take::<String>(&__args, "provider_id")?;
     let uuid: String = take::<String>(&__args, "uuid")?;
-      finish(super::refresh_direct_chat_incremental(app, mgr, webview, provider_id, uuid).await)
+    let window_ms: Option<u64> = take_opt::<u64>(&__args, "window_ms")?;
+      finish(super::refresh_direct_chat_incremental(app, mgr, webview, provider_id, uuid, window_ms).await)
     }
     "save_protocol_poll_settings" => {
     let mgr = app_handle.state::<Arc<SessionManager>>();
@@ -2234,7 +2235,8 @@ async fn dispatch_chunk_7(cmd: &str, __args: &serde_json::Value) -> Result<serde
     let mgr = app_handle.state::<Arc<SessionManager>>();
     let webview = tauri::Webview::new("manager");
     let group_id: String = take::<String>(&__args, "group_id")?;
-      finish(super::refresh_group_chat_incremental(app, mgr, webview, group_id).await)
+    let window_ms: Option<u64> = take_opt::<u64>(&__args, "window_ms")?;
+      finish(super::refresh_group_chat_incremental(app, mgr, webview, group_id, window_ms).await)
     }
     "set_onscreen_muse_accounts" => {
     let app: tauri::AppHandle = app_handle.clone();

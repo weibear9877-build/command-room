@@ -3898,7 +3898,7 @@ async fn outlook_web_fetch(
     "Body": {
       "__type": "FindItemRequest:#Exchange",
       "ItemShape": {
-        "__type": "ItemResponseShapeType:#Exchange",
+        "__type": "ItemResponseShape:#Exchange",
         "BaseShape": "IdOnly",
         "AdditionalProperties": [
           { "__type": "PropertyUri:#Exchange", "FieldURI": "Subject" },
@@ -3911,13 +3911,13 @@ async fn outlook_web_fetch(
         ]
       },
       "ParentFolderIds": [
-        { "__type": "DistinguishedFolderIdType:#Exchange", "Id": "inbox" }
+        { "__type": "DistinguishedFolderId:#Exchange", "Id": "inbox" }
       ],
       "Traversal": "Shallow",
       "ViewFilter": "All",
       "FocusedViewFilter": -1,
       "Paging": {
-        "__type": "IndexedPageViewType:#Exchange",
+        "__type": "IndexedPageView:#Exchange",
         "BasePoint": "Beginning",
         "Offset": 0,
         "MaxEntriesReturned": 25
@@ -3968,7 +3968,7 @@ async fn outlook_web_fetch(
       "Body": {
         "__type": "GetItemRequest:#Exchange",
         "ItemShape": {
-          "__type": "ItemResponseShapeType:#Exchange",
+          "__type": "ItemResponseShape:#Exchange",
           "BaseShape": "IdOnly",
           "BodyType": "HTML",
           "AdditionalProperties": [
@@ -3981,7 +3981,7 @@ async fn outlook_web_fetch(
             { "__type": "PropertyUri:#Exchange", "FieldURI": "UniqueBody" }
           ]
         },
-        "ItemIds": [ { "__type": "ItemIdType:#Exchange", "Id": iid } ]
+        "ItemIds": [ { "__type": "ItemId:#Exchange", "Id": iid } ]
       }
     });
     if let Ok(g) = outlook_service_call(&client, acc, &mut session, "GetItem", &get_body).await {
@@ -4169,7 +4169,7 @@ async fn send_mail_web(
   // V1.1.15：新版 OWA 发信改为单步 CreateItem + MessageDisposition: SendAndSaveCopy（云端点没有 SendItem），
   // 收件人用扁平对象 {Name, EmailAddress, RoutingType}（旧嵌套 EmailAddressWrapper 在新端点解析失败）。
   let mut msg = serde_json::json!({
-    "__type": "MessageType:#Exchange",
+    "__type": "Message:#Exchange",
     "ItemClass": "IPM.Note",
     "Subject": subject,
     "Body": {
@@ -4194,8 +4194,8 @@ async fn send_mail_web(
       "__type": "CreateItemRequest:#Exchange",
       "MessageDisposition": "SendAndSaveCopy",
       "SavedItemFolderId": {
-        "__type": "TargetFolderIdType:#Exchange",
-        "BaseFolderId": { "__type": "DistinguishedFolderIdType:#Exchange", "Id": "sentitems" }
+        "__type": "TargetFolderId:#Exchange",
+        "BaseFolderId": { "__type": "DistinguishedFolderId:#Exchange", "Id": "sentitems" }
       },
       "Items": [ msg ]
     }
