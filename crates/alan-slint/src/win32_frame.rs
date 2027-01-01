@@ -883,6 +883,45 @@ pub fn pick_file_path(_title: &str, _filters: &[(&str, &str)]) -> Option<String>
   None
 }
 
+/// V1.1.14：原生「另存为」对话框（点击附件 下载 按钮用）。返回用户选择的目标绝对路径；取消返回 None。
+#[cfg(windows)]
+pub fn save_file_path(title: &str, default_name: &str) -> Option<String> {
+  use windows::core::HSTRING;
+  use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+  use windows::Win32::UI::Shell::{
+    FileSaveDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
+  };
+  unsafe {
+    let init_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+    let run = || -> Option<String> {
+      let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+      let mut opts = dlg.GetOptions().ok()?;
+      opts |= FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT;
+      let _ = dlg.SetOptions(opts);
+      let _ = dlg.SetTitle(&HSTRING::from(title));
+      if !default_name.trim().is_empty() {
+        let _ = dlg.SetFileName(&HSTRING::from(default_name.trim()));
+      }
+      if dlg.Show(None).is_err() {
+        return None;
+      }
+      let item = dlg.GetResult().ok()?;
+      let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+      path.to_string().ok()
+    };
+    let out = run();
+    if init_ok {
+      CoUninitialize();
+    }
+    out
+  }
+}
+
+#[cfg(not(windows))]
+pub fn save_file_path(_title: &str, _default_name: &str) -> Option<String> {
+  None
+}
+
 pub fn notify_beep(preset: &str) {
   use windows::Win32::System::Diagnostics::Debug::Beep;
   if preset == "silent" {

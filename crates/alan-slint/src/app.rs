@@ -11450,81 +11450,88 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_media_download(move |_kind, name, local, url| {
+      // V1.1.14：点「下载」= 弹出系统原生「另存为」对话框，保存到用户任意目录；
+      // 已缓存则直接复制保存，未缓存则先下载/还原内容再保存到所选路径。
       let name_s = name.to_string();
       let local_s = local.to_string();
       let url_field = url.to_string();
-      // m1_url 编码格式为 "<url>\u{1}<src>"
       let real_url = url_field.split('\u{1}').next().unwrap_or("").to_string();
+      let default_name = if name_s.trim().is_empty() { "附件".to_string() } else { name_s.clone() };
+      let target = match crate::win32_frame::save_file_path("另存为", &default_name) {
+        Some(p) => p,
+        None => return,
+      };
+      let target_std = std::path::PathBuf::from(&target);
+      if !local_s.is_empty() && Path::new(&local_s).exists() {
+        match std::fs::copy(&local_s, &target_std) {
+          Ok(_) => toast_on_ui(&ctx, &format!("已保存到：{target}")),
+          Err(e) => toast_on_ui(&ctx, &format!("保存失败：{e}")),
+        }
+        refresh_now(&ctx);
+        return;
+      }
+      if let Some(b64) = real_url.strip_prefix("inline-doc:") {
+        use base64::Engine as _;
+        match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+          Ok(bytes) => {
+            let ok = if let Some(parent) = target_std.parent() {
+              std::fs::create_dir_all(parent).is_ok()
+            } else { true };
+            if ok && std::fs::write(&target_std, &bytes).is_ok() {
+              toast_on_ui(&ctx, &format!("已保存到：{target}"));
+            } else {
+              toast_on_ui(&ctx, "保存失败：无法写入目标文件");
+            }
+          }
+          Err(_) => toast_on_ui(&ctx, "保存失败：内联附件数据损坏"),
+        }
+        refresh_now(&ctx);
+        return;
+      }
+      if real_url.is_empty() {
+        toast_on_ui(&ctx, "该附件暂无可下载的内容");
+        refresh_now(&ctx);
+        return;
+      }
       let (pid, uuid) = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = st.slots[st.active_slot].clone().unwrap_or_default();
         let (k, pid, uuid) = split_slot_key(&key);
         if k == 'a' { (pid, uuid) } else { (String::new(), String::new()) }
       };
-      if !local_s.is_empty() {
-        run_cmd(
-          &ctx,
-          "save_cached_media_to_downloads",
-          json!({ "cacheFile": local_s, "suggestedName": name_s }),
-          move |ctx, res| match res {
-            Ok(v) => {
-              let path = v.as_str().unwrap_or("已保存");
-              toast_on_ui(ctx, &format!("已保存到：{path}"));
-              refresh_now(ctx);
-            }
-            Err(e) => {
-              let msg: String = e.chars().take(100).collect();
-              toast_on_ui(ctx, &format!("保存失败：{msg}"));
-              refresh_now(ctx);
-            }
-          },
-        );
-      } else if let Some(b64) = real_url.strip_prefix("inline-doc:") {
-        use base64::Engine as _;
-        let fname = if name_s.trim().is_empty() { "附件.txt".to_string() } else { name_s.clone() };
-        match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-          Ok(bytes) => {
-            let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".to_string());
-            let dl_dir = std::path::PathBuf::from(&home).join("Downloads");
-            let _ = std::fs::create_dir_all(&dl_dir);
-            let path = dl_dir.join(&fname);
-            match std::fs::write(&path, &bytes) {
-              Ok(_) => {
-                toast_on_ui(&ctx, &format!("已保存到：{}", path.display()));
-              }
-              Err(e) => {
-                toast_on_ui(&ctx, &format!("保存失败：{e}"));
+      let sug = if name_s.trim().is_empty() { Value::Null } else { Value::String(name_s.clone()) };
+      let pid_v = if pid.is_empty() { Value::Null } else { Value::String(pid) };
+      let uuid_v = if uuid.is_empty() { Value::Null } else { Value::String(uuid) };
+      toast_on_ui(&ctx, "正在下载附件…");
+      run_cmd(
+        &ctx,
+        "download_media_url_to_downloads",
+        json!({ "url": real_url, "suggestedName": sug, "providerId": pid_v, "accountUuid": uuid_v }),
+        move |ctx, res| match res {
+          Ok(v) => {
+            let tmp_path = v.as_str().unwrap_or("").to_string();
+            let mut saved = false;
+            if !tmp_path.is_empty() && Path::new(&tmp_path).exists() {
+              if std::fs::copy(&tmp_path, &target_std).is_ok() {
+                saved = true;
               }
             }
-            refresh_now(&ctx);
-          }
-          Err(_) => {
-            toast_on_ui(&ctx, "保存失败：内联附件数据损坏");
-            refresh_now(&ctx);
-          }
-        }
-      } else if !real_url.is_empty() {
-        let sug = if name_s.trim().is_empty() { Value::Null } else { Value::String(name_s) };
-        let pid_v = if pid.is_empty() { Value::Null } else { Value::String(pid) };
-        let uuid_v = if uuid.is_empty() { Value::Null } else { Value::String(uuid) };
-        run_cmd(
-          &ctx,
-          "download_media_url_to_downloads",
-          json!({ "url": real_url, "suggestedName": sug, "providerId": pid_v, "accountUuid": uuid_v }),
-          move |ctx, res| match res {
-            Ok(v) => {
-              let path = v.as_str().unwrap_or("已保存");
-              toast_on_ui(ctx, &format!("已保存到：{path}"));
-              refresh_now(ctx);
+            if saved {
+              toast_on_ui(ctx, &format!("已保存到：{target}"));
+            } else if !tmp_path.is_empty() {
+              toast_on_ui(ctx, &format!("已下载到：{tmp_path}"));
+            } else {
+              toast_on_ui(ctx, "保存失败：未获取到文件");
             }
-            Err(e) => {
-              let msg: String = e.chars().take(100).collect();
-              toast_on_ui(ctx, &format!("下载失败：{msg}"));
-              refresh_now(ctx);
-            }
-          },
-        );
-      }
+            refresh_now(ctx);
+          }
+          Err(e) => {
+            let msg: String = e.chars().take(100).collect();
+            toast_on_ui(ctx, &format!("下载失败：{msg}"));
+            refresh_now(ctx);
+          }
+        },
+      );
     });
   }
   {
