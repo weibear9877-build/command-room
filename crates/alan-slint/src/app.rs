@@ -1945,6 +1945,25 @@ fn local_date(ms: u64) -> (i32, u32, u32, u32, u32) {
   (dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute())
 }
 
+/// V1.1.15：把核心 `get_account_proxy_latencies` 的单条结果转成侧栏延迟胶囊（文字, 色调）。
+/// ok → "269ms"；fail → "超时"；direct → "直连"；pending/缺失 → None。
+fn latency_pill_from_value(l: &Value) -> Option<(String, i32)> {
+  match jstr(l, "status") {
+    "ok" => {
+      let ms = l.get("latencyMs").and_then(Value::as_u64).unwrap_or(0);
+      if ms == 0 {
+        None
+      } else {
+        let tone = if ms < 300 { 1 } else if ms < 800 { 2 } else { 3 };
+        Some((format!("{ms}ms"), tone))
+      }
+    }
+    "fail" => Some(("超时".to_string(), 3)),
+    "direct" => Some(("直连".to_string(), 0)),
+    _ => None,
+  }
+}
+
 fn format_conv_time(ms: u64) -> String {
   if ms == 0 {
     return String::new();
@@ -3300,6 +3319,23 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
   let opened_keys: HashSet<String> = g.state.slots.iter().flatten().cloned().collect();
   let active_key = g.state.slots[g.state.active_slot].clone().unwrap_or_default();
 
+  // V1.1.15：每个邮箱账号「最新一封真实邮件的时间」——当前激活账号取内存里的 summaries，其余读本地缓存；
+  // 没有真实邮件时间就返回 0（侧栏时间留空，绝不拿 last_sync_at 这类同步时刻冒充）。
+  let mail_latest_ts: HashMap<String, u64> = {
+    let mut m: HashMap<String, u64> = HashMap::new();
+    for a in &g.state.mail_accounts {
+      let latest = if a.id == g.state.mail_active && !g.state.mail_summaries.is_empty() {
+        g.state.mail_summaries.iter().map(|x| x.date_ms).max().unwrap_or(0)
+      } else {
+        mailbox::load_cache(&a.id).iter().map(|x| x.date_ms).max().unwrap_or(0)
+      };
+      if latest > 0 {
+        m.insert(a.id.clone(), latest);
+      }
+    }
+    m
+  };
+
   let single_account_row = |pid: &str, acc: &Value| -> RowItem {
     let uuid = jstr(acc, "uuid");
     let key = account_key(pid, uuid);
@@ -3573,6 +3609,39 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
         0
       };
       let opened = lit == 0 && opened_keys.contains(&c.key);
+      // V1.1.15：会话/群聊行右上角也统一为「协议/网页 · 延迟 · 时间」（延迟取对应账号 / 群成员账号的真实测速结果）
+      let (conv_mode, conv_lat, conv_lat_tone) = if c.is_group {
+        let grp = snap
+          .get("groupChats")
+          .and_then(Value::as_array)
+          .and_then(|arr| arr.iter().find(|x| format!("g:{}", jstr(x, "id")) == c.key));
+        let mut pill: Option<(String, i32)> = None;
+        if let Some(members) = grp.and_then(|x| x.get("members")).and_then(Value::as_array) {
+          for m in members {
+            let mp = jstr(m, "providerId");
+            let mu = jstr(m, "uuid");
+            if mp.is_empty() || mu.is_empty() {
+              continue;
+            }
+            if let Some(l) = g.state.latencies.get(&format!("{mp}:{mu}")) {
+              if let Some(p) = latency_pill_from_value(l) {
+                pill = Some(p);
+                if p.1 != 3 {
+                  break;
+                }
+              }
+            }
+          }
+        }
+        match pill {
+          Some((t, tone)) => ("协议".to_string(), t, tone),
+          None => ("协议".to_string(), String::new(), 0),
+        }
+      } else {
+        let away = g.state.latencies.get(&format!("{}:{}", parsed.1, parsed.2));
+        let (lt, ltone) = away.and_then(|l| latency_pill_from_value(l)).unwrap_or((String::new(), 0));
+        (if is_web_mode { "网页".to_string() } else { "协议".to_string() }, lt, ltone)
+      };
       rows.push(RowItem {
         kind: if c.is_group { 2 } else { 3 },
         key: SharedString::from(c.key.clone()),
@@ -3583,9 +3652,9 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
         avatar_glyph: SharedString::default(),
         provider: SharedString::from(if c.is_group { "group".to_string() } else { c.provider.clone() }),
         provider_label: SharedString::from(if c.is_group { "群聊".to_string() } else { provider_short(snap, &c.provider) }),
-        mode_label: SharedString::default(),
-        latency: SharedString::default(),
-        latency_tone: 0,
+        mode_label: SharedString::from(conv_mode),
+        latency: SharedString::from(conv_lat),
+        latency_tone: conv_lat_tone,
         quota: SharedString::default(),
         selected: active_key == c.key,
         opened,
@@ -3768,6 +3837,26 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
             }
             None => format!("{members} 个 AI 成员"),
           };
+          // V1.1.15：群聊行右上角同样显示「协议 · 延迟胶囊 · 时间」；延迟取群成员账号的真实测速结果（首个有结果的成员）
+          let mut grp_pill: Option<(String, i32)> = None;
+          if let Some(members_arr) = grp.get("members").and_then(Value::as_array) {
+            for m in members_arr {
+              let mp = jstr(m, "providerId");
+              let mu = jstr(m, "uuid");
+              if mp.is_empty() || mu.is_empty() {
+                continue;
+              }
+              if let Some(l) = g.state.latencies.get(&format!("{mp}:{mu}")) {
+                if let Some(p) = latency_pill_from_value(l) {
+                  grp_pill = Some(p);
+                  if p.1 != 3 {
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          let (grp_lat, grp_tone) = grp_pill.unwrap_or((String::new(), 0));
           rows.push(RowItem {
             kind: 2,
             key: SharedString::from(key.clone()),
@@ -3778,9 +3867,9 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
             avatar_glyph: SharedString::default(),
             provider: SharedString::from("群聊"),
             provider_label: SharedString::from("群聊"),
-            mode_label: SharedString::default(),
-            latency: SharedString::default(),
-            latency_tone: 0,
+            mode_label: SharedString::from("协议"),
+            latency: SharedString::from(grp_lat),
+            latency_tone: grp_tone,
             quota: SharedString::default(),
             selected: active_key == key,
             opened: false,
@@ -3902,7 +3991,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
           // V1.1.14：邮箱行第一行右侧补齐「代理测速延迟胶囊」+「最新邮件时间」（与 Muse 同款口径）
           let mp_pool = a.pool_id.trim();
           let mp_node = a.pool_node.trim();
-          let mail_lat_ms: Option<u64> = if !mp_pool.is_empty() {
+          let mut mail_lat_ms: Option<u64> = if !mp_pool.is_empty() {
             g
               .state
               .pool_node_latency
@@ -3912,19 +4001,61 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
           } else {
             g.state.pool_node_latency.get(&format!("mail:{}", a.id)).copied()
           };
+          // V1.1.15：邮箱行延迟与全平台统一口径——优先「该账号自己测得的延迟 / 邮箱所在池节点测速」，
+          // 否则借用「同一代理池节点 / 同一手工代理」上 AI 账号最近一次真实测速结果（同一节点延迟与平台无关），
+          // 再否则纯直连邮箱显示「直连」；都没有就留空，不硬塞假数。
+          let mut mail_lat_fail = false;
+          let mut mail_lat_direct = false;
+          if mail_lat_ms.is_none() {
+            if mp_pool.is_empty() && a.proxy_url.trim().is_empty() {
+              mail_lat_direct = true;
+            } else if let Some(accounts) = snap.get("accounts").and_then(Value::as_array) {
+              let manual_url = a.proxy_url.trim();
+              for acc2 in accounts {
+                let pid2 = jstr(acc2, "providerId");
+                let u2 = jstr(acc2, "uuid");
+                let same_route = if !mp_pool.is_empty() {
+                  jstr(acc2, "proxyPoolId") == mp_pool && jstr(acc2, "proxyPoolNodeId") == mp_node
+                } else {
+                  !manual_url.is_empty() && jstr(acc2, "proxyUrl").trim() == manual_url
+                };
+                if !same_route {
+                  continue;
+                }
+                if let Some(l) = g.state.latencies.get(&format!("{pid2}:{u2}")) {
+                  match jstr(l, "status") {
+                    "ok" => {
+                      let ms = l.get("latencyMs").and_then(Value::as_u64).unwrap_or(0);
+                      if ms > 0 {
+                        mail_lat_ms = Some(ms);
+                        break;
+                      }
+                    }
+                    "fail" => {
+                      mail_lat_fail = true;
+                      break;
+                    }
+                    "direct" => {
+                      mail_lat_direct = true;
+                      break;
+                    }
+                    _ => {}
+                  }
+                }
+              }
+            }
+          }
           let (mail_lat_txt, mail_lat_tone) = match mail_lat_ms {
             Some(ms) => {
               let tone = if ms < 300 { 1 } else if ms < 800 { 2 } else { 3 };
               (format!("{ms}ms"), tone)
             }
+            None if mail_lat_fail => ("超时".to_string(), 3),
+            None if mail_lat_direct => ("直连".to_string(), 0),
             None => (String::new(), 0),
           };
-          let mail_latest_ms = if a.id == g.state.mail_active && !g.state.mail_summaries.is_empty() {
-            g.state.mail_summaries.iter().map(|m| m.date_ms).max().unwrap_or(0)
-          } else {
-            0
-          };
-          let mail_time_ms = if mail_latest_ms > 0 { mail_latest_ms } else { a.last_sync_at };
+          // 时间只显示真实「最新一封邮件」的时间（不拿 last_sync_at 冒充）；没有就留空，延迟胶囊自然贴最右
+          let mail_time_ms = mail_latest_ts.get(&a.id).copied().unwrap_or(0);
           rows.push(RowItem {
             kind: 6,
             key: SharedString::from(key.clone()),
@@ -4463,6 +4594,61 @@ fn split_user_inline_attachments(text: &str) -> (String, Vec<(String, String)>) 
 /// V1.1.6：Cue 等协议回读图片时会把图片转成 `data:image/...;base64,...` 存进 message.media.url
 /// （无 localPath）。Slint 无法直接渲染 data URL，旧逻辑只在 https/http 时才落盘，导致 Cue 图片气泡永远灰占位。
 /// 这里把 data URL 解码写到 slint-media-cache 临时文件并返回本地路径。
+/// V1.1.15：统一解析媒体缓存文件的真实磁盘路径。
+/// 背景：media_cache.rs 落盘后把 `local_path` 只写成纯文件名（如 `a1b2c3d4.png`，位于
+/// `<app_data_dir>/media_cache/` 或用户在「协议缓存」里设置的自定义目录），并清空 `url`；
+/// 而渲染缩略图 / 大图预览 / 点「下载」时直接拿这个相对名去 `Path::exists()`，永远找不到 → 灰框 + 「暂无可下载的内容」。
+/// 这里统一拼回缓存目录：空串 → None；已是存在的绝对/相对路径 → 原样返回；纯文件名 → 依次探测自定义目录、默认目录。
+fn resolve_media_cache_path(raw: &str) -> Option<String> {
+  let t = raw.trim();
+  if t.is_empty() {
+    return None;
+  }
+  // file:// URL（如 file:///C:/...）转本地路径
+  let candidate = if let Some(rest) = t.strip_prefix("file://") {
+    let decoded = rest.trim_start_matches('/');
+    if decoded.len() >= 2 && decoded.as_bytes()[1] == b':' {
+      decoded.to_string()
+    } else {
+      format!("/{decoded}")
+    }
+  } else {
+    t.to_string()
+  };
+  let p = Path::new(&candidate);
+  if p.is_absolute() {
+    return if p.is_file() { Some(candidate) } else { None };
+  }
+  if p.is_file() {
+    return Some(candidate);
+  }
+  // 相对文件名：拼回 <app_data_dir>/media_cache/ 与自定义缓存目录
+  let data_dir = CTX_FOR_MEDIA
+    .lock()
+    .ok()
+    .and_then(|g| g.as_ref().and_then(|w| w.upgrade()))
+    .map(|c| c.app_data_dir.clone())?;
+  let mut dirs: Vec<PathBuf> = Vec::new();
+  if let Ok(raw_prefs) = std::fs::read_to_string(data_dir.join("media_cache_prefs.json")) {
+    if let Ok(v) = serde_json::from_str::<Value>(&raw_prefs) {
+      if let Some(d) = v.get("customDir").and_then(Value::as_str) {
+        let d = d.trim();
+        if !d.is_empty() {
+          dirs.push(PathBuf::from(d));
+        }
+      }
+    }
+  }
+  dirs.push(data_dir.join("media_cache"));
+  for d in dirs {
+    let full = d.join(&candidate);
+    if full.is_file() {
+      return Some(full.to_string_lossy().to_string());
+    }
+  }
+  None
+}
+
 fn data_url_image_to_file(url: &str) -> Option<String> {
   use base64::Engine as _;
   let rest = url.strip_prefix("data:")?;
@@ -4688,7 +4874,13 @@ fn build_slot_messages(
     let mut media_ext: [String; 3] = Default::default();
     let mut media_snip: [String; 3] = Default::default();
     for md in media.iter().take(3) {
-      let local = md.get("localPath").and_then(Value::as_str).unwrap_or("").to_string();
+      let raw_local = md.get("localPath").and_then(Value::as_str).unwrap_or("").to_string();
+      // V1.1.15：localPath 可能是纯文件名（在 <app_data_dir>/media_cache/ 下）——统一解析回真实路径
+      let local = if raw_local.is_empty() {
+        raw_local
+      } else {
+        resolve_media_cache_path(&raw_local).unwrap_or(raw_local)
+      };
       let url = md.get("url").and_then(Value::as_str).unwrap_or("").to_string();
       let thumb_src = if !local.is_empty() { local.clone() } else { url.clone() };
       let nm = human_media_name(md);
@@ -7356,7 +7548,7 @@ fn handle_acct_form_action(ctx: &Arc<AppCtx>, action: &str) {
       run_cmd(
         ctx,
         "rotate_fp_seed",
-        json!({ "providerId": pid, "uuid": uuid, "authOnly": true }),
+        json!({ "provider_id": pid, "uuid": uuid, "auth_only": true }),
         move |ctx, res| {
           let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.af_busy = false;
@@ -7386,7 +7578,7 @@ fn handle_acct_form_action(ctx: &Arc<AppCtx>, action: &str) {
         st.af_busy = true;
       }
       refresh_now(ctx);
-      run_cmd(ctx, "import_account_cookies", json!({ "providerId": pid, "uuid": uuid, "rawCookies": raw }), move |ctx, res| {
+      run_cmd(ctx, "import_account_cookies", json!({ "provider_id": pid, "uuid": uuid, "raw_cookies": raw }), move |ctx, res| {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.af_busy = false;
         match res {
@@ -7672,7 +7864,7 @@ fn handle_acct_form_action(ctx: &Arc<AppCtx>, action: &str) {
               let pid3 = pid2.clone();
               let uuid3 = uuid2.clone();
               let env_use = env_s.clone();
-              run_cmd(ctx, "set_account_browser_env", json!({ "providerId": pid3, "uuid": uuid3, "env": env_use }), move |ctx, res2| {
+              run_cmd(ctx, "set_account_browser_env", json!({ "provider_id": pid3, "uuid": uuid3, "env": env_use }), move |ctx, res2| {
                 if res2.is_ok() {
                   maybe_apply_snapshot_result(ctx, &res2);
                 }
@@ -7827,13 +8019,13 @@ fn handle_provider_form_action(ctx: &Arc<AppCtx>, action: &str) {
       let reopen = { ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mg_edit_was_open };
       if builtin {
         let pid_s = pid.clone();
-        run_cmd(ctx, "set_provider_launch_lang", json!({ "providerId": pid_s, "lang": lang.clone() }), move |ctx, res| {
+        run_cmd(ctx, "set_provider_launch_lang", json!({ "provider_id": pid_s, "lang": lang.clone() }), move |ctx, res| {
           if let Ok(v) = res {
             maybe_apply_snapshot_result(ctx, &Ok(v));
           }
           let pid2 = pid_s.clone();
           let cfg = env_cfg.clone();
-          run_cmd(ctx, "set_provider_browser_env", json!({ "providerId": pid2, "configJson": cfg }), move |ctx, res2| {
+          run_cmd(ctx, "set_provider_browser_env", json!({ "provider_id": pid2, "config_json": cfg }), move |ctx, res2| {
             if let Ok(v) = res2 {
               maybe_apply_snapshot_result(ctx, &Ok(v));
             }
@@ -7865,7 +8057,7 @@ fn handle_provider_form_action(ctx: &Arc<AppCtx>, action: &str) {
           }
           let pid2 = pid.clone();
           let cfg = env_cfg.clone();
-          run_cmd(ctx, "set_provider_browser_env", json!({ "providerId": pid2, "configJson": cfg }), move |ctx, res2| {
+          run_cmd(ctx, "set_provider_browser_env", json!({ "provider_id": pid2, "config_json": cfg }), move |ctx, res2| {
             if let Ok(v) = res2 {
               maybe_apply_snapshot_result(ctx, &Ok(v));
             }
@@ -7939,7 +8131,7 @@ fn handle_provider_form_action(ctx: &Arc<AppCtx>, action: &str) {
           if !new_pid.is_empty() && env_find != "desktop" {
             // V1.1.10：新增自定义平台后把「手机」浏览器环境一并落到平台级设置
             let cfg = env_cfg_add;
-            run_cmd(ctx, "set_provider_browser_env", json!({ "providerId": new_pid, "configJson": cfg }), move |ctx, res2| {
+            run_cmd(ctx, "set_provider_browser_env", json!({ "provider_id": new_pid, "config_json": cfg }), move |ctx, res2| {
               if let Ok(v) = res2 {
                 maybe_apply_snapshot_result(ctx, &Ok(v));
               }
@@ -8449,7 +8641,7 @@ fn start_fp_launch(ctx: &Arc<AppCtx>, slot: usize, pid: &str, uuid: &str) {
   run_cmd(
     ctx,
     "ensure_fp_account_running",
-    json!({ "providerId": pid_s, "uuid": uuid_s, "singleScreen": true }),
+    json!({ "provider_id": pid_s, "uuid": uuid_s, "single_screen": true }),
     move |ctx, res| {
       {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -8734,11 +8926,35 @@ fn find_best_available_account(snap: &Value, pid: &str, exclude_uuid: &str) -> O
 // V1.1 收尾：小豆三 Tab / 代理池编辑器 / Cue 标签 / 等待授权阶段 / 图片 lightbox
 // ---------------------------------------------------------------------------
 fn decode_data_url(url: &str) -> Vec<u8> {
+  use base64::Engine as _;
   if let Some((_, b64)) = url.split_once("base64,") {
-    use base64::Engine as _;
-    return base64::engine::general_purpose::STANDARD.decode(b64.trim()).unwrap_or_default();
+    let payload: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    return base64::engine::general_purpose::STANDARD
+      .decode(payload.as_bytes())
+      .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload.as_bytes()))
+      .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload.as_bytes()))
+      .unwrap_or_default();
   }
   Vec::new()
+}
+
+/// V1.1.15：data:（非 base64 的百分号编码文本）尽力解码成字节。
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
+  let b = s.as_bytes();
+  let mut out = Vec::with_capacity(b.len());
+  let mut i = 0usize;
+  while i < b.len() {
+    if b[i] == b'%' && i + 2 < b.len() {
+      if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+        out.push(v);
+        i += 3;
+        continue;
+      }
+    }
+    out.push(b[i]);
+    i += 1;
+  }
+  out
 }
 
 fn xd_poll_loop(ctx: &Arc<AppCtx>, uuid: String, token: String, mygen: u64) {
@@ -9134,11 +9350,11 @@ fn start_pool_test_run(
     &ctx2,
     "test_proxy_pool",
     json!({
-      "providerId": provider_id,
-      "rawProxies": raw_arg,
-      "subscriptionNodes": sub_arg,
-      "bypassTun": bypass,
-      "enableIpv6": ipv6
+      "provider_id": provider_id,
+      "raw_proxies": raw_arg,
+      "subscription_nodes": sub_arg,
+      "bypass_tun": bypass,
+      "enable_ipv6": ipv6
     }),
     move |ctx, res| {
       match res {
@@ -10123,7 +10339,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind == 'a' {
-        run_cmd_snapshot(&ctx, "rotate_fp_seed", json!({ "providerId": pid, "uuid": uuid }));
+        run_cmd_snapshot(&ctx, "rotate_fp_seed", json!({ "provider_id": pid, "uuid": uuid }));
         refresh_fp_state(&ctx, &uuid);
         toast(&ctx, "已换新指纹种子");
       }
@@ -10155,7 +10371,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       run_cmd(
         &ctx,
         "sync_login_cookies_and_probe",
-        json!({ "providerId": pid, "uuid": uuid }),
+        json!({ "provider_id": pid, "uuid": uuid }),
         move |ctx, res| {
           match res {
             Ok(v) => {
@@ -10313,7 +10529,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if pid == "pickle" {
         run_cmd_snapshot(&ctx, "import_pickle_callback_or_token", json!({ "uuid": uuid, "rawInput": raw }));
       } else {
-        run_cmd_snapshot(&ctx, "import_account_cookies", json!({ "providerId": pid, "uuid": uuid, "rawCookies": raw }));
+        run_cmd_snapshot(&ctx, "import_account_cookies", json!({ "provider_id": pid, "uuid": uuid, "raw_cookies": raw }));
       }
       ctx.state.lock().unwrap_or_else(|e| e.into_inner()).wait_input.clear();
     });
@@ -10464,6 +10680,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         return;
       }
       let path = local.to_string();
+      // V1.1.15：local 可能是媒体缓存里的纯文件名，先解析回真实路径
+      let resolved = resolve_media_cache_path(&path);
+      let path = resolved.unwrap_or(path);
       let Some(ui) = UI.with(|c| c.borrow().as_ref().and_then(|h| h.ui.upgrade())) else { return };
       let app = ui.global::<App>();
       if !path.is_empty() && Path::new(&path).exists() {
@@ -10492,7 +10711,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         run_cmd(
           &ctx,
           "download_media_url_to_downloads",
-          json!({ "url": real_url, "suggestedName": sug, "providerId": pid_v, "accountUuid": uuid_v }),
+          json!({ "url": real_url, "suggested_name": sug, "provider_id": pid_v, "account_uuid": uuid_v }),
           move |ctx, res| match res {
             Ok(v) => {
               let path = v.as_str().unwrap_or("已保存").to_string();
@@ -10533,7 +10752,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       run_cmd(
         &ctx2,
         "save_cached_media_to_downloads",
-        json!({ "cacheFile": fname.clone(), "suggestedName": fname }),
+        json!({ "cache_file": fname.clone(), "suggested_name": fname }),
         move |ctx, res| match res {
           Ok(v) => {
             let p = v.as_str().unwrap_or("").to_string();
@@ -10801,7 +11020,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         let uuid = { let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()); st.xd_uuid.clone() };
         if raw_s.trim().is_empty() { toast(&ctx, "请粘贴小豆 Cookie"); return; }
         let c2 = Arc::clone(&ctx);
-        run_cmd(&c2, "import_account_cookies", json!({ "providerId": "xiaodou", "uuid": uuid, "rawCookies": raw_s }), move |ctx, res| {
+        run_cmd(&c2, "import_account_cookies", json!({ "provider_id": "xiaodou", "uuid": uuid, "raw_cookies": raw_s }), move |ctx, res| {
           match res {
             Ok(v) => {
               let _ = maybe_apply_snapshot_result(ctx, &Ok(v.clone()));
@@ -11453,49 +11672,101 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_media_download(move |_kind, name, local, url| {
-      // V1.1.14：点「下载」= 弹出系统原生「另存为」对话框，保存到用户任意目录；
-      // 已缓存则直接复制保存，未缓存则先下载/还原内容再保存到所选路径。
+      // V1.1.15：点「下载」先校验「有没有可下载内容」再弹「另存为」（不再让用户选完路径才报错）；
+      // 已缓存 → 从 <app_data_dir>/media_cache/ 复制；inline-doc: / data: → 本地解码写出；http(s) → 核心带代理下载后另存。
       let name_s = name.to_string();
       let local_s = local.to_string();
       let url_field = url.to_string();
       let real_url = url_field.split('\u{1}').next().unwrap_or("").to_string();
       let default_name = if name_s.trim().is_empty() { "附件".to_string() } else { name_s.clone() };
+
+      // ① 本地缓存：local 解析回缓存目录（纯文件名拼回 media_cache）；否则看后台缓存表 MEDIA_URL_LOCAL
+      let mut cached: Option<String> = resolve_media_cache_path(&local_s);
+      if cached.is_none() && !real_url.is_empty() {
+        if let Some(map) = MEDIA_URL_LOCAL.lock().ok().and_then(|g| g.clone()) {
+          if let Some(p) = map.get(&real_url) {
+            if Path::new(p).is_file() {
+              cached = Some(p.clone());
+            }
+          }
+        }
+      }
+      // ② data: URL 图片：直接落成临时文件（复用缩略图同一套解码）
+      if cached.is_none() && real_url.starts_with("data:") {
+        cached = data_url_image_to_file(&real_url).filter(|p| Path::new(p).is_file());
+      }
+      let inline_doc_b64: Option<String> = real_url.strip_prefix("inline-doc:").map(|v| v.trim().to_string());
+      let is_data_url = real_url.starts_with("data:");
+      let is_http = real_url.starts_with("http://") || real_url.starts_with("https://");
+
+      // 先确认有可下载来源（本地文件 / 内联文档 / data: / http(s)），没有就直接提示，不弹「另存为」
+      if cached.is_none() && inline_doc_b64.is_none() && !is_data_url && !is_http {
+        toast_on_ui(&ctx, "该附件暂无可下载的内容");
+        refresh_now(&ctx);
+        return;
+      }
+
       let target = match crate::win32_frame::save_file_path("另存为", &default_name) {
         Some(p) => p,
         None => return,
       };
       let target_std = std::path::PathBuf::from(&target);
-      if !local_s.is_empty() && Path::new(&local_s).exists() {
-        match std::fs::copy(&local_s, &target_std) {
+      let write_bytes = |bytes: &[u8]| -> Result<(), String> {
+        let ok = match target_std.parent() {
+          Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent).is_ok(),
+          _ => true,
+        };
+        if !ok {
+          return Err("无法创建目标目录".to_string());
+        }
+        std::fs::write(&target_std, bytes).map_err(|e| e.to_string())
+      };
+
+      if let Some(p) = cached.as_deref() {
+        match std::fs::copy(p, &target_std) {
           Ok(_) => toast_on_ui(&ctx, &format!("已保存到：{target}")),
           Err(e) => toast_on_ui(&ctx, &format!("保存失败：{e}")),
         }
         refresh_now(&ctx);
         return;
       }
-      if let Some(b64) = real_url.strip_prefix("inline-doc:") {
+      if let Some(b64) = inline_doc_b64 {
         use base64::Engine as _;
-        match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-          Ok(bytes) => {
-            let ok = if let Some(parent) = target_std.parent() {
-              std::fs::create_dir_all(parent).is_ok()
-            } else { true };
-            if ok && std::fs::write(&target_std, &bytes).is_ok() {
-              toast_on_ui(&ctx, &format!("已保存到：{target}"));
-            } else {
-              toast_on_ui(&ctx, "保存失败：无法写入目标文件");
-            }
-          }
+        let payload: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+        match base64::engine::general_purpose::STANDARD
+          .decode(payload.as_bytes())
+          .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload.as_bytes()))
+          .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload.as_bytes()))
+        {
+          Ok(bytes) => match write_bytes(&bytes) {
+            Ok(()) => toast_on_ui(&ctx, &format!("已保存到：{target}")),
+            Err(e) => toast_on_ui(&ctx, &format!("保存失败：{e}")),
+          },
           Err(_) => toast_on_ui(&ctx, "保存失败：内联附件数据损坏"),
         }
         refresh_now(&ctx);
         return;
       }
-      if real_url.is_empty() {
-        toast_on_ui(&ctx, "该附件暂无可下载的内容");
+      if is_data_url {
+        // V1.1.15：data: URL 直接 base64 解码写入目标文件（原实现完全没处理 data:，只能报「暂无可下载的内容」）
+        let mut bytes = decode_data_url(&real_url);
+        if bytes.is_empty() && !real_url.to_ascii_lowercase().contains("base64,") {
+          if let Some((_, payload)) = real_url.split_once(',') {
+            bytes = percent_decode_bytes(payload);
+          }
+        }
+        if bytes.is_empty() {
+          toast_on_ui(&ctx, "保存失败：内联附件数据损坏");
+        } else {
+          match write_bytes(&bytes) {
+            Ok(()) => toast_on_ui(&ctx, &format!("已保存到：{target}")),
+            Err(e) => toast_on_ui(&ctx, &format!("保存失败：{e}")),
+          }
+        }
         refresh_now(&ctx);
         return;
       }
+      // http(s)：交给核心带账号代理下载 → 再另存到所选路径
       let (pid, uuid) = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = st.slots[st.active_slot].clone().unwrap_or_default();
@@ -11509,7 +11780,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       run_cmd(
         &ctx,
         "download_media_url_to_downloads",
-        json!({ "url": real_url, "suggestedName": sug, "providerId": pid_v, "accountUuid": uuid_v }),
+        json!({ "url": real_url, "suggested_name": sug, "provider_id": pid_v, "account_uuid": uuid_v }),
         move |ctx, res| match res {
           Ok(v) => {
             let tmp_path = v.as_str().unwrap_or("").to_string();
@@ -11537,6 +11808,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       );
     });
   }
+
   {
     let ctx = Arc::clone(ctx);
     ui.on_load_older(move |slot| {
@@ -11632,7 +11904,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_composer_attach_pick(move |slot| {
       let s_idx = slot.clamp(0, 3) as usize;
       let ctx2 = Arc::clone(&ctx);
-      run_cmd(&ctx2, "pick_local_attachment_files", json!({ "maxCount": 6 }), move |ctx, res| {
+      run_cmd(&ctx2, "pick_local_attachment_files", json!({ "max_count": 6 }), move |ctx, res| {
         match res {
           Ok(v) => {
             if let Some(arr) = v.as_array() {
@@ -14028,7 +14300,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         let ctx2 = Arc::clone(ctx);
         let uuid_s = a.clone();
         let gid_s = b.clone();
-        run_cmd(&ctx2, "get_cue_group_members", json!({ "uuid": uuid_s, "groupId": gid_s }), move |ctx, res| match res {
+        run_cmd(&ctx2, "get_cue_group_members", json!({ "uuid": uuid_s, "group_id": gid_s }), move |ctx, res| match res {
           Ok(v) => {
             let members = v.get("members").and_then(Value::as_array).cloned().unwrap_or_else(|| v.as_array().cloned().unwrap_or_default());
             let items: Vec<DlgItem> = members
@@ -14275,7 +14547,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         }
       }
       "rotate" => {
-        run_cmd_snapshot(ctx, "rotate_fp_seed", json!({ "providerId": pid, "uuid": uuid }));
+        run_cmd_snapshot(ctx, "rotate_fp_seed", json!({ "provider_id": pid, "uuid": uuid }));
         refresh_fp_state(ctx, &uuid);
         toast(ctx, "已换新指纹种子");
       }
@@ -14284,7 +14556,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
         ctx.state.lock().unwrap_or_else(|e| e.into_inner()).fp_running.remove(&uuid);
       }
       "cookie" => {
-        run_cmd(ctx, "copy_account_cookie", json!({ "providerId": pid, "uuid": uuid }), move |ctx, res| {
+        run_cmd(ctx, "copy_account_cookie", json!({ "provider_id": pid, "uuid": uuid }), move |ctx, res| {
           match res {
             Ok(_) => toast_on_ui(ctx, "已复制 Cookie"),
             Err(e) => {
@@ -15068,7 +15340,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
     }
     DlgAction::ClearAccountData(pid, uuid) => {
       close_dlg(ctx);
-      run_cmd(ctx, "clear_account_data", json!({ "providerId": pid, "uuid": uuid }), move |ctx, res| {
+      run_cmd(ctx, "clear_account_data", json!({ "provider_id": pid, "uuid": uuid }), move |ctx, res| {
         match res {
           Ok(_) => toast(ctx, "账号本地 Cookie 数据已清除"),
           Err(e) => toast(ctx, &format!("清除失败：{}", e.chars().take(120).collect::<String>())),
@@ -15425,7 +15697,7 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       if raw.is_empty() {
         return;
       }
-      run_cmd_snapshot(ctx, "set_pickle_account_settings", json!({ "uuid": uuid, "headersJson": raw }));
+      run_cmd_snapshot(ctx, "set_pickle_account_settings", json!({ "uuid": uuid, "headers_json": raw }));
       toast(ctx, "已提交 Pickle 请求头设置（含 moltskin 的字样会被核心拦截）");
     }
     DlgAction::PoolRename(pid) => {
@@ -16236,7 +16508,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
           match pid_c.as_str() {
             "pickle" => run_cmd_snapshot(ctx, "logout_pickle_account", json!({ "uuid": uuid_c })),
             "hark" | "gemini" => {
-              run_cmd_snapshot(ctx, "clear_account_data", json!({ "providerId": pid_c, "uuid": uuid_c }));
+              run_cmd_snapshot(ctx, "clear_account_data", json!({ "provider_id": pid_c, "uuid": uuid_c }));
               toast(ctx, "已退出登录并清除该账号本机登录数据");
             }
             "cue" => run_cmd_snapshot(ctx, "logout_cue_account", json!({ "uuid": uuid_c })),
@@ -17601,8 +17873,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.14", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.14 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.15", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.15 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
@@ -19589,7 +19861,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           st.setup_inputs.get("cache_max_mb").cloned().unwrap_or_else(|| "2048".into()).parse::<u32>().unwrap_or(2048),
         )
       };
-      run_cmd_snapshot(ctx, "update_media_cache_limits", json!({ "maxFiles": mf, "maxSizeMb": mb }));
+      run_cmd_snapshot(ctx, "update_media_cache_limits", json!({ "max_files": mf, "max_size_mb": mb }));
       set_setup_status(ctx, &format!("缓存上限已保存：{mf} 个 / {mb} MB"));
       refresh_now(ctx);
     }
@@ -19850,8 +20122,10 @@ fn handle_mail_refresh(ctx: &Arc<AppCtx>, only_new: bool) {
               }
             }
           }
-          Err(e) => {
-            st.mail_status = format!("刷新失败：{}", e.chars().take(120).collect::<String>());
+          Err(_e) => {
+            // V1.1.15：失败原因已由邮箱页顶部红色报错条（last_error，完整换行 + 复制报错）完整展示；
+            // 这里不再往筛选栏塞一条截断的「刷新失败：…」重复报错。
+            st.mail_status.clear();
             st.mail_accounts = mailbox::load_accounts();
           }
         }
