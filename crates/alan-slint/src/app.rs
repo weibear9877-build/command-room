@@ -280,6 +280,8 @@ pub struct AppState {
   pub stream: HashMap<String, String>,
   pub latencies: HashMap<String, Value>,
   pub latency_loading: bool,
+  /// V1.1.12：顶栏「同步」按钮拉取中状态（4 个分屏槽位）
+  pub pull_busy: [bool; 4],
   pub fp_running: HashSet<String>,
   pub fp_states: HashMap<String, Value>,
   pub slot_hint: [Option<(bool, String)>; 4],
@@ -350,6 +352,10 @@ pub struct AppState {
   pub unread_init: bool,
   pub setup_section: String,
   pub setup_collapsed: HashSet<String>,
+  /// V1.1.12：设置页折叠分组默认全部收起，只有用户本次会话手动点开过的分组 id 记录在这里
+  pub setup_expanded: HashSet<String>,
+  /// V1.1.12：代理池节点最近一次测速延迟（key = "poolId:nodeId" 或 "mail:<邮箱id>"）
+  pub pool_node_latency: HashMap<String, u64>,
   pub prev_rail: i32,
   pub drawer_open: bool,
   pub drawer_slot: usize,
@@ -530,6 +536,7 @@ impl AppState {
       stream: HashMap::new(),
       latencies: HashMap::new(),
       latency_loading: false,
+      pull_busy: [false; 4],
       fp_running: HashSet::new(),
       fp_states: HashMap::new(),
       slot_hint: Default::default(),
@@ -595,6 +602,8 @@ impl AppState {
       split_sel_order: Vec::new(),
       setup_section: String::new(),
       setup_collapsed: HashSet::new(),
+      setup_expanded: HashSet::new(),
+      pool_node_latency: HashMap::new(),
       prev_rail: 0,
       drawer_open: false,
       drawer_slot: 0,
@@ -2701,6 +2710,7 @@ fn slot_item_default(slot: i32) -> SlotItem {
     hint: SharedString::default(),
     hint_ok: false,
     busy: false,
+    sync_busy: false,
     has_topic: false,
     topic_title: SharedString::default(),
     cue_agent_uid: SharedString::default(),
@@ -2851,6 +2861,66 @@ fn short_route_pill_label(label: &str, index_fallback: Option<usize>) -> String 
   }
 }
 
+/// V1.1.12：邮箱顶栏代理胶囊——按代理池当前选中节点显示具体节点短名（如「日本 01」）+ 最近一次测速延迟（能取到时）
+fn mail_proxy_pill_label(st: &AppState, snap: &Value, acc: &mailbox::MailAccount) -> String {
+  let mut label = if acc.proxy_mode == "pool" && !acc.pool_id.trim().is_empty() {
+    let pool_id = acc.pool_id.trim();
+    let node_id = acc.pool_node.trim();
+    let pool = snap
+      .get("proxyPools")
+      .and_then(Value::as_array)
+      .and_then(|arr| arr.iter().find(|p| jstr(p, "id") == pool_id));
+    let pool_name = pool.map(|p| jstr(p, "name").to_string()).unwrap_or_else(|| "代理池".to_string());
+    let mut node_label = if let Some(raw) = node_id.strip_prefix("manual:") {
+      // 手工节点：只显示 host:port
+      url::Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| format!("{}{}", h, u.port().map(|p| format!(":{p}")).unwrap_or_default())))
+        .unwrap_or_else(|| pool_name.chars().take(8).collect())
+    } else if !node_id.is_empty() {
+      let node_name = pool
+        .and_then(|p| p.get("subscriptionNodes").and_then(Value::as_array))
+        .and_then(|arr| arr.iter().find(|n| jstr(n, "id") == node_id))
+        .map(|n| jstr(n, "name").to_string());
+      match node_name {
+        Some(n) if !n.trim().is_empty() => short_route_pill_label(&format!("{pool_name} · {n}"), Some(1)),
+        _ => pool_name.chars().take(8).collect(),
+      }
+    } else {
+      // 自动轮询：取池内第一/代表节点短名做提示
+      let first_name = pool
+        .and_then(|p| p.get("subscriptionNodes").and_then(Value::as_array))
+        .and_then(|arr| arr.iter().find(|n| jb(n, "enabled")).or_else(|| arr.first()))
+        .map(|n| jstr(n, "name").to_string())
+        .filter(|s| !s.trim().is_empty());
+      match first_name {
+        Some(n) => short_route_pill_label(&format!("{pool_name} · {n}"), Some(1)),
+        None => pool_name.chars().take(8).collect(),
+      }
+    };
+    if let Some(ms) = st
+      .pool_node_latency
+      .get(&format!("{}:{}", pool_id, node_id))
+      .or_else(|| st.pool_node_latency.get(&format!("mail:{}", acc.id)))
+    {
+      node_label = format!("{} / {}ms", node_label, ms);
+    }
+    node_label
+  } else if acc.proxy_url.trim().is_empty() {
+    "直连".to_string()
+  } else {
+    let mut s = "独立代理".to_string();
+    if let Some(ms) = st.pool_node_latency.get(&format!("mail:{}", acc.id)) {
+      s = format!("{} / {}ms", s, ms);
+    }
+    s
+  };
+  if label.trim().is_empty() {
+    label = "直连".to_string();
+  }
+  label
+}
+
 fn route_label(snap: &Value, acc: &Value) -> String {
   let uuid = jstr(acc, "uuid");
   let pid = jstr(acc, "providerId");
@@ -2921,6 +2991,7 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
   item.multi_count = g.state.multi_checked[i].len() as i32;
   item.att_count = g.state.attachments[i].len() as i32;
   item.busy = g.state.slot_busy[i];
+  item.sync_busy = g.state.pull_busy[i];
   if let Some((ok, h)) = &g.state.slot_hint[i] {
     item.hint = SharedString::from(h.clone());
     item.hint_ok = *ok;
@@ -3118,14 +3189,11 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
       item.supports_mode = true;
       item.mode = SharedString::from(if mode == "网页" { "网页" } else { "协议" });
       let proxy_empty = acc.proxy_url.trim().is_empty();
-      item.node = SharedString::from(if acc.proxy_mode == "pool" && !acc.pool_id.trim().is_empty() {
-        "代理池".to_string()
-      } else if proxy_empty {
-        "直连".to_string()
-      } else {
-        "独立代理".to_string()
-      });
-      item.quota = SharedString::from(if unread > 0 { format!("未读 {unread}") } else { String::new() });
+      // V1.1.12：代理胶囊不再只写「代理池」——显示当前选中具体节点名 + 延迟（如「日本 01 / 241ms」）
+      let _ = unread;
+      item.node = SharedString::from(mail_proxy_pill_label(g.state, g.snap, acc));
+      // V1.1.12：邮箱不显示「周剩」额度胶囊（未读用其它角标），保持与 AI 账号顶栏其余元素对齐
+      item.quota = SharedString::default();
       item.fp_running = mailbox::is_web_window_running(&acc.id);
       item.fp_seed = SharedString::from(if acc.fp_seed > 0 {
         format!("FP #{}", acc.fp_seed)
@@ -6770,6 +6838,10 @@ fn handle_acct_form_action(ctx: &Arc<AppCtx>, action: &str) {
       } else {
         pid.clone()
       };
+      let (pool_key, mail_key) = (
+        format!("{}:{}", pool.trim(), node.trim()),
+        if uuid.is_empty() { String::new() } else { format!("mail:{}", uuid) },
+      );
       let mut args = json!({
         "providerId": test_pid,
         "proxyUrl": if mode == "manual" { purl } else { String::new() },
@@ -6780,11 +6852,15 @@ fn handle_acct_form_action(ctx: &Arc<AppCtx>, action: &str) {
       run_cmd(ctx, "test_account_proxy", args.take(), move |ctx, res| {
         let mut exit_tz = String::new();
         let mut exit_region = String::new();
+        let mut lat_ok: u64 = 0;
         let msg = match res {
           Ok(v) => {
             let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
             if ok {
               let ms = v.get("latencyMs").and_then(Value::as_u64).unwrap_or(0);
+              if ms > 0 {
+                lat_ok = ms;
+              }
               let ip = v.get("exitIp").and_then(Value::as_str).unwrap_or("").trim().to_string();
               let loc = v.get("exitLocation").and_then(Value::as_str).unwrap_or("").trim().to_string();
               exit_tz = v.get("timezone").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -6809,6 +6885,14 @@ fn handle_acct_form_action(ctx: &Arc<AppCtx>, action: &str) {
         st.af_status = msg;
         st.af_test_tz = exit_tz;
         st.af_test_region = exit_region;
+        if lat_ok > 0 {
+          if mode == "pool" && !pool_key.ends_with(':') {
+            st.pool_node_latency.insert(pool_key.clone(), lat_ok);
+          }
+          if !mail_key.is_empty() {
+            st.pool_node_latency.insert(mail_key.clone(), lat_ok);
+          }
+        }
         drop(st);
         refresh_now(ctx);
       });
@@ -7802,6 +7886,15 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
   match kind {
     'g' => {
       run_cmd_snapshot(ctx, "select_group_chat", json!({ "groupId": pid }));
+      // V1.1.12（第 9 项）：切回群聊时静默做一次增量补拉（同一调度器去重 + 因果排序）
+      run_cmd(
+        ctx,
+        "refresh_group_chat_incremental",
+        json!({ "group_id": pid }),
+        |ctx, _res| {
+          run_cmd_snapshot(ctx, "get_manager_state", json!({}));
+        },
+      );
     }
     'a' => {
       let snap_opt = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone();
@@ -7817,6 +7910,17 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
         }
         refresh_now(ctx);
         run_cmd_snapshot(ctx, "switch_account", json!({ "providerId": pid, "uuid": uuid }));
+        // V1.1.12（第 9 项）：切回协议会话时静默做一次增量补拉（走统一调度器去重 + 因果排序，不含 Pickle）
+        if pid != "pickle" {
+          run_cmd(
+            ctx,
+            "refresh_direct_chat_incremental",
+            json!({ "provider_id": pid, "uuid": uuid }),
+            |ctx, _res| {
+              run_cmd_snapshot(ctx, "get_manager_state", json!({}));
+            },
+          );
+        }
       } else {
         // 路线 B（对齐 v39.7.5 Stage.tsx：点侧栏账号只切舞台 / 状态卡，不自动拉起浏览器；
         // 只有显式点「打开 / 置顶窗口」、侧栏地球按钮、右键菜单或切到网页模式才拉起）
@@ -8530,6 +8634,7 @@ fn format_pool_test_results(arr: &[Value]) -> (Vec<String>, String, HashMap<Stri
 fn start_pool_test_run(
   ctx: &Arc<AppCtx>,
   provider_id: String,
+  pool_id: String,
   raw: Vec<String>,
   nodes: Vec<Value>,
   bypass: bool,
@@ -8572,6 +8677,19 @@ fn start_pool_test_run(
           let (lines, summary, sub_map) = format_pool_test_results(&arr);
           {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            // V1.1.12：记住每个节点最近一次测速延迟，供邮箱顶栏代理胶囊显示（如「日本 01 / 241ms」）
+            if !pool_id.trim().is_empty() {
+              for r in &arr {
+                let nid = jstr(r, "nodeId");
+                let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                if ok && !nid.is_empty() {
+                  let ms = r.get("latencyMs").and_then(Value::as_u64).unwrap_or(0);
+                  if ms > 0 {
+                    st.pool_node_latency.insert(format!("{}:{}", pool_id.trim(), nid), ms);
+                  }
+                }
+              }
+            }
             let mut text = String::new();
             text.push_str(&summary);
             for l in &lines {
@@ -12176,7 +12294,12 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let k = id.to_string();
       {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.setup_collapsed.remove(&k) {
+        // V1.1.12（第 8 项）：设置页（rail == 3）默认全部收起，记录手动展开的 id；同步页照旧记录手动收起。
+        if st.rail == 3 {
+          if !st.setup_expanded.remove(&k) {
+            st.setup_expanded.insert(k);
+          }
+        } else if !st.setup_collapsed.remove(&k) {
           st.setup_collapsed.insert(k);
         }
       }
@@ -12385,11 +12508,111 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         st.slots[s].clone().unwrap_or_default()
       };
       let (kind, a, b) = split_slot_key(&key);
-      if kind == 'a' && a == "cue" {
-        run_cmd_snapshot(&ctx, "refresh_cue_account_status", json!({ "uuid": b }));
+      // V1.1.12：顶栏「同步」按钮——立刻绕过轮询间隔触发一次远端增量同步拉取（统一调度器 + 去重 + 因果排序），
+      // 拉取中禁用连点（sync-busy），完成后 toast 提示「已同步 +N / 已是最新 / 真实失败原因」。
+      if kind == 'a' && a != "pickle" {
+        {
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          if st.pull_busy[s] {
+            return;
+          }
+          st.pull_busy[s] = true;
+        }
+        refresh_now(&ctx);
+        if a == "cue" {
+          run_cmd_snapshot(&ctx, "refresh_cue_account_status", json!({ "uuid": b }));
+        }
+        let pid = a.clone();
+        let uuid = b.clone();
+        run_cmd(
+          &ctx,
+          "refresh_direct_chat_incremental",
+          json!({ "provider_id": pid, "uuid": uuid }),
+          move |ctx, res| {
+            {
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+              st.pull_busy[s] = false;
+            }
+            let text = match res {
+              Ok(v) => {
+                let added = v.get("added").and_then(Value::as_u64).unwrap_or(0);
+                let failed = v.get("failed").and_then(Value::as_bool).unwrap_or(false);
+                let rl = v.get("rateLimited").and_then(Value::as_bool).unwrap_or(false);
+                let skipped = v.get("skipped").and_then(Value::as_bool).unwrap_or(false);
+                if skipped {
+                  v.get("message").and_then(Value::as_str).unwrap_or("正在同步中，请稍后再试").to_string()
+                } else if rl {
+                  format!("同步失败：对方接口限流（HTTP 429），已自动退避，请稍后再试")
+                } else if failed && added == 0 {
+                  v.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("拉取失败，请检查该账号登录态或网络")
+                    .to_string()
+                } else if added > 0 {
+                  format!("已与网页端同步，新增 {} 条消息", added)
+                } else {
+                  "已与网页端同步，无新消息".to_string()
+                }
+              }
+              Err(e) => format!("同步失败：{}", e.chars().take(120).collect::<String>()),
+            };
+            toast(ctx, &text);
+            refresh_now(ctx);
+          },
+        );
+        return;
+      }
+      if kind == 'm' {
+        handle_mail_refresh(&ctx, false);
+        toast(&ctx, "正在刷新邮箱…");
+        return;
       }
       if kind == 'g' {
+        // V1.1.12：群聊顶栏「同步」——与单聊同一套统一增量拉取调度器 + 去重 + 因果排序
+        {
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          if st.pull_busy[s] {
+            return;
+          }
+          st.pull_busy[s] = true;
+        }
+        refresh_now(&ctx);
         run_cmd_snapshot(&ctx, "select_group_chat", json!({ "groupId": a }));
+        let gid = a.clone();
+        run_cmd(
+          &ctx,
+          "refresh_group_chat_incremental",
+          json!({ "group_id": gid }),
+          move |ctx, res| {
+            {
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+              st.pull_busy[s] = false;
+            }
+            let text = match res {
+              Ok(v) => {
+                let added = v.get("added").and_then(Value::as_u64).unwrap_or(0);
+                let failed = v.get("failed").and_then(Value::as_bool).unwrap_or(false);
+                let rl = v.get("rateLimited").and_then(Value::as_bool).unwrap_or(false);
+                let skipped = v.get("skipped").and_then(Value::as_bool).unwrap_or(false);
+                if skipped {
+                  v.get("message").and_then(Value::as_str).unwrap_or("正在同步中，请稍后再试").to_string()
+                } else if rl {
+                  "同步失败：对方接口限流（HTTP 429），已自动退避，请稍后再试".to_string()
+                } else if failed && added == 0 {
+                  v.get("message").and_then(Value::as_str).unwrap_or("拉取失败，请检查群成员登录态或网络").to_string()
+                } else if added > 0 {
+                  format!("已与网页端同步，新增 {} 条消息", added)
+                } else {
+                  "已与网页端同步，无新消息".to_string()
+                }
+              }
+              Err(e) => format!("同步失败：{}", e.chars().take(120).collect::<String>()),
+            };
+            toast(ctx, &text);
+            refresh_now(ctx);
+          },
+        );
+        return;
       }
       run_cmd_snapshot(&ctx, "get_manager_state", json!({}));
       toast(&ctx, "已刷新额度与连接状态");
@@ -14803,7 +15026,11 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
         return;
       }
       let prov = default_test_provider_id(ctx);
-      start_pool_test_run(ctx, prov, raw_use, nodes, bypass, ipv6, true);
+      let pool_id_now = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pool_edit_id.clone()
+      };
+      start_pool_test_run(ctx, prov, pool_id_now, raw_use, nodes, bypass, ipv6, true);
       return;
     }
     DlgAction::CueTabAdd(uuid) if action == "pick" => {
@@ -16161,8 +16388,20 @@ fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   let flags = sync_flags_of(st, snap);
   let sel_count: i32 = (0..10).map(|i| ((flags >> i) & 1) as i32).sum();
 
-  // ===== V1.1.8：顶部顺序严格对齐 v39.7.5 SyncPane =====
-  // ① 绿色核心同步（账号 · 代理 · 群聊）→ ② 紧贴其下 2×5 同步内容勾选格 → ③ 三类可折叠菜单面板
+  // ===== 面板 1：Cloudflare Worker 实时同步（V1.1.12 对齐 v39.7.5：全部收归本栏目内）=====
+  // 展开后顺序：① 小绿点同步状态 → ② 核心同步锁定行（账号 · 代理 · 群聊）→ ③ 2×5 同步内容勾选格
+  r.push(srow_g("cf", 0, "hdr_cf", "Cloudflare Worker 实时同步", "", "", false, false));
+  let cf_state = format!(
+    "{} · {} · 房间 {} · 上次同步 {}",
+    if enabled { "已开启" } else { "未开启" },
+    if connected { "已连接（实时推送中）" } else if enabled { "等待连接" } else { "未连接" },
+    if jstr(&cf, "roomId").is_empty() { "—" } else { jstr(&cf, "roomId") },
+    {
+      let ts = cf.get("lastSyncAtMs").and_then(Value::as_u64).unwrap_or(0);
+      if ts > 0 { format_conv_time(ts) } else { "—".to_string() }
+    }
+  );
+  r.push(srow_g("cf", 31, "cf_state", "", "", &cf_state, enabled && connected, false));
   r.push(srow_g(
     "cf",
     9,
@@ -16183,20 +16422,6 @@ fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
     false,
     false,
   ));
-
-  // ===== 面板 1：Cloudflare Worker 实时同步 =====
-  r.push(srow_g("cf", 0, "hdr_cf", "Cloudflare Worker 实时同步", "", "", false, false));
-  let cf_state = format!(
-    "{} · {} · 房间 {} · 上次同步 {}",
-    if enabled { "已开启" } else { "未开启" },
-    if connected { "已连接（实时推送中）" } else if enabled { "等待连接" } else { "未连接" },
-    if jstr(&cf, "roomId").is_empty() { "—" } else { jstr(&cf, "roomId") },
-    {
-      let ts = cf.get("lastSyncAtMs").and_then(Value::as_u64).unwrap_or(0);
-      if ts > 0 { format_conv_time(ts) } else { "—".to_string() }
-    }
-  );
-  r.push(srow_g("cf", 3, "cf_state", "当前状态", "", &cf_state, false, false));
   let err = jstr(&cf, "lastError");
   if !err.is_empty() {
     r.push(srow_g("cf", 1, "", "", &format!("最近错误：{err}"), "", false, false));
@@ -16237,8 +16462,9 @@ fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
     r.push(srow_g("gdrive", 1, "", "", &format!("云盘最近状态：{wd_status}"), "", false, false));
   }
 
-  // ===== 面板 3：手动 .maam 加密备份（含配置码、导出 / 导入） =====
-  r.push(srow_g("backup", 0, "hdr_backup", "手动 .maam 加密备份（含配置码 · 导出 / 导入）", "", "", false, false));
+  // ===== 面板 3（V1.1.12 整合）：本地备份与导出 —— 展开后分两块：① 手动 .maam 加密备份　② 导出聊天记录（Markdown） =====
+  r.push(srow_g("backup", 0, "hdr_backup", "本地备份与导出", "", "", false, false));
+  r.push(srow_g("backup", 32, "sub_backup_maam", "① 手动 .maam 加密备份（含配置码 · 导出 / 导入）", "", "", false, false));
   r.push(srow_g("backup", 1, "", "", "云同步配置码（电脑端 → 手机一键带入谷歌云盘授权）：", "", false, false));
   r.push(srow_g("backup", 17, "cfg_uri", "同步配置码（maam-cloud-cfg://… · 也可直接粘贴手机端配置码）", "", st.setup_inputs.get("cfg_uri").map(|s| s.as_str()).unwrap_or(""), false, false));
   r.push(srow_g("backup", 4, "cfg_qr", "生成同步配置码（写入上方输入框并显示二维码）", "", "", false, false));
@@ -16256,9 +16482,9 @@ fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("restore", 1, "", "", "本机主动删除的账号与消息只记录在本机（不会发给另一台设备，也不改云端数据）。清空这份记录后，下次同步会把它们从另一台设备补回来。", "", false, false));
   r.push(srow_g("restore", 6, "allow_restore", "允许补回本机已删内容", "", "", false, false));
 
-  r.push(srow_g("markdown", 0, "hdr_markdown", "导出聊天记录（Markdown）", "", "", false, false));
-  r.push(srow_g("markdown", 5, "md_name", "文件名（留空自动生成）", "", "", false, false));
-  r.push(srow_g("markdown", 4, "md_export", "导出当前会话为 Markdown", "", "", false, false));
+  r.push(srow_g("backup", 32, "sub_backup_md", "② 导出聊天记录（Markdown）", "", "", false, false));
+  r.push(srow_g("backup", 5, "md_name", "文件名（留空自动生成）", "", "", false, false));
+  r.push(srow_g("backup", 4, "md_export", "导出当前会话为 Markdown", "", "", false, false));
   r
 }
 
@@ -16400,6 +16626,10 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("general", 2, "set_sound_on", "收到回复时播放提示音", "选择 AI 回复到达时的提示音音色，切换后立即生效", "", flag("replySoundEnabled", "set_sound_on", true), false));
   r.push(srow_g("general", 4, "sound_pick", "提示音音色", "", &sound_preset_label, false, false));
   r.push(srow_g("general", 4, "sound_test", "试听当前提示音", "", "", false, false));
+  // V1.1.12（第 10 项）：全协议主动消息轮询开关 + 间隔（不发消息也能主动收到对方消息；不含 Pickle）
+  r.push(srow_g("general", 2, "set_proto_poll", "全协议主动消息轮询（不发消息也能收到对方消息）", "对在线且有登录态的 Muse / Hark / Cue / Dot / 小豆 / Gemini 账号每 2–3 分钟错峰增量拉取；遇 429 自动退避、无新消息静默跳过、不写假提示（不含 Pickle）", "", flag("protocolPollEnabled", "set_proto_poll", true), false));
+  let poll_secs_now = snap.pointer("/settings/protocolPollIntervalSecs").and_then(Value::as_u64).unwrap_or(150);
+  r.push(srow_g("general", 23, "seg_proto_poll", "主动轮询间隔", "", &poll_secs_now.to_string(), false, false));
 
   r.push(srow_g("general", 0, "grp_general_sys", "系统与托盘", "", "", false, false));
   r.push(srow_g("general", 2, "set_min_tray", "关闭主窗口时最小化到系统托盘", "", "", flag("minimizeToTray", "set_min_tray", true), false));
@@ -16615,23 +16845,28 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.11", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.11 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.12", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.12 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
   r
 }
 
-fn shape_setup_rows(all: Vec<SetupRow>, section: &str, st: &AppState) -> Vec<SetupRow> {
+fn shape_setup_rows(all: Vec<SetupRow>, section: &str, st: &AppState, default_collapsed: bool) -> Vec<SetupRow> {
   let mut out: Vec<SetupRow> = Vec::new();
   let mut cur_group = String::new();
   let mut collapsed = false;
   for mut r in all {
     if r.kind == 0 {
       cur_group = r.group.to_string();
-      // V1.1.8：所有分组标题 = 可折叠面板（▸/▾，点标题展开/收起；折叠状态按行 id 持久化在 setup_collapsed）
-      collapsed = st.setup_collapsed.contains(r.id.as_str());
+      // V1.1.12（第 8 项）：设置页各折叠分组默认全部收起（只有用户本次会话手动点开过的记录在 setup_expanded）；
+      // 同步页仍沿用原行为（默认展开，点标题收起记录在 setup_collapsed）。
+      collapsed = if default_collapsed {
+        !st.setup_expanded.contains(r.id.as_str())
+      } else {
+        st.setup_collapsed.contains(r.id.as_str())
+      };
       r.collapsed = collapsed;
       if section == "all" || cur_group == section {
         out.push(r);
@@ -16741,13 +16976,13 @@ fn build_round3_models(st: &AppState) -> R3Models {
     Vec::new()
   } else {
     let sec = active_section_id(st, true);
-    shape_setup_rows(sync_rows(st, &snap), &sec, st)
+    shape_setup_rows(sync_rows(st, &snap), &sec, st, false)
   };
   let settings_rows_v = if snap.is_null() {
     Vec::new()
   } else {
     let sec = active_section_id(st, false);
-    shape_setup_rows(settings_rows(st, &snap), &sec, st)
+    shape_setup_rows(settings_rows(st, &snap), &sec, st, true)
   };
   let mut mail_accounts_v: Vec<MailAccItem> = Vec::new();
   let mut mail_unread = 0i32;
@@ -17174,6 +17409,18 @@ fn handle_setup_toggle(ctx: &Arc<AppCtx>, id: &str, on: bool) {
   if id == "set_show_dock" {
     st.prefs.show_dock = Some(on);
     st.prefs_dirty = true;
+  }
+  if id == "set_proto_poll" {
+    // V1.1.12（第 10 项）：开关立即落库生效（默认间隔沿用当前设置，缺省 150 秒）
+    let secs = st.snapshot.as_ref().and_then(|s| s.pointer("/settings/protocolPollIntervalSecs")).and_then(Value::as_u64).unwrap_or(150);
+    drop(st);
+    let ctx2 = Arc::clone(ctx);
+    run_cmd(ctx, "save_protocol_poll_settings", json!({ "enabled": on, "interval_secs": secs }), move |ctx, _res| {
+      set_setup_status(ctx, if on { "全协议主动消息轮询已开启" } else { "全协议主动消息轮询已关闭" });
+      let _ = &ctx2;
+      refresh_now(ctx);
+    });
+    return;
   }
   if id == "ui_quick_toggle" {
     let raw = st.setup_inputs.get("ui_json").cloned().unwrap_or_else(|| "{}".into());
@@ -18079,6 +18326,41 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       set_setup_status(ctx, "界面语言：简体中文");
       refresh_now(ctx);
     }
+    // V1.1.12（第 10 项）：主动轮询间隔 2 / 3 / 5 分钟（立即保存并生效）
+    "proto_poll_2m" | "proto_poll_3m" | "proto_poll_5m" => {
+      let secs: u64 = if id == "proto_poll_2m" { 120 } else if id == "proto_poll_3m" { 180 } else { 300 };
+      let enabled = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.setup_toggles.get("set_proto_poll").copied().unwrap_or_else(|| {
+          st.snapshot
+            .as_ref()
+            .and_then(|s| s.pointer("/settings/protocolPollEnabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        })
+      };
+      let ctx2 = Arc::clone(ctx);
+      run_cmd(ctx, "save_protocol_poll_settings", json!({ "enabled": enabled, "interval_secs": secs }), move |ctx, res| {
+        match res {
+          Ok(_) => {
+            set_setup_status(ctx, &format!("主动消息轮询间隔已设为 {} 分钟", secs / 60));
+            let ctx3 = Arc::clone(&ctx2);
+            let _ = &ctx3;
+            run_cmd(ctx, "get_manager_state", json!({}), |ctx, res| {
+              if let Ok(v) = res {
+                apply_snapshot(ctx, v);
+              }
+              refresh_now(ctx);
+            });
+          }
+          Err(e) => {
+            set_setup_status(ctx, &format!("保存主动轮询间隔失败：{}", e.chars().take(120).collect::<String>()));
+            refresh_now(ctx);
+          }
+        }
+      });
+      return;
+    }
     "lang_en" => {
       run_cmd_snapshot(ctx, "set_app_language", json!({ "language": "en-US" }));
       set_setup_status(ctx, "界面语言：English");
@@ -18665,7 +18947,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         let bypass = pool.get("bypassTun").and_then(Value::as_bool).unwrap_or(true);
         let ipv6 = pool.get("enableIpv6").and_then(Value::as_bool).unwrap_or(false);
         let prov = default_test_provider_id(ctx);
-        start_pool_test_run(ctx, prov, proxies, nodes, bypass, ipv6, false);
+        start_pool_test_run(ctx, prov, pid.to_string(), proxies, nodes, bypass, ipv6, false);
         return;
       } else if let Some(pid) = other.strip_prefix("pool_del:") {
         open_confirm(
