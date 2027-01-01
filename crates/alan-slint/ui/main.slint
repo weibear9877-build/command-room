@@ -1,4 +1,4 @@
-// Alan Slint V1.1.10 · 原生桌面壳界面（第 2 回合：P2+P3 主力）
+// Alan Slint V1.1.11 · 原生桌面壳界面（第 2 回合：P2+P3 主力）
 // 视觉令牌对照 v39.7.5 src/styles.css 的 :root / [data-theme="dark"] 与实拍图 1:1 复刻。
 // 关键交互：消息视图 / 通讯录视图（批量、测速、置顶、右键、拖拽排序）；舞台单屏 / 2 分屏 / 4 分屏（每格自带小顶栏）；
 // 协议直聊 + 群聊（Markdown 气泡可局部划选复制、右键菜单 选择·复制·引用、悬停已读/重发、多选删除、附件卡片、审批卡）；
@@ -753,6 +753,23 @@ component Avatar inherits Rectangle {
         height: 100%;
         source: @image-url("../assets/logos/dot-96.png");
     }
+    // V1.1.11：官方 Outlook / Gmail 商标图标（圆内留白居中，不裁切商标四角）
+    if root.glyph == "@outlook" : Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: parent.width * 0.86;
+        height: parent.height * 0.86;
+        source: @image-url("../assets/logos/outlook-128.png");
+        image-fit: contain;
+    }
+    if root.glyph == "@gmail" : Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: parent.width * 0.82;
+        height: parent.height * 0.82;
+        source: @image-url("../assets/logos/gmail-96.png");
+        image-fit: contain;
+    }
     if root.glyph == "@img0" : Image { width: 100%; height: 100%; source: App.cue-img-0; }
     if root.glyph == "@img1" : Image { width: 100%; height: 100%; source: App.cue-img-1; }
     if root.glyph == "@img2" : Image { width: 100%; height: 100%; source: App.cue-img-2; }
@@ -761,7 +778,7 @@ component Avatar inherits Rectangle {
     if root.glyph == "@img5" : Image { width: 100%; height: 100%; source: App.cue-img-5; }
     if root.glyph == "@img6" : Image { width: 100%; height: 100%; source: App.cue-img-6; }
     if root.glyph == "@img7" : Image { width: 100%; height: 100%; source: App.cue-img-7; }
-    if root.glyph != "@cue" && root.glyph != "@dot" && root.glyph != "@cuebot1" && root.glyph != "@cuebot2" && root.glyph != "@cuebot3" && !(root.glyph == "@img0") && !(root.glyph == "@img1") && !(root.glyph == "@img2") && !(root.glyph == "@img3") && !(root.glyph == "@img4") && !(root.glyph == "@img5") && !(root.glyph == "@img6") && !(root.glyph == "@img7") : Text {
+    if root.glyph != "@cue" && root.glyph != "@dot" && root.glyph != "@cuebot1" && root.glyph != "@cuebot2" && root.glyph != "@cuebot3" && root.glyph != "@outlook" && root.glyph != "@gmail" && !(root.glyph == "@img0") && !(root.glyph == "@img1") && !(root.glyph == "@img2") && !(root.glyph == "@img3") && !(root.glyph == "@img4") && !(root.glyph == "@img5") && !(root.glyph == "@img6") && !(root.glyph == "@img7") : Text {
         text: root.glyph != "" ? root.glyph : root.initial;
         font-size: root.fs;
         font-weight: root.plain ? 650 : 700;
@@ -1368,8 +1385,11 @@ component PlatformLogo inherits Rectangle {
     if root.provider == "xiaodou" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/xiaodou.png"); image-fit: contain; }
     if root.provider == "hark" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/hark-96.png"); image-fit: contain; }
     if root.provider == "gemini" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/gemini-96.png"); image-fit: contain; }
+    // V1.1.11：官方 Outlook / Gmail 商标图标（替换原来的蓝/红底字母 O / G 占位）
+    if root.provider == "outlook" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/outlook-128.png"); image-fit: contain; }
+    if root.provider == "gmail" : Image { width: 100%; height: 100%; source: @image-url("../assets/logos/gmail-96.png"); image-fit: contain; }
     // 无独立商标图片的平台：沿用 v39.7.5 ProviderLogo 的「首字母占位」规则（取平台短名首字母）
-    if root.provider != "muse" && root.provider != "cue" && root.provider != "dot" && root.provider != "xiaodou" && root.provider != "hark" && root.provider != "gemini" : Rectangle {
+    if root.provider != "muse" && root.provider != "cue" && root.provider != "dot" && root.provider != "xiaodou" && root.provider != "hark" && root.provider != "gemini" && root.provider != "outlook" && root.provider != "gmail" : Rectangle {
         width: 100%;
         height: 100%;
         border-radius: 3px;
@@ -1543,7 +1563,7 @@ component SidebarRow inherits Rectangle {
     property <bool> drag-suppress: false;
     property <length> drag-sx: 0px;
     property <length> drag-sy: 0px;
-    property <bool> draggable: (root.it.kind == 1 || root.it.kind == 2 || root.it.kind == 3) && !root.batch-mode && root.query == "";
+    property <bool> draggable: (root.it.kind == 1 || root.it.kind == 2 || root.it.kind == 3 || root.it.kind == 6) && !root.batch-mode && root.query == "";
     function drag-move-to(ax: length, ay: length) {
         if (root.drag-pressed) {
             let dx = ax - root.drag-sx;
@@ -1902,8 +1922,9 @@ component SidebarRow inherits Rectangle {
         }
 
         // 行悬停操作条（协议聊天 / 网页窗口 / 置顶 / 移除）—— V1.1.8：常驻实例 + visible 绑定；按钮 28×28 热区 + 高清矢量图标
+        // V1.1.11：邮箱行（kind 6）与 AI 账号行完全同一套悬停操作胶囊
         Rectangle {
-            visible: acct-body.row-hover && !root.batch-mode && root.it.kind == 1;
+            visible: acct-body.row-hover && !root.batch-mode && (root.it.kind == 1 || root.it.kind == 6);
             x: parent.width - self.width - 6px;
             y: (parent.height - self.height) / 2;
             height: 32px;
@@ -3999,7 +4020,7 @@ component Pane inherits Rectangle {
                 height: parent.height;
                 can-drop(event) => {
                     let k = App.transfer-key(event.data);
-                    (k.starts-with("a:") || k.starts-with("g:") || k.starts-with("slot:")) ? DragAction.move : DragAction.none;
+                    (k.starts-with("a:") || k.starts-with("g:") || k.starts-with("m:") || k.starts-with("slot:")) ? DragAction.move : DragAction.none;
                 }
                 dropped(event) => {
                     root.slot-drop(App.transfer-key(event.data));
@@ -4051,7 +4072,7 @@ component Pane inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                if root.s.kind != 0 : Rectangle {
+                if root.s.kind != 0 && root.s.kind != 6 : Rectangle {
                     width: 8px;
                     height: 8px;
                     border-radius: self.width / 2;
@@ -4060,7 +4081,7 @@ component Pane inherits Rectangle {
                         : (root.s.presence-tone == 3 ? Theme.orange
                         : (root.s.presence-tone == 4 ? Theme.red : Theme.text-3)));
                 }
-                if root.s.kind != 0 : Rectangle {
+                if root.s.kind != 0 && root.s.kind != 6 : Rectangle {
                     width: 24px;
                     height: 24px;
                     background: transparent;
@@ -4075,6 +4096,36 @@ component Pane inherits Rectangle {
                     if root.s.is-cue : TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.avatar-clicked(root.slot-index, ""); }
+                    }
+                }
+                // V1.1.11：邮箱槽位（kind 6）顶栏头像 = 官方 Outlook / Gmail 商标图标，状态改为头像右上角角标小圆点
+                // （与左侧通讯录 AccountAvatar 同语言：9px 正圆 + 1.5px 背景色描边环；不再用左侧大灰点）
+                if root.s.kind == 6 : Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    background: transparent;
+                    Avatar {
+                        x: 0;
+                        y: 0;
+                        sz: 24px;
+                        fs: 10px;
+                        glyph: root.s.avatar-glyph;
+                        initial: root.s.initial;
+                        bg: root.s.avatar-color;
+                        plain: true;
+                    }
+                    Rectangle {
+                        width: 9px;
+                        height: 9px;
+                        border-radius: self.width / 2;
+                        x: parent.width - self.width + 1px;
+                        y: -1px;
+                        border-width: 1.5px;
+                        border-color: App.layout-mode > 1 ? Theme.bg-chrome : Theme.bg-canvas;
+                        background: root.s.presence-tone == 1 ? Theme.green
+                            : (root.s.presence-tone == 2 ? Theme.presence-low
+                            : (root.s.presence-tone == 3 ? Theme.orange
+                            : (root.s.presence-tone == 4 ? Theme.red : Theme.text-3)));
                     }
                 }
                 // V1.1.4：中段弹性区（标题 + 各类胶囊）—— 可收缩 + clip，绝不把右侧按钮顶出屏幕
@@ -4448,32 +4499,145 @@ component Pane inherits Rectangle {
             quick-field(t) => { root.mail-quick-field(t); }
             quick-send => { root.mail-quick-send(); }
         }
+        // V1.1.11：邮箱「网页模式」状态卡 —— 与 Hark / Muse / Cue 等 AI 账号完全一致的居中圆角白卡
+        // （16px 圆角 + 1px divider 描边 + 阴影；头部商标头像 + 标题 + 平台胶囊 + 运行状态；灰底信息框；蓝底主按钮 + 次按钮）
         if root.s.kind == 6 && root.s.mode == "网页" : Rectangle {
             vertical-stretch: 1;
             background: Theme.bg-canvas;
-            VerticalLayout {
-                alignment: center;
-                spacing: 12px;
-                Text {
-                    text: root.s.title + " · 网页模式";
-                    font-size: 15px;
-                    font-weight: 650;
-                    color: Theme.text;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: "已拉起该邮箱的独立 Moltskin 指纹浏览器窗口打开网页登录页；登录后 Cookie 自动保存在该邮箱独立资料目录，与 AI 账号完全同一套指纹隔离。";
-                    width: Math.min(430px, root.width - 70px);
-                    font-size: 12px;
-                    color: Theme.text-3;
-                    wrap: word-wrap;
-                    horizontal-alignment: center;
-                }
-                HorizontalLayout {
+            clip: true;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
+                VerticalLayout {
                     alignment: center;
-                    spacing: 8px;
-                    TextBtn { text: "打开网页邮箱指纹浏览器"; primary: true; fs: 12px; height: 32px; clicked => { root.web-open(root.slot-index); } }
-                    TextBtn { text: "切到协议模式"; fs: 12px; height: 32px; clicked => { root.web-switch-proto(root.slot-index); } }
+                    padding: 22px;
+                    spacing: 12px;
+                    Rectangle {
+                        width: Math.min(520px, root.width - 44px);
+                        height: mwc-col.preferred-height + 44px;
+                        border-radius: 16px;
+                        background: Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        drop-shadow-blur: 20px;
+                        drop-shadow-color: #00000014;
+                        drop-shadow-offset-y: 6px;
+                        clip: true;
+                        mwc-col := VerticalLayout {
+                            x: 22px;
+                            y: 22px;
+                            width: parent.width - 44px;
+                            spacing: 12px;
+                            // 头部：官方商标图标 + 名称 + 平台胶囊 + 运行状态
+                            HorizontalLayout {
+                                height: 52px;
+                                spacing: 12px;
+                                alignment: stretch; cross-axis-alignment: center;
+                                Avatar {
+                                    sz: 52px;
+                                    fs: 21px;
+                                    glyph: root.s.avatar-glyph;
+                                    initial: root.s.initial;
+                                    bg: root.s.avatar-color;
+                                    plain: true;
+                                }
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    height: parent.height;
+                                    Text {
+                                        text: root.s.title + " · 网页模式";
+                                        font-size: 16.5px;
+                                        font-weight: 700;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start; cross-axis-alignment: center;
+                                        PillWrap { text: root.s.provider; fs: 10px; }
+                                        Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: root.s.fp-running ? Theme.green : Theme.text-3; }
+                                        Text {
+                                            text: root.s.fp-status != "" ? root.s.fp-status : (root.s.fp-running ? "浏览器窗口运行中" : "未启动");
+                                            font-size: 11px;
+                                            color: root.s.fp-running ? Theme.proto-text : Theme.text-3;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+                            }
+                            // 灰底信息框：代理 / 指纹 / 时区 / 语言（与 AI 网页状态卡同款）
+                            Rectangle {
+                                width: parent.width;
+                                height: 4 * 18px + 3 * 6px + 20px;
+                                border-radius: 12px;
+                                background: Theme.bg-hover;
+                                clip: true;
+                                VerticalLayout {
+                                    x: 12px;
+                                    y: 10px;
+                                    width: parent.width - 24px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        height: 18px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                                        Text { text: "代理"; font-size: 11px; color: Theme.text-3; width: 36px; vertical-alignment: center; }
+                                        Text { text: root.s.fp-proxy != "" ? root.s.fp-proxy : "跟随代理池 / 直连"; font-size: 11.5px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    }
+                                    HorizontalLayout {
+                                        height: 18px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                                        Text { text: "指纹"; font-size: 11px; color: Theme.text-3; width: 36px; vertical-alignment: center; }
+                                        Text { text: root.s.fp-seed != "" ? root.s.fp-seed : "—"; font-size: 11.5px; font-weight: 600; color: Theme.accent; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    }
+                                    HorizontalLayout {
+                                        height: 18px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                                        Text { text: "时区"; font-size: 11px; color: Theme.text-3; width: 36px; vertical-alignment: center; }
+                                        Text { text: root.s.fp-timezone != "" ? root.s.fp-timezone : "跟随系统 / 代理"; font-size: 11.5px; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    }
+                                    HorizontalLayout {
+                                        height: 18px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
+                                        Text { text: "语言"; font-size: 11px; color: Theme.text-3; width: 36px; vertical-alignment: center; }
+                                        Text { text: root.s.fp-lang != "" ? root.s.fp-lang : "跟随系统 / 代理"; font-size: 11.5px; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+                            Text {
+                                width: parent.width;
+                                text: "已拉起该邮箱的独立 Moltskin 指纹浏览器窗口打开网页登录页；登录后 Cookie 自动保存在该邮箱独立资料目录，与 AI 账号完全同一套指纹隔离。";
+                                font-size: 12px;
+                                color: Theme.text-2;
+                                wrap: word-wrap;
+                            }
+                            // 主操作：蓝底白字，撑满卡片宽度
+                            Rectangle {
+                                width: parent.width;
+                                height: 36px;
+                                border-radius: 10px;
+                                background: mw-open.pressed ? Theme.accent.darker(0.15) : (mw-open.has-hover ? Theme.accent.brighter(0.08) : Theme.accent);
+                                clip: true;
+                                HorizontalLayout {
+                                    x: 0; y: 0; width: parent.width; height: parent.height;
+                                    alignment: center; cross-axis-alignment: center;
+                                    spacing: 6px;
+                                    GlyphIcon { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14L21 3"; tint: #ffffff; sz: 14px; sw: 2px; }
+                                    Text { text: "打开网页邮箱指纹浏览器"; font-size: 13px; font-weight: 600; color: #ffffff; vertical-alignment: center; overflow: elide; }
+                                }
+                                mw-open := TouchArea { x: 0; y: 0; width: 100%; height: 100%; mouse-cursor: pointer; clicked => { root.web-open(root.slot-index); } }
+                            }
+                            // 次操作：切回协议模式
+                            HorizontalLayout {
+                                width: parent.width;
+                                height: 30px;
+                                spacing: 6px;
+                                alignment: stretch; cross-axis-alignment: center;
+                                TextBtn { text: "切回协议模式"; fs: 11.5px; height: 30px; horizontal-stretch: 1; clicked => { root.web-switch-proto(root.slot-index); } }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4491,7 +4655,7 @@ component Pane inherits Rectangle {
                 height: parent.height;
                 can-drop(event) => {
                     let k = App.transfer-key(event.data);
-                    (k.starts-with("a:") || k.starts-with("g:") || k.starts-with("slot:")) ? DragAction.move : DragAction.none;
+                    (k.starts-with("a:") || k.starts-with("g:") || k.starts-with("m:") || k.starts-with("slot:")) ? DragAction.move : DragAction.none;
                 }
                 dropped(event) => {
                     root.slot-drop(App.transfer-key(event.data));
@@ -7744,7 +7908,7 @@ component SetupPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.10";
+    title: "Alan Slint V1.1.11";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -7836,7 +8000,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.10";
+    in property <string> version-label: "Alan Slint V1.1.11";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -8902,7 +9066,7 @@ export component MainWindow inherits Window {
 
                 // ===== V1.1.5：新增 / 编辑账号一屏完整表单（kind 10，对齐 v39.7.5 AccountModal）=====
                 // V1.1.8：压紧间距（去掉 Cookie 标题与输入框之间巨大空白）、左右边距匀称、四排分段按钮统一 #f1f5f9 胶囊底槽；
-                //         代理方式顺序 代理池 | 直连 | 独立代理；选代理池后直接列出真实节点（首项 自动轮询 + 搜索过滤）；语言首项 跟随系统 且选中后隐藏文本框。
+                //         代理方式顺序 代理池 | 独立代理 | 直连；选代理池后直接列出真实节点（首项 自动轮询 + 搜索过滤）；语言首项 跟随系统 且选中后隐藏文本框。
                 if root.dlg-kind == 10 : VerticalLayout {
                     spacing: 10px;
                     if root.af-sub != "" : Text { text: root.af-sub; font-size: 11px; color: Theme.text-3; overflow: elide; }
@@ -8942,9 +9106,10 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
                                     alignment: start; cross-axis-alignment: center;
-                                    SegPill { text: "直连"; active: root.af-proxy-mode == "direct"; clicked => { root.af-field("proxy-mode", "direct"); } }
-                                    SegPill { text: "独立代理"; active: root.af-proxy-mode == "manual"; clicked => { root.af-field("proxy-mode", "manual"); } }
+                                    // V1.1.11：所有地方代理方式统一顺序：代理池 | 独立代理 | 直连（值映射不变：pool / manual / direct）
                                     SegPill { text: "代理池"; active: root.af-proxy-mode == "pool"; clicked => { root.af-field("proxy-mode", "pool"); } }
+                                    SegPill { text: "独立代理"; active: root.af-proxy-mode == "manual"; clicked => { root.af-field("proxy-mode", "manual"); } }
+                                    SegPill { text: "直连"; active: root.af-proxy-mode == "direct"; clicked => { root.af-field("proxy-mode", "direct"); } }
                                 }
                             }
                             if root.af-proxy-mode == "manual" : VerticalLayout {
@@ -9343,7 +9508,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.10 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.11 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
