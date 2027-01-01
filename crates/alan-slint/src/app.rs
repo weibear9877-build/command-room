@@ -256,6 +256,8 @@ pub enum DlgAction {
   /// V1.1.10：协议缓存二次确认（仅删本机缓存文件，不影响账号与聊天记录）
   CacheClear(String),
   CacheDelete(String),
+  /// V1.1.18（B7）：协议缓存批量删除所选（多选）
+  CacheDeleteSelected(Vec<String>),
   /// V1.1.11：重命名邮箱账号（只改本机备注名）
   RenameMail(String),
 }
@@ -350,6 +352,8 @@ pub struct AppState {
   pub mail_compose_body: String,
   pub mail_compose_status: String,
   pub mail_compose_busy: bool,
+  /// V1.1.18（C10）：写信 / 回复弹窗待发送的本地附件
+  pub mail_compose_atts: Vec<PendingAtt>,
   pub mail_compose_parent: String,
   // ---- V1.1：标题栏分屏格选中 / 设置弹窗分类导航与卡片折叠 ----
   pub split_selected: [bool; 4],
@@ -405,6 +409,8 @@ pub struct AppState {
   pub sync_qr_uri: String,
   pub sync_qr_path: Option<PathBuf>,
   pub cache_files: Vec<Value>,
+  /// V1.1.18（B7）：协议缓存多选勾选的文件名集合
+  pub cache_selected: std::collections::HashSet<String>,
   pub cache_preview_file: String,
   pub cache_preview_text: String,
   pub cache_preview_img_path: Option<PathBuf>,
@@ -491,6 +497,8 @@ pub struct AppState {
   /// V1.1.14：代理池「就地测速反馈」—— 正在测速的池 id + 每池最近一次状态摘要（显示在该池行内）
   pub pool_testing_id: String,
   pub pool_test_result: HashMap<String, String>,
+  /// V1.1.18（A2）：测速代际号 —— 每次发起/取消测速自增；过期回调直接丢弃，避免取消后旧结果回写。
+  pub pool_test_gen: u64,
   /// V1.1.14：编辑代理池弹窗内「测速」进行中（按钮显示 测速中… 并防重复点击）
   pub pool_edit_testing: bool,
   /// V1.1.14：编辑代理池弹窗内的节点搜索 / 过滤关键词（只影响显示，不影响勾选）
@@ -621,6 +629,7 @@ impl AppState {
       mail_compose_body: String::new(),
       mail_compose_status: String::new(),
       mail_compose_busy: false,
+      mail_compose_atts: Vec::new(),
       mail_compose_parent: String::new(),
       split_selected: [false; 4],
       split_sel_order: Vec::new(),
@@ -675,6 +684,7 @@ impl AppState {
       sync_qr_uri: String::new(),
       sync_qr_path: None,
       cache_files: Vec::new(),
+      cache_selected: std::collections::HashSet::new(),
       cache_preview_file: String::new(),
       cache_preview_text: String::new(),
       cache_preview_img_path: None,
@@ -745,6 +755,7 @@ impl AppState {
       pool_test_text: String::new(),
       pool_testing_id: String::new(),
       pool_test_result: HashMap::new(),
+      pool_test_gen: 0,
       pool_edit_testing: false,
       pool_edit_query: String::new(),
     }
@@ -807,13 +818,14 @@ struct UiHandles {
   rows_sig: String,
   slots_sig: String,
   atts_sig: String,
+  mail_compose_atts_sig: String,
   setup_sig: String,
   menu_sig: String,
   dlg_sig: String,
   setup_rows_sig: String,
   drawer_sig: String,
   media_imgs: HashMap<String, slint::Image>,
-  // V1.1.17（第 3 项）：缩略图 LRU 访问顺序（队尾最近使用，超上限淘汰队首 1 张）
+  // V1.1.18（第 3 项）：缩略图 LRU 访问顺序（队尾最近使用，超上限淘汰队首 1 张）
   media_order: std::collections::VecDeque<String>,
   // V1.1.8：协议缓存文件浏览弹窗模型（图片缩略图随分类/列表变化按签名重建）
   cache_sig: String,
@@ -847,6 +859,55 @@ thread_local! {
 // ---------------------------------------------------------------------------
 static MEDIA_URL_LOCAL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static MEDIA_FETCH_TRIED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// V1.1.18（E18）：两张全局缓存表上限 2000 条；data: URL 等超长 key 一律用哈希短 key，绝不让整张 base64 常驻。
+const MEDIA_URL_CACHE_CAP: usize = 2000;
+
+fn media_url_key(url: &str) -> String {
+  if url.starts_with("data:") || url.len() > 160 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(url, &mut hasher);
+    format!("h:{:x}", std::hash::Hasher::finish(&hasher))
+  } else {
+    url.to_string()
+  }
+}
+
+fn media_url_local_insert(url: &str, pstr: String) {
+  if let Ok(mut g) = MEDIA_URL_LOCAL.lock() {
+    let map = g.get_or_insert_with(HashMap::new);
+    if map.len() >= MEDIA_URL_CACHE_CAP && !map.contains_key(&media_url_key(url)) {
+      let victims: Vec<String> = map.keys().take(MEDIA_URL_CACHE_CAP / 4).cloned().collect();
+      for k in victims {
+        map.remove(&k);
+      }
+    }
+    map.insert(media_url_key(url), pstr);
+  }
+}
+
+/// 短锁读取：只克隆命中的那一条路径，绝不再整表 clone。
+fn media_url_local_get(url: &str) -> Option<String> {
+  let key = media_url_key(url);
+  MEDIA_URL_LOCAL
+    .lock()
+    .ok()
+    .and_then(|g| g.as_ref().and_then(|m| m.get(&key).cloned()))
+}
+
+fn media_fetch_tried_insert(url: &str) -> bool {
+  let key = media_url_key(url);
+  MEDIA_FETCH_TRIED
+    .lock()
+    .ok()
+    .map(|mut g| {
+      let set = g.get_or_insert_with(HashSet::new);
+      if set.len() >= MEDIA_URL_CACHE_CAP && !set.contains(&key) {
+        set.clear();
+      }
+      set.insert(key)
+    })
+    .unwrap_or(false)
+}
 static MEDIA_TMP_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 static CTX_FOR_MEDIA: Mutex<Option<std::sync::Weak<AppCtx>>> = Mutex::new(None);
 
@@ -880,9 +941,7 @@ async fn fetch_and_store_media(url: String, name: String, pid: String, uuid: Str
     return;
   }
   let pstr = path.to_string_lossy().to_string();
-  if let Ok(mut g) = MEDIA_URL_LOCAL.lock() {
-    g.get_or_insert_with(HashMap::new).insert(url, pstr);
-  }
+  media_url_local_insert(&url, pstr);
   if let Some(ctx) = CTX_FOR_MEDIA.lock().ok().and_then(|g| g.as_ref().and_then(|w| w.upgrade())) {
     let _ = slint::invoke_from_event_loop(move || {
       refresh_now(&ctx);
@@ -936,6 +995,7 @@ pub fn boot(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       rows_sig: String::new(),
       slots_sig: String::new(),
       atts_sig: String::new(),
+      mail_compose_atts_sig: String::new(),
       setup_sig: String::new(),
       menu_sig: String::new(),
       dlg_sig: String::new(),
@@ -1997,6 +2057,19 @@ fn latency_pill_from_value(l: &Value) -> Option<(String, i32)> {
   }
 }
 
+/// V1.1.18（B7）：协议缓存文件列表里的日期展示（本地时间 `YYYY-MM-DD HH:MM`）。
+fn format_cache_date_time(ms: u64) -> String {
+  if ms == 0 {
+    return String::new();
+  }
+  use chrono::TimeZone;
+  chrono::Local
+    .timestamp_millis_opt(ms as i64)
+    .single()
+    .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+    .unwrap_or_default()
+}
+
 fn format_conv_time(ms: u64) -> String {
   if ms == 0 {
     return String::new();
@@ -2496,6 +2569,11 @@ where
 
 fn toast_on_ui(ctx: &Arc<AppCtx>, msg: &str) {
   let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+  st.toast = Some((msg.to_string(), Instant::now()));
+}
+
+/// V1.1.18（E17）：已持有 state 锁时设置 toast —— 绝不再重入 `toast_on_ui`（std::Mutex 不可重入会死锁）。
+fn toast_locked(st: &mut AppState, msg: &str) {
   st.toast = Some((msg.to_string(), Instant::now()));
 }
 
@@ -3064,7 +3142,7 @@ fn lang_label(acc: &Value) -> String {
   }
 }
 
-/// V1.1.17（第 14 项）：顶部红条只显示 1–2 行简洁中文；长串 login.live.com OAuth URL 等细节绝不刷屏，只留在「复制报错」。
+/// V1.1.18（第 14 项）：顶部红条只显示 1–2 行简洁中文；长串 login.live.com OAuth URL 等细节绝不刷屏，只留在「复制报错」。
 fn concise_mail_error(full: &str) -> String {
   let f = full.trim();
   if f.is_empty() {
@@ -3330,7 +3408,7 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
       };
       // V1.1.14：完整报错透传给 MailPage 顶部报错条
       item.last_error = SharedString::from(acc.last_error.clone());
-      // V1.1.17（第 14 项）：顶部红条只显示 1–2 行简洁中文，完整信息留「复制报错」
+      // V1.1.18（第 14 项）：顶部红条只显示 1–2 行简洁中文，完整信息留「复制报错」
       item.last_error_brief = SharedString::from(concise_mail_error(&acc.last_error));
       item.supports_mode = true;
       item.mode = SharedString::from(if mode == "网页" { "网页" } else { "协议" });
@@ -4059,7 +4137,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
           } else {
             a.unread
           };
-          // V1.1.17（第 13/14 项）：左侧「消息」列表里的邮箱行 —— 副标题永远优先显示最新一封收件箱邮件摘要（发件人: 主题），
+          // V1.1.18（第 13/14 项）：左侧「消息」列表里的邮箱行 —— 副标题永远优先显示最新一封收件箱邮件摘要（发件人: 主题），
           // 绝不被「异常：…」这类临时报错文字覆盖；没有邮件时才退回连接状态。
           let latest_mail = if a.id == g.state.mail_active {
             g.state.mail_summaries.iter().filter(|m| m.folder != "sent").max_by_key(|m| m.date_ms)
@@ -4707,6 +4785,46 @@ fn split_user_inline_attachments(text: &str) -> (String, Vec<(String, String)>) 
 /// `<app_data_dir>/media_cache/` 或用户在「协议缓存」里设置的自定义目录），并清空 `url`；
 /// 而渲染缩略图 / 大图预览 / 点「下载」时直接拿这个相对名去 `Path::exists()`，永远找不到 → 灰框 + 「暂无可下载的内容」。
 /// 这里统一拼回缓存目录：空串 → None；已是存在的绝对/相对路径 → 原样返回；纯文件名 → 依次探测自定义目录、默认目录。
+/// V1.1.18（E20）：媒体缓存目录探测结果缓存（避免每次渲染都读盘解析 media_cache_prefs.json）。
+/// 以 prefs 文件 mtime 作为失效依据：设置里改自定义缓存目录并写入 prefs 后自动失效重算。
+static MEDIA_DIR_CACHE: Mutex<Option<(std::path::PathBuf, Option<std::time::SystemTime>, Vec<std::path::PathBuf>)>> =
+  Mutex::new(None);
+
+fn media_cache_dirs_cached(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+  let prefs_path = data_dir.join("media_cache_prefs.json");
+  let mtime = std::fs::metadata(&prefs_path).and_then(|m| m.modified()).ok();
+  if let Ok(g) = MEDIA_DIR_CACHE.lock() {
+    if let Some((d, m, dirs)) = g.as_ref() {
+      if d == data_dir && *m == mtime {
+        return dirs.clone();
+      }
+    }
+  }
+  let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+  if let Ok(raw_prefs) = std::fs::read_to_string(&prefs_path) {
+    if let Ok(v) = serde_json::from_str::<Value>(&raw_prefs) {
+      if let Some(d) = v.get("customDir").and_then(Value::as_str) {
+        let d = d.trim();
+        if !d.is_empty() {
+          dirs.push(std::path::PathBuf::from(d));
+        }
+      }
+    }
+  }
+  dirs.push(data_dir.join("media_cache"));
+  if let Ok(mut g) = MEDIA_DIR_CACHE.lock() {
+    *g = Some((data_dir.to_path_buf(), mtime, dirs.clone()));
+  }
+  dirs
+}
+
+/// 主动失效（设置里修改自定义缓存目录后调用）。
+pub fn invalidate_media_dir_cache() {
+  if let Ok(mut g) = MEDIA_DIR_CACHE.lock() {
+    *g = None;
+  }
+}
+
 fn resolve_media_cache_path(raw: &str) -> Option<String> {
   let t = raw.trim();
   if t.is_empty() {
@@ -4736,18 +4854,7 @@ fn resolve_media_cache_path(raw: &str) -> Option<String> {
     .ok()
     .and_then(|g| g.as_ref().and_then(|w| w.upgrade()))
     .map(|c| c.app_data_dir.clone())?;
-  let mut dirs: Vec<PathBuf> = Vec::new();
-  if let Ok(raw_prefs) = std::fs::read_to_string(data_dir.join("media_cache_prefs.json")) {
-    if let Ok(v) = serde_json::from_str::<Value>(&raw_prefs) {
-      if let Some(d) = v.get("customDir").and_then(Value::as_str) {
-        let d = d.trim();
-        if !d.is_empty() {
-          dirs.push(PathBuf::from(d));
-        }
-      }
-    }
-  }
-  dirs.push(data_dir.join("media_cache"));
+  let dirs = media_cache_dirs_cached(&data_dir);
   for d in dirs {
     let full = d.join(&candidate);
     if full.is_file() {
@@ -4786,17 +4893,15 @@ fn data_url_image_to_file(url: &str) -> Option<String> {
     return None;
   }
   let pstr = path.to_string_lossy().to_string();
-  if let Ok(mut g) = MEDIA_URL_LOCAL.lock() {
-    g.get_or_insert_with(HashMap::new).insert(url.to_string(), pstr.clone());
-  }
+  media_url_local_insert(url, pstr.clone());
   Some(pstr)
 }
 
-/// V1.1.17（第 1–4 项）：聊天气泡图片缩略图（微信级内存治理）
+/// V1.1.18（第 1–4 项）：聊天气泡图片缩略图（微信级内存治理）
 /// 1) 优先读磁盘 480px 小 .jpg（零原图解码）；2) 缺图时后台限并发（≤2 路）异步解码生成；3) 内存按张 LRU 淘汰。
 /// 用户真机实测：4 张 5.2MB 的高清 PNG 解码成 RGBA 后常驻内存 ≈ 200MB；缩到 480px 后仅几十 KB/张。
-const MEDIA_IMG_CACHE_MAX: usize = 36;
-const MEDIA_THUMB_MAX_EDGE: u32 = 480;
+const MEDIA_IMG_CACHE_MAX: usize = 18;
+const MEDIA_THUMB_MAX_EDGE: u32 = 360;
 
 fn decode_scaled_image(path: &str, max_edge: u32) -> Option<image::RgbaImage> {
   let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
@@ -4864,6 +4969,8 @@ fn thumb_disk_path(orig: &str) -> Option<PathBuf> {
   std::hash::Hash::hash(&fname, &mut hasher);
   std::hash::Hash::hash(&mtime, &mut hasher);
   std::hash::Hash::hash(&md.len(), &mut hasher);
+  // V1.1.18（A3）：把缩略图边长纳入 key，旧的 480px 缓存自动换代成 360px 小图。
+  std::hash::Hash::hash(&MEDIA_THUMB_MAX_EDGE, &mut hasher);
   let key = format!("t{:x}.jpg", std::hash::Hasher::finish(&hasher));
   Some(thumbs_dir()?.join(key))
 }
@@ -4883,7 +4990,7 @@ static THUMB_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 static THUMB_DONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static THUMB_REFRESH_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// V1.1.17（第 2 项）：缺缩略图时派后台线程（同时最多 2 路）解码缩放 → 写磁盘 .jpg → 完成后通知 UI 刷入。
+/// V1.1.18（第 2 项）：缺缩略图时派后台线程（同时最多 2 路）解码缩放 → 写磁盘 .jpg → 完成后通知 UI 刷入。
 fn enqueue_thumb_decode(orig: String, dest: PathBuf) {
   {
     let mut g = THUMB_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
@@ -4899,22 +5006,24 @@ fn enqueue_thumb_decode(orig: String, dest: PathBuf) {
 fn pump_thumb_workers() {
   use std::sync::atomic::Ordering;
   loop {
-    if THUMB_ACTIVE.load(Ordering::SeqCst) >= 2 {
+    if THUMB_ACTIVE.load(Ordering::SeqCst) >= 1 {
       break;
     }
     let next = THUMB_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     let Some((orig, dest)) = next else { break };
     THUMB_ACTIVE.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
-      // 解码 → 等比缩到最长边 480px → 编码 JPEG（quality 80）→ 写盘；临时 RGBA 缓冲在函数结束时立刻释放
+      // 解码 → 等比缩到最长边 360px → 转 RGB8 后编码 JPEG（quality 80）→ 写盘；临时 RGBA 缓冲立刻释放
       if let Some(rgba) = decode_scaled_image(&orig, MEDIA_THUMB_MAX_EDGE) {
         if let Some(parent) = dest.parent() {
           let _ = std::fs::create_dir_all(parent);
         }
         let mut out: Vec<u8> = Vec::new();
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
-        let dynimg = image::DynamicImage::ImageRgba8(rgba);
-        if enc.encode_image(&dynimg).is_ok() && !out.is_empty() {
+        // V1.1.18（A3）：JpegEncoder 不支持 RGBA8（旧代码 encode_image(ImageRgba8) 必报错 → .jpg 静默写盘失败）。
+        // 必须先转 RGB8 再编码，确保缩略图真的落盘到 media_cache/thumbs/。
+        let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+        if enc.encode_image(&rgb).is_ok() && !out.is_empty() {
           let _ = std::fs::write(&dest, &out);
         }
       }
@@ -4923,6 +5032,8 @@ fn pump_thumb_workers() {
         set.remove(&orig);
       }
       THUMB_DONE_GEN.fetch_add(1, Ordering::SeqCst);
+      // V1.1.18（A3）：每批压缩完退回空闲工作集。
+      trim_working_set();
       schedule_thumb_ui_refresh();
       pump_thumb_workers();
     });
@@ -4945,6 +5056,8 @@ fn schedule_thumb_ui_refresh() {
       last = now;
     }
     THUMB_REFRESH_RUNNING.store(false, Ordering::SeqCst);
+    // V1.1.18（A3）：后台轮询完 → 退回空闲工作集再刷 UI。
+    trim_working_set();
     refresh_from_any_thread();
   });
 }
@@ -4955,7 +5068,7 @@ fn lru_insert_media(h: &mut UiHandles, key: &str, img: slint::Image) {
   }
   h.media_order.push_back(key.to_string());
   h.media_imgs.insert(key.to_string(), img);
-  // V1.1.17（第 3 项）：按访问顺序真正淘汰最旧 1 张，绝不再整表 .clear()
+  // V1.1.18（第 3 项）：按访问顺序真正淘汰最旧 1 张，绝不再整表 .clear()
   while h.media_order.len() > MEDIA_IMG_CACHE_MAX {
     if let Some(old) = h.media_order.pop_front() {
       h.media_imgs.remove(&old);
@@ -4963,7 +5076,7 @@ fn lru_insert_media(h: &mut UiHandles, key: &str, img: slint::Image) {
   }
 }
 
-/// V1.1.17（第 1–3 项）：取缩略图 —— 内存 LRU → 磁盘 480px .jpg → 后台异步生成；缺图先返回空占位，绝不阻塞主线程解码原图。
+/// V1.1.18（第 1–3 项）：取缩略图 —— 内存 LRU → 磁盘 480px .jpg → 后台异步生成；缺图先返回空占位，绝不阻塞主线程解码原图。
 fn media_image(h: &mut UiHandles, path: &str) -> slint::Image {
   if path.is_empty() {
     return slint::Image::default();
@@ -4992,7 +5105,7 @@ fn media_image(h: &mut UiHandles, path: &str) -> slint::Image {
   slint::Image::default()
 }
 
-/// V1.1.17（第 4 项）：Windows 主动回收空闲工作集 —— 任务管理器内存数字立刻回落（kernel32，无需新 crate）。
+/// V1.1.18（第 4 项）：Windows 主动回收空闲工作集 —— 任务管理器内存数字立刻回落（kernel32，无需新 crate）。
 #[cfg(windows)]
 pub fn trim_working_set() {
   #[link(name = "kernel32")]
@@ -5056,7 +5169,7 @@ pub fn release_media_image_cache() {
       }
     }
   });
-  // V1.1.17（第 4 项）：释放缩略图后立刻回收空闲工作集
+  // V1.1.18（第 4 项）：释放缩略图后立刻回收空闲工作集
   trim_working_set();
 }
 
@@ -5284,10 +5397,8 @@ fn build_slot_messages(
         let mut local = media_fields[mi].3.clone();
         let url0 = media_fields[mi].5.split('\u{1}').next().unwrap_or("").to_string();
         if local.is_empty() {
-          if let Some(map) = MEDIA_URL_LOCAL.lock().ok().and_then(|g| g.clone()) {
-            if let Some(p) = map.get(&url0) {
-              local = p.clone();
-            }
+          if let Some(p) = media_url_local_get(&url0) {
+            local = p;
           }
         }
         // V1.1.6：Cue 图片（data:image/...;base64）落盘后直接内联渲染，不再停在灰占位框
@@ -5299,11 +5410,7 @@ fn build_slot_messages(
         if !local.is_empty() && Path::new(&local).exists() {
           media_img_list[mi] = media_image(h, &local);
         } else if local.is_empty() && (url0.starts_with("http://") || url0.starts_with("https://")) {
-          let first = MEDIA_FETCH_TRIED
-            .lock()
-            .ok()
-            .map(|mut g| g.get_or_insert_with(HashSet::new).insert(url0.clone()))
-            .unwrap_or(false);
+          let first = media_fetch_tried_insert(&url0);
           if first {
             let name = media_fields[mi].1.clone();
             let pid = if kind == 'a' { a.clone() } else { String::new() };
@@ -5331,11 +5438,7 @@ fn build_slot_messages(
       }
       let url0 = media_fields[mi].5.split('\u{1}').next().unwrap_or("").to_string();
       if url0.starts_with("http://") || url0.starts_with("https://") {
-        let first = MEDIA_FETCH_TRIED
-          .lock()
-          .ok()
-          .map(|mut g| g.get_or_insert_with(HashSet::new).insert(url0.clone()))
-          .unwrap_or(false);
+        let first = media_fetch_tried_insert(&url0);
         if first {
           let name = media_fields[mi].1.clone();
           let pid = if kind == 'a' { a.clone() } else { String::new() };
@@ -6098,7 +6201,7 @@ fn setup_sections_for(st: &AppState, is_sync: bool) -> (Vec<NavItem>, String) {
       id: SharedString::from(id.to_string()),
       label: SharedString::from(label.to_string()),
       active: active_id.as_str() == *id,
-      // V1.1.17（第 18 项）：7 个苹果风极简线框图标（齿轮 / 太阳 / 显示器 / 手机 / 指南针 / 闪电 / 下载）
+      // V1.1.18（第 18 项）：7 个苹果风极简线框图标（齿轮 / 太阳 / 显示器 / 手机 / 指南针 / 闪电 / 下载）
       glyph: SharedString::from(match *id {
         "general" => "\u{E713}",
         "appearance" => "\u{E706}",
@@ -6418,7 +6521,7 @@ fn slot_maximize_to_single(ctx: &Arc<AppCtx>, s: usize) {
   refresh_now(ctx);
 }
 
-/// V1.1.17（第 15 项）：分屏格顶栏「···」更多操作菜单 —— 有账号时与左侧头像右键菜单 **完全一致**（打开协议聊天 /
+/// V1.1.18（第 15 项）：分屏格顶栏「···」更多操作菜单 —— 有账号时与左侧头像右键菜单 **完全一致**（打开协议聊天 /
 /// 打开网页指纹浏览器 / 切到网页模式 / 刷新收件箱 / 编辑账号 / 重命名 / 换新指纹 / 复制 Cookie / 置顶 / 移除该账号），
 /// 分屏下底部再追加「最大化到单屏」「关闭该格」；空格子才显示新建/选号菜单。
 fn open_slot_menu(ctx: &Arc<AppCtx>, slot: usize, x: f32, y: f32) {
@@ -6709,6 +6812,21 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       }
     }
     let atts_sig = sig_atts(&atts);
+    // V1.1.18（C10）：邮箱写信 / 回复弹窗里的附件标签模型
+    let compose_atts_v: Vec<AttItem> = st
+      .mail_compose_atts
+      .iter()
+      .enumerate()
+      .map(|(i, a)| AttItem {
+        id: SharedString::from(a.id.clone()),
+        slot: i as i32,
+        name: SharedString::from(a.name.clone()),
+        size: SharedString::from(format_bytes(a.size)),
+        kind: SharedString::from(a.kind.clone()),
+        reading: false,
+      })
+      .collect();
+    let compose_atts_sig = sig_atts(&compose_atts_v);
     // 弹层
     let menu_kind = st.menu.kind;
     let menu_x = st.menu.x;
@@ -6900,13 +7018,15 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     let menu_wide = st.menu.wide;
     let lang_en = snap.pointer("/settings/language").and_then(Value::as_str).map(|l| l.starts_with("en")).unwrap_or(false);
     let wait_input_s = st.wait_input.clone();
-    let pool_title = if dlg_kind == 7 { st.dlg.title.clone() } else { String::new() };
+    let pool_editing = !st.pool_edit_id.trim().is_empty();
+    let pool_title = if pool_editing { st.dlg.title.clone() } else { String::new() };
+    let pool_nodes_items: Vec<DlgItem> = if pool_editing { st.dlg.items.clone() } else { Vec::new() };
     let pool_test_text = st.pool_test_text.clone();
     let pf = |k: &str| st.pool_edit_fields.get(k).cloned().unwrap_or_default();
     let (pool_name, pool_tz, pool_sub, pool_manual, pool_bind) = (pf("name"), pf("timezone"), pf("subUrl"), pf("manual"), pf("bind"));
     let pt = |k: &str, d: bool| st.pool_edit_toggles.get(k).copied().unwrap_or(d);
     let (pool_bypass, pool_rotate, pool_ipv6) = (pt("bypassTun", true), pt("dynamicRotating", false), pt("enableIpv6", false));
-    // V1.1.17（第 17 项）：编辑代理池页 —— 统计行 + 绑定账号勾选列表（蓝圆勾选 + 账号名 + 右平台名）
+    // V1.1.18（第 17 项）：编辑代理池页 —— 统计行 + 绑定账号勾选列表（蓝圆勾选 + 账号名 + 右平台名）
     let pool_enabled_cnt = st.dlg.items.iter().filter(|x| x.checked).count();
     let pool_stats_txt = format!("共 {} 个节点，已启用 {} 个 · 单池运行时最多同时启用前 64 个节点", st.dlg.items.len(), pool_enabled_cnt);
     let bind_set: HashSet<String> = pool_bind
@@ -6915,7 +7035,7 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       .filter(|x| !x.is_empty())
       .collect();
     let mut pool_bind_items: Vec<DlgItem> = Vec::new();
-    if dlg_kind == 7 {
+    if pool_editing {
       if let Some(accs) = snap.get("accounts").and_then(Value::as_array) {
         for a in accs {
           let pid_a = jstr(a, "providerId").to_string();
@@ -6992,6 +7112,20 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
       .and_then(|v| v.get("dir").and_then(Value::as_str).map(|s| s.to_string()))
       .unwrap_or_default();
+    // V1.1.18（B7）：协议缓存多选状态（在 drop(st) 前快照）
+    let cache_selected_v = st.cache_selected.clone();
+    let cache_visible: Vec<&Value> = cache_files_v
+      .iter()
+      .filter(|it| cache_filter_s == "all" || jstr(it, "category") == cache_filter_s.as_str())
+      .collect();
+    let cache_sel_count_v = cache_visible
+      .iter()
+      .filter(|it| cache_selected_v.contains(jstr(it, "filename")))
+      .count() as i32;
+    let cache_all_checked_v = !cache_visible.is_empty()
+      && cache_visible
+        .iter()
+        .all(|it| cache_selected_v.contains(jstr(it, "filename")));
     drop(st);
 
     // ===== 应用到 UI（带签名 diff，未变化绝不重建 VecModel）=====
@@ -7002,13 +7136,15 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     let app = ui.global::<App>();
     app.set_cache_filter(SharedString::from(cache_filter_s.clone()));
     if dlg_kind == 14 || !cache_files_v.is_empty() {
-      // V1.1.17（第 1 项）：磁盘缩略图完成后也触发一次重建，让弹窗里的缩略图自动刷入
+      // V1.1.18（第 1 项）：磁盘缩略图完成后也触发一次重建，让弹窗里的缩略图自动刷入
       let mut csig = format!("{}:{}:{}:t{}", cache_filter_s, cache_files_v.len(), cache_dir_s, THUMB_DONE_GEN.load(std::sync::atomic::Ordering::SeqCst));
       for it in &cache_files_v {
         csig.push(',');
         csig.push_str(jstr(it, "filename"));
         csig.push(':');
         csig.push_str(&it.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0).to_string());
+        // V1.1.18（B7）：勾选态也进签名，点选后立刻重建列表模型
+        csig.push(if cache_selected_v.contains(jstr(it, "filename")) { '#' } else { '.' });
       }
       if h.cache_sig != csig {
         h.cache_sig = csig;
@@ -7026,11 +7162,19 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
             .map(|e| e.to_ascii_uppercase())
             .unwrap_or_else(|| fname.rsplit_once('.').map(|(_, e)| e.to_ascii_uppercase()).unwrap_or_default());
           let size = it.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
+          let modified_ms = it.get("modifiedMs").and_then(Value::as_u64).unwrap_or(0);
+          let date_s = format_cache_date_time(modified_ms);
+          let sub_txt = if date_s.is_empty() {
+            format!("{} · {}", cache_cat_label(&cat), format_bytes(size))
+          } else {
+            format!("{} · {} · {}", cache_cat_label(&cat), format_bytes(size), date_s)
+          };
+          let checked = cache_selected_v.contains(&fname);
           let mut img = slint::Image::default();
           let mut has_img = false;
           if cat == "image" && img_budget > 0 && !cache_dir_s.is_empty() {
             let path = std::path::Path::new(&cache_dir_s).join(&fname);
-            // V1.1.17（第 1–2 项）：协议缓存管理弹窗缩略图同样优先读磁盘 480px 小 .jpg，缺图后台异步生成
+            // V1.1.18（第 1–2 项）：协议缓存管理弹窗缩略图同样优先读磁盘 360px 小 .jpg，缺图后台异步生成
             if path.is_file() {
               img = media_image(h, &path.to_string_lossy());
               if img.size().width > 0 {
@@ -7042,18 +7186,22 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
           items.push(CacheItem {
             filename: SharedString::from(fname.clone()),
             label: SharedString::from(fname),
-            sub: SharedString::from(format!("{} · {}", cache_cat_label(&cat), format_bytes(size))),
+            sub: SharedString::from(sub_txt),
             ext: SharedString::from(ext.clone()),
             badge: SharedString::from(if ext.is_empty() { "FILE".to_string() } else { ext.chars().take(4).collect::<String>() }),
             category: SharedString::from(cat),
             has_img,
             img,
+            checked,
           });
         }
         h.cache_items = items;
         app.set_cache_items(ModelRc::new(VecModel::from(h.cache_items.clone())));
       }
     }
+    // V1.1.18（B7）：多选计数 / 全选状态
+    app.set_cache_sel_count(cache_sel_count_v);
+    app.set_cache_all_checked(cache_all_checked_v);
     app.set_sync_on(slint::ModelRc::new(slint::VecModel::from(sync_on_v)));
     app.set_layout_mode(layout_mode);
     app.set_split_ratio(split_ratio);
@@ -7068,6 +7216,10 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     if h.atts_sig != format!("{:x}", atts_sig) {
       h.atts_sig = format!("{:x}", atts_sig);
       app.set_attachments(ModelRc::new(VecModel::from(atts)));
+    }
+    if h.mail_compose_atts_sig != format!("{:x}", compose_atts_sig) {
+      h.mail_compose_atts_sig = format!("{:x}", compose_atts_sig);
+      app.set_mail_compose_atts(ModelRc::new(VecModel::from(compose_atts_v)));
     }
     app.set_chat_rev(app.get_chat_rev().wrapping_add(1));
     // V1.1.16（第 8 项）：轻量签名跳过 —— 内容没变就不重建 VecModel
@@ -7199,6 +7351,19 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       let app_g0 = ui.global::<App>();
       app_g0.set_pool_stats(SharedString::from(pool_stats_txt));
       app_g0.set_pool_bind_list(ModelRc::new(VecModel::from(pool_bind_items)));
+      // V1.1.18（D15）：代理池编辑页在设置右半边原位渲染 —— App 全局属性同步
+      app_g0.set_pool_editing(pool_editing);
+      app_g0.set_pool_nodes(ModelRc::new(VecModel::from(pool_nodes_items)));
+      app_g0.set_pool_title(SharedString::from(pool_title.clone()));
+      app_g0.set_pool_name(SharedString::from(pool_name.clone()));
+      app_g0.set_pool_tz(SharedString::from(pool_tz.clone()));
+      app_g0.set_pool_sub(SharedString::from(pool_sub.clone()));
+      app_g0.set_pool_manual(SharedString::from(pool_manual.clone()));
+      app_g0.set_pool_bind(SharedString::from(pool_bind.clone()));
+      app_g0.set_pool_bypass_tun(pool_bypass);
+      app_g0.set_pool_rotate(pool_rotate);
+      app_g0.set_pool_ipv6(pool_ipv6);
+      app_g0.set_pool_test_text(SharedString::from(pool_test_text.clone()));
     }
     ui.set_pool_bypass_tun(pool_bypass);
     ui.set_pool_rotate(pool_rotate);
@@ -7431,7 +7596,7 @@ fn push_v115_props(ui: &MainWindow, st: &AppState, snap: &Value) {
   app_g.set_cf_url(SharedString::from(cf_url_val));
   app_g.set_cf_pass(SharedString::from(cf_pass_val));
   let cf = snap.get("cfSyncStatus").cloned().unwrap_or(Value::Null);
-  // V1.1.17（第 16 项）：同步页顶部连接状态（已连接（实时推送中）/ 连接中… / 未连接）
+  // V1.1.18（第 16 项）：同步页顶部连接状态（已连接（实时推送中）/ 连接中… / 未连接）
   app_g.set_cf_connected(jb(&cf, "connected"));
   app_g.set_cf_connecting(jb(&cf, "connecting"));
   app_g.set_cf_enabled(jb(&cf, "enabled"));
@@ -9638,14 +9803,21 @@ fn open_pool_editor(ctx: &Arc<AppCtx>, pool_id: &str) {
   st.pool_edit_nodes = nodes;
   st.pool_edit_query.clear();
   st.pool_edit_testing = false;
+  // V1.1.18（D15）：不再弹独立「套娃」对话框 —— 在 设置 → 代理池 右半边原位切换编辑页。
+  // st.dlg 仅作为节点列表 / 提示文字的数据容器（kind 0 = 不渲染弹窗层）。
   st.dlg = DialogState {
-    kind: 7,
+    kind: 0,
     title: if pool_id.is_empty() { "新建代理池".to_string() } else { format!("编辑代理池 · {name0}") },
     hint: format!("共 {node_count} 个节点 · 单池运行时最多同时启用前 64 个节点"),
     items,
     ..Default::default()
   };
   st.dlg_action = DlgAction::PoolEditor(pool_id.to_string());
+  st.setup_section = "proxy".to_string();
+  if st.rail != 3 {
+    st.prev_rail = st.rail;
+  }
+  st.rail = 3;
   drop(st);
   refresh_now(ctx);
 }
@@ -9775,6 +9947,23 @@ fn format_pool_test_results(arr: &[Value]) -> (Vec<String>, String, HashMap<Stri
   (lines, summary, sub_map)
 }
 
+/// V1.1.18（A2）：立即取消正在进行的代理池 / 节点测速 —— 杀光全部临时 sing-box.exe（后台只留 1 个主进程）。
+/// 在关闭设置页、离开代理池栏目、关闭/返回代理池编辑页时调用。
+pub fn cancel_proxy_pool_tests(ctx: &Arc<AppCtx>) {
+  alan_core::cancel_singbox_node_tests();
+  let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+  st.pool_test_gen = st.pool_test_gen.wrapping_add(1);
+  st.pool_edit_testing = false;
+  if !st.pool_testing_id.is_empty() {
+    let id = st.pool_testing_id.clone();
+    st.pool_testing_id.clear();
+    st.pool_test_result.insert(id, "已取消测速".to_string());
+  }
+  if !st.pool_edit_id.trim().is_empty() {
+    st.dlg.hint = "已取消测速".to_string();
+  }
+}
+
 /// V1.1.10：统一发起代理池测速（修正 providerId 必须合法；之前传空串 / 池 id 直接被后端拒绝 → 看起来没测速）。
 fn start_pool_test_run(
   ctx: &Arc<AppCtx>,
@@ -9790,15 +9979,18 @@ fn start_pool_test_run(
     toast(ctx, "请先填写手动节点或拉取订阅节点后再测速");
     return;
   }
+  let my_gen; 
   {
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     // V1.1.14：就地反馈 —— 只在被测的那个池子行内显示「正在测速…」，不再写全局孤立状态行
     st.pool_test_text.clear();
+    st.pool_test_gen = st.pool_test_gen.wrapping_add(1);
+    my_gen = st.pool_test_gen;
     st.pool_testing_id = pool_id.trim().to_string();
     if !pool_id.trim().is_empty() {
       st.pool_test_result.insert(pool_id.trim().to_string(), "正在测速…".to_string());
     }
-    if from_editor && st.dlg.kind == 7 {
+    if from_editor && !st.pool_edit_id.trim().is_empty() {
       st.dlg.hint = "测速中…".to_string();
       st.pool_edit_testing = true;
     }
@@ -9818,6 +10010,10 @@ fn start_pool_test_run(
       "enable_ipv6": ipv6
     }),
     move |ctx, res| {
+      // V1.1.18（A2）：已被取消 / 被新一次测速取代 → 丢弃过期回调。
+      if ctx.state.lock().unwrap_or_else(|e| e.into_inner()).pool_test_gen != my_gen {
+        return;
+      }
       match res {
         Ok(v) => {
           let arr = v
@@ -9862,7 +10058,7 @@ fn start_pool_test_run(
               };
               st.pool_test_result.insert(pool_id.trim().to_string(), short);
             }
-            if from_editor && st.dlg.kind == 7 {
+            if from_editor && !st.pool_edit_id.trim().is_empty() {
               st.dlg.hint = summary.clone();
               let n_nodes = st.pool_edit_nodes.len().min(st.dlg.items.len());
               for i in 0..n_nodes {
@@ -9915,7 +10111,7 @@ fn start_pool_test_run(
                 format!("测速失败：{}", msg.chars().take(36).collect::<String>()),
               );
             }
-            if from_editor && st.dlg.kind == 7 {
+            if from_editor && !st.pool_edit_id.trim().is_empty() {
               st.dlg.hint = msg.clone();
             }
             st.setup_status = msg.clone();
@@ -11127,6 +11323,8 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_pool_cancel(move || {
+      // V1.1.18（A2）：返回代理池列表 → 立即取消未完成测速。
+      cancel_proxy_pool_tests(&ctx);
       let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       st.pool_edit_id.clear();
       drop(st);
@@ -11159,11 +11357,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       // 只要气泡里已经显示出来，点开大图就一定能加载原图，不再误弹「图片尚未缓存到本机」。
       let mut path = resolve_media_cache_path(&local_s).unwrap_or_default();
       if path.is_empty() && !real_url.is_empty() {
-        if let Some(map) = MEDIA_URL_LOCAL.lock().ok().and_then(|g| g.clone()) {
-          if let Some(p) = map.get(&real_url) {
-            if Path::new(p).is_file() {
-              path = p.clone();
-            }
+        if let Some(p) = media_url_local_get(&real_url) {
+          if Path::new(&p).is_file() {
+            path = p;
           }
         }
       }
@@ -11480,7 +11676,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               st.dlg = DialogState::default();
               st.dlg_action = DlgAction::None;
               st.xd_poll_gen += 1;
-              toast_on_ui(ctx, "小豆登录成功");
+              toast_locked(&mut st, "小豆登录成功");
             }
             Err(e) => {
               let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -11525,7 +11721,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
               st.dlg = DialogState::default();
               st.dlg_action = DlgAction::None;
-              toast_on_ui(ctx, "小豆 Cookie 已导入并登录");
+              toast_locked(&mut st, "小豆 Cookie 已导入并登录");
             }
             Err(e) => {
               ctx.state.lock().unwrap_or_else(|e| e.into_inner()).xd_status = format!("导入失败：{}", e.chars().take(120).collect::<String>());
@@ -12190,11 +12386,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       // ① 本地缓存：local 解析回缓存目录（纯文件名拼回 media_cache）；否则看后台缓存表 MEDIA_URL_LOCAL
       let mut cached: Option<String> = resolve_media_cache_path(&local_s);
       if cached.is_none() && !real_url.is_empty() {
-        if let Some(map) = MEDIA_URL_LOCAL.lock().ok().and_then(|g| g.clone()) {
-          if let Some(p) = map.get(&real_url) {
-            if Path::new(p).is_file() {
-              cached = Some(p.clone());
-            }
+        if let Some(p) = media_url_local_get(&real_url) {
+          if Path::new(&p).is_file() {
+            cached = Some(p);
           }
         }
       }
@@ -12965,6 +13159,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       st.mail_compose_status.clear();
       st.mail_compose_parent.clear();
       st.mail_compose_busy = false;
+      st.mail_compose_atts.clear();
       drop(st);
       refresh_now(&ctx);
     });
@@ -12982,6 +13177,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       st.mail_compose_status.clear();
       st.mail_compose_parent = m.message_id.clone();
       st.mail_compose_busy = false;
+      st.mail_compose_atts.clear();
       drop(st);
       refresh_now(&ctx);
     });
@@ -12989,7 +13185,78 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_mail_compose_close(move || {
-      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_compose_open = false;
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      st.mail_compose_open = false;
+      st.mail_compose_atts.clear();
+      drop(st);
+      refresh_now(&ctx);
+    });
+  }
+  {
+    // V1.1.18（C10）：邮箱左下角「+」→ 文件选择器；选中文件变为可移除的附件标签，随 OWA CreateItem 发出
+    let ctx = Arc::clone(ctx);
+    ui.on_mail_pick_attachment(move || {
+      let picked = crate::win32_frame::pick_file_path(
+        "选择要添加的邮件附件",
+        &[
+          ("所有文件", "*.*"),
+          ("图片", "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp"),
+          ("文档", "*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.txt;*.md;*.csv"),
+        ],
+      );
+      let Some(path) = picked else { return };
+      let (read_atts, skipped) = read_files_as_attachments(vec![PathBuf::from(path)]);
+      let Some(mut a) = read_atts.into_iter().next() else {
+        toast(&ctx, skipped.first().map(|s| s.as_str()).unwrap_or("读取附件失败"));
+        return;
+      };
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      if st.mail_compose_atts.len() >= 8 {
+        drop(st);
+        toast(&ctx, "最多添加 8 个附件");
+        return;
+      }
+      a.id = format!("matt-{}-{}", now_ms(), st.mail_compose_atts.len());
+      st.mail_compose_atts.push(a);
+      if !st.mail_compose_open {
+        st.mail_compose_open = true;
+        st.mail_compose_status.clear();
+        st.mail_compose_busy = false;
+        let sel = st
+          .mail_summaries
+          .iter()
+          .find(|m| m.uid == st.mail_selected && st.mail_selected > 0)
+          .cloned();
+        if let Some(m) = sel {
+          st.mail_compose_to = m.from_addr.clone();
+          st.mail_compose_subject = if m.subject.to_lowercase().starts_with("re:") {
+            m.subject.clone()
+          } else {
+            format!("Re: {}", m.subject)
+          };
+          st.mail_compose_body.clear();
+          st.mail_compose_parent = m.message_id.clone();
+        } else {
+          st.mail_compose_to.clear();
+          st.mail_compose_subject.clear();
+          st.mail_compose_body.clear();
+          st.mail_compose_parent.clear();
+        }
+      }
+      drop(st);
+      if let Some(s) = skipped.first() {
+        toast(&ctx, s);
+      }
+      refresh_now(&ctx);
+    });
+  }
+  {
+    let ctx = Arc::clone(ctx);
+    ui.on_mail_compose_remove_att(move |id| {
+      let id = id.to_string();
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      st.mail_compose_atts.retain(|a| a.id != id);
+      drop(st);
       refresh_now(&ctx);
     });
   }
@@ -13010,27 +13277,37 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_mail_compose_send(move || {
-      let (acc_id, to, subject, body, parent) = {
+      let (acc_id, to, subject, body, parent, atts) = {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.mail_compose_busy {
           return;
         }
         st.mail_compose_busy = true;
-        st.mail_compose_status = "正在通过独立代理 SMTP 发送…".to_string();
+        st.mail_compose_status = "正在发送…".to_string();
         drop(st);
         refresh_now(&ctx);
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let atts: Vec<mailbox::MailAttachmentInput> = st
+          .mail_compose_atts
+          .iter()
+          .map(|a| mailbox::MailAttachmentInput {
+            name: a.name.clone(),
+            mime_type: a.mime.split(",inline").next().unwrap_or(&a.mime).to_string(),
+            data_base64: a.data_base64.clone(),
+          })
+          .collect();
         (
           st.mail_active.clone(),
           st.mail_compose_to.clone(),
           st.mail_compose_subject.clone(),
           st.mail_compose_body.clone(),
           st.mail_compose_parent.clone(),
+          atts,
         )
       };
       let ctx2 = Arc::clone(&ctx);
       ctx.rt.spawn(async move {
-        let res = mailbox::send_mail(&acc_id, &to, &subject, &body, if parent.is_empty() { None } else { Some(parent.as_str()) }).await;
+        let res = mailbox::send_mail(&acc_id, &to, &subject, &body, if parent.is_empty() { None } else { Some(parent.as_str()) }, &atts).await;
         let _ = slint::invoke_from_event_loop(move || {
           let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
           st.mail_compose_busy = false;
@@ -13038,6 +13315,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
             Ok(()) => {
               st.mail_compose_open = false;
               st.mail_compose_status.clear();
+              st.mail_compose_atts.clear();
               drop(st);
               toast(&ctx2, "邮件已发送");
             }
@@ -13339,7 +13617,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_mail_quick_field(move |t| {
       ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_quick_draft = t.to_string();
-      // V1.1.17（第 7 项）：立刻回写 App.mail-quick-text，placeholder 绑定同一来源绝不再与输入文字重合
+      // V1.1.18（第 7 项）：立刻回写 App.mail-quick-text，placeholder 绑定同一来源绝不再与输入文字重合
       let tv = t.clone();
       UI.with(|c| {
         if let Some(ui) = c.borrow().as_ref().and_then(|h| h.ui.upgrade()) {
@@ -13407,7 +13685,23 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       refresh_now(&ctx);
       let ctx2 = Arc::clone(&ctx);
       ctx.rt.spawn(async move {
-        let res = mailbox::send_mail(&acc_id, &to, &subject, &body, if parent.is_empty() { None } else { Some(parent.as_str()) }).await;
+        // V1.1.18（C10）：快速输入框发送时，若写信弹窗开着也带上已选附件
+        let atts: Vec<mailbox::MailAttachmentInput> = {
+          let st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
+          if compose_open {
+            st.mail_compose_atts
+              .iter()
+              .map(|a| mailbox::MailAttachmentInput {
+                name: a.name.clone(),
+                mime_type: a.mime.split(",inline").next().unwrap_or(&a.mime).to_string(),
+                data_base64: a.data_base64.clone(),
+              })
+              .collect()
+          } else {
+            Vec::new()
+          }
+        };
+        let res = mailbox::send_mail(&acc_id, &to, &subject, &body, if parent.is_empty() { None } else { Some(parent.as_str()) }, &atts).await;
         let _ = slint::invoke_from_event_loop(move || {
           let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
           st.mail_compose_busy = false;
@@ -13766,6 +14060,8 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_setup_close(move || {
       click_log("setup-close", "");
+      // V1.1.18（A2）：关闭设置 / 同步页时立即取消未完成的测速并杀光临时 sing-box.exe。
+      cancel_proxy_pool_tests(&ctx);
       let ui_now = UI.with(|c| c.borrow().as_ref().and_then(|h| h.ui.upgrade()));
       let size_before = ui_now.as_ref().map(|u| u.window().size());
       let was_maximized = ui_now.as_ref().map(|u| u.window().is_maximized()).unwrap_or(false);
@@ -13790,6 +14086,14 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_setup_section_clicked(move |id| {
+      let prev_section = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.setup_section.clone()
+      };
+      // V1.1.18（A2）：离开代理池栏目 → 立即取消未完成的测速。
+      if prev_section == "pool" && id.as_str() != "pool" {
+        cancel_proxy_pool_tests(&ctx);
+      }
       {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.setup_section = id.to_string();
@@ -14203,10 +14507,11 @@ fn open_quick_add_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
   let mut grp = menu_item("发起多 AI 群聊", "qa:new-group", "\u{E716}", false);
   grp.icon = SharedString::from("group");
   items.push(grp);
-  let mut mo = menu_item("新增 Outlook 邮箱", "qa:mail-outlook", "", false);
+  // V1.1.18（E16）：邮箱入口与网页账号入口名称明确区分（避免「新增 Outlook 邮箱」/「新增 Outlook 账号」混淆）
+  let mut mo = menu_item("新增 Outlook 邮箱（收发邮件）", "qa:mail-outlook", "", false);
   mo.icon = SharedString::from("outlook");
   items.push(mo);
-  let mut mg = menu_item("新增 Gmail 邮箱", "qa:mail-gmail", "", false);
+  let mut mg = menu_item("新增 Gmail 邮箱（收发邮件）", "qa:mail-gmail", "", false);
   mg.icon = SharedString::from("gmail");
   items.push(mg);
   let (providers, hidden): (Vec<(String, String)>, HashSet<String>) = {
@@ -14240,15 +14545,16 @@ fn open_quick_add_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
     if !seen_ids.insert(pid.to_lowercase()) || !seen_names.insert(name.trim().to_lowercase()) {
       continue;
     }
-    // V1.1.14：区分「邮箱」与「网页账号」，避免「新增 Outlook 邮箱 / 新增 Outlook 账号」混淆
-    let display_name = if pid.eq_ignore_ascii_case("outlook") {
-      "Outlook 网页".to_string()
-    } else if pid.eq_ignore_ascii_case("google") || name.eq_ignore_ascii_case("Google") {
-      "Google 网页".to_string()
+    // V1.1.18（E16）：区分「邮箱」与「网页账号」——Outlook / Google 网页账号与上方邮箱入口绝不混淆
+    let lname = name.trim().to_lowercase();
+    let menu_label = if pid.eq_ignore_ascii_case("outlook") || lname.contains("outlook") {
+      "新增 Outlook 网页账号".to_string()
+    } else if pid.eq_ignore_ascii_case("google") || lname.contains("google") {
+      "新增 Google 网页账号".to_string()
     } else {
-      name
+      format!("新增 {name} 账号")
     };
-    let mut item = menu_item(&format!("新增 {display_name} 账号"), &format!("qa:add:{pid}"), "\u{E710}", false);
+    let mut item = menu_item(&menu_label, &format!("qa:add:{pid}"), "\u{E710}", false);
     item.icon = SharedString::from(pid.clone());
     items.push(item);
   }
@@ -14364,7 +14670,7 @@ fn open_dock_more_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
   };
 }
 
-/// V1.1.17（第 15 项）：左侧头像右键菜单的纯数据构建 —— 顶栏右上角「•••」直接复用同一份，绝不两套各写各的。
+/// V1.1.18（第 15 项）：左侧头像右键菜单的纯数据构建 —— 顶栏右上角「•••」直接复用同一份，绝不两套各写各的。
 fn row_menu_build(ctx: &Arc<AppCtx>, key: &str, kind: i32) -> (String, Vec<MenuItem>) {
   let mut items: Vec<MenuItem> = Vec::new();
   let mut title = String::new();
@@ -15879,6 +16185,13 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
           run_cmd(&ctx2, "check_fp_kernel_update", json!({}), move |ctx, res| match res {
             Ok(v) => {
               let avail = jb(&v, "updateAvailable");
+              // V1.1.18（E19）：把检查到的下载地址 / 资产名 / sha256 存进 setup_inputs，供「下载并安装已发现的内核更新」使用
+              {
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.setup_inputs.insert("kn_update_download_url".to_string(), jstr(&v, "downloadUrl").to_string());
+                st.setup_inputs.insert("kn_update_asset_name".to_string(), jstr(&v, "assetName").to_string());
+                st.setup_inputs.insert("kn_update_sha256".to_string(), jstr(&v, "sha256").to_string());
+              }
               let text = if avail {
                 format!(
                   "发现新内核版本：{}（当前 {}，更新包 {} · {}）",
@@ -15980,6 +16293,10 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       close_dlg(ctx);
       do_cache_delete(ctx, fname);
     }
+    DlgAction::CacheDeleteSelected(names) => {
+      close_dlg(ctx);
+      do_cache_delete_many(ctx, names);
+    }
     DlgAction::GroupRename(gid) => {
       let name = input.trim().to_string();
       close_dlg(ctx);
@@ -16019,7 +16336,8 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
         "providerId": pid, "uuid": uuid,
         "alias": alias, "proxyUrl": proxy_url, "timezone": timezone,
         "launchLang": launch_lang, "proxyPoolId": pool_id, "proxyPoolNodeId": pool_node,
-        "proxyViaRelay": false,
+        // V1.1.18（E21）：保留账号原有的「经中继代理」(proxyViaRelay) 设置，编辑其他字段不得把它冲成 false
+        "proxyViaRelay": jb(&acc, "proxyViaRelay"),
       });
       match field.as_str() {
         "alias" => { if val.is_empty() { return; } args["alias"] = json!(val); }
@@ -16381,6 +16699,8 @@ fn write_qr_png(text: &str, path: &Path) -> Result<(), String> {
 fn cache_cat_label(cat: &str) -> &'static str {
   match cat {
     "image" => "图片",
+    "video" => "视频",
+    "audio" => "音频",
     "document" => "文档",
     _ => "其他",
   }
@@ -16520,11 +16840,17 @@ fn release_cache_modal_caches(ctx: &Arc<AppCtx>) {
       }
     }
   });
-  // V1.1.17（第 4 项）：关缓存弹窗立刻回收空闲工作集
+  // V1.1.18（第 4 项）：关缓存弹窗立刻回收空闲工作集
   trim_working_set();
 }
 
 fn close_dlg(ctx: &Arc<AppCtx>) {
+  // V1.1.18（D15）：离开代理池编辑页（保存 / 取消 / 删除确认完成）时收尾：清空编辑态 + 取消未完成测速。
+  let pool_editing = !ctx.state.lock().unwrap_or_else(|e| e.into_inner()).pool_edit_id.trim().is_empty();
+  if pool_editing {
+    cancel_proxy_pool_tests(ctx);
+    ctx.state.lock().unwrap_or_else(|e| e.into_inner()).pool_edit_id.clear();
+  }
   let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   let release_cache = st.dlg.kind == 9 || st.dlg.kind == 14;
   if st.dlg.kind == 9 {
@@ -16631,7 +16957,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
       refresh_now(ctx);
       return;
     }
-    // V1.1.17（第 17 项）：编辑代理池页「绑定账号」蓝圆勾选列表 —— 勾/取消写回 bind（pid:uuid 列表）
+    // V1.1.18（第 17 项）：编辑代理池页「绑定账号」蓝圆勾选列表 —— 勾/取消写回 bind（pid:uuid 列表）
     DlgAction::PoolEditor(_) if action == "bind-toggle" => {
       let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       let key_id = id.to_string();
@@ -16651,7 +16977,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
       refresh_now(ctx);
       return;
     }
-    // V1.1.17（第 17 项）：按过滤词重选 —— 只按「节点过滤关键词」重新勾选（不影响手动节点）
+    // V1.1.18（第 17 项）：按过滤词重选 —— 只按「节点过滤关键词」重新勾选（不影响手动节点）
     DlgAction::PoolEditor(_) if action == "filter" => {
       let terms: Vec<String> = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -16683,7 +17009,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
       refresh_now(ctx);
       return;
     }
-    // V1.1.17（第 17 项）：「删除此代理池」红边按钮 → 二次确认后删除
+    // V1.1.18（第 17 项）：「删除此代理池」红边按钮 → 二次确认后删除
     DlgAction::PoolEditor(pid) if action == "delete" => {
       let pid = pid.clone();
       let name = {
@@ -17316,7 +17642,7 @@ fn add_pending_attachments(ctx: &Arc<AppCtx>, slot: usize, mut new_atts: Vec<Pen
   let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   for a in new_atts.drain(..) {
     if st.attachments[slot].len() >= 6 {
-      toast_on_ui(ctx, "最多添加 6 个附件");
+      toast_locked(&mut st, "最多添加 6 个附件");
       break;
     }
     if st.attachments[slot].iter().any(|x| x.name == a.name && x.size == a.size) {
@@ -17514,7 +17840,7 @@ fn send_message(ctx: &Arc<AppCtx>, slot: usize, text: &str) {
     let reading = st.attachments[slot].iter().any(|x| x.kind == "reading");
     if reading {
       st.pending_send[slot] = Some(text.to_string());
-      toast_on_ui(ctx, "附件读取中，读取完成后自动发送…");
+      toast_locked(&mut st, "附件读取中，读取完成后自动发送…");
       drop(st);
       refresh_now(ctx);
       return;
@@ -18518,8 +18844,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   if mob_json_open {
     r.push(srow_g("mobile", 15, "mob_json", "手机内核配置 JSON（可改后保存）", "", st.setup_inputs.get("mob_json").map(|s| s.as_str()).unwrap_or(""), false, false));
   }
-  r.push(srow_g("mobile", 7, "mob_save", "保存手机内核配置", "", "", false, false));
-  r.push(srow_g("mobile", 6, "mob_reset", "恢复默认手机内核配置", "", "", false, false));
+  // V1.1.18（D13）：底部两按钮改为紧凑并排（蓝底 保存配置 + 红边 恢复默认）
+  r.push(srow_g("mobile", 33, "mob_save", "保存配置", "恢复默认", "mob_reset", false, false));
 
   // ================= 代理池 =================
   // V1.1.8：「新建代理池」挪到列表最上面（紧凑横栏 [名称][订阅链接(可选)][+ 新建] + 全部健康检查），去掉底部大蓝条与多余「应用」；
@@ -18576,8 +18902,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.17", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.17 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.18", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.18 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
@@ -18671,7 +18997,7 @@ fn mail_filtered(st: &AppState) -> Vec<usize> {
     .iter()
     .enumerate()
     .filter(|(_, m)| {
-      // V1.1.17（第 10 项）：三个标签 = 验证码 / 收件箱 / 发件箱（按 folder 区分）
+      // V1.1.18（第 10 项）：三个标签 = 验证码 / 收件箱 / 发件箱（按 folder 区分）
       let is_sent = m.folder == "sent";
       match filter {
         "sent" => {
@@ -18713,7 +19039,7 @@ fn mail_filtered(st: &AppState) -> Vec<usize> {
   out
 }
 
-/// V1.1.17（第 11 项）：文本视觉宽度单元（全角 / 中文 / 表情 2 单元，半角 1 单元），供 Slint 端估算换行行数。
+/// V1.1.18（第 11 项）：文本视觉宽度单元（全角 / 中文 / 表情 2 单元，半角 1 单元），供 Slint 端估算换行行数。
 fn visual_units(s: &str) -> i32 {
   s.chars().map(|c| if (c as u32) >= 0x2E80 { 2 } else { 1 }).sum()
 }
@@ -18731,7 +19057,12 @@ fn build_round3_models(st: &AppState) -> R3Models {
     Vec::new()
   } else {
     let sec = active_section_id(st, false);
-    shape_setup_rows(settings_rows(st, &snap), &sec, st, true)
+    if sec == "proxy" && !st.pool_edit_id.trim().is_empty() {
+      // V1.1.18（D15）：代理池编辑页原位渲染时不再显示列表行
+      Vec::new()
+    } else {
+      shape_setup_rows(settings_rows(st, &snap), &sec, st, true)
+    }
   };
   let mut mail_accounts_v: Vec<MailAccItem> = Vec::new();
   let mut mail_unread = 0i32;
@@ -18791,7 +19122,7 @@ fn build_round3_models(st: &AppState) -> R3Models {
       unread: m.unread,
       is_sent,
       expanded: st.mail_selected > 0 && st.mail_selected == m.uid,
-      // V1.1.17（第 11 项）：自适应卡片高度用的视觉宽度单元（全角 2 / 半角 1）
+      // V1.1.18（第 11 项）：自适应卡片高度用的视觉宽度单元（全角 2 / 半角 1）
       subject_units: visual_units(&subj_txt),
       preview_units: visual_units(&sent_preview),
       body_units: visual_units(&m.body),
@@ -19355,6 +19686,86 @@ fn start_proxy_health_check(ctx: &Arc<AppCtx>) {
   });
 }
 
+/// V1.1.18（B7）：把 get_media_cache_overview 返回写入 setup_inputs（含 dir，供统计卡、打开目录、缩略图路径使用）。
+fn apply_cache_overview_locked(st: &mut AppState, v: &Value) {
+  let files = v.get("totalFiles").and_then(Value::as_u64).unwrap_or(0);
+  let bytes = v.get("totalBytes").and_then(Value::as_u64).unwrap_or(0);
+  let dir = v.get("dir").and_then(Value::as_str).unwrap_or("");
+  let max_files = v.get("maxFiles").and_then(Value::as_u64).unwrap_or(0);
+  let max_mb = v.get("maxSizeMb").and_then(Value::as_u64).unwrap_or(0);
+  st.setup_inputs.insert("cache_overview".to_string(), format!("共 {files} 个文件 · {} / 上限 {max_files} 个 · {max_mb} MB", format_bytes(bytes)));
+  st.setup_inputs.insert("cache_max_files".to_string(), max_files.to_string());
+  st.setup_inputs.insert("cache_max_mb".to_string(), max_mb.to_string());
+  st.setup_inputs.insert("cache_stats".to_string(), json!({ "files": files, "bytes": bytes, "maxFiles": max_files, "maxMb": max_mb, "dir": dir }).to_string());
+}
+
+/// V1.1.18（B7）：刷新协议缓存面板 —— 先刷统计概览（含 dir）再拉文件列表，两个一起更新。
+fn refresh_cache_panel(ctx: &Arc<AppCtx>, status_msg: Option<String>) {
+  let ctx2 = Arc::clone(ctx);
+  run_cmd(&ctx2, "get_media_cache_overview", json!({}), move |ctx, res_ov| {
+    if let Ok(v) = res_ov {
+      let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      apply_cache_overview_locked(&mut st, &v);
+    }
+    let ctx3 = Arc::clone(ctx);
+    let msg = status_msg.clone();
+    run_cmd(&ctx3, "list_media_cache_files", json!({}), move |ctx, res| match res {
+      Ok(v) => {
+        let arr = v.as_array().cloned().unwrap_or_default();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cache_files = arr.clone();
+        // 清掉已经不在列表里的勾选项
+        let names: std::collections::HashSet<String> = arr.iter().map(|it| jstr(it, "filename").to_string()).collect();
+        st.cache_selected.retain(|f| names.contains(f));
+        let status_text = msg
+          .clone()
+          .unwrap_or_else(|| format!("已加载 {} 个缓存文件", arr.len()));
+        st.setup_status = status_text;
+        st.setup_status_at = Some(Instant::now());
+        drop(st);
+        refresh_now(ctx);
+      }
+      Err(e) => {
+        set_setup_status(ctx, &format!("读取缓存列表失败：{}", e.chars().take(140).collect::<String>()));
+        refresh_now(ctx);
+      }
+    });
+  });
+}
+
+fn do_cache_delete_many(ctx: &Arc<AppCtx>, names: Vec<String>) {
+  if names.is_empty() {
+    return;
+  }
+  let count = names.len();
+  let ctx2 = Arc::clone(ctx);
+  let target: Vec<String> = names.clone();
+  run_cmd(&ctx2, "delete_media_cache_files", json!({ "filenames": target }), move |ctx, res| match res {
+    Ok(_) => {
+      {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        for f in &names {
+          st.cache_selected.remove(f);
+          if st.cache_preview_file == *f {
+            st.cache_preview_text.clear();
+            st.cache_preview_img_path = None;
+            st.cache_preview_file.clear();
+            if st.dlg.kind == 9 {
+              st.dlg = DialogState::default();
+            }
+          }
+        }
+      }
+      toast(ctx, &format!("已删除 {count} 个缓存文件"));
+      refresh_cache_panel(ctx, Some(format!("已删除 {count} 个缓存文件")));
+    }
+    Err(e) => {
+      set_setup_status(ctx, &format!("删除缓存文件失败：{}", e.chars().take(140).collect::<String>()));
+      refresh_now(ctx);
+    }
+  });
+}
+
 /// V1.1.10：确认后真正执行单个缓存文件删除
 fn do_cache_delete(ctx: &Arc<AppCtx>, fname: String) {
   let ctx2 = Arc::clone(ctx);
@@ -19363,6 +19774,7 @@ fn do_cache_delete(ctx: &Arc<AppCtx>, fname: String) {
     Ok(_) => {
       {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cache_selected.remove(&fname);
         if st.cache_preview_file == fname {
           st.cache_preview_text.clear();
           st.cache_preview_img_path = None;
@@ -19385,6 +19797,16 @@ fn do_cache_delete(ctx: &Arc<AppCtx>, fname: String) {
           drop(st);
         }
         refresh_now(ctx);
+      });
+      // V1.1.18（B7）：删除后同步刷统计概览（文件数 / 占用 / dir）
+      let ctx_ov = Arc::clone(ctx);
+      run_cmd(&ctx_ov, "get_media_cache_overview", json!({}), move |ctx, res_ov| {
+        if let Ok(v) = res_ov {
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          apply_cache_overview_locked(&mut st, &v);
+          drop(st);
+          refresh_now(ctx);
+        }
       });
       toast(ctx, "已删除该缓存文件");
     }
@@ -19446,7 +19868,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       run_cmd_snapshot(ctx, "cf_sync_stop", json!({}));
       set_setup_status(ctx, "已停止 Cloudflare 实时同步");
     }
-    // V1.1.17（第 16 项）：同步页蓝色链接「查看 Cloudflare Worker 傻瓜部署步骤」—— 一键复制可照做的部署步骤
+    // V1.1.18（第 16 项）：同步页蓝色链接「查看 Cloudflare Worker 傻瓜部署步骤」—— 一键复制可照做的部署步骤
     "cf_help" => {
       let steps = "Cloudflare Worker 傻瓜部署步骤：\n1. 打开 https://dash.cloudflare.com → Workers & Pages → Create → Create Worker，名称随意。\n2. 把仓库里的 scripts/cloudflare-sync-worker.js 全部内容粘贴进 Worker 编辑器并 Deploy。\n3. 回到 Worker 概览页，复制形如 https://helm-sync.你的子域.workers.dev 的地址。\n4. 在本页「Worker 地址」粘贴该地址，「房间加密口令」填一个至少 4 位、两台设备完全相同的口令。\n5. 点「保存并重连」，顶部显示「已连接（实时推送中）」即可；另一端设备填同一个地址和口令。\n6. 加密与解密只在本机进行（AES-256-GCM），Worker 只转发密文，看不到任何明文。";
       copy_text(steps);
@@ -20391,7 +20813,29 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       set_setup_status(ctx, "提示音设置已保存");
     }
     "kn_update_install" => {
-      run_cmd_snapshot(ctx, "install_fp_kernel_update", json!({}));
+      // V1.1.18（E19）：把上次「检查内核更新」保存的下载地址 / 资产名 / sha256 传到 install_fp_kernel_update（缺一不可，否则提示先检查更新）
+      let (dl, an, sha) = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+          st.setup_inputs.get("kn_update_download_url").cloned().unwrap_or_default(),
+          st.setup_inputs.get("kn_update_asset_name").cloned().unwrap_or_default(),
+          st.setup_inputs.get("kn_update_sha256").cloned().unwrap_or_default(),
+        )
+      };
+      if dl.trim().is_empty() || an.trim().is_empty() {
+        set_setup_status(ctx, "请先检查更新：未找到已发现的内核更新包（先点「检查内核更新」）");
+        refresh_now(ctx);
+        return;
+      }
+      run_cmd_snapshot(
+        ctx,
+        "install_fp_kernel_update",
+        json!({
+          "download_url": dl.trim(),
+          "asset_name": an.trim(),
+          "sha256": if sha.trim().is_empty() { Value::Null } else { Value::String(sha.trim().to_string()) }
+        }),
+      );
       set_setup_status(ctx, "正在下载并安装已发现的内核更新…");
     }
     "mob_load" => {
@@ -20472,17 +20916,8 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       let ctx2 = Arc::clone(ctx);
       run_cmd(&ctx2, "get_media_cache_overview", json!({}), move |ctx, res| match res {
         Ok(v) => {
-          let files = v.get("totalFiles").and_then(Value::as_u64).unwrap_or(0);
-          let bytes = v.get("totalBytes").and_then(Value::as_u64).unwrap_or(0);
-          let dir = v.get("dir").and_then(Value::as_str).unwrap_or("");
-          let max_files = v.get("maxFiles").and_then(Value::as_u64).unwrap_or(0);
-          let max_mb = v.get("maxSizeMb").and_then(Value::as_u64).unwrap_or(0);
           let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-          // V1.1.8：概览文字不再带长目录路径（长路径戳出设置弹窗右缘）；目录只放在统计卡里并有省略号
-          st.setup_inputs.insert("cache_overview".to_string(), format!("共 {files} 个文件 · {} / 上限 {max_files} 个 · {max_mb} MB", format_bytes(bytes)));
-          st.setup_inputs.insert("cache_max_files".to_string(), max_files.to_string());
-          st.setup_inputs.insert("cache_max_mb".to_string(), max_mb.to_string());
-          st.setup_inputs.insert("cache_stats".to_string(), json!({ "files": files, "bytes": bytes, "maxFiles": max_files, "maxMb": max_mb, "dir": dir }).to_string());
+          apply_cache_overview_locked(&mut st, &v);
           drop(st);
           refresh_now(ctx);
         }
@@ -20490,7 +20925,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       });
     }
     "cache_filter" => {
-      // V1.1.8：协议缓存文件浏览弹窗分类筛选（all / image / document / other）
+      // V1.1.8：协议缓存文件浏览弹窗分类筛选（all / image / video / audio / document / other）
       {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.cache_filter = match value {
@@ -20501,6 +20936,8 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
           "other" => "other".to_string(),
           _ => "all".to_string(),
         };
+        // V1.1.18（B7）：切换分类时清空勾选（全选只针对当前分类）
+        st.cache_selected.clear();
       }
       // 重新拉一次列表（内嵌文件列表按新筛选重建模型）
       let ctx2 = Arc::clone(ctx);
@@ -20527,7 +20964,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
     }
     "cache_open_dir" => {
       // 打开协议缓存所在目录（资源管理器）
-      let dir = ctx
+      let mut dir = ctx
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -20536,10 +20973,26 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .and_then(|v| v.get("dir").and_then(Value::as_str).map(|s| s.to_string()))
         .unwrap_or_default();
-      if dir.is_empty() {
-        set_setup_status(ctx, "尚未读取到缓存目录，请先点「刷新概览」");
-        refresh_now(ctx);
-        return;
+      if dir.trim().is_empty() {
+        // V1.1.18（B7）：cache_stats.dir 为空时直接回退解析缓存目录（自定义目录优先，否则默认 media_cache），
+        // 彻底消除「尚未读取到缓存目录，请先点刷新概览」。
+        let mut cand = ctx.app_data_dir.join("media_cache");
+        if let Ok(raw) = std::fs::read_to_string(ctx.app_data_dir.join("media_cache_prefs.json")) {
+          if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(d) = v.get("customDir").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+              cand = PathBuf::from(d);
+            }
+          }
+        }
+        let _ = std::fs::create_dir_all(&cand);
+        dir = cand.to_string_lossy().to_string();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = st.setup_inputs.get("cache_stats").cloned() {
+          if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+            v["dir"] = Value::String(dir.clone());
+            st.setup_inputs.insert("cache_stats".into(), v.to_string());
+          }
+        }
       }
       #[cfg(windows)]
       {
@@ -20564,20 +21017,12 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       );
     }
     "cache_list" => {
-      // V1.1.9：取消第 3 层缓存文件列表弹窗 —— 直接内嵌进「分类清理与缓存文件」面板
-      let ctx2 = Arc::clone(ctx);
-      run_cmd(&ctx2, "list_media_cache_files", json!({}), move |ctx, res| match res {
-        Ok(v) => {
-          let arr = v.as_array().cloned().unwrap_or_default();
-          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-          st.cache_files = arr.clone();
-          st.setup_status = format!("已加载 {} 个缓存文件", arr.len());
-          st.setup_status_at = Some(Instant::now());
-          drop(st);
-          refresh_now(ctx);
-        }
-        Err(e) => set_setup_status(ctx, &format!("读取缓存列表失败：{}", e.chars().take(140).collect::<String>())),
-      });
+      // V1.1.18（B7）：点「刷新」同时刷统计概览（含 dir）和文件列表（之前只刷列表 → dir 永远为空）。
+      {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cache_selected.clear();
+      }
+      refresh_cache_panel(ctx, None);
     }
     "cache_save_limits" => {
       let (mf, mb) = {
@@ -20616,6 +21061,67 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       );
     }
     other => {
+      // V1.1.18（B7）：协议缓存多选 —— 单行勾选 / 全选当前分类 / 删除所选
+      if let Some(fname) = other.strip_prefix("cache_select_toggle:") {
+        let f = fname.to_string();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.cache_selected.remove(&f) {
+          st.cache_selected.insert(f);
+        }
+        drop(st);
+        refresh_now(ctx);
+        return;
+      }
+      if other == "cache_select_all" {
+        let (filter, files) = {
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          (st.cache_filter.clone(), st.cache_files.clone())
+        };
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let visible: Vec<String> = files
+          .iter()
+          .filter(|it| filter == "all" || jstr(it, "category") == filter.as_str())
+          .map(|it| jstr(it, "filename").to_string())
+          .filter(|f| !f.is_empty())
+          .collect();
+        let all_selected = !visible.is_empty() && visible.iter().all(|f| st.cache_selected.contains(f));
+        if all_selected {
+          for f in &visible {
+            st.cache_selected.remove(f);
+          }
+        } else {
+          for f in &visible {
+            st.cache_selected.insert(f.clone());
+          }
+        }
+        drop(st);
+        refresh_now(ctx);
+        return;
+      }
+      if other == "cache_delete_selected" {
+        let (filter, files, selected): (String, Vec<Value>, std::collections::HashSet<String>) = {
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          (st.cache_filter.clone(), st.cache_files.clone(), st.cache_selected.clone())
+        };
+        let names: Vec<String> = files
+          .iter()
+          .filter(|it| filter == "all" || jstr(it, "category") == filter.as_str())
+          .map(|it| jstr(it, "filename").to_string())
+          .filter(|f| !f.is_empty() && selected.contains(f))
+          .collect();
+        if names.is_empty() {
+          return;
+        }
+        open_confirm(
+          ctx,
+          "确认删除所选缓存文件",
+          &format!("将删除本机缓存文件 {} 个（仅删本机缓存，不影响账号、登录态与聊天记录；已清理的文件不会再被轮询或同步拉回）。确认继续？", names.len()),
+          "确认删除",
+          true,
+          DlgAction::CacheDeleteSelected(names),
+        );
+        return;
+      }
       if let Some(k) = other.strip_prefix("cfc:") {
         let key = k.to_string();
         let (payload, any_media, chat_text) = {
@@ -20805,7 +21311,7 @@ fn handle_mail_refresh(ctx: &Arc<AppCtx>, only_new: bool) {
   handle_mail_refresh_retry(ctx, only_new, 0);
 }
 
-/// V1.1.17（第 14 项）：启动期代理/ sing-box 端口未就绪时静默等待重试（最多 6 次，约 1.5s 一次），绝不弹红条。
+/// V1.1.18（第 14 项）：启动期代理/ sing-box 端口未就绪时静默等待重试（最多 6 次，约 1.5s 一次），绝不弹红条。
 fn handle_mail_refresh_retry(ctx: &Arc<AppCtx>, only_new: bool, retry: u32) {
   let (acc_id, polling) = {
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -20813,7 +21319,7 @@ fn handle_mail_refresh_retry(ctx: &Arc<AppCtx>, only_new: bool, retry: u32) {
       return;
     }
     if st.mail_active.is_empty() {
-      toast_on_ui(ctx, "请先添加一个邮箱");
+      toast_locked(&mut st, "请先添加一个邮箱");
       return;
     }
     st.mail_busy = true;
