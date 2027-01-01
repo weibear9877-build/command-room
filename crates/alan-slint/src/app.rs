@@ -4757,6 +4757,34 @@ fn build_slot_messages(
         }
       }
     }
+    // V1.1.14：不仅图片，视频 / 音频 / 文档等附件在未缓存且带 http(s) 地址时也后台静默缓存（复用该账号自己的代理与核心安全上限）
+    for mi in 0..3 {
+      if media_fields[mi].0.is_empty() || media_fields[mi].0 == "image" {
+        continue;
+      }
+      if !media_fields[mi].3.is_empty() && Path::new(&media_fields[mi].3).exists() {
+        continue;
+      }
+      let url0 = media_fields[mi].5.split('\u{1}').next().unwrap_or("").to_string();
+      if url0.starts_with("http://") || url0.starts_with("https://") {
+        let first = MEDIA_FETCH_TRIED
+          .lock()
+          .ok()
+          .map(|mut g| g.get_or_insert_with(HashSet::new).insert(url0.clone()))
+          .unwrap_or(false);
+        if first {
+          let name = media_fields[mi].1.clone();
+          let pid = if kind == 'a' { a.clone() } else { String::new() };
+          let uuid = if kind == 'a' { b.clone() } else { String::new() };
+          let tmp_dir = MEDIA_TMP_DIR
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| std::env::temp_dir().join("alan-slint-media"));
+          let _ = tauri::async_runtime::spawn(fetch_and_store_media(url0, name, pid, uuid, tmp_dir));
+        }
+      }
+    }
     let mut media_extra = if media_count > 3 {
       format!("另有 {} 个附件", media_count - 3)
     } else {
@@ -10443,7 +10471,41 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           return;
         }
       }
-      toast_on_ui(&ctx, "图片尚未缓存到本机，点下载按钮获取到下载目录");
+      // V1.1.14：未缓存时不再只弹死路 toast —— 直接触发下载到本机下载目录，下载完成后即可查看
+      let url_field = _url.to_string();
+      let real_url = url_field.split('\u{1}').next().unwrap_or("").to_string();
+      if real_url.starts_with("http://") || real_url.starts_with("https://") {
+        toast_on_ui(&ctx, "图片尚未缓存到本机，正在下载…");
+        let name_s = name.to_string();
+        let (pid, uuid) = {
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          let key = st.slots[st.active_slot].clone().unwrap_or_default();
+          let (k, pid, uuid) = split_slot_key(&key);
+          if k == 'a' { (pid, uuid) } else { (String::new(), String::new()) }
+        };
+        let sug = if name_s.trim().is_empty() { Value::Null } else { Value::String(name_s) };
+        let pid_v = if pid.is_empty() { Value::Null } else { Value::String(pid) };
+        let uuid_v = if uuid.is_empty() { Value::Null } else { Value::String(uuid) };
+        run_cmd(
+          &ctx,
+          "download_media_url_to_downloads",
+          json!({ "url": real_url, "suggestedName": sug, "providerId": pid_v, "accountUuid": uuid_v }),
+          move |ctx, res| match res {
+            Ok(v) => {
+              let path = v.as_str().unwrap_or("已保存").to_string();
+              toast_on_ui(ctx, &format!("已下载到：{path}"));
+              refresh_now(ctx);
+            }
+            Err(e) => {
+              let msg: String = e.chars().take(100).collect();
+              toast_on_ui(ctx, &format!("下载失败：{msg}"));
+              refresh_now(ctx);
+            }
+          },
+        );
+        return;
+      }
+      toast_on_ui(&ctx, "图片尚未缓存到本机，请稍候重试或右键保存");
       refresh_now(&ctx);
     });
   }
