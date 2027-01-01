@@ -5717,7 +5717,45 @@ thread_local! {
   static REFRESH_PANIC_TOASTED: std::sync::atomic::AtomicBool = const { std::sync::atomic::AtomicBool::new(false) };
 }
 
+/// V1.1.13 追加（1:1 复刻真网页版 Muse）：把「当前屏幕可见槽位里正在展示的 Muse 账号 uuid」同步给核心——
+/// 这些账号的 Noise WS 复用隧道持续保活不做 150s 空闲回收；切走/关闭/不在屏幕立即恢复 150s 空闲回收。
+/// 仅在聊天工作区（rail 0 消息 / rail 1 通讯录，即 Workspace 可见）且槽位在可见分屏内时计入。
+fn sync_onscreen_muse_accounts(ctx: &Arc<AppCtx>) {
+  let uuids: Vec<String> = {
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !(st.rail == 0 || st.rail == 1) {
+      Vec::new()
+    } else {
+      let visible = match st.layout_mode {
+        2 => 2,
+        4 => 4,
+        _ => 1,
+      };
+      (0..visible)
+        .filter_map(|i| st.slots.get(i).cloned().flatten())
+        .filter_map(|k| {
+          let (kd, pid, uuid) = split_slot_key(&k);
+          (kd == 'a' && pid == "muse" && !uuid.is_empty()).then_some(uuid)
+        })
+        .collect()
+    }
+  };
+  static LAST: std::sync::OnceLock<std::sync::Mutex<Option<Vec<String>>>> = std::sync::OnceLock::new();
+  {
+    let mut last = LAST
+      .get_or_init(|| std::sync::Mutex::new(None))
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    if last.as_ref() == Some(&uuids) {
+      return;
+    }
+    *last = Some(uuids.clone());
+  }
+  run_cmd(ctx, "set_onscreen_muse_accounts", json!({ "uuids": uuids }), |_, _| {});
+}
+
 fn refresh_now_inner(ctx: &Arc<AppCtx>) {
+  sync_onscreen_muse_accounts(ctx);
   UI.with(|cell| {
     let Ok(mut borrow) = cell.try_borrow_mut() else { return };
     let Some(h) = borrow.as_mut() else { return };
@@ -16845,8 +16883,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.12", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.12 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.13", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.13 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
