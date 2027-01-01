@@ -304,8 +304,15 @@ fn now_unix_ms() -> u64 {
 }
 
 fn is_local_listener_reachable(port: u16) -> bool {
+  // V1.1.13：80ms 瞬时探活太苛刻（电脑略忙就会把健康的本机监听误判成死端口，进而反复重建监听）；
+  // 放宽到 450ms 并在首次失败后再确认一次。仅探测本地原节点监听端口，绝不涉及任何换节点/换出口逻辑。
   let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-  std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
+  for timeout_ms in [450u64, 700u64] {
+    if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok() {
+      return true;
+    }
+  }
+  false
 }
 
 /// v39.7：把所有端口已不通（iOS 后台挂起被回收 / 监听任务退出）的代理池本地路由标记失效并清理，

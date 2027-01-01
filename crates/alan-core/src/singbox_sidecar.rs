@@ -2282,8 +2282,8 @@ mod desktop_runtime {
   /// v35.2（S2）：看门狗连续失败计数（共享状态，sync_runtime 成功启动新子进程时清零）。
   static WATCHDOG_CONSECUTIVE_FAILURES: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
-  /// v35.2（S2）：看门狗当前退避秒数（成功拉起 / 手动同步成功后回到 15 秒；失败倍增；达上限后长退避但不永久停检）。
-  static WATCHDOG_BACKOFF_SECS: AtomicU64 = AtomicU64::new(15);
+  /// v35.2（S2）：看门狗当前退避秒数（成功拉起 / 手动同步成功后回到 10 秒；失败倍增；达上限后长退避但不永久停检）。
+  static WATCHDOG_BACKOFF_SECS: AtomicU64 = AtomicU64::new(10);
   /// v35.2（S2）：看门狗最近一次观察到“子进程健康存活”的时间戳（now_ms 风格不受时钟影响：用进程内毫秒计时）。
   static WATCHDOG_LAST_HEALTHY_MS: AtomicU64 = AtomicU64::new(0);
   static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
@@ -2532,6 +2532,18 @@ mod desktop_runtime {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
   }
 
+  /// V1.1.13：本地代理端口存活探活（端口 150ms → 450ms / 700ms 两次确认，避免电脑畵忙误判死端口）。
+  /// 仅探测原节点自己的本地监听端口，绝不涉及任何自动切节点/换出口逻辑。
+  fn local_proxy_port_alive(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    for timeout_ms in [450u64, 700u64] {
+      if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(timeout_ms)).is_ok() {
+        return true;
+      }
+    }
+    false
+  }
+
   fn ensure_watchdog_started() {
     WATCHDOG_STARTED.get_or_init(|| {
       tokio::spawn(async {
@@ -2539,7 +2551,7 @@ mod desktop_runtime {
           let backoff_secs = WATCHDOG_BACKOFF_SECS.load(Ordering::Relaxed).clamp(5, 600);
           tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
           if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-            WATCHDOG_BACKOFF_SECS.store(15, Ordering::Relaxed);
+            WATCHDOG_BACKOFF_SECS.store(10, Ordering::Relaxed);
             WATCHDOG_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
             continue;
           }
@@ -2555,38 +2567,48 @@ mod desktop_runtime {
             WATCHDOG_BACKOFF_SECS.store(next, Ordering::Relaxed);
             continue;
           }
-          let exited_info = CHILD_STATE.get().and_then(|lock| {
+          let snapshot = CHILD_STATE.get().and_then(|lock| {
             lock.lock().ok().and_then(|mut guard| {
               let managed = guard.as_mut()?;
-              if matches!(managed.child.try_wait(), Ok(Some(_))) && managed.config_path.is_file() {
-                Some((
-                  managed.seq,
-                  managed.pid,
-                  managed.config_hash.clone(),
-                  managed.bin_path.clone(),
-                  managed.config_path.clone(),
-                  managed.ports.clone(),
-                ))
-              } else {
-                let now = watchdog_now_ms();
-                let last = WATCHDOG_LAST_HEALTHY_MS.load(Ordering::Relaxed);
-                if last == 0 {
-                  WATCHDOG_LAST_HEALTHY_MS.store(now, Ordering::Relaxed);
-                } else if now.saturating_sub(last) >= 60_000 {
-                  // 子进程已健康存活 ≥60 秒：清零失败计数与退避。
-                  if consecutive_failures > 0 {
-                    WATCHDOG_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
-                    WATCHDOG_BACKOFF_SECS.store(15, Ordering::Relaxed);
-                  }
-                  WATCHDOG_LAST_HEALTHY_MS.store(now, Ordering::Relaxed);
-                }
-                None
+              let exited = matches!(managed.child.try_wait(), Ok(Some(_)));
+              if exited && !managed.config_path.is_file() {
+                return None;
               }
+              Some((
+                exited,
+                managed.seq,
+                managed.pid,
+                managed.config_hash.clone(),
+                managed.bin_path.clone(),
+                managed.config_path.clone(),
+                managed.ports.clone(),
+              ))
             })
           });
-          let Some((observed_seq, observed_pid, expected_hash, bin_path, config_path, ports)) = exited_info else {
+          let Some((exited, observed_seq, observed_pid, expected_hash, bin_path, config_path, ports)) = snapshot else {
             continue;
           };
+          if !exited {
+            // V1.1.13：子进程仍在时也校验本地代理端口存活（放宽超时 + 二次确认，避免误判）；
+            // 端口全部无响应才按原配置原节点重启，绝不切换节点/出口。
+            let ports_ok = ports.is_empty() || ports.iter().any(|p| local_proxy_port_alive(*p));
+            if ports_ok {
+              let now = watchdog_now_ms();
+              let last = WATCHDOG_LAST_HEALTHY_MS.load(Ordering::Relaxed);
+              if last == 0 {
+                WATCHDOG_LAST_HEALTHY_MS.store(now, Ordering::Relaxed);
+              } else if now.saturating_sub(last) >= 60_000 {
+                // 子进程已健康存活 ≥60 秒：清零失败计数与退避。
+                if consecutive_failures > 0 {
+                  WATCHDOG_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
+                  WATCHDOG_BACKOFF_SECS.store(10, Ordering::Relaxed);
+                }
+                WATCHDOG_LAST_HEALTHY_MS.store(now, Ordering::Relaxed);
+              }
+              continue;
+            }
+            eprintln!("[sing-box] 看门狗发现本地代理端口无响应，按原配置重启恢复监听（不切换节点）");
+          }
           match spawn_singbox_process(&bin_path, &config_path) {
             Ok(mut new_child) => {
               let watchdog_cfg = std::fs::read(&config_path)
@@ -2626,12 +2648,12 @@ mod desktop_runtime {
                   }
                 }
                 if swapped {
-                  eprintln!("[sing-box] 检测到核心进程退出，已自动拉起恢复监听");
+                  eprintln!("[sing-box] 看门狗已按原配置原节点重新拉起 sing-box 并恢复本地监听");
                   // v35.1：看门狗恢复监听后同样通知前端强制补测一次代理延迟。
                   if let Some(app) = LATENCY_REFRESH_APP.get() {
                     emit_proxy_latency_force(app, "singbox-watchdog");
                   }
-                  WATCHDOG_BACKOFF_SECS.store(15, Ordering::Relaxed);
+                  WATCHDOG_BACKOFF_SECS.store(10, Ordering::Relaxed);
                   WATCHDOG_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
                   WATCHDOG_LAST_HEALTHY_MS.store(watchdog_now_ms(), Ordering::Relaxed);
                   continue;
@@ -2649,7 +2671,7 @@ mod desktop_runtime {
           WATCHDOG_CONSECUTIVE_FAILURES.store(next_failures, Ordering::Relaxed);
           let cur_backoff = WATCHDOG_BACKOFF_SECS.load(Ordering::Relaxed);
           WATCHDOG_BACKOFF_SECS.store(
-            cur_backoff.saturating_mul(2).clamp(15, 300),
+            cur_backoff.saturating_mul(2).clamp(10, 300),
             Ordering::Relaxed,
           );
         }
@@ -3055,12 +3077,10 @@ mod desktop_runtime {
       let lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
       if let Ok(mut guard) = lock.lock() {
         if let Some(ref mut existing) = *guard {
-          // v39.7：配置未变且子进程仍在，还需确认至少一个本地代理端口仍在监听——端口全不通则强制重启重建。
+          // v39.7：配置未变且子进程仍在，还需确认至少一个本地代理端口仍在监听——端口全不通则强制重启重建（仍用同一配置/节点）。
+          // V1.1.13：探活超时由 150ms 放宽为 450ms/700ms 两次确认，避免电脑畵忙误判健康端口。
           let ports_alive = existing.ports.is_empty()
-            || existing.ports.iter().any(|port| {
-              let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
-              std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
-            });
+            || existing.ports.iter().any(|port| local_proxy_port_alive(*port));
           if existing.config_hash == next_hash
             && matches!(existing.child.try_wait(), Ok(None))
             && ports_alive
@@ -3256,7 +3276,7 @@ mod desktop_runtime {
     }
     // v35.2（S2）：手动 / 正常同步成功启动了新的健康子进程 → 清零看门狗失败计数与退避并重新武装。
     WATCHDOG_CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
-    WATCHDOG_BACKOFF_SECS.store(15, Ordering::Relaxed);
+    WATCHDOG_BACKOFF_SECS.store(10, Ordering::Relaxed);
     WATCHDOG_LAST_HEALTHY_MS.store(watchdog_now_ms(), Ordering::Relaxed);
     ensure_watchdog_started();
     // v35.1：sing-box 端口监听已就绪 → 通知前端强制补测一次代理延迟（侧栏 `--` 自动刷新为真实毫秒数）。

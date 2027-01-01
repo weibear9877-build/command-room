@@ -40,12 +40,19 @@ static MUSE_SIDE_CHAT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock
 /// （防止同账号并发抢连触发 429；不改变跨账号隔离）
 static MUSE_WS_ACCOUNT_GATES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Instant>>>>>> = OnceLock::new();
 
-fn muse_ws_account_gate(cookie_header: &str) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
+/// V1.1.13：Muse 账号唯一标识（Cookie 头 SHA-256 前 8 字节）。
+/// 连接复用池、429 冷却锁、发送忙态全部按它严格隔离，绝不跨账号共享。
+fn muse_account_cookie_tag(cookie_header: &str) -> String {
   let digest = Sha256::digest(cookie_header.as_bytes());
   let mut tag = String::new();
   for b in digest.iter().take(8) {
     tag.push_str(&format!("{:02x}", b));
   }
+  tag
+}
+
+fn muse_ws_account_gate(cookie_header: &str) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
+  let tag = muse_account_cookie_tag(cookie_header);
   let map = MUSE_WS_ACCOUNT_GATES.get_or_init(|| Mutex::new(HashMap::new()));
   let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
   g
@@ -54,8 +61,172 @@ fn muse_ws_account_gate(cookie_header: &str) -> Arc<tokio::sync::Mutex<Option<In
     .clone()
 }
 
+/// V1.1.13：Muse 单账号 Noise WS 短时复用池参数（空闲 150 秒自动关闭释放；单连接最长存活 10 分钟）。
+const MUSE_WS_IDLE_TTL: Duration = Duration::from_secs(150);
+const MUSE_WS_MAX_LIFETIME: Duration = Duration::from_secs(600);
+const MUSE_WS_POOL_MAX_PER_ACCOUNT: usize = 2;
+/// V1.1.13：Muse 单账号 429 冷却锁参数（下限 15 秒、上限 120 秒、无 Retry-After 时默认 30 秒）。
+const MUSE_COOLDOWN_MIN_MS: u64 = 15_000;
+const MUSE_COOLDOWN_MAX_MS: u64 = 120_000;
+const MUSE_COOLDOWN_DEFAULT_MS: u64 = 30_000;
+
+static MUSE_ACCOUNT_COOLDOWNS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static MUSE_ACCOUNT_BUSY: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+
+fn muse_cooldown_map() -> &'static Mutex<HashMap<String, Instant>> {
+  MUSE_ACCOUNT_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn muse_busy_map() -> &'static Mutex<HashMap<String, usize>> {
+  MUSE_ACCOUNT_BUSY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ms_to_secs_ceil(ms: u64) -> u64 {
+  ms.saturating_add(999) / 1000
+}
+
+fn muse_cooldown_remaining_ms_by_tag(tag: &str) -> u64 {
+  let now = Instant::now();
+  let mut map = muse_cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+  match map.get(tag) {
+    Some(until) if *until > now => until.duration_since(now).as_millis() as u64,
+    Some(_) => {
+      map.remove(tag);
+      0
+    }
+    None => 0,
+  }
+}
+
+/// V1.1.13：记录某 Muse 账号的 429 冷却（按 Retry-After 秒数，下限 15s、上限 120s、缺省 30s）；
+/// 只延长不缩短，返回当前剩余毫秒数。
+fn note_muse_cooldown_by_tag(tag: &str, retry_after_secs: Option<u64>) -> u64 {
+  let wait_ms = match retry_after_secs {
+    Some(secs) => secs
+      .saturating_mul(1000)
+      .clamp(MUSE_COOLDOWN_MIN_MS, MUSE_COOLDOWN_MAX_MS),
+    None => MUSE_COOLDOWN_DEFAULT_MS,
+  };
+  let until = Instant::now() + Duration::from_millis(wait_ms);
+  let mut map = muse_cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+  if map.len() > 512 {
+    let now = Instant::now();
+    map.retain(|_, t| *t > now);
+  }
+  let entry = map.entry(tag.to_string()).or_insert(until);
+  if *entry < until {
+    *entry = until;
+  }
+  entry.saturating_duration_since(Instant::now()).as_millis() as u64
+}
+
+fn parse_retry_after_secs_str(raw: &str) -> Option<u64> {
+  let t = raw.trim();
+  if t.is_empty() {
+    return None;
+  }
+  t.parse::<u64>().ok()
+}
+
+fn parse_retry_after_secs_headers(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+  headers
+    .get("retry-after")
+    .and_then(|v| v.to_str().ok())
+    .and_then(parse_retry_after_secs_str)
+}
+
+fn muse_cooldown_message(secs: u64) -> String {
+  format!("Muse 限流冷却中（约 {} 秒后可重试）", secs.max(1))
+}
+
+/// V1.1.13：该 Muse 账号当前是否处于 429 冷却期；返回剩余秒数（向上取整）。
+pub fn muse_cooldown_remaining_secs(cookie_header: &str) -> Option<u64> {
+  if cookie_header.trim().is_empty() {
+    return None;
+  }
+  let tag = muse_account_cookie_tag(cookie_header);
+  let ms = muse_cooldown_remaining_ms_by_tag(&tag);
+  (ms > 0).then(|| ms_to_secs_ceil(ms))
+}
+
+/// V1.1.13：该 Muse 账号当前是否有正在发送/等待回复的请求（后台轮询必须让路）。
+pub fn muse_account_busy(cookie_header: &str) -> bool {
+  if cookie_header.trim().is_empty() {
+    return false;
+  }
+  let tag = muse_account_cookie_tag(cookie_header);
+  muse_busy_map()
+    .lock()
+    .ok()
+    .map(|m| m.get(&tag).copied().unwrap_or(0) > 0)
+    .unwrap_or(false)
+}
+
+/// V1.1.13：后台轮询 / 自动补拉是否应静默让路（账号正在发消息，或 429 冷却中）。
+pub fn muse_background_blocked(cookie_header: &str) -> bool {
+  muse_account_busy(cookie_header) || muse_cooldown_remaining_secs(cookie_header).is_some()
+}
+
+/// V1.1.13：把上层任何形式的 Muse HTTP 429 报错统一转成友好中文冷却提示（并确保冷却锁已写入）。
+pub fn humanize_muse_error(cookie_header: &str, msg: String) -> String {
+  let lower = msg.to_ascii_lowercase();
+  let looks_429 = lower.contains("http 429")
+    || lower.contains("429 too many")
+    || lower.contains("too many requests")
+    || lower.contains("限流")
+    || lower.contains("rate limit");
+  if !looks_429 {
+    return msg;
+  }
+  let secs = match muse_cooldown_remaining_secs(cookie_header) {
+    Some(s) => s,
+    None => {
+      let tag = muse_account_cookie_tag(cookie_header);
+      let ms = note_muse_cooldown_by_tag(&tag, None);
+      ms_to_secs_ceil(ms)
+    }
+  };
+  muse_cooldown_message(secs)
+}
+
+/// V1.1.13：发送 / 等待回复期间的账号忙态标记（RAII，按 Cookie 摘要隔离）。
+struct MuseBusyGuard {
+  tag: String,
+}
+
+impl MuseBusyGuard {
+  fn enter(cookie_header: &str) -> Self {
+    let tag = muse_account_cookie_tag(cookie_header);
+    let mut map = muse_busy_map().lock().unwrap_or_else(|e| e.into_inner());
+    *map.entry(tag.clone()).or_insert(0) += 1;
+    Self { tag }
+  }
+}
+
+impl Drop for MuseBusyGuard {
+  fn drop(&mut self) {
+    let mut map = muse_busy_map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = map.get_mut(&self.tag) {
+      *c = c.saturating_sub(1);
+      if *c == 0 {
+        map.remove(&self.tag);
+      }
+    }
+  }
+}
+
 fn side_chat_cache() -> &'static Mutex<HashMap<String, String>> {
   MUSE_SIDE_CHAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// V1.1.13：读取旁聊/群聊专属会话已缓存的 session_id（仅用于判断可复用哪条已订阅连接）。
+fn cached_side_chat_session(account_uuid: &str, title: &str) -> Option<String> {
+  let key = format!("{}::{}", account_uuid.trim().to_ascii_lowercase(), title.trim());
+  side_chat_cache()
+    .lock()
+    .ok()
+    .and_then(|m| m.get(&key).cloned())
+    .filter(|s| !s.is_empty())
 }
 
 fn muse_history_path_with_limit(session_id: Option<&str>, limit: usize) -> String {
@@ -1230,7 +1401,14 @@ async fn post_muse_json_with_retry(
     {
       Ok(resp) => {
         let code = resp.status().as_u16();
-        if matches!(code, 429 | 502 | 503 | 504) && attempt < BACKOFF_MS.len() {
+        if code == 429 {
+          // V1.1.13：HTTP 接口层 429 同样写入本账号冷却锁（按 Retry-After），不再重试撞击网关
+          let retry_after = parse_retry_after_secs_headers(resp.headers());
+          let tag = muse_account_cookie_tag(cookie_header);
+          note_muse_cooldown_by_tag(&tag, retry_after);
+          return Ok(resp);
+        }
+        if matches!(code, 502 | 503 | 504) && attempt < BACKOFF_MS.len() {
           last_err = Some(format!("HTTP {code}"));
           continue;
         }
@@ -1256,6 +1434,10 @@ pub async fn fetch_gateway_creds(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
+  // V1.1.13：429 冷却期内直接返回友好冷却提示，绝不撞网关
+  if let Some(secs) = muse_cooldown_remaining_secs(cookie_header) {
+    return ProtocolOutcome::FallbackWebView(muse_cooldown_message(secs));
+  }
   let mut leased: Option<(String, String, String)> = None;
   let mut fatal_status: Option<String> = None;
   let mut last_lease_err: Option<String> = None;
@@ -1317,6 +1499,11 @@ pub async fn fetch_gateway_creds(
       };
       if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
         return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+      }
+      if resp.status().as_u16() == 429 {
+        let secs = muse_cooldown_remaining_secs(cookie_header)
+          .unwrap_or_else(|| ms_to_secs_ceil(MUSE_COOLDOWN_DEFAULT_MS));
+        return ProtocolOutcome::FallbackWebView(muse_cooldown_message(secs));
       }
       if !resp.status().is_success() {
         continue;
@@ -1399,6 +1586,11 @@ pub async fn fetch_gateway_creds(
       return ProtocolOutcome::FallbackWebView("Muse 获取 token 触发站点风控 (HTTP 403)".to_string());
     }
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if tok_status == 429 {
+    let secs = muse_cooldown_remaining_secs(cookie_header)
+      .unwrap_or_else(|| ms_to_secs_ceil(MUSE_COOLDOWN_DEFAULT_MS));
+    return ProtocolOutcome::FallbackWebView(muse_cooldown_message(secs));
   }
   if !(200..300).contains(&tok_status) {
     return ProtocolOutcome::FallbackWebView(format!("Muse 获取 token 失败: HTTP {tok_status}"));
@@ -1711,6 +1903,20 @@ struct MuseNoiseConn {
   queued_sub_lines: VecDeque<String>,
   ended_stream_ids: HashSet<u64>,
   stream_errors: HashMap<u64, String>,
+  /// V1.1.13：当前仍在传输中的流（用于判定连接是否可安全短期复用）
+  active_streams: HashSet<u64>,
+  /// V1.1.13：/chat/subscribe 订阅流（stream 1）是否仍存活
+  subscribe_active: bool,
+  /// V1.1.13：订阅流绑定的会话（None = 订阅时未指定 session_id）
+  subscribed_sid: Option<String>,
+  /// V1.1.13：连接已断/EOF/发送失败等致命错误标记（一旦置位绝不复用）
+  poisoned: bool,
+  /// V1.1.13：连接创建时间（池内最长存活上限）
+  created_at: Instant,
+  /// V1.1.13：池隔离元信息（账号 Cookie 摘要 / 代理 / VM），复用前逐项比对绝不串线
+  pool_tag: String,
+  pool_proxy: String,
+  pool_vm_id: String,
 }
 
 impl MuseNoiseConn {
@@ -1718,6 +1924,93 @@ impl MuseNoiseConn {
     let id = self.next_stream_id;
     self.next_stream_id = self.next_stream_id.saturating_add(1);
     id
+  }
+
+  /// V1.1.13：流结束/重置后更新存活集合（stream 1 = /chat/subscribe 订阅流）
+  fn mark_stream_ended(&mut self, stream_id: u64) {
+    self.active_streams.remove(&stream_id);
+    if stream_id == 1 {
+      self.subscribe_active = false;
+      self.subscribed_sid = None;
+    }
+  }
+
+  fn mark_subscribed(&mut self, session_id: Option<&str>) {
+    self.subscribe_active = self.active_streams.contains(&1);
+    self.subscribed_sid = session_id
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string);
+  }
+
+  fn has_live_subscription(&self, session_id: Option<&str>) -> bool {
+    let want = session_id
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string);
+    self.subscribe_active && self.active_streams.contains(&1) && self.subscribed_sid == want
+  }
+
+  /// V1.1.13：该连接当前状态是否适合放回复用池（无在途流，或仅剩本会话订阅流存活）。
+  fn pool_reusable(&self) -> bool {
+    if self.poisoned {
+      return false;
+    }
+    if self.active_streams.is_empty() {
+      return !self.subscribe_active;
+    }
+    self.subscribe_active
+      && self.active_streams.len() == 1
+      && self.active_streams.contains(&1)
+  }
+
+  /// V1.1.13：复用前清掉上一轮遗留的临时流缓冲（保留仍存活的订阅流）。
+  fn reset_turn_transients(&mut self) {
+    self.queued_sub_lines.clear();
+    self.stream_line_bufs.clear();
+    self.stream_errors.clear();
+    self.ended_stream_ids.clear();
+    self.assemblies.clear();
+  }
+
+  /// V1.1.13：复用前的健康检查——把缓冲里残留的旧帧读干净（同时验证连接未断）；返回 Err 表示已断开。
+  async fn flush_pending_idle(&mut self) -> Result<(), String> {
+    for _ in 0..32 {
+      match self.read_next_event(Duration::from_millis(1)).await {
+        Ok(_) => continue,
+        Err(MuseReadErr::Timeout) => return Ok(()),
+        Err(MuseReadErr::Fatal(e)) => return Err(e),
+      }
+    }
+    Ok(())
+  }
+
+  /// V1.1.13 追加：在屏 Muse 账号空闲连接的轻量心跳——发 WebSocket 控制帧 Ping 并读取缓冲确认存活。
+  /// 不改任何业务请求头/指纹、不发 API 请求；任何发送/读取致命错误即标记 poisoned（丢弃重建）。
+  async fn heartbeat_probe(&mut self) -> Result<(), String> {
+    if let Err(e) = self.ws.send(Message::Ping(Vec::new().into())).await {
+      self.poisoned = true;
+      return Err(format!("Muse Noise 心跳发送失败: {e}"));
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    loop {
+      let now = tokio::time::Instant::now();
+      if now >= deadline {
+        return Ok(());
+      }
+      match self.read_next_event(deadline - now).await {
+        Ok(_) => continue,
+        Err(MuseReadErr::Timeout) => return Ok(()),
+        Err(MuseReadErr::Fatal(e)) => return Err(e),
+      }
+    }
+  }
+
+  fn note_rate_limited(&mut self, retry_after_secs: Option<u64>) -> u64 {
+    if self.pool_tag.is_empty() {
+      return 0;
+    }
+    note_muse_cooldown_by_tag(&self.pool_tag, retry_after_secs)
   }
 
   async fn send_request_with_id_checked(
@@ -1739,12 +2032,12 @@ impl MuseNoiseConn {
     )
     .map_err(|e| (false, e))?;
     for (idx, f) in frames.into_iter().enumerate() {
-      self
-        .ws
-        .send(Message::Binary(f.into()))
-        .await
-        .map_err(|e| (idx > 0, format!("Muse Noise 发送帧失败: {e}")))?;
+      if let Err(e) = self.ws.send(Message::Binary(f.into())).await {
+        self.poisoned = true;
+        return Err((idx > 0, format!("Muse Noise 发送帧失败: {e}")));
+      }
     }
+    self.active_streams.insert(stream_id);
     Ok(())
   }
 
@@ -1777,17 +2070,24 @@ impl MuseNoiseConn {
           continue;
         }
         Ok(Some(Ok(Message::Close(_)))) => {
+          self.poisoned = true;
           return Err(MuseReadErr::Fatal("Muse Noise 连接已关闭".to_string()));
         }
         Ok(Some(Ok(_))) => continue,
-        Ok(_) => return Err(MuseReadErr::Fatal("Muse Noise 连接已关闭".to_string())),
+        Ok(_) => {
+          self.poisoned = true;
+          return Err(MuseReadErr::Fatal("Muse Noise 连接已关闭".to_string()));
+        }
         Err(_) => return Err(MuseReadErr::Timeout),
       };
       let mut plain = vec![0u8; raw_ws.len() + 32];
-      let pn = self
-        .transport
-        .read_message(self.recv_nonce, &raw_ws, &mut plain)
-        .map_err(|e| MuseReadErr::Fatal(format!("Muse Noise 解密失败: {e}")))?;
+      let pn = match self.transport.read_message(self.recv_nonce, &raw_ws, &mut plain) {
+        Ok(n) => n,
+        Err(e) => {
+          self.poisoned = true;
+          return Err(MuseReadErr::Fatal(format!("Muse Noise 解密失败: {e}")));
+        }
+      };
       self.recv_nonce += 1;
       let Ok(nf) = pb_decode(&plain[..pn]) else {
         continue;
@@ -1834,6 +2134,9 @@ impl MuseNoiseConn {
             .map(|b| b.to_vec())
             .unwrap_or_default();
           let end_body = pb_get(&rf, 4).and_then(|b| b.int).unwrap_or(0) != 0;
+          if end_body {
+            self.mark_stream_ended(stream_id);
+          }
           return Ok(MuseStreamEvent::Response {
             stream_id,
             status,
@@ -1848,6 +2151,9 @@ impl MuseNoiseConn {
             .map(|b| b.to_vec())
             .unwrap_or_default();
           let end_body = pb_get(&bf, 2).and_then(|b| b.int).unwrap_or(0) != 0;
+          if end_body {
+            self.mark_stream_ended(stream_id);
+          }
           return Ok(MuseStreamEvent::BodyChunk {
             stream_id,
             data,
@@ -1861,6 +2167,7 @@ impl MuseNoiseConn {
             .and_then(|b| b.bytes)
             .map(|b| String::from_utf8_lossy(b).to_string())
             .unwrap_or_default();
+          self.mark_stream_ended(stream_id);
           return Ok(MuseStreamEvent::Reset {
             stream_id,
             code,
@@ -1906,6 +2213,10 @@ impl MuseNoiseConn {
         }
       }
     }
+    // V1.1.13：防御性上限，避免长连接池空闲/复用期间队列无界增长
+    while self.queued_sub_lines.len() > 512 {
+      self.queued_sub_lines.pop_front();
+    }
   }
 
   async fn await_subscribe_ack(&mut self, timeout: Duration) -> Result<(), String> {
@@ -1923,6 +2234,13 @@ impl MuseNoiseConn {
           end_body,
         }) => {
           if !(200..300).contains(&status) {
+            // V1.1.13：订阅接口返回 429 → 写入本账号冷却锁并返回友好中文冷却提示
+            if status == 429 {
+              let rem = self.note_rate_limited(None);
+              return Err(muse_cooldown_message(
+                ms_to_secs_ceil(rem.max(MUSE_COOLDOWN_MIN_MS)),
+              ));
+            }
             let detail = serde_json::from_slice::<Value>(&body)
               .ok()
               .map(|v| format_muse_fs_error_detail(&v))
@@ -1946,6 +2264,9 @@ impl MuseNoiseConn {
             self.ended_stream_ids.insert(stream_id);
           }
           if !(200..300).contains(&status) {
+            if status == 429 {
+              self.note_rate_limited(None);
+            }
             let detail = serde_json::from_slice::<Value>(&body)
               .ok()
               .map(|v| format_muse_fs_error_detail(&v))
@@ -2055,6 +2376,9 @@ impl MuseNoiseConn {
               self.ended_stream_ids.insert(stream_id);
             }
             if !(200..300).contains(&status) {
+              if status == 429 {
+                self.note_rate_limited(None);
+              }
               let detail = serde_json::from_slice::<Value>(&body)
                 .ok()
                 .map(|v| format_muse_fs_error_detail(&v))
@@ -2104,6 +2428,9 @@ impl MuseNoiseConn {
       }
     }
 
+    if resp_status == 429 {
+      self.note_rate_limited(None);
+    }
     Ok((resp_status, resp_bytes))
   }
 
@@ -3182,12 +3509,357 @@ async fn upload_muse_attachments(
   Ok(items)
 }
 
+/// V1.1.13：Muse 单账号 Noise WS 短时复用池条目（按 Cookie 摘要分桶，每桶最多 2 条）。
+struct MusePooledConn {
+  conn: MuseNoiseConn,
+  idle_since: Instant,
+}
+
+/// V1.1.13：本次取连接的使用方式（决定可以复用哪些状态的活连接）。
+enum MuseReuseNeed<'a> {
+  /// 纯单次请求（同步/补拉/轮询/审批）：无在途流，或仅剩本会话订阅流均可复用
+  Unary,
+  /// 发消息（带 session_id /chat/subscribe + /chat/stream）：只能复用无在途流的连接，
+  /// 或已订阅同一会话的连接（复用既有订阅流，不再重复 /chat/subscribe）
+  Send(Option<&'a str>),
+}
+
+impl MuseReuseNeed<'_> {
+  fn matches(&self, conn: &MuseNoiseConn) -> bool {
+    if conn.active_streams.is_empty() {
+      return true;
+    }
+    match self {
+      MuseReuseNeed::Unary => {
+        conn.subscribe_active && conn.active_streams.len() == 1 && conn.active_streams.contains(&1)
+      }
+      MuseReuseNeed::Send(sid) => conn.has_live_subscription(*sid),
+    }
+  }
+}
+
+// V1.1.13 追加（用户拍板 1:1 复刻真网页版 Muse）：当前屏幕可见槽位里正在展示的 Muse 账号
+// 的 Noise WS 复用通道持续保活，不做 150 秒空闲回收；切走/关闭/不在屏幕立即恢复正常回收。
+static MUSE_ONSCREEN_TAGS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn onscreen_tags_set() -> &'static Mutex<HashSet<String>> {
+  MUSE_ONSCREEN_TAGS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// V1.1.13：对外暴露账号标识（与内部池/冷却键一致）；空 Cookie 返回空串。
+pub fn muse_cookie_tag(cookie_header: &str) -> String {
+  if cookie_header.trim().is_empty() {
+    String::new()
+  } else {
+    muse_account_cookie_tag(cookie_header)
+  }
+}
+
+/// V1.1.13：Slint 端槽位切换/关闭/布局变化时同步「当前可见槽位里的 Muse 账号 Cookie 摘要集合」。
+pub fn set_onscreen_muse_tags(tags: Vec<String>) {
+  let mut set = onscreen_tags_set().lock().unwrap_or_else(|e| e.into_inner());
+  set.clear();
+  for t in tags {
+    let t = t.trim();
+    if !t.is_empty() {
+      set.insert(t.to_string());
+    }
+  }
+}
+
+fn onscreen_muse_tags_snapshot() -> HashSet<String> {
+  onscreen_tags_set()
+    .lock()
+    .map(|s| s.clone())
+    .unwrap_or_default()
+}
+
+fn muse_tag_onscreen(tag: &str) -> bool {
+  onscreen_tags_set()
+    .lock()
+    .map(|s| s.contains(tag))
+    .unwrap_or(false)
+}
+
+/// V1.1.13：该 Muse 账号是否正处于屏幕可见槽位持续保活中（供调试/状态展示）。
+pub fn muse_account_onscreen(cookie_header: &str) -> bool {
+  if cookie_header.trim().is_empty() {
+    return false;
+  }
+  muse_tag_onscreen(&muse_account_cookie_tag(cookie_header))
+}
+
+/// V1.1.13 追加：在屏 Muse 账号的轻量心跳（间隔约 45 秒，仅对无在途流的空闲连接）：
+/// 发 WebSocket 控制帧 Ping 并确认能读到缓冲区（不改任何业务请求头/指纹、不发 API 请求、不消耗额度），
+/// 已断开/EOF 的连接直接丢弃关闭，下次使用自动干净重建。
+pub async fn heartbeat_onscreen_muse_pool() {
+  static LAST_BEAT: OnceLock<Mutex<Instant>> = OnceLock::new();
+  {
+    let lock = LAST_BEAT.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(60)));
+    let mut last = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if last.elapsed() < Duration::from_secs(45) {
+      return;
+    }
+    *last = Instant::now();
+  }
+  let onscreen = onscreen_muse_tags_snapshot();
+  if onscreen.is_empty() {
+    return;
+  }
+  // 把在屏账号的空闲连接整体临时取出做心跳，其余账号连接原样不动
+  let mut taken: Vec<(String, Vec<MusePooledConn>)> = Vec::new();
+  {
+    let mut map = muse_ws_pool().lock().unwrap_or_else(|e| e.into_inner());
+    for tag in &onscreen {
+      if let Some(v) = map.remove(tag) {
+        taken.push((tag.clone(), v));
+      }
+    }
+  }
+  for (tag, entries) in taken {
+    let mut keep: Vec<MusePooledConn> = Vec::new();
+    for mut entry in entries {
+      if entry.conn.poisoned || !entry.conn.pool_reusable() {
+        continue;
+      }
+      // 仍在活跃会话里（有订阅流）的连接不主动读帧，避免丢弃订阅事件；靠下次取用时 flush 健康检查。
+      if entry.conn.active_streams.is_empty() {
+        if entry.conn.heartbeat_probe().await.is_ok() {
+          keep.push(entry);
+        }
+        // 心跳失败：连接已被标记 poisoned，直接丢弃关闭
+      } else {
+        keep.push(entry);
+      }
+    }
+    if !keep.is_empty() {
+      let mut map = muse_ws_pool().lock().unwrap_or_else(|e| e.into_inner());
+      let slot = map.entry(tag).or_default();
+      for e in keep {
+        slot.push(e);
+      }
+      while slot.len() > MUSE_WS_POOL_MAX_PER_ACCOUNT {
+        slot.remove(0);
+      }
+    }
+  }
+}
+
+fn muse_ws_pool() -> &'static Mutex<HashMap<String, Vec<MusePooledConn>>> {
+  static POOL: OnceLock<Mutex<HashMap<String, Vec<MusePooledConn>>>> = OnceLock::new();
+  POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn muse_proxy_key(proxy_url: Option<&url::Url>) -> String {
+  proxy_url.map(|u| u.as_str()).unwrap_or("").to_string()
+}
+
+fn peek_cached_muse_creds(
+  cookie_header: &str,
+  proxy_url: Option<&url::Url>,
+) -> Option<MuseGatewayCreds> {
+  // 仅用于比对池内连接是否仍属于同一 vm_id（即使凭证缓存已过期，只要还没被清掉就仍能确认同一个 VM）；
+  // 真正新建握手时仍由 get_cached_or_fetch_creds 自行判断是否刷新。
+  let key = muse_creds_cache_key(cookie_header, proxy_url);
+  let cache = MUSE_CREDS_CACHE.get()?;
+  let guard = cache.lock().ok()?;
+  guard.get(&key).map(|(creds, _)| creds.clone())
+}
+
+/// V1.1.13：归还短时可复用活连接（仅健康、无在途流 / 仅本会话订阅流、未过期才保留，其余直接关闭释放）。
+fn muse_ws_pool_return(conn: MuseNoiseConn) {
+  if conn.poisoned || conn.pool_tag.is_empty() || !conn.pool_reusable() {
+    return;
+  }
+  let onscreen = muse_tag_onscreen(&conn.pool_tag);
+  if !onscreen && conn.created_at.elapsed() > MUSE_WS_MAX_LIFETIME {
+    return;
+  }
+  let tag = conn.pool_tag.clone();
+  let mut map = muse_ws_pool().lock().unwrap_or_else(|e| e.into_inner());
+  map.retain(|_, v| {
+    v.retain(|e| {
+      !e.conn.poisoned
+        && (muse_tag_onscreen(&e.conn.pool_tag)
+          || (e.idle_since.elapsed() <= MUSE_WS_IDLE_TTL
+            && e.conn.created_at.elapsed() <= MUSE_WS_MAX_LIFETIME))
+    });
+    !v.is_empty()
+  });
+  if map.len() > 128 && !map.contains_key(&tag) {
+    return;
+  }
+  let slot = map.entry(tag).or_default();
+  slot.push(MusePooledConn {
+    conn,
+    idle_since: Instant::now(),
+  });
+  while slot.len() > MUSE_WS_POOL_MAX_PER_ACCOUNT {
+    slot.remove(0);
+  }
+}
+
+/// V1.1.13：回收池内空闲超过 150 秒或总存活超过 10 分钟的连接（调度器每拍调用，自动关闭释放）。
+/// 注：当前屏幕可见槽位里正在展示的 Muse 账号（由 set_onscreen_muse_tags 同步）不回收、持续保活。
+pub fn reap_muse_ws_pool() {
+  let mut map = muse_ws_pool().lock().unwrap_or_else(|e| e.into_inner());
+  let onscreen = onscreen_muse_tags_snapshot();
+  map.retain(|tag, v| {
+    let keep_alive = onscreen.contains(tag);
+    v.retain(|e| {
+      !e.conn.poisoned
+        && (keep_alive
+          || (e.conn.created_at.elapsed() <= MUSE_WS_MAX_LIFETIME
+            && e.idle_since.elapsed() <= MUSE_WS_IDLE_TTL))
+    });
+    !v.is_empty()
+  });
+}
+
+/// V1.1.13：本账号取出可复用的活连接（同 Cookie 摘要 + 同代理 + 同 VM，且空闲 ≤150s）；
+/// 复用前先做健康检查（读干净缓冲旧帧，遇 EOF/断开直接丢弃并重新握手）。
+async fn take_pooled_muse_conn(
+  cookie_header: &str,
+  proxy_url: Option<&url::Url>,
+  need: &MuseReuseNeed<'_>,
+) -> Option<MuseNoiseConn> {
+  let tag = muse_account_cookie_tag(cookie_header);
+  let proxy_key = muse_proxy_key(proxy_url);
+  // 仅在本账号关键凭证仍在缓存内（能比对 vm_id）时才复用连接
+  let creds = peek_cached_muse_creds(cookie_header, proxy_url)?;
+  let entries: Vec<MusePooledConn> = {
+    let mut g = muse_ws_pool().lock().unwrap_or_else(|e| e.into_inner());
+    g.remove(&tag).unwrap_or_default()
+  };
+  if entries.is_empty() {
+    return None;
+  }
+  let mut keep: Vec<MusePooledConn> = Vec::new();
+  let mut chosen: Option<MuseNoiseConn> = None;
+  let onscreen = muse_tag_onscreen(&tag);
+  for entry in entries {
+    let expired = !onscreen
+      && (entry.idle_since.elapsed() > MUSE_WS_IDLE_TTL
+        || entry.conn.created_at.elapsed() > MUSE_WS_MAX_LIFETIME);
+    let mismatch = entry.conn.pool_proxy != proxy_key
+      || entry.conn.pool_vm_id != creds.vm_id
+      || entry.conn.pool_tag != tag;
+    if expired || mismatch || entry.conn.poisoned || !entry.conn.pool_reusable() {
+      // 代理/VM 变化或已过期：立即废弃关闭，绝不复用串线
+      continue;
+    }
+    if chosen.is_none() && need.matches(&entry.conn) {
+      let mut conn = entry.conn;
+      if conn.flush_pending_idle().await.is_ok()
+        && !conn.poisoned
+        && conn.pool_reusable()
+        && need.matches(&conn)
+      {
+        conn.reset_turn_transients();
+        chosen = Some(conn);
+      }
+      continue;
+    }
+    keep.push(entry);
+  }
+  if !keep.is_empty() {
+    let mut g = muse_ws_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let slot = g.entry(tag).or_default();
+    for e in keep {
+      slot.push(e);
+    }
+    while slot.len() > MUSE_WS_POOL_MAX_PER_ACCOUNT {
+      slot.remove(0);
+    }
+  }
+  chosen
+}
+
+/// V1.1.13：Noise WS 连接的租约——Deref 到 MuseNoiseConn，释放时健康连接自动归还本账号复用池（≤150s），
+/// 已断开/有在途流/已标记坏连接的直接丢弃关闭，绝不留僵尸连接。
+struct MuseNoiseLease {
+  conn: Option<MuseNoiseConn>,
+}
+
+impl std::ops::Deref for MuseNoiseLease {
+  type Target = MuseNoiseConn;
+  fn deref(&self) -> &Self::Target {
+    self.conn.as_ref().expect("MuseNoiseLease used after drop")
+  }
+}
+
+impl std::ops::DerefMut for MuseNoiseLease {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    self.conn.as_mut().expect("MuseNoiseLease used after drop")
+  }
+}
+
+impl MuseNoiseLease {
+  /// V1.1.13：把新握手/新租约装回当前租约；旧连接标记坏并直接丢弃（不回池）。
+  fn replace_with(&mut self, fresh: MuseNoiseLease) {
+    if let Some(old) = self.conn.as_mut() {
+      old.poisoned = true;
+    }
+    *self = fresh;
+  }
+
+  fn into_inner(mut self) -> MuseNoiseConn {
+    self.conn.take().expect("MuseNoiseLease empty")
+  }
+}
+
+impl Drop for MuseNoiseLease {
+  fn drop(&mut self) {
+    if let Some(conn) = self.conn.take() {
+      muse_ws_pool_return(conn);
+    }
+  }
+}
+
 async fn connect_muse_noise(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
-) -> ProtocolOutcome<MuseNoiseConn> {
-  connect_muse_noise_with_refresh(client, proxy_url, cookie_header, false).await
+) -> ProtocolOutcome<MuseNoiseLease> {
+  connect_muse_noise_lease(client, proxy_url, cookie_header, MuseReuseNeed::Unary).await
+}
+
+#[allow(dead_code)]
+async fn connect_muse_noise_for_send(
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  expected_sid: Option<&str>,
+) -> ProtocolOutcome<MuseNoiseLease> {
+  connect_muse_noise_lease(
+    client,
+    proxy_url,
+    cookie_header,
+    MuseReuseNeed::Send(expected_sid),
+  )
+  .await
+}
+
+/// V1.1.13：统一取连接入口——先查本账号 429 冷却锁（冷却期内直接返回友好冷却提示、绝不撞网关），
+/// 再优先复用本账号短时活连接，复用不到才重新握手建连。
+async fn connect_muse_noise_lease(
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  need: MuseReuseNeed<'_>,
+) -> ProtocolOutcome<MuseNoiseLease> {
+  if let Some(secs) = muse_cooldown_remaining_secs(cookie_header) {
+    return ProtocolOutcome::FallbackWebView(muse_cooldown_message(secs));
+  }
+  if let Some(conn) = take_pooled_muse_conn(cookie_header, proxy_url, &need).await {
+    return ProtocolOutcome::Ok(MuseNoiseLease { conn: Some(conn) });
+  }
+  match connect_muse_noise_with_refresh(client, proxy_url, cookie_header, false).await {
+    ProtocolOutcome::Ok(conn) => ProtocolOutcome::Ok(MuseNoiseLease { conn: Some(conn) }),
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  }
 }
 
 async fn connect_muse_noise_with_refresh(
@@ -3196,6 +3868,12 @@ async fn connect_muse_noise_with_refresh(
   cookie_header: &str,
   force_refresh_first: bool,
 ) -> ProtocolOutcome<MuseNoiseConn> {
+  // V1.1.13：冷却期内直接返回友好冷却提示，绝不撞网关
+  if let Some(secs) = muse_cooldown_remaining_secs(cookie_header) {
+    return ProtocolOutcome::FallbackWebView(muse_cooldown_message(secs));
+  }
+  let pool_tag = muse_account_cookie_tag(cookie_header);
+  let pool_proxy = muse_proxy_key(proxy_url);
   // V1.1.5：单账号 WS 握手串行锁（同一账号同一时刻只允许一个握手在跑，排队账号间再做 600ms 冷却）
   let acct_gate = muse_ws_account_gate(cookie_header);
   let mut gate_guard = acct_gate.lock_owned().await;
@@ -3207,6 +3885,7 @@ async fn connect_muse_noise_with_refresh(
     }
   }
   let mut connected_ws = None;
+  let mut connected_vm_id = String::new();
   let mut last_ws_err = None;
   for attempt in 0..3 {
     if attempt > 0 {
@@ -3227,6 +3906,7 @@ async fn connect_muse_noise_with_refresh(
       }
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
+    connected_vm_id = creds.vm_id.clone();
 
     let request_id = Uuid::new_v4().hyphenated().to_string();
     let mut ws_url = if attempt == 0 {
@@ -3250,27 +3930,16 @@ async fn connect_muse_noise_with_refresh(
       q.append_pair("request_id", &request_id);
     }
 
-    // V1.1.5：Muse Noise WS 遇 429 仅在本账号本次连接内退避重试（最多重试 3 次，共 4 次尝试）
-    // 优先遵守响应 Retry-After（封顶 20s），否则抖动退避 2500ms / 6000ms / 12000ms；
-    // 每次重试都重新建立该账号自己的独立 tcp_stream，沿用原本的 ws_url / proxy_url / vm_id / auth_token /
+    // V1.1.13：Muse Noise WS 遇 429 立即写入本账号专属冷却锁（按响应 Retry-After，下限 15s / 上限 120s /
+    // 缺省 30s），不再在同一连接里 2.5s / 6s / 12s 反复撞击网关；直接返回友好冷却提示给聊天气泡。
+    // 每次尝试仍沿用本账号自己的独立 tcp_stream 与原本的 ws_url / proxy_url / vm_id / auth_token /
     // notary_token / request_id；不改任何请求头与指纹，不跨账号共享状态。
     let mut ws_connected = false;
     let mut rate_limit_exhausted = false;
-    let mut retry_after_ms: Option<u64> = None;
-    for ws_try in 0..4u32 {
+    for ws_try in 0..1u32 {
       if ws_try > 0 {
-        let backoff_ms = match retry_after_ms.take() {
-          Some(ms) => ms,
-          None => {
-            let base = match ws_try {
-              1 => 2500u64,
-              2 => 6000u64,
-              _ => 12000u64,
-            };
-            crate::protocol_client::jitter_around_ms(base, base / 4)
-          }
-        };
-        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        let wait_ms = crate::protocol_client::jitter_around_ms(2500, 600);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
       }
 
       let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
@@ -3295,24 +3964,15 @@ async fn connect_muse_noise_with_refresh(
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
           if resp.status().as_u16() == 429 =>
         {
-          // 优先遵守 Retry-After（秒，封顶 20s，下限 500ms）
-          if let Some(secs) = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-          {
-            retry_after_ms = Some(secs.saturating_mul(1000).clamp(500, 20_000));
-          }
-          if ws_try >= 3 {
-            rate_limit_exhausted = true;
-            last_ws_err = Some(
-              "Muse Noise WS 连接失败: HTTP 429 Too Many Requests（退避重试 3 次后仍被限流）"
-                .to_string(),
-            );
-          } else {
-            last_ws_err = Some("Muse Noise WS 连接失败: HTTP 429 Too Many Requests".to_string());
-          }
+          // V1.1.13：触发 429 → 写入本账号冷却锁（Retry-After 秒数，下限 15s / 上限 120s / 缺省 30s），
+          // 本次直接失败并返回友好中文冷却提示（保留上层「重试」按钮）。
+          let retry_after = parse_retry_after_secs_headers(resp.headers());
+          let rem_ms = note_muse_cooldown_by_tag(&pool_tag, retry_after);
+          last_ws_err = Some(muse_cooldown_message(
+            ms_to_secs_ceil(rem_ms.max(MUSE_COOLDOWN_MIN_MS)),
+          ));
+          rate_limit_exhausted = true;
+          break;
         }
         Ok(Err(e)) => {
           last_ws_err = Some(format!("Muse Noise WS 连接失败: {e}"));
@@ -3329,9 +3989,9 @@ async fn connect_muse_noise_with_refresh(
     }
     if rate_limit_exhausted {
       *gate_guard = Some(Instant::now());
-      // 仍 429：不再反复冲击网关，直接返回清晰错误给上层回退 WebView。
+      // V1.1.13：已写入冷却锁，不再反复冲击网关，返回友好冷却提示给上层。
       return ProtocolOutcome::FallbackWebView(
-        last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败: HTTP 429 Too Many Requests".to_string()),
+        last_ws_err.unwrap_or_else(|| muse_cooldown_message(ms_to_secs_ceil(MUSE_COOLDOWN_DEFAULT_MS))),
       );
     }
   }
@@ -3400,6 +4060,14 @@ async fn connect_muse_noise_with_refresh(
     queued_sub_lines: VecDeque::new(),
     ended_stream_ids: HashSet::new(),
     stream_errors: HashMap::new(),
+    active_streams: HashSet::new(),
+    subscribe_active: false,
+    subscribed_sid: None,
+    poisoned: false,
+    created_at: Instant::now(),
+    pool_tag,
+    pool_proxy,
+    pool_vm_id: connected_vm_id,
   })
 }
 
@@ -5141,6 +5809,7 @@ async fn reconnect_and_resubscribe_muse(
     } else {
       return false;
     }
+    fresh_conn.mark_subscribed(session_id);
     *conn = fresh_conn;
     true
   })
@@ -7283,14 +7952,14 @@ async fn stream_muse_reply_core_ext(
           && fatal_reconnects < 6
         {
           fatal_reconnects += 1;
-          if reconnect_and_resubscribe_muse(
+          let reconnected = reconnect_and_resubscribe_muse(
             conn,
             proxy_url,
             cookie_header,
             state.session_id.as_deref(),
           )
-          .await
-          {
+          .await;
+          if reconnected {
             let _ = poll_studio_history_into_stream_state(
               conn,
               proxy_url,
@@ -7308,16 +7977,21 @@ async fn stream_muse_reply_core_ext(
             }
             continue;
           }
+          // V1.1.13：重连被 429 冷却拦下时，把真实原因（冷却秒数）报给气泡，而不是笼统的连接中断
+          if let Some(secs) = muse_cooldown_remaining_secs(cookie_header) {
+            saw_stream_error = true;
+            last_stream_error = muse_cooldown_message(secs);
+          }
         } else if tokio::time::Instant::now() < hard_deadline && fatal_reconnects < 5 {
           fatal_reconnects += 1;
-          if reconnect_and_resubscribe_muse(
+          let reconnected = reconnect_and_resubscribe_muse(
             conn,
             proxy_url,
             cookie_header,
             state.session_id.as_deref(),
           )
-          .await
-          {
+          .await;
+          if reconnected {
             if !state.sent_node_id.trim().is_empty()
               || state.baseline_history_seq.is_some()
               || !state.seen_message_ids.is_empty()
@@ -7332,6 +8006,10 @@ async fn stream_muse_reply_core_ext(
             idle_deadline =
               (tokio::time::Instant::now() + Duration::from_secs(45)).min(hard_deadline);
             continue;
+          }
+          // V1.1.13：同上，429 冷却导致的断线重连失败直接给出冷却剩余秒数
+          if let Some(secs) = muse_cooldown_remaining_secs(cookie_header) {
+            last_stream_error = muse_cooldown_message(secs);
           }
         }
         break;
@@ -7365,6 +8043,16 @@ async fn stream_muse_reply_core_ext(
             } else {
               format!("Muse chat.stream 返回 HTTP {status}: {detail}")
             };
+            if status == 429 {
+              // V1.1.13：chat.stream 返回 429 → 写入本账号冷却锁，气泡只显示友好中文冷却提示
+              let rem = conn.note_rate_limited(None);
+              return (
+                ProtocolOutcome::FallbackWebView(muse_cooldown_message(
+                  ms_to_secs_ceil(rem.max(MUSE_COOLDOWN_MIN_MS)),
+                )),
+                state.captured_candidates,
+              );
+            }
             let outcome = if status == 401 || status == 403 {
               ProtocolOutcome::NeedsAuth(msg)
             } else {
@@ -7417,6 +8105,15 @@ async fn stream_muse_reply_core_ext(
               } else {
                 format!("Muse chat.stream 返回 HTTP {status}: {detail}")
               };
+              if status == 429 {
+                let rem = conn.note_rate_limited(None);
+                return (
+                  ProtocolOutcome::FallbackWebView(muse_cooldown_message(
+                    ms_to_secs_ceil(rem.max(MUSE_COOLDOWN_MIN_MS)),
+                  )),
+                  state.captured_candidates,
+                );
+              }
               let outcome = if status == 401 || status == 403 {
                 ProtocolOutcome::NeedsAuth(msg)
               } else {
@@ -7672,6 +8369,9 @@ async fn stream_muse_reply_core_ext(
     let detail: String = last_stream_error.trim().chars().take(120).collect();
     let msg = if detail.is_empty() {
       "Muse 原生协议连接中断（WS 断开或接收错误），请稍后重试或点击「同步回复」".to_string()
+    } else if detail.starts_with("Muse 限流冷却中") {
+      // V1.1.13：429 冷却导致的断线重连失败 → 直接给出友好冷却提示
+      detail
     } else {
       format!("Muse 原生协议连接中断（WS 断开或接收错误：{detail}），请稍后重试或点击「同步回复」")
     };
@@ -7812,6 +8512,8 @@ pub async fn send_and_stream_reply_with_auto_approve(
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  // V1.1.13：发消息 / 等回复期间标记账号忙态，后台主动轮询与自动补拉自动让路不抢隧道
+  let _muse_busy = MuseBusyGuard::enter(cookie_header);
   send_and_stream_reply_in_session(
     proxy_url,
     cookie_header,
@@ -7859,6 +8561,7 @@ pub async fn send_side_chat_prompt_with_title(
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
+  let _muse_busy = MuseBusyGuard::enter(cookie_header);
   let _side_chat_guard = side_chat_account_lock(account_uuid).lock_owned().await;
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
@@ -8167,11 +8870,22 @@ pub async fn send_group_session_stream_reply(
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
   let _side_chat_guard = side_chat_account_lock(account_uuid).lock_owned().await;
+  let _muse_busy = MuseBusyGuard::enter(cookie_header);
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let expected_sid = bound_thread_url
+    .and_then(parse_muse_session_id_from_thread_url)
+    .or_else(|| cached_side_chat_session(account_uuid, group_title));
+  let mut conn = match connect_muse_noise_for_send(
+    &client,
+    proxy_url,
+    cookie_header,
+    expected_sid.as_deref(),
+  )
+  .await
+  {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -8196,8 +8910,15 @@ pub async fn send_group_session_stream_reply(
         if let Some(cp) = checkpoint {
           let _ = cp(false).await;
         }
-        if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise(&client, proxy_url, cookie_header).await {
-          conn = fresh_conn;
+        if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise_for_send(
+          &client,
+          proxy_url,
+          cookie_header,
+          Some(&bound_sid),
+        )
+        .await
+        {
+          conn.replace_with(fresh_conn);
         }
       }
       other => return attach_muse_thread_url(other, &bound_sid),
@@ -8209,8 +8930,15 @@ pub async fn send_group_session_stream_reply(
 
   for attempt in 0..2 {
     if attempt > 0 {
-      if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise(&client, proxy_url, cookie_header).await {
-        conn = fresh_conn;
+      if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise_for_send(
+        &client,
+        proxy_url,
+        cookie_header,
+        expected_sid.as_deref(),
+      )
+      .await
+      {
+        conn.replace_with(fresh_conn);
       }
     }
     let sid = match ensure_side_chat_session(&mut conn, account_uuid, clean_title).await {
@@ -8263,11 +8991,20 @@ pub async fn send_side_chat_stream_reply(
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
   let _side_chat_guard = side_chat_account_lock(account_uuid).lock_owned().await;
+  let _muse_busy = MuseBusyGuard::enter(cookie_header);
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let expected_sid = cached_side_chat_session(account_uuid, title);
+  let mut conn = match connect_muse_noise_for_send(
+    &client,
+    proxy_url,
+    cookie_header,
+    expected_sid.as_deref(),
+  )
+  .await
+  {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -8279,8 +9016,15 @@ pub async fn send_side_chat_stream_reply(
 
   for attempt in 0..2 {
     if attempt > 0 {
-      if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise(&client, proxy_url, cookie_header).await {
-        conn = fresh_conn;
+      if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise_for_send(
+        &client,
+        proxy_url,
+        cookie_header,
+        expected_sid.as_deref(),
+      )
+      .await
+      {
+        conn.replace_with(fresh_conn);
       }
     }
     let sid = match ensure_side_chat_session(&mut conn, account_uuid, clean_title).await {
@@ -8335,7 +9079,7 @@ async fn send_and_stream_reply_in_session(
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let mut conn = match connect_muse_noise_for_send(&client, proxy_url, cookie_header, session_id).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -8398,20 +9142,25 @@ async fn send_on_connected_muse(
       }
     }
 
-    if let Err(e) = conn
-      .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
-      .await
-    {
-      if send_attempt == 0 {
-        continue;
+    // V1.1.13：复用已订阅同一会话的活连接时直接沿用它现有的 /chat/subscribe 订阅流，
+    // 不再重复发流 1 订阅（避免流 ID 冲突与多余噪声帧）；新连接仍走原样订阅流程。
+    if !conn.has_live_subscription(clean_sid) {
+      if let Err(e) = conn
+        .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
+        .await
+      {
+        if send_attempt == 0 {
+          continue;
+        }
+        return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
       }
-      return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
-    }
-    if let Err(e) = conn.await_subscribe_ack(Duration::from_millis(1200)).await {
-      if send_attempt == 0 && !is_muse_session_not_found_error(&e) {
-        continue;
+      if let Err(e) = conn.await_subscribe_ack(Duration::from_millis(1200)).await {
+        if send_attempt == 0 && !is_muse_session_not_found_error(&e) {
+          continue;
+        }
+        return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 连接中断: {e}"));
       }
-      return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 连接中断: {e}"));
+      conn.mark_subscribed(clean_sid);
     }
 
     let mut items = if attachments.is_empty() {
@@ -8563,7 +9312,8 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let _muse_busy = MuseBusyGuard::enter(cookie_header);
+  let mut conn = match connect_muse_noise_for_send(&client, proxy_url, cookie_header, session_id).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -8585,14 +9335,17 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
   } else {
     serde_json::json!({ "delta_stream": true }).to_string()
   };
-  if let Err(e) = conn
-    .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
-    .await
-  {
-    return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
-  }
-  if let Err(e) = conn.await_subscribe_ack(Duration::from_secs(2)).await {
-    return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 连接中断: {e}"));
+  if !conn.has_live_subscription(clean_sid) {
+    if let Err(e) = conn
+      .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
+      .await
+    {
+      return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
+    }
+    if let Err(e) = conn.await_subscribe_ack(Duration::from_secs(2)).await {
+      return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 连接中断: {e}"));
+    }
+    conn.mark_subscribed(clean_sid);
   }
 
   match decide_muse_approval_reliable(
@@ -8691,6 +9444,13 @@ pub async fn sync_session_reply_or_approval(
     Ok((st, val)) if (200..300).contains(&st) => val,
     Ok((st, _)) if st == 401 || st == 403 => {
       return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+    }
+    Ok((st, _)) if st == 429 => {
+      // V1.1.13：历史查询 429 → 写入本账号冷却锁并返回友好冷却提示
+      let rem = conn.note_rate_limited(None);
+      return ProtocolOutcome::FallbackWebView(muse_cooldown_message(
+        ms_to_secs_ceil(rem.max(MUSE_COOLDOWN_MIN_MS)),
+      ));
     }
     Ok((st, val)) => {
       return ProtocolOutcome::FallbackWebView(format!("Muse 历史查询失败 HTTP {st}: {val}"));
@@ -8796,6 +9556,10 @@ where
   F: Fn(&DirectApprovalRequest) -> Option<String>,
 {
   if cookie_header.trim().is_empty() {
+    return Ok(0);
+  }
+  // V1.1.13：账号正在发消息/等回复，或处于 429 冷却期时，后台审批轮询静默让路不抢隧道不撞网关
+  if muse_account_busy(cookie_header) || muse_cooldown_remaining_secs(cookie_header).is_some() {
     return Ok(0);
   }
   let client = build_protocol_http_client(proxy_url, 15)?;
@@ -9061,7 +9825,7 @@ async fn resolve_studio_single_candidate(
                 allow_thumbnail_fallback && cand.kind == "image",
               )
               .await;
-            *conn = fresh_conn;
+            *conn = fresh_conn.into_inner();
           }
         }
       }
@@ -9310,17 +10074,29 @@ where
     return MuseStudioOutcome::FailedBeforeSubmit("缺少 request_node_id".to_string());
   }
   let _side_chat_guard = side_chat_account_lock(&params.account_uuid).lock_owned().await;
+  let _muse_busy = MuseBusyGuard::enter(&params.cookie_header);
   let client = match build_protocol_http_client(params.proxy_url.as_ref(), 30) {
     Ok(c) => c,
     Err(e) => return MuseStudioOutcome::FailedBeforeSubmit(e),
   };
-  let mut conn =
-    match connect_muse_noise(&client, params.proxy_url.as_ref(), &params.cookie_header).await {
-      ProtocolOutcome::Ok(c) => c,
-      ProtocolOutcome::NeedsAuth(m) => return MuseStudioOutcome::NeedsAuth(m),
-      ProtocolOutcome::FallbackWebView(m) => return MuseStudioOutcome::FailedBeforeSubmit(m),
-      ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
-    };
+  let expected_sid = params
+    .session_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  let mut conn = match connect_muse_noise_for_send(
+    &client,
+    params.proxy_url.as_ref(),
+    &params.cookie_header,
+    expected_sid,
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return MuseStudioOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return MuseStudioOutcome::FailedBeforeSubmit(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
 
   let sid = match params
     .session_id
@@ -9336,14 +10112,17 @@ where
   };
 
   let sub_body = serde_json::json!({ "delta_stream": true, "session_id": sid }).to_string();
-  if let Err(e) = conn
-    .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
-    .await
-  {
-    return MuseStudioOutcome::FailedBeforeSubmit(format!("Muse chat.subscribe 发送失败: {e}"));
-  }
-  if let Err(e) = conn.await_subscribe_ack(Duration::from_secs(2)).await {
-    return MuseStudioOutcome::FailedBeforeSubmit(format!("Muse chat.subscribe 连接中断: {e}"));
+  if !conn.has_live_subscription(Some(&sid)) {
+    if let Err(e) = conn
+      .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
+      .await
+    {
+      return MuseStudioOutcome::FailedBeforeSubmit(format!("Muse chat.subscribe 发送失败: {e}"));
+    }
+    if let Err(e) = conn.await_subscribe_ack(Duration::from_secs(2)).await {
+      return MuseStudioOutcome::FailedBeforeSubmit(format!("Muse chat.subscribe 连接中断: {e}"));
+    }
+    conn.mark_subscribed(Some(&sid));
   }
 
   let mut items = if params.attachments.is_empty() {
@@ -9487,7 +10266,8 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
       };
     }
   };
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let _muse_busy = MuseBusyGuard::enter(cookie_header);
+  let mut conn = match connect_muse_noise_for_send(&client, proxy_url, cookie_header, Some(clean_sid)).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return MuseStudioOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => {
@@ -9501,22 +10281,25 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
   };
 
   let sub_body = serde_json::json!({ "delta_stream": true, "session_id": clean_sid }).to_string();
-  if let Err(e) = conn
-    .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
-    .await
-  {
-    return MuseStudioOutcome::NeedsVerify {
-      session_id: clean_sid.to_string(),
-      request_node_id: request_node_id.to_string(),
-      reason: format!("Muse chat.subscribe 失败: {e}"),
-    };
-  }
-  if let Err(e) = conn.await_subscribe_ack(Duration::from_secs(2)).await {
-    return MuseStudioOutcome::NeedsVerify {
-      session_id: clean_sid.to_string(),
-      request_node_id: request_node_id.to_string(),
-      reason: format!("Muse chat.subscribe 连接中断: {e}"),
-    };
+  if !conn.has_live_subscription(Some(clean_sid)) {
+    if let Err(e) = conn
+      .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
+      .await
+    {
+      return MuseStudioOutcome::NeedsVerify {
+        session_id: clean_sid.to_string(),
+        request_node_id: request_node_id.to_string(),
+        reason: format!("Muse chat.subscribe 失败: {e}"),
+      };
+    }
+    if let Err(e) = conn.await_subscribe_ack(Duration::from_secs(2)).await {
+      return MuseStudioOutcome::NeedsVerify {
+        session_id: clean_sid.to_string(),
+        request_node_id: request_node_id.to_string(),
+        reason: format!("Muse chat.subscribe 连接中断: {e}"),
+      };
+    }
+    conn.mark_subscribed(Some(clean_sid));
   }
 
   let mut used_decision = decision.to_string();

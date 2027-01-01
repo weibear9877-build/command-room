@@ -4986,6 +4986,21 @@ async fn save_protocol_poll_settings(
   .await
 }
 
+/// V1.1.13 追加：同步当前屏幕可见槽位里正在展示的 Muse 账号（它们的复用隧道持续保活，不 150s 空闲回收）
+#[tauri::command]
+async fn set_onscreen_muse_accounts(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  uuids: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
+  crate::session_manager::proto_poller::set_onscreen_muse_accounts_cmd(
+    mgr.inner(),
+    &app,
+    uuids.unwrap_or_default(),
+  )
+  .await
+}
+
 #[tauri::command]
 async fn clear_media_cache_category(
   mgr: State<'_, Arc<SessionManager>>,

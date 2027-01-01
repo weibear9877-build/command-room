@@ -41,7 +41,7 @@ fn finish<T: serde::Serialize, E: std::fmt::Display>(
 }
 
 /// 命令总数（与蓝图附录 B / 旧版 `generate_handler!` 的 228 条一致）。
-pub const COMMAND_COUNT: usize = 243;
+pub const COMMAND_COUNT: usize = 244;
 
 /// 228 条命令名清单（便于静态核对）。
 pub const COMMAND_NAMES: &[&str] = &[
@@ -288,6 +288,7 @@ pub const COMMAND_NAMES: &[&str] = &[
   "refresh_direct_chat_incremental",
   "save_protocol_poll_settings",
   "refresh_group_chat_incremental",
+  "set_onscreen_muse_accounts",
 ];
 
 async fn dispatch_chunk_0(cmd: &str, __args: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -2206,6 +2207,12 @@ async fn dispatch_chunk_7(cmd: &str, __args: &serde_json::Value) -> Result<serde
     let group_id: String = take::<String>(&__args, "group_id")?;
       finish(super::refresh_group_chat_incremental(app, mgr, webview, group_id).await)
     }
+    "set_onscreen_muse_accounts" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let uuids: Option<Vec<String>> = take_opt::<Vec<String>>(&__args, "uuids")?;
+      finish(super::set_onscreen_muse_accounts(app, mgr, uuids).await)
+    }
     _ => Err(format!("未知命令: {cmd}")),
   }
 }
@@ -2222,7 +2229,7 @@ pub const CHUNK_RANGES: &[(usize, usize)] = &[
   (128, 156), // dispatch_chunk_4 · 29 条
   (157, 185), // dispatch_chunk_5 · 29 条
   (186, 214), // dispatch_chunk_6 · 29 条
-  (215, 242), // dispatch_chunk_7 · 28 条
+  (215, 243), // dispatch_chunk_7 · 29 条
 ];
 
 /// 命令名 → 分片编号（0..=7）；不在 COMMAND_NAMES 或不在任何区间时返回 None。
@@ -2282,7 +2289,7 @@ mod tests {
       hit[c] += 1;
     }
     assert!(seen.iter().all(|&x| x), "存在未覆盖的索引");
-    assert_eq!(hit, vec![41, 29, 29, 29, 29, 29, 29, 28]);
+    assert_eq!(hit, vec![41, 29, 29, 29, 29, 29, 29, 29]);
     assert_eq!(hit.iter().sum::<usize>(), COMMAND_COUNT);
   }
 
@@ -2297,7 +2304,7 @@ mod tests {
       (4, "clear_local_deleted_items", "download_and_install_update"),
       (5, "get_community_qr", "self_hosted_sync_list_devices"),
       (6, "self_hosted_sync_revoke_device", "clear_fp_browser_cache"),
-      (7, "scan_old_fp_kernels", "refresh_group_chat_incremental"),
+      (7, "scan_old_fp_kernels", "set_onscreen_muse_accounts"),
     ];
     for &(chunk, first, last) in expected {
       assert_eq!(chunk_of(first), Some(chunk), "首条 {first}");
