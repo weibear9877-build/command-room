@@ -1745,6 +1745,14 @@ mod stub {
   ) -> Result<(String, Vec<crate::platform::ImportedCookieSpec>, String), String> {
     Err("仅 Windows 支持从 Moltskin 指纹浏览器资料目录同步登录 Cookie".to_string())
   }
+  /// V1.1.14：非 Windows 无 Moltskin 资料目录，恒返回 Err。
+  pub fn read_login_cookie_specs_from_disk(
+    _profile_dir: &std::path::Path,
+    _uuid: &str,
+    _provider_id: &str,
+  ) -> Result<(Vec<crate::platform::ImportedCookieSpec>, String), String> {
+    Err("仅 Windows 支持从 Moltskin 指纹浏览器资料目录同步登录 Cookie".to_string())
+  }
   pub fn open_url_with_kernel(
     _url: &str,
     _account_uuid: Option<&str>,
@@ -13108,6 +13116,83 @@ mod imp {
   /// v35.3：协议授权窗口（Cue/Hark/Dot/Gemini 等）专用的 Moltskin 用户数据目录。
   pub fn auth_window_profile_dir(uuid: &str) -> PathBuf {
     external_kernel_profile_root().join(format!("account-{}", uuid.trim()))
+  }
+
+  /// V1.1.14：返回该账号 / 邮箱在 Moltskin 资料目录中解出的登录态 Cookie 列表（已按服务域名过滤）与来源说明，
+  /// 供调用方（Outlook 网页协议）按多个目标 URL / 路径自行挑选与合并 Cookie 请求头。
+  /// 与 `read_login_cookies_from_disk` 同一套候选目录（协议授权窗口、独立浏览器窗口）与择优规则（有认证 Cookie 优先、mtime 最新优先）。
+  pub fn read_login_cookie_specs_from_disk(
+    profile_dir: &Path,
+    uuid: &str,
+    provider_id: &str,
+  ) -> Result<(Vec<ImportedCookieSpec>, String), String> {
+    let candidates: Vec<(PathBuf, &str)> = vec![
+      (auth_window_profile_dir(uuid), "协议授权窗口"),
+      (profile_dir.join("fp-chromium"), "独立浏览器窗口"),
+    ];
+    let mut best: Option<(bool, u128, Vec<ImportedCookieSpec>, String)> = None;
+    let mut last_err = String::new();
+    for (dir, label) in candidates {
+      if !dir.is_dir() {
+        continue;
+      }
+      let mtime = cookie_db_candidates(&dir)
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|db| {
+          let meta = std::fs::metadata(&db).ok()?;
+          let wal_meta = std::fs::metadata(sidecar_path(&db, "-wal")).ok();
+          let mt = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+          let wm = wal_meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+          Some(mt.max(wm))
+        })
+        .unwrap_or(0);
+      match read_user_data_dir_cookies_from_disk(&dir, provider_id) {
+        Ok(read) => {
+          let filtered = filter_cookies_for_provider(&read.specs, provider_id);
+          if filtered.is_empty() {
+            continue;
+          }
+          let has_auth = filtered
+            .iter()
+            .any(|c| crate::platform::is_auth_cookie_name(&c.name));
+          let better = match &best {
+            None => true,
+            Some((best_auth, best_mtime, _, _)) => {
+              (has_auth && !*best_auth) || (has_auth == *best_auth && mtime > *best_mtime)
+            }
+          };
+          if better {
+            best = Some((has_auth, mtime, filtered, dir.display().to_string()));
+          }
+        }
+        Err(err) => {
+          last_err = format!("{label}读取失败：{err}");
+        }
+      }
+    }
+    let Some((has_auth, _mtime, filtered, source)) = best else {
+      return Err(if last_err.is_empty() {
+        "尚未找到该账号的 Moltskin 浏览器资料目录（请先在授权窗口或独立浏览器窗口完成登录）".to_string()
+      } else {
+        last_err
+      });
+    };
+    if !has_auth {
+      return Err(format!(
+        "已在 {source} 读取到 Cookie，但还没有该平台的登录态 Cookie（请确认登录已完成）"
+      ));
+    }
+    Ok((filtered, source))
   }
 
   /// v35.3：「我已登录，同步 Cookie / 切协议」——后台只读地从该账号 Moltskin 浏览器资料目录读取最新 Cookie。

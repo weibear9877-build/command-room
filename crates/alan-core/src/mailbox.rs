@@ -649,7 +649,38 @@ fn resolve_effective_proxy_opt(acc: &MailAccount) -> Result<Option<url::Url>, St
     .map_err(|e| format!("邮箱代理地址无效：{e}"))
 }
 
-/// V1.1.12：异步等待本地 sing-box 节点端口就绪（最多 6 秒）后再解析生效代理。
+/// V1.1.14：主动确保邮箱绑定的代理池节点在本地 sing-box 运行时里有转发端口
+/// （与打开网页走同一套运行时；把该原节点固定在运行时最前，绝不切换节点）。
+#[cfg(desktop)]
+async fn ensure_runtime_for_mail_pin(pool_id: &str, node_id: &str) -> Result<(), String> {
+  use tauri::Manager as _;
+  let app = tauri::AppHandle::<tauri::Wry>::new();
+  let mgr = app
+    .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+    .map(|s| s.inner().clone());
+  let Some(mgr) = mgr else {
+    return Err("会话管理器尚未就绪".to_string());
+  };
+  let (pools, relay, accounts) = {
+    let locked = mgr.inner.lock().await;
+    (
+      locked.store.proxy_pools.clone(),
+      locked.store.settings.relay_proxy.clone(),
+      locked.store.accounts.clone(),
+    )
+  };
+  crate::singbox_sidecar::sync_runtime_with_extra_pins(
+    &app,
+    &pools,
+    &relay,
+    &accounts,
+    &[(pool_id.to_string(), node_id.to_string())],
+  )
+  .await
+}
+
+/// V1.1.14：异步确保本地 sing-box 节点端口就绪：先被动等待；仍未就绪则主动触发运行时按原节点启动，
+/// 再等待端口就绪（最长约 8 秒，每 200ms 一次）；绝不切换其他节点。
 async fn ensure_effective_proxy_opt(acc: &MailAccount) -> Result<Option<url::Url>, String> {
   let pool_id = acc.pool_id.trim();
   let node_id = acc.pool_node.trim();
@@ -659,7 +690,27 @@ async fn ensure_effective_proxy_opt(acc: &MailAccount) -> Result<Option<url::Url
     && !node_id.is_empty()
     && !node_id.starts_with("manual:");
   if need_wait {
-    for _ in 0..30 {
+    if pool_local_proxy_for_node(pool_id, node_id).is_none() {
+      crate::observability::log_event(
+        "INFO",
+        "mail",
+        &format!(
+          "邮箱代理池所选节点本地端口未就绪，主动按原节点启动 sing-box 运行时（pool={} node={}）",
+          pool_id, node_id
+        ),
+      );
+      #[cfg(desktop)]
+      {
+        if let Err(e) = ensure_runtime_for_mail_pin(pool_id, node_id).await {
+          crate::observability::log_event(
+            "WARN",
+            "mail",
+            &format!("邮箱主动启动原节点运行时失败（pool={} node={}）：{}", pool_id, node_id, e),
+          );
+        }
+      }
+    }
+    for _ in 0..40 {
       if pool_local_proxy_for_node(pool_id, node_id).is_some() {
         break;
       }
@@ -1592,6 +1643,8 @@ pub fn extract_code(text: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 const MAIL_ERR_NOT_LOGGED_IN: &str = "尚未在指纹浏览器中登录，请切到网页模式登录";
 const OUTLOOK_WEB_ENTRY: &str = "https://outlook.live.com/mail/0/";
+/// V1.1.14：Outlook 网页协议默认的 OWA 源（如被重新跳转到 outlook.office.com 会自动跟随）。
+const OUTLOOK_WEB_ORIGIN: &str = "https://outlook.live.com";
 const GMAIL_WEB_ENTRY: &str = "https://mail.google.com/mail/u/0/";
 
 /// 该邮箱在指纹浏览器里的实例键（与 AI 账号 uuid 同权：mail-<id>）。
@@ -1622,19 +1675,459 @@ fn account_profile_dir(acc: &MailAccount) -> PathBuf {
   }
 }
 
+/// V1.1.14：Outlook 网页协议可能落在的 OWA 源（含新版重新跳转后的 outlook.office.com）。
+const OUTLOOK_SESSION_ORIGINS: &[&str] = &[
+  "https://outlook.live.com",
+  "https://outlook.office.com",
+  "https://outlook.office365.com",
+  "https://outlook.cloud.microsoft",
+];
+
+/// V1.1.14：某个 OWA 源下需要匹配的全部入口 URL（OWA 接口 / 邮箱页 / 根路径，Cookie 路径各不相同）。
+fn outlook_urls_for_origin(origin: &str) -> Vec<String> {
+  let base = origin.trim_end_matches('/');
+  vec![
+    format!("{base}/owa/0/service.svc"),
+    format!("{base}/mail/0/"),
+    format!("{base}/owa/"),
+    format!("{base}/"),
+  ]
+}
+
+/// V1.1.14：所有 OWA 源的入口 URL 合集（首次读盘判断是否已登录、诊断 Cookie 名称时用）。
+fn outlook_urls_all() -> Vec<String> {
+  let mut out = Vec::new();
+  for o in OUTLOOK_SESSION_ORIGINS {
+    out.extend(outlook_urls_for_origin(o));
+  }
+  out
+}
+
+/// V1.1.14：从 Cookie 请求头拆出（名称, 值）有序列表（同名仅保留第一次出现，忽略空项）。
+fn parse_cookie_header_pairs(header: &str) -> Vec<(String, String)> {
+  let mut out: Vec<(String, String)> = Vec::new();
+  for part in header.split(';') {
+    let part = part.trim();
+    if part.is_empty() {
+      continue;
+    }
+    let Some((name, value)) = part.split_once('=') else {
+      continue;
+    };
+    let name = name.trim();
+    if name.is_empty() {
+      continue;
+    }
+    if out.iter().any(|(n, _)| n == name) {
+      continue;
+    }
+    out.push((name.to_string(), value.trim().to_string()));
+  }
+  out
+}
+
+/// V1.1.14：Cookie 名称列表（只用于脱敏诊断日志，绝不输出值）。
+fn cookie_names_of(header: &str) -> Vec<String> {
+  parse_cookie_header_pairs(header).into_iter().map(|(n, _)| n).collect()
+}
+
+/// V1.1.14：解析一条 Set-Cookie：返回 (name, value, 是否删除)。删除判定：Max-Age<=0 或 Expires 在 1970 年。
+fn parse_set_cookie_line(line: &str) -> Option<(String, String, bool)> {
+  let first = line.split(';').next()?.trim();
+  let (name, value) = first.split_once('=')?;
+  let name = name.trim();
+  if name.is_empty() {
+    return None;
+  }
+  let value = value.trim().to_string();
+  let mut deleted = false;
+  for attr in line.split(';').skip(1) {
+    let a = attr.trim();
+    let lower = a.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("max-age=") {
+      if let Ok(secs) = rest.trim().parse::<i64>() {
+        if secs <= 0 {
+          deleted = true;
+        }
+      }
+    } else if lower.starts_with("expires=") && lower.contains("1970") {
+      deleted = true;
+    }
+  }
+  Some((name.to_string(), value, deleted))
+}
+
+/// V1.1.14：把一组 Set-Cookie 合并进现有 Cookie 请求头：同名替换 / 新增；删除型 Set-Cookie 移除同名项；
+/// 其它 Cookie 保持原有顺序。
+fn merge_set_cookie_into_header(cookie_header: &str, set_cookies: &[String]) -> String {
+  let mut pairs = parse_cookie_header_pairs(cookie_header);
+  for line in set_cookies {
+    let Some((name, value, deleted)) = parse_set_cookie_line(line) else {
+      continue;
+    };
+    if deleted {
+      pairs.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+      continue;
+    }
+    if value.is_empty() {
+      continue;
+    }
+    if let Some(slot) = pairs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+      slot.1 = value;
+    } else {
+      pairs.push((name, value));
+    }
+  }
+  pairs
+    .into_iter()
+    .map(|(n, v)| format!("{n}={v}"))
+    .collect::<Vec<_>>()
+    .join("; ")
+}
+
+/// V1.1.14：按多个目标 URL 从磁盘 Cookie 列表里挑选并去重（同名 Cookie 优先保留更具体路径 / 更精确主机 / 非空值），
+/// 返回可直接放进 `Cookie:` 请求头的字符串。secure Cookie 只匹配 https。
+fn cookie_header_for_urls(
+  specs: &[crate::platform::ImportedCookieSpec],
+  urls: &[String],
+) -> String {
+  struct Target {
+    host: String,
+    path: String,
+    https: bool,
+  }
+  let targets: Vec<Target> = urls
+    .iter()
+    .filter_map(|u| url::Url::parse(u).ok())
+    .filter_map(|u| {
+      let host = u.host_str()?.to_ascii_lowercase();
+      Some(Target {
+        host,
+        path: u.path().to_string(),
+        https: u.scheme().eq_ignore_ascii_case("https"),
+      })
+    })
+    .collect();
+  if targets.is_empty() {
+    return String::new();
+  }
+  // name -> (score, value)
+  let mut chosen: std::collections::BTreeMap<String, (usize, String)> = std::collections::BTreeMap::new();
+  for spec in specs {
+    let name = spec.name.trim();
+    let value = spec.value.trim();
+    if name.is_empty() || value.is_empty() {
+      continue;
+    }
+    let dom = spec.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if dom.is_empty() {
+      continue;
+    }
+    let sp_raw = spec.path.trim();
+    let sp = if sp_raw.is_empty() { "/" } else { sp_raw };
+    let mut best_score: Option<usize> = None;
+    for t in &targets {
+      let host_ok = t.host == dom || t.host.ends_with(&format!(".{dom}"));
+      if !host_ok {
+        continue;
+      }
+      if spec.secure && !t.https {
+        continue;
+      }
+      let path_ok = sp == "/"
+        || t.path == sp
+        || (sp.ends_with('/') && t.path.starts_with(sp))
+        || (t.path.starts_with(sp) && t.path.as_bytes().get(sp.len()) == Some(&b'/'));
+      if !path_ok {
+        continue;
+      }
+      // 路径更长更具体；主机完全相等比后缀匹配更精确。
+      let score = sp.len() * 4 + if t.host == dom { 2 } else { 1 };
+      best_score = Some(best_score.map(|b: usize| b.max(score)).unwrap_or(score));
+    }
+    let Some(score) = best_score else {
+      continue;
+    };
+    match chosen.get(name) {
+      Some((prev, _)) if *prev > score => {}
+      _ => {
+        chosen.insert(name.to_string(), (score, value.to_string()));
+      }
+    }
+  }
+  chosen
+    .into_iter()
+    .map(|(n, (_, v))| format!("{n}={v}"))
+    .collect::<Vec<_>>()
+    .join("; ")
+}
+
+/// V1.1.14：从 Cookie 请求头里按名称（大小写不敏感）取值。
+fn cookie_value_from_header(header: &str, name: &str) -> String {
+  for (n, v) in parse_cookie_header_pairs(header) {
+    if n.eq_ignore_ascii_case(name) && !v.is_empty() {
+      return v;
+    }
+  }
+  String::new()
+}
+
+/// V1.1.14：从响应头收集全部 Set-Cookie。
+fn collect_set_cookies(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+  headers
+    .get_all(reqwest::header::SET_COOKIE)
+    .iter()
+    .filter_map(|v| v.to_str().ok())
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// V1.1.14：读取某个响应头的第一个非空值（大小写不敏感）。
+fn header_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
+  headers
+    .get(name)
+    .and_then(|v| v.to_str().ok())
+    .map(|s| s.trim().to_string())
+    .unwrap_or_default()
+}
+
+/// V1.1.14：从响应头 / Set-Cookie 提取 canary，返回（canary 值, 来源："header" / "set-cookie"）。
+fn canary_from_response_headers(headers: &reqwest::header::HeaderMap) -> (String, &'static str) {
+  let from_h = header_value(headers, "x-owa-canary");
+  if !from_h.is_empty() {
+    return (from_h, "header");
+  }
+  for line in collect_set_cookies(headers) {
+    if let Some((name, value, deleted)) = parse_set_cookie_line(&line) {
+      if !deleted && name.eq_ignore_ascii_case("X-OWA-CANARY") && !value.is_empty() {
+        return (value, "set-cookie");
+      }
+    }
+  }
+  (String::new(), "")
+}
+
+/// V1.1.14：从 HTML / JS / JSON 文本里尽力提取 canary（"canary":"..." / X-OWA-CANARY=... 形式）。
+fn find_canary_in_text(body: &str) -> String {
+  let lower = body.to_ascii_lowercase();
+  for key in ["\"x-owa-canary\"", "\"canary\""] {
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find(key) {
+      let mut idx = from + pos + key.len();
+      from = idx;
+      let rest = &body[idx..];
+      let trimmed = rest.trim_start();
+      let Some(after_colon) = trimmed.strip_prefix(':') else {
+        continue;
+      };
+      let t2 = after_colon.trim_start();
+      let val = if let Some(q) = t2.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        t2[1..].split(q).next().unwrap_or("").trim().to_string()
+      } else {
+        t2
+          .chars()
+          .take_while(|c| !matches!(c, ',' | '}' | ';' | '&' | '"' | '\'' | ' ' | '\n' | '\r'))
+          .collect::<String>()
+      };
+      if !val.is_empty() && val.len() <= 512 && !val.contains("canary") {
+        return val;
+      }
+      idx += 1;
+      from = idx;
+      if from >= lower.len() {
+        break;
+      }
+    }
+  }
+  // 查询串 / URL 形式：X-OWA-CANARY=...
+  for key in ["x-owa-canary=", "canary="] {
+    if let Some(pos) = lower.find(key) {
+      let rest = &body[pos + key.len()..];
+      let val: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+      if !val.is_empty() && val.len() <= 512 {
+        return val;
+      }
+    }
+  }
+  String::new()
+}
+
+/// V1.1.14：跳转后的最终主机是否为 Microsoft 登录页（会话已失效）。
+fn is_login_host(host: &str) -> bool {
+  let h = host.trim().to_ascii_lowercase();
+  const LOGIN_HOSTS: &[&str] = &[
+    "login.live.com",
+    "login.microsoftonline.com",
+    "login.microsoft.com",
+    "account.live.com",
+    "signup.live.com",
+    "login.microsoft.com",
+  ];
+  LOGIN_HOSTS.iter().any(|x| h == *x || h.ends_with(&format!(".{x}")))
+}
+
+/// V1.1.14：把最终 URL 归一到实际所在的 OWA 源（不认识的主机回退默认 outlook.live.com）。
+fn owa_origin_from_url(u: &url::Url) -> String {
+  let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+  const OWA_HOSTS: &[&str] = &[
+    "outlook.live.com",
+    "outlook.office.com",
+    "outlook.office365.com",
+    "outlook.cloud.microsoft",
+  ];
+  if OWA_HOSTS.contains(&host.as_str()) {
+    format!("https://{host}")
+  } else {
+    OUTLOOK_WEB_ORIGIN.to_string()
+  }
+}
+
+/// V1.1.14：深度查找 JSON 里第一个键为 canary（大小写不敏感）的字符串值。
+fn find_canary_in_json(v: &serde_json::Value) -> String {
+  match v {
+    serde_json::Value::Object(map) => {
+      for (k, val) in map.iter() {
+        if k.eq_ignore_ascii_case("canary") || k.eq_ignore_ascii_case("x-owa-canary") {
+          if let Some(s) = val.as_str() {
+            if !s.trim().is_empty() {
+              return s.trim().to_string();
+            }
+          }
+        }
+      }
+      for (_, val) in map.iter() {
+        let found = find_canary_in_json(val);
+        if !found.is_empty() {
+          return found;
+        }
+      }
+      String::new()
+    }
+    serde_json::Value::Array(arr) => {
+      for item in arr.iter() {
+        let found = find_canary_in_json(item);
+        if !found.is_empty() {
+          return found;
+        }
+      }
+      String::new()
+    }
+    _ => String::new(),
+  }
+}
+
+/// V1.1.14：深度查找 JSON 里 AnchorMailbox / X-AnchorMailbox（如有才带上，无则不硬猜）。
+fn find_anchor_in_json(v: &serde_json::Value) -> String {
+  match v {
+    serde_json::Value::Object(map) => {
+      for (k, val) in map.iter() {
+        if k.eq_ignore_ascii_case("anchormailbox") || k.eq_ignore_ascii_case("x-anchor-mailbox") {
+          if let Some(s) = val.as_str() {
+            if !s.trim().is_empty() {
+              return s.trim().to_string();
+            }
+          }
+        }
+      }
+      for (_, val) in map.iter() {
+        let found = find_anchor_in_json(val);
+        if !found.is_empty() {
+          return found;
+        }
+      }
+      String::new()
+    }
+    serde_json::Value::Array(arr) => {
+      for item in arr.iter() {
+        let found = find_anchor_in_json(item);
+        if !found.is_empty() {
+          return found;
+        }
+      }
+      String::new()
+    }
+    _ => String::new(),
+  }
+}
+
+/// V1.1.14：Outlook 网页会话（Cookie 来源 + 预热后拿到的 canary / 实际 OWA 源 / AnchorMailbox）。
+/// `extra_set_cookies` 累积各阶段响应 Set-Cookie，有 `cookie_for(url)` 按目标 URL 实时重算 Cookie 头，
+/// 这样 `/owa/0/service.svc` 与 `/mail/0/` 等不同路径的 Cookie 都能按各自路径匹配，且新 Set-Cookie 立即生效。
+#[derive(Debug, Clone)]
+struct OutlookSession {
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+  extra_set_cookies: Vec<String>,
+  cookie: String,
+  canary: String,
+  origin: String,
+  anchor: String,
+}
+
+impl OutlookSession {
+  fn cookie_for(&self, url: &str) -> String {
+    let base = cookie_header_for_urls(&self.specs, &[url.to_string()]);
+    merge_set_cookie_into_header(&base, &self.extra_set_cookies)
+  }
+  fn current_cookie(&self) -> String {
+    self.cookie.clone()
+  }
+}
+
 /// 纯磁盘只读读取该邮箱独立指纹浏览器资料目录（account-mail-<id> 或 profiles/mail-<id>/fp-chromium）里
 /// 已登录 Cookie，按实际要请求的接口 URL 生成 Cookie 请求头。
 fn web_cookie_header(acc: &MailAccount) -> Result<String, String> {
+  if acc.provider == PROVIDER_GMAIL {
+    let key = browser_key_for(&acc.id);
+    let profile = account_profile_dir(acc);
+    return match crate::fp_browser::read_login_cookies_from_disk(&profile, &key, "mail", GMAIL_WEB_ENTRY) {
+      Ok((header, _specs, _source)) if !header.trim().is_empty() => Ok(header),
+      Ok(_) => Err(MAIL_ERR_NOT_LOGGED_IN.to_string()),
+      Err(e) => {
+        crate::observability::log_event(
+          "WARN",
+          "mail",
+          &format!("读取邮箱网页 Cookie 失败（{}）：{}", acc.id, e),
+        );
+        Err(MAIL_ERR_NOT_LOGGED_IN.to_string())
+      }
+    };
+  }
+  let (_specs, header, _source) = outlook_web_cookie_context(acc)?;
+  Ok(header)
+}
+
+/// V1.1.14：Outlook 专用 —— 读取磁盘 Cookie 列表，并按多个 OWA 入口 URL（/owa/0、/mail/0、/、outlook.live.com 与 outlook.office.com）
+/// 合并去重生成初始 Cookie 头；日志只记数量与名称列表（绝不记录 Cookie / 令牌值）。
+fn outlook_web_cookie_context(
+  acc: &MailAccount,
+) -> Result<(Vec<crate::platform::ImportedCookieSpec>, String, String), String> {
   let key = browser_key_for(&acc.id);
   let profile = account_profile_dir(acc);
-  let api_url = if acc.provider == PROVIDER_GMAIL {
-    "https://mail.google.com/mail/u/0/"
-  } else {
-    "https://outlook.live.com/owa/0/service.svc"
-  };
-  match crate::fp_browser::read_login_cookies_from_disk(&profile, &key, "mail", api_url) {
-    Ok((header, _specs, _source)) if !header.trim().is_empty() => Ok(header),
-    Ok(_) => Err(MAIL_ERR_NOT_LOGGED_IN.to_string()),
+  match crate::fp_browser::read_login_cookie_specs_from_disk(&profile, &key, "mail") {
+    Ok((specs, source)) => {
+      let urls = outlook_urls_all();
+      let header = cookie_header_for_urls(&specs, &urls);
+      let names = cookie_names_of(&header);
+      crate::observability::log_event(
+        "INFO",
+        "mail",
+        &format!(
+          "Outlook 网页 Cookie 读取成功（{}）：来源={} · 数量={} · 名称=[{}]",
+          acc.id,
+          source,
+          names.len(),
+          names.join(",")
+        ),
+      );
+      if header.trim().is_empty() {
+        Err(MAIL_ERR_NOT_LOGGED_IN.to_string())
+      } else {
+        Ok((specs, header, source))
+      }
+    }
     Err(e) => {
       crate::observability::log_event(
         "WARN",
@@ -1706,51 +2199,6 @@ fn json_path_text(v: &serde_json::Value, path: &[&str]) -> String {
   json_text(Some(cur))
 }
 
-fn outlook_canary_from_cookie(cookie: &str) -> String {
-  for pair in cookie.split(';') {
-    let mut it = pair.splitn(2, '=');
-    let name = it.next().unwrap_or("").trim();
-    let value = it.next().unwrap_or("").trim();
-    if name.eq_ignore_ascii_case("X-OWA-CANARY") && !value.is_empty() {
-      return value.to_string();
-    }
-  }
-  String::new()
-}
-
-fn find_canary_in_json(v: &serde_json::Value) -> String {
-  match v {
-    serde_json::Value::Object(map) => {
-      for (k, val) in map.iter() {
-        if k.eq_ignore_ascii_case("canary") {
-          if let Some(s) = val.as_str() {
-            if !s.trim().is_empty() {
-              return s.trim().to_string();
-            }
-          }
-        }
-      }
-      for (_, val) in map.iter() {
-        let found = find_canary_in_json(val);
-        if !found.is_empty() {
-          return found;
-        }
-      }
-      String::new()
-    }
-    serde_json::Value::Array(arr) => {
-      for item in arr.iter() {
-        let found = find_canary_in_json(item);
-        if !found.is_empty() {
-          return found;
-        }
-      }
-      String::new()
-    }
-    _ => String::new(),
-  }
-}
-
 fn owa_header_json() -> serde_json::Value {
   serde_json::json!({
     "__type": "JsonRequestHeaders:#Exchange",
@@ -1765,76 +2213,433 @@ fn owa_header_json() -> serde_json::Value {
   })
 }
 
-async fn outlook_service_call(
+/// V1.1.14：抓取一次 OWA HTTP 响应（只做网络请求与解析，不把非 2xx 当异常，便于各阶段诊断）。
+struct OwaResponse {
+  url: String,
+  status: u16,
+  ok: bool,
+  set_cookies: Vec<String>,
+  canary_header: String,
+  extra_headers: Vec<(String, String)>,
+  text: String,
+  json: serde_json::Value,
+}
+
+fn owa_api_request(
   client: &reqwest::Client,
+  method: reqwest::Method,
+  url: &str,
   cookie: &str,
+  origin: &str,
   canary: &str,
+  anchor: &str,
   action: &str,
-  body: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
-  let url = format!("https://outlook.live.com/owa/0/service.svc?action={action}&app=Mail&n=0");
-  let req = web_request(client, reqwest::Method::POST, &url, cookie)
-    .header("Action", action)
-    .header("X-OWA-CANARY", canary)
+) -> reqwest::RequestBuilder {
+  let referer = format!("{}/mail/0/", origin.trim_end_matches('/'));
+  let mut req = web_request(client, method, url, cookie)
+    .header("Accept", "application/json, text/javascript, */*; q=0.01")
+    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
     .header("X-Requested-With", "XMLHttpRequest")
-    .header("Origin", "https://outlook.live.com")
-    .header("Referer", OUTLOOK_WEB_ENTRY)
-    .header("Content-Type", "application/json; charset=utf-8")
-    .header("Accept", "*/*")
-    .body(body.to_string());
+    .header("Origin", origin)
+    .header("Referer", referer)
+    .header("Sec-Fetch-Dest", "empty")
+    .header("Sec-Fetch-Mode", "cors")
+    .header("Sec-Fetch-Site", "same-origin");
+  if !action.is_empty() {
+    req = req.header("Action", action);
+  }
+  if !canary.trim().is_empty() {
+    req = req.header("X-OWA-CANARY", canary.trim());
+  }
+  if !anchor.trim().is_empty() {
+    req = req.header("X-AnchorMailbox", anchor.trim());
+  }
+  req
+}
+
+async fn owa_send(
+  req: reqwest::RequestBuilder,
+  stage: &str,
+) -> Result<OwaResponse, String> {
   let resp = req
     .send()
     .await
-    .map_err(|e| format!("Outlook 网页接口请求失败（{action}）：{e}"))?;
+    .map_err(|e| format!("{stage} 请求失败：{e}"))?;
+  let final_url = resp.url().to_string();
   let status = resp.status();
+  let code = status.as_u16();
+  let set_cookies = collect_set_cookies(resp.headers());
+  let canary_header = canary_from_response_headers(resp.headers()).0;
+  let extra_headers: Vec<(String, String)> = resp
+    .headers()
+    .iter()
+    .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.trim().to_string())))
+    .collect();
   let text = resp.text().await.unwrap_or_default();
-  if !status.is_success() {
-    return Err(format!(
-      "Outlook 网页接口 {action} 返回 HTTP {}：{}",
-      status.as_u16(),
-      text.chars().take(160).collect::<String>()
-    ));
-  }
-  serde_json::from_str::<serde_json::Value>(&text)
-    .map_err(|e| format!("Outlook 网页接口 {action} 响应解析失败：{e}"))
+  let json = if text.trim_start().starts_with('{') || text.trim_start().starts_with('[') {
+    serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::Null)
+  } else {
+    serde_json::Value::Null
+  };
+  Ok(OwaResponse {
+    url: final_url,
+    status: code,
+    ok: status.is_success(),
+    set_cookies,
+    canary_header,
+    extra_headers,
+    text,
+    json,
+  })
 }
 
-async fn outlook_canary(client: &reqwest::Client, cookie: &str) -> Result<String, String> {
-  let from_cookie = outlook_canary_from_cookie(cookie);
-  if !from_cookie.is_empty() {
-    return Ok(from_cookie);
+/// V1.1.14：OWA service.svc 调用（使用会话里最新的 Cookie / canary / anchor，返回解析后的 JSON，并把响应头里的
+/// Set-Cookie / x-owa-canary 回写进会话）。canary 为空时不发送空的 X-OWA-CANARY 头。
+async fn outlook_service_call(
+  client: &reqwest::Client,
+  session: &mut OutlookSession,
+  action: &str,
+  body: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+  let origin = session.origin.clone();
+  let url = format!("{}/owa/0/service.svc?action={action}&app=Mail&n=0", origin.trim_end_matches('/'));
+  let cookie = session.cookie_for(&url);
+  let req = owa_api_request(
+    client,
+    reqwest::Method::POST,
+    &url,
+    &cookie,
+    &origin,
+    &session.canary.clone(),
+    &session.anchor.clone(),
+    action,
+  )
+  .header("Content-Type", "application/json; charset=utf-8")
+  .body(body.to_string());
+  let resp = owa_send(req, &format!("Outlook 网页接口 {action}")).await?;
+  // 先吸收响应头里的 Set-Cookie / canary（即便这次出错也可能刷新了 canary）
+  let canary_src = absorb_owa_response(session, &resp);
+  crate::observability::log_event(
+    "INFO",
+    "mail",
+    &format!("OWA service.svc action={action} 状态={} 主机={} canary来源={}", resp.status, header_host(&resp.url), canary_src),
+  );
+  if !resp.ok {
+    let snippet: String = resp.text.chars().take(160).collect();
+    let hint = if resp.status == 401 || resp.status == 440 || resp.status == 403 {
+      "（Cookie 已过期或缺少有效 X-OWA-CANARY，请切回网页模式重新登录一次 Outlook 邮箱）"
+    } else if resp.status == 404 || resp.status == 405 {
+      "（当前 OWA 接口路径或所在主机不匹配，请先切到网页模式打开一次 Outlook 邮箱后重试）"
+    } else {
+      ""
+    };
+    return Err(format!(
+      "Outlook 网页接口 {action} 返回 HTTP {}（{origin}）：{snippet}{hint}",
+      resp.status
+    ));
   }
-  // Cookie 里没有 X-OWA-CANARY：尝试向 OWA 会话接口索取（部分账号由 GetSessionData 返回 Canary）。
-  let body = serde_json::json!({
-    "__type": "GetSessionDataJsonRequest:#Exchange",
-    "Header": {
-      "__type": "JsonRequestHeaders:#Exchange",
-      "RequestServerVersion": "Exchange2013"
-    },
-    "Body": {
-      "__type": "GetSessionDataRequest:#Exchange"
+  if resp.json.is_null() {
+    return Err(format!(
+      "Outlook 网页接口 {action} 响应不是有效 JSON（HTTP {}，{origin}）：{}",
+      resp.status,
+      resp.text.chars().take(120).collect::<String>()
+    ));
+  }
+  Ok(resp.json)
+}
+
+fn header_host(url: &str) -> String {
+  url::Url::parse(url)
+    .ok()
+    .and_then(|u| u.host_str().map(|h| h.to_string()))
+    .unwrap_or_default()
+}
+
+/// V1.1.14：多阶段获取 OWA 会话令牌（X-OWA-CANARY）与预热：
+/// 阶段 0：磁盘 Cookie 是否已带 X-OWA-CANARY；
+/// 阶段 1：GET {origin}/mail/0/（跟随重定向，检测是否跳转到登录页；取响应头 / Set-Cookie / 页面 canary，并确认实际 OWA 源）；
+/// 阶段 2：POST {origin}/owa/0/startupdata.ashx?app=Mail&n=0（取响应头 / Set-Cookie / JSON canary）；
+/// 阶段 3：POST {origin}/owa/0/service.svc?action=GetSessionData（取响应头 / Set-Cookie / JSON canary）。
+/// 全部失败时返回包含阶段名 + HTTP 状态 + 最终主机的可读原因，绝不吞错。
+async fn outlook_prepare_session(
+  client: &reqwest::Client,
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+  initial_cookie: String,
+) -> Result<OutlookSession, String> {
+  let mut session = OutlookSession {
+    specs,
+    extra_set_cookies: Vec::new(),
+    cookie: initial_cookie,
+    canary: String::new(),
+    origin: OUTLOOK_WEB_ORIGIN.to_string(),
+    anchor: String::new(),
+  };
+  // 阶段 0：磁盘 Cookie 里已有 X-OWA-CANARY
+  session.canary = cookie_value_from_header(&session.cookie, "X-OWA-CANARY");
+  let mut canary_source = if session.canary.is_empty() { "" } else { "disk" };
+  crate::observability::log_event(
+    "INFO",
+    "mail",
+    &format!(
+      "OWA 阶段0：磁盘 Cookie 数量={} 名称=[{}] canary来源={}",
+      cookie_names_of(&session.cookie).len(),
+      cookie_names_of(&session.cookie).join(","),
+      if canary_source.is_empty() { "none" } else { canary_source }
+    ),
+  );
+
+  // 阶段 1：GET 邮件页预热（跟随重定向；若被踢到登录页直接明确报登录过期）
+  let entry = format!("{}/mail/0/", OUTLOOK_WEB_ORIGIN);
+  let cookie1 = session.cookie_for(&entry);
+  let req1 = web_request(client, reqwest::Method::GET, &entry, &cookie1)
+    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+    .header("Upgrade-Insecure-Requests", "1")
+    .header("Sec-Fetch-Dest", "document")
+    .header("Sec-Fetch-Mode", "navigate")
+    .header("Sec-Fetch-Site", "none");
+  let resp1 = owa_send(req1, "Outlook 邮箱首页预热").await?;
+  let final1_host = header_host(&resp1.url);
+  crate::observability::log_event(
+    "INFO",
+    "mail",
+    &format!("OWA 阶段1：GET /mail/0/ 状态={} 最终主机={}", resp1.status, final1_host),
+  );
+  if is_login_host(&final1_host) {
+    return Err(format!(
+      "登录态已过期，请切回网页模式重新登录（阶段「邮箱首页预热」跳转到 {final1_host}）"
+    ));
+  }
+  let canary1 = if !resp1.canary_header.is_empty() {
+    resp1.canary_header.clone()
+  } else {
+    String::new()
+  };
+  if !resp1.set_cookies.is_empty() {
+    session.extra_set_cookies.extend(resp1.set_cookies.iter().cloned());
+    session.cookie = merge_set_cookie_into_header(&session.cookie, &resp1.set_cookies);
+  }
+  if !canary1.is_empty() {
+    session.canary = canary1;
+    canary_source = "mail_get";
+  } else {
+    let from_page = find_canary_in_text(&resp1.text);
+    if !from_page.is_empty() {
+      session.canary = from_page;
+      canary_source = "mail_get";
     }
-  });
-  // V1.1.12（第 2 项）：不再用 if let Ok 吞掉代理/HTTP/解析报错，保留真实原因并清晰透传给 last_error。
-  match outlook_service_call(client, cookie, "", "GetSessionData", &body).await {
-    Ok(v) => {
-      let found = find_canary_in_json(&v);
-      if !found.is_empty() {
-        return Ok(found);
+  }
+  if session.canary.is_empty() {
+    let c = cookie_value_from_header(&session.cookie, "X-OWA-CANARY");
+    if !c.is_empty() {
+      session.canary = c;
+      canary_source = "set-cookie";
+    }
+  }
+  // 实际 OWA 源：跟随重定向（outlook.live.com → outlook.office.com / outlook.office365.com 等）
+  let origin_now = owa_origin_from_url(&url::Url::parse(&resp1.url).unwrap_or_else(|_| url::Url::parse(OUTLOOK_WEB_ENTRY).unwrap()));
+  if origin_now != session.origin {
+    crate::observability::log_event(
+      "INFO",
+      "mail",
+      &format!("OWA 实际源切换：{} → {}", session.origin, origin_now),
+    );
+    session.origin = origin_now;
+    // 用新源重算初始 Cookie（再叠回已收到的 Set-Cookie）
+    let base = cookie_header_for_urls(&session.specs, &outlook_urls_for_origin(&session.origin.clone()));
+    if !base.is_empty() {
+      session.cookie = merge_set_cookie_into_header(&base, &session.extra_set_cookies);
+    }
+  }
+  // 页面里的 AnchorMailbox / 头里的 x-anchor-mailbox 如有就带上
+  let anchor1 = header_value_from_pairs(&resp1, "x-anchor-mailbox");
+  if !anchor1.is_empty() {
+    session.anchor = anchor1;
+  }
+
+  // 阶段 2：startupdata.ashx 预热（部分账号由该接口下发 / 刷新 X-OWA-CANARY）
+  let origin = session.origin.clone();
+  let sd_url = format!("{}/owa/0/startupdata.ashx?app=Mail&n=0", origin.trim_end_matches('/'));
+  let cookie2 = session.cookie_for(&sd_url);
+  let req2 = owa_api_request(
+    client,
+    reqwest::Method::POST,
+    &sd_url,
+    &cookie2,
+    &origin,
+    &session.canary.clone(),
+    &session.anchor.clone(),
+    "",
+  )
+  .header("Content-Type", "application/json; charset=utf-8")
+  .body("{}");
+  let mut stage_notes: Vec<String> = Vec::new();
+  match owa_send(req2, "Outlook startupdata 预热").await {
+    Ok(resp2) => {
+      let host2 = header_host(&resp2.url);
+      crate::observability::log_event(
+        "INFO",
+        "mail",
+        &format!("OWA 阶段2：startupdata.ashx 状态={} 主机={}", resp2.status, host2),
+      );
+      stage_notes.push(format!("阶段「startupdata」HTTP {}（{host2}）", resp2.status));
+      if is_login_host(&host2) {
+        return Err(format!(
+          "登录态已过期，请切回网页模式重新登录（阶段「startupdata」跳转到 {host2}）"
+        ));
       }
-      Err("已读取网页登录 Cookie，但 GetSessionData 未返回 OWA 会话令牌（X-OWA-CANARY）：Cookie 可能已过期或未完整加载邮箱，请切到网页模式打开一次 Outlook 邮箱后重试".to_string())
+      let had_before = !session.canary.is_empty();
+      let _src2 = absorb_owa_response(&mut session, &resp2);
+      if !had_before && !session.canary.is_empty() {
+        canary_source = "startupdata";
+      }
     }
     Err(e) => {
-      let hint = if e.contains("401") || e.contains("403") {
-        "（Cookie 已过期或无权限，请切到网页模式重新登录一次 Outlook 邮箱）"
-      } else if e.contains("代理") || e.contains("timed out") || e.contains("error sending request") || e.contains("超时") {
-        "（代理未通或网络超时，请检查该邮箱的代理池节点/独立代理后重试）"
-      } else {
-        "（请切到网页模式打开一次 Outlook 邮箱后重试）"
-      };
-      Err(format!("获取 OWA 会话令牌（X-OWA-CANARY）失败：{e}{hint}"))
+      crate::observability::log_event("WARN", "mail", &format!("OWA 阶段2 startupdata 失败：{e}"));
+      stage_notes.push(format!("阶段「startupdata」{e}"));
     }
   }
+
+  // 阶段 3：GetSessionData（Cookie 里 / 前面阶段都没有 canary 时才调用）
+  if session.canary.is_empty() {
+    let body = serde_json::json!({
+      "__type": "GetSessionDataJsonRequest:#Exchange",
+      "Header": owa_header_json(),
+      "Body": { "__type": "GetSessionDataRequest:#Exchange" }
+    });
+    let origin3 = session.origin.clone();
+    let url3 = format!("{}/owa/0/service.svc?action=GetSessionData&app=Mail&n=0", origin3.trim_end_matches('/'));
+    let cookie3 = session.cookie_for(&url3);
+    let req3 = owa_api_request(
+      client,
+      reqwest::Method::POST,
+      &url3,
+      &cookie3,
+      &origin3,
+      &session.canary.clone(),
+      &session.anchor.clone(),
+      "GetSessionData",
+    )
+    .header("Content-Type", "application/json; charset=utf-8")
+    .body(body.to_string());
+    match owa_send(req3, "Outlook GetSessionData").await {
+      Ok(resp3) => {
+        let host3 = header_host(&resp3.url);
+        crate::observability::log_event(
+          "INFO",
+          "mail",
+          &format!("OWA 阶段3：GetSessionData 状态={} 主机={}", resp3.status, host3),
+        );
+        stage_notes.push(format!("阶段「GetSessionData」HTTP {}（{host3}）", resp3.status));
+        if is_login_host(&host3) {
+          return Err(format!(
+            "登录态已过期，请切回网页模式重新登录（阶段「GetSessionData」跳转到 {host3}）"
+          ));
+        }
+        let had_before = !session.canary.is_empty();
+        absorb_owa_response(&mut session, &resp3);
+        if !had_before && !session.canary.is_empty() {
+          canary_source = "sessiondata";
+        }
+        if !resp3.ok && session.canary.is_empty() {
+          let snippet: String = resp3.text.chars().take(120).collect();
+          return Err(format!(
+            "获取 OWA 会话令牌（X-OWA-CANARY）失败：阶段「GetSessionData」HTTP {}（最终主机 {host3}）：{snippet}",
+            resp3.status
+          ));
+        }
+      }
+      Err(e) => {
+        crate::observability::log_event("WARN", "mail", &format!("OWA 阶段3 GetSessionData 失败：{e}"));
+        stage_notes.push(format!("阶段「GetSessionData」{e}"));
+      }
+    }
+  }
+
+  crate::observability::log_event(
+    "INFO",
+    "mail",
+    &format!(
+      "OWA 预热完成：源={} canary来源={} 是否有canary={} anchor={} Cookie名称=[{}] 备注=[{}]",
+      session.origin,
+      if canary_source.is_empty() { "none" } else { canary_source },
+      if session.canary.is_empty() { "否" } else { "是" },
+      if session.anchor.is_empty() { "无" } else { "有" },
+      cookie_names_of(&session.cookie).join(","),
+      stage_notes.join("；")
+    ),
+  );
+  if session.canary.is_empty() {
+    return Err(format!(
+      "获取 OWA 会话令牌（X-OWA-CANARY）失败：未从邮件页 / startupdata / GetSessionData 响应中拿到 canary（{}）；Cookie 可能已过期或未完整加载邮箱，请切回网页模式重新登录一次 Outlook 邮箱后重试",
+      if stage_notes.is_empty() { "无阶段响应".to_string() } else { stage_notes.join("；") }
+    ));
+  }
+  Ok(session)
+}
+
+/// 读取 OwaResponse（已解析字段）中 Set-Cookie / canary / anchor 并回写进会话，返回 canary 来源标签（空串 = 本次未获得）。
+fn absorb_owa_response(session: &mut OutlookSession, resp: &OwaResponse) -> String {
+  let mut got = resp.canary_header.clone();
+  let mut src = if got.is_empty() { "" } else { "header" };
+  // header 未给则看 Set-Cookie
+  if got.is_empty() {
+    for line in &resp.set_cookies {
+      if let Some((name, value, deleted)) = parse_set_cookie_line(line) {
+        if !deleted && name.eq_ignore_ascii_case("X-OWA-CANARY") && !value.is_empty() {
+          got = value;
+          src = "set-cookie";
+          break;
+        }
+      }
+    }
+  }
+  if !resp.set_cookies.is_empty() {
+    session.extra_set_cookies.extend(resp.set_cookies.iter().cloned());
+    session.cookie = merge_set_cookie_into_header(&session.cookie, &resp.set_cookies);
+  }
+  if got.is_empty() && !resp.json.is_null() {
+    let jc = find_canary_in_json(&resp.json);
+    if !jc.is_empty() {
+      got = jc;
+      src = "json";
+    }
+  }
+  if got.is_empty() {
+    let c = cookie_value_from_header(&session.cookie, "X-OWA-CANARY");
+    if !c.is_empty() {
+      got = c;
+      src = "cookie";
+    }
+  }
+  // anchor：响应头（x-anchor-mailbox / x-owa-correlationid）或 JSON（AnchorMailbox）
+  let mut anchor = String::new();
+  for (k, v) in &resp.extra_headers {
+    if k.eq_ignore_ascii_case("x-anchor-mailbox") && !v.trim().is_empty() {
+      anchor = v.trim().to_string();
+      break;
+    }
+  }
+  if anchor.is_empty() && !resp.json.is_null() {
+    anchor = find_anchor_in_json(&resp.json);
+  }
+  if !anchor.is_empty() {
+    session.anchor = anchor;
+  }
+  if !got.is_empty() {
+    session.canary = got;
+    src.to_string()
+  } else {
+    String::new()
+  }
+}
+
+fn header_value_from_pairs(resp: &OwaResponse, name: &str) -> String {
+  resp.extra_headers
+    .iter()
+    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+    .map(|(_, v)| v.trim().to_string())
+    .unwrap_or_default()
 }
 
 fn owa_item_to_summary(v: &serde_json::Value) -> Option<MailSummary> {
@@ -1894,9 +2699,13 @@ fn owa_item_to_summary(v: &serde_json::Value) -> Option<MailSummary> {
   })
 }
 
-async fn outlook_web_fetch(acc: &MailAccount, cookie: &str) -> Result<Vec<MailSummary>, String> {
+async fn outlook_web_fetch(
+  acc: &MailAccount,
+  specs: &[crate::platform::ImportedCookieSpec],
+  cookie: &str,
+) -> Result<Vec<MailSummary>, String> {
   let client = http_client(acc, 30)?;
-  let canary = outlook_canary(&client, cookie).await?;
+  let mut session = outlook_prepare_session(&client, specs.to_vec(), cookie.to_string()).await?;
   let find_body = serde_json::json!({
     "__type": "FindItemJsonRequest:#Exchange",
     "Header": owa_header_json(),
@@ -1929,7 +2738,7 @@ async fn outlook_web_fetch(acc: &MailAccount, cookie: &str) -> Result<Vec<MailSu
       ]
     }
   });
-  let resp = outlook_service_call(&client, cookie, &canary, "FindItem", &find_body).await?;
+  let resp = outlook_service_call(&client, &mut session, "FindItem", &find_body).await?;
   let first = resp
     .pointer("/Body/ResponseMessages/0")
     .cloned()
@@ -1979,7 +2788,7 @@ async fn outlook_web_fetch(acc: &MailAccount, cookie: &str) -> Result<Vec<MailSu
         "ItemIds": [ { "__type": "ItemIdType:#Exchange", "Id": iid } ]
       }
     });
-    if let Ok(g) = outlook_service_call(&client, cookie, &canary, "GetItem", &get_body).await {
+    if let Ok(g) = outlook_service_call(&client, &mut session, "GetItem", &get_body).await {
       if let Some(item) = g.pointer("/Body/ResponseMessages/0/Items/0") {
         if let Some(full) = owa_item_to_summary(item) {
           let body = full.body;
@@ -2113,11 +2922,12 @@ async fn gmail_web_fetch(acc: &MailAccount, cookie: &str) -> Result<Vec<MailSumm
 }
 
 async fn fetch_summaries_web(acc: &MailAccount, _only_new: bool) -> Result<Vec<MailSummary>, String> {
-  let header = web_cookie_header(acc)?;
   let fetched = if acc.provider == PROVIDER_GMAIL {
+    let header = web_cookie_header(acc)?;
     gmail_web_fetch(acc, &header).await?
   } else {
-    outlook_web_fetch(acc, &header).await?
+    let (specs, header, _source) = outlook_web_cookie_context(acc)?;
+    outlook_web_fetch(acc, &specs, &header).await?
   };
   let cached = load_cache(&acc.id);
   let mut merged: BTreeMap<u32, MailSummary> = BTreeMap::new();
@@ -2154,9 +2964,9 @@ async fn send_mail_web(
         .to_string(),
     );
   }
-  let cookie = web_cookie_header(acc)?;
+  let (specs, cookie, _source) = outlook_web_cookie_context(acc)?;
   let client = http_client(acc, 30)?;
-  let canary = outlook_canary(&client, &cookie).await?;
+  let mut session = outlook_prepare_session(&client, specs, cookie).await?;
   let mut msg = serde_json::json!({
     "__type": "MessageType:#Exchange",
     "ItemClass": "IPM.Note",
@@ -2188,7 +2998,7 @@ async fn send_mail_web(
       }
     }
   });
-  let created = outlook_service_call(&client, &cookie, &canary, "CreateItem", &create_body).await?;
+  let created = outlook_service_call(&client, &mut session, "CreateItem", &create_body).await?;
   let item_id = created
     .pointer("/Body/ResponseMessages/0/Items/0/ItemId/Id")
     .and_then(|x| x.as_str())
@@ -2210,7 +3020,7 @@ async fn send_mail_web(
       "SaveItemToFolder": true
     }
   });
-  let sent = outlook_service_call(&client, &cookie, &canary, "SendItem", &send_body).await?;
+  let sent = outlook_service_call(&client, &mut session, "SendItem", &send_body).await?;
   let class = sent
     .pointer("/Body/ResponseMessages/0/ResponseClass")
     .and_then(|x| x.as_str())
@@ -2230,11 +3040,12 @@ async fn send_mail_web(
 // ---------------------------------------------------------------------------
 pub async fn test_imap(acc: &MailAccount) -> Result<(), String> {
   if is_web_cookie_mode(acc) {
-    let header = web_cookie_header(acc)?;
     return if acc.provider == PROVIDER_GMAIL {
+      let header = web_cookie_header(acc)?;
       gmail_web_fetch(acc, &header).await.map(|_| ())
     } else {
-      outlook_web_fetch(acc, &header).await.map(|_| ())
+      let (specs, header, _source) = outlook_web_cookie_context(acc)?;
+      outlook_web_fetch(acc, &specs, &header).await.map(|_| ())
     };
   }
   let mut imap = Imap::open(acc).await?;
@@ -2818,5 +3629,123 @@ mod tests {
   #[test]
   fn ignores_years() {
     assert_eq!(extract_code("会议定于 2026 年举行，请准时参加。"), None);
+  }
+
+  // ---------- V1.1.14：Outlook 网页 Cookie / canary 纯本地单测 ----------
+
+  fn spec(name: &str, value: &str, domain: &str, path: &str, secure: bool) -> crate::platform::ImportedCookieSpec {
+    crate::platform::ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: path.to_string(),
+      secure,
+      http_only: true,
+      same_site: Some("lax".to_string()),
+      max_age_secs: Some(3600),
+    }
+  }
+
+  #[test]
+  fn merges_set_cookie_updates_and_additions() {
+    let merged = merge_set_cookie_into_header(
+      "a=1; X-OWA-CANARY=old",
+      &[
+        "X-OWA-CANARY=new-canary; Path=/; HttpOnly; Secure".to_string(),
+        "c=4; Path=/owa".to_string(),
+      ],
+    );
+    assert!(merged.contains("a=1"));
+    assert!(merged.contains("X-OWA-CANARY=new-canary"));
+    assert!(!merged.contains("old"));
+    assert!(merged.contains("c=4"));
+  }
+
+  #[test]
+  fn merges_set_cookie_deletions() {
+    let merged = merge_set_cookie_into_header(
+      "a=1; b=2",
+      &["b=; Max-Age=0; Path=/".to_string()],
+    );
+    assert_eq!(merged, "a=1");
+    let merged2 = merge_set_cookie_into_header(
+      "a=1; b=2",
+      &["b=gone; Expires=Thu, 01 Jan 1970 00:00:00 GMT".to_string()],
+    );
+    assert_eq!(merged2, "a=1");
+  }
+
+  #[test]
+  fn picks_cookies_for_multi_urls_with_path_and_domain() {
+    let specs = vec![
+      spec("root", "r1", ".outlook.live.com", "/", true),
+      spec("owa", "o1", "outlook.live.com", "/owa", true),
+      spec("mailonly", "m1", "outlook.live.com", "/mail/0", true),
+      spec("office", "f1", ".office.com", "/", true),
+      spec("insecure", "i1", "outlook.live.com", "/", false),
+    ];
+    let svc = cookie_header_for_urls(&specs, &["https://outlook.live.com/owa/0/service.svc".to_string()]);
+    assert!(svc.contains("root=r1"));
+    assert!(svc.contains("owa=o1"));
+    assert!(svc.contains("insecure=i1"));
+    assert!(!svc.contains("mailonly"));
+    assert!(!svc.contains("office"));
+
+    let mail = cookie_header_for_urls(&specs, &["https://outlook.live.com/mail/0/".to_string()]);
+    assert!(mail.contains("mailonly=m1"));
+    assert!(!mail.contains("owa=o1"));
+    assert!(mail.contains("root=r1"));
+
+    let office = cookie_header_for_urls(&specs, &["https://outlook.office.com/owa/0/service.svc".to_string()]);
+    assert!(office.contains("office=f1"));
+    assert!(!office.contains("root=r1"));
+
+    // http 不发送 secure Cookie
+    let http = cookie_header_for_urls(&specs, &["http://outlook.live.com/".to_string()]);
+    assert!(!http.contains("root=r1"));
+  }
+
+  #[test]
+  fn prefers_more_specific_path_for_same_cookie_name() {
+    let specs = vec![
+      spec("X-OWA-CANARY", "generic", "outlook.live.com", "/", true),
+      spec("X-OWA-CANARY", "specific", "outlook.live.com", "/owa/0", true),
+    ];
+    let h = cookie_header_for_urls(&specs, &["https://outlook.live.com/owa/0/service.svc".to_string()]);
+    assert!(h.contains("X-OWA-CANARY=specific"));
+    assert!(!h.contains("generic"));
+  }
+
+  #[test]
+  fn extracts_canary_from_json_and_text() {
+    let v: serde_json::Value = serde_json::json!({
+      "Body": { "ResponseMessages": [{ "Canary": "abc-123" }] }
+    });
+    assert_eq!(find_canary_in_json(&v), "abc-123");
+    assert_eq!(find_canary_in_text("<script>var x = {\"canary\":\"xyz-789\",\"a\":1};</script>"), "xyz-789");
+    assert_eq!(find_canary_in_text("https://outlook.live.com/?X-OWA-CANARY=qp-001&x=1"), "qp-001");
+    assert!(find_canary_in_text("<html>no token here</html>").is_empty());
+  }
+
+  #[test]
+  fn detects_login_redirect_and_owa_origin() {
+    assert!(is_login_host("login.live.com"));
+    assert!(is_login_host("login.microsoftonline.com"));
+    assert!(!is_login_host("outlook.live.com"));
+    let u = url::Url::parse("https://outlook.live.com/mail/0/?culture=zh-cn").unwrap();
+    assert_eq!(owa_origin_from_url(&u), "https://outlook.live.com");
+    let u2 = url::Url::parse("https://outlook.office.com/mail/0/").unwrap();
+    assert_eq!(owa_origin_from_url(&u2), "https://outlook.office.com");
+    let u3 = url::Url::parse("https://login.live.com/ppsecure/post.srf").unwrap();
+    assert_eq!(owa_origin_from_url(&u3), OUTLOOK_WEB_ORIGIN);
+  }
+
+  #[test]
+  fn parses_set_cookie_deletion_flags() {
+    let (n, v, del) = parse_set_cookie_line("X-OWA-CANARY=abc; Path=/; Secure; HttpOnly").unwrap();
+    assert_eq!((n.as_str(), v.as_str(), del), ("X-OWA-CANARY", "abc", false));
+    let (_n, _v, del2) = parse_set_cookie_line("foo=; Max-Age=0").unwrap();
+    assert!(del2);
+    assert!(parse_set_cookie_line("no-equals-sign").is_none());
   }
 }

@@ -2987,13 +2987,45 @@ mod desktop_runtime {
     relay: &crate::storage::RelayProxyConfig,
     accounts: &[crate::storage::AccountRecord],
   ) -> Result<(), String> {
+    sync_runtime_inner(app, pools, relay, accounts, &[]).await
+  }
+
+  /// V1.1.14：与 `sync_runtime` 相同，但额外把指定代理池节点（pool_id, node_id）固定在运行时里排最前，
+  /// 供邮箱协议模式确保「所选原节点」的本地转发端口已启动（绝不切换其他节点）。
+  pub async fn sync_runtime_with_extra_pins(
+    app: &AppHandle,
+    pools: &[ProxyPool],
+    relay: &crate::storage::RelayProxyConfig,
+    accounts: &[crate::storage::AccountRecord],
+    extra_pins: &[(String, String)],
+  ) -> Result<(), String> {
+    sync_runtime_inner(app, pools, relay, accounts, extra_pins).await
+  }
+
+  async fn sync_runtime_inner(
+    app: &AppHandle,
+    pools: &[ProxyPool],
+    relay: &crate::storage::RelayProxyConfig,
+    accounts: &[crate::storage::AccountRecord],
+    extra_pins: &[(String, String)],
+  ) -> Result<(), String> {
     let _sync_guard = SYNC_LOCK.lock().await;
     SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
     let _ = LATENCY_REFRESH_APP.set(app.clone());
 
     let mut flat_items: Vec<(String, &SubscriptionNode, bool)> = Vec::new();
     for pool in pools {
-      for node in collect_active_pool_nodes_for_accounts(pool, accounts) {
+      let mut nodes = collect_active_pool_nodes_for_accounts(pool, accounts);
+      for (pid, nid) in extra_pins {
+        if pid == &pool.id {
+          for node in &pool.subscription_nodes {
+            if node.id == *nid && !nodes.iter().any(|x| x.id == node.id) {
+              nodes.insert(0, node);
+            }
+          }
+        }
+      }
+      for node in nodes {
         flat_items.push((pool.id.clone(), node, pool.bypass_tun));
       }
     }
@@ -3695,7 +3727,8 @@ mod desktop_runtime {
 pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
   get_skipped_pool_node_reason, probe_chained_proxy_temp, probe_subscription_node_temp,
-  runtime_owns_local_port, shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
+  runtime_owns_local_port, shutdown_all, sync_pools, sync_runtime, sync_runtime_with_extra_pins,
+  test_subscription_nodes_temp,
 };
 
 #[cfg(desktop)]
