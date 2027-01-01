@@ -26,12 +26,12 @@ fn embed_windows_icon() {
     let res_file = out_dir.join("alan_icon.res");
     let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
     // V1.1.16（第 9 项）：同一份 .rc 里补写标准 Win32 VERSIONINFO，
-    // 让任务管理器 / 文件属性显示正确的「Alan Slint V1.1.17」（不再是旧的 Alan Slint V1.1.1）。
+    // 让任务管理器 / 文件属性显示正确的「Alan Slint V1.1.18」（不再是旧的 Alan Slint V1.1.1）。
     let rc_text = format!(
         "1 ICON \"{}\"\n\
 1 VERSIONINFO\n\
-FILEVERSION 1,1,17,0\n\
-PRODUCTVERSION 1,1,17,0\n\
+FILEVERSION 1,1,18,0\n\
+PRODUCTVERSION 1,1,18,0\n\
 FILEFLAGSMASK 0x3fL\n\
 FILEFLAGS 0x0L\n\
 FILEOS 0x40004L\n\
@@ -43,12 +43,12 @@ BEGIN\n\
     BLOCK \"040904b0\"\n\
     BEGIN\n\
       VALUE \"CompanyName\", \"Alan\"\n\
-      VALUE \"FileDescription\", \"Alan Slint V1.1.17\"\n\
-      VALUE \"FileVersion\", \"1.1.17.0\"\n\
+      VALUE \"FileDescription\", \"Alan Slint V1.1.18\"\n\
+      VALUE \"FileVersion\", \"1.1.18.0\"\n\
       VALUE \"InternalName\", \"AlanNative\"\n\
       VALUE \"OriginalFilename\", \"AlanNative.exe\"\n\
       VALUE \"ProductName\", \"Alan\"\n\
-      VALUE \"ProductVersion\", \"1.1.17.0\"\n\
+      VALUE \"ProductVersion\", \"1.1.18.0\"\n\
     END\n\
   END\n\
   BLOCK \"VarFileInfo\"\n\
