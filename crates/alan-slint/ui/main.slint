@@ -1,4 +1,4 @@
-// Alan Slint V1.1.14 · 原生桌面壳界面（第 2 回合：P2+P3 主力）
+// Alan Slint V1.1.15 · 原生桌面壳界面（第 2 回合：P2+P3 主力）
 // 视觉令牌对照 v39.7.5 src/styles.css 的 :root / [data-theme="dark"] 与实拍图 1:1 复刻。
 // 关键交互：消息视图 / 通讯录视图（批量、测速、置顶、右键、拖拽排序）；舞台单屏 / 2 分屏 / 4 分屏（每格自带小顶栏）；
 // 协议直聊 + 群聊（Markdown 气泡可局部划选复制、右键菜单 选择·复制·引用、悬停已读/重发、多选删除、附件卡片、审批卡）；
@@ -2111,6 +2111,40 @@ component SidebarRow inherits Rectangle {
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
+                    // V1.1.15：群聊 / 会话行右上角与账号行完全同一套顺序：协议/网页标签 → 延迟胶囊 → 时间（无时间就留空，胶囊贴最右）
+                    if root.it.mode-label != "" : Rectangle {
+                        width: 30px;
+                        height: 15px;
+                        border-radius: 4px;
+                        background: root.it.mode-label == "协议" ? Theme.proto-bg : Theme.web-bg;
+                        Text {
+                            text: root.it.mode-label;
+                            font-size: 9.5px;
+                            font-weight: 650;
+                            color: root.it.mode-label == "协议" ? Theme.proto-text : Theme.web-text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if root.it.latency != "" : Rectangle {
+                        width: 38px;
+                        height: 15px;
+                        border-radius: 4px;
+                        background: root.it.latency-tone == 1 ? Theme.lat-fast-bg
+                            : (root.it.latency-tone == 2 ? Theme.lat-mid-bg
+                            : (root.it.latency-tone == 3 ? Theme.lat-slow-bg : Theme.lat-idle-bg));
+                        Text {
+                            text: root.it.latency;
+                            font-size: 9px;
+                            font-weight: 650;
+                            color: root.it.latency-tone == 1 ? Theme.lat-fast-text
+                                : (root.it.latency-tone == 2 ? Theme.lat-mid-text
+                                : (root.it.latency-tone == 3 ? Theme.lat-slow-text : Theme.lat-idle-text));
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
                     if root.it.time != "" && !root.sb-narrow : Text {
                         text: root.it.time;
                         font-size: 10.5px;
@@ -3709,16 +3743,19 @@ component MailStage inherits Rectangle {
                         alignment: start; cross-axis-alignment: start;
                         Text {
                             horizontal-stretch: 1;
+                            min-width: 0px;
                             text: "异常：" + root.last-error;
                             font-size: 12px;
                             color: Theme.dark ? #ff6b60 : #c82a20;
                             wrap: word-wrap;
                             vertical-alignment: center;
                         }
+                        // V1.1.15：给按钮明确宽度并禁止拉伸 —— 左侧长报错只在文本列内换行，右侧「复制报错」绝不被裁出右边界
                         TextBtn {
                             text: "复制报错";
                             fs: 10.5px;
                             height: 24px;
+                            width: 64px;
                             horizontal-stretch: 0;
                             clicked => { root.copy-error(root.last-error); }
                         }
@@ -3740,7 +3777,7 @@ component MailStage inherits Rectangle {
                     MailFilterChip { label: "未读"; active: root.filter == "unread"; clicked => { root.filter-set("unread"); } }
                     MailFilterChip { label: "验证码"; active: root.filter == "code"; clicked => { root.filter-set("code"); } }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
-                    if root.status-text != "" : Text { text: root.status-text; font-size: 10.5px; color: Theme.accent; vertical-alignment: center; horizontal-stretch: 0; overflow: elide; }
+                    // V1.1.15：筛选栏不再显示截断的重复报错（完整报错已在顶部红框里；这里只保留「刷新」按钮）
                     TextBtn { text: "刷新"; fs: 10.5px; height: 24px; horizontal-stretch: 0; clicked => { root.refresh(); } }
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.divider; }
@@ -7202,13 +7239,16 @@ component CfSyncPanel inherits Rectangle {
     property <int> sel-count: (App.sync-on[0] ? 1 : 0) + (App.sync-on[1] ? 1 : 0) + (App.sync-on[2] ? 1 : 0) + (App.sync-on[3] ? 1 : 0) + (App.sync-on[4] ? 1 : 0) + (App.sync-on[5] ? 1 : 0) + (App.sync-on[6] ? 1 : 0) + (App.sync-on[7] ? 1 : 0) + (App.sync-on[8] ? 1 : 0) + (App.sync-on[9] ? 1 : 0);
     background: transparent;
     height: cf-col.preferred-height;
+    // V1.1.15：同步页整体限宽 560px 并水平居中 —— 解决右侧「刷新占用 / 推送」被裁出右边界、
+    // 以及底部按钮在大窗口里被拉得过宽的问题（手机端紧凑宽度的 1:1 版式）。
+    property <length> panel-w: Math.min(root.width, 560px);
 
     cf-col := VerticalLayout {
-        x: 0; y: 0;
-        width: parent.width;
+        x: (root.width - root.panel-w) / 2; y: 0;
+        width: root.panel-w;
         spacing: 8px;
-        padding-left: 4px;
-        padding-right: 6px;
+        padding-left: 2px;
+        padding-right: 2px;
         padding-bottom: 4px;
 
         // ① 云端占用卡片（顶行：标题 + 刷新占用 / 预估各类体积）
@@ -7223,17 +7263,18 @@ component CfSyncPanel inherits Rectangle {
                 HorizontalLayout {
                     height: 28px; spacing: 6px;
                     alignment: stretch; cross-axis-alignment: center;
-                    Text { text: "云端占用"; font-size: 13px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; }
-                    TextBtn { text: "刷新占用"; fs: 11px; height: 28px; horizontal-stretch: 0; clicked => { root.cf-action("cf_meta", ""); } }
-                    TextBtn { text: "预估各类体积"; fs: 11px; height: 28px; horizontal-stretch: 0; clicked => { root.cf-action("cf_est", ""); } }
+                    Text { text: "云端占用"; font-size: 13px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                    TextBtn { text: "刷新占用"; fs: 11px; height: 26px; width: 74px; horizontal-stretch: 0; clicked => { root.cf-action("cf_meta", ""); } }
+                    TextBtn { text: "预估各类体积"; fs: 11px; height: 26px; width: 96px; horizontal-stretch: 0; clicked => { root.cf-action("cf_est", ""); } }
                 }
+                // V1.1.15：「云端占用」数值统一降号降重（标题 600 / 数值 500 / 说明 400），与整页视觉协调
                 HorizontalLayout {
                     spacing: 22px; alignment: start;
-                    VerticalLayout { horizontal-stretch: 1; spacing: 1px; Text { text: "云端总占用"; font-size: 10.5px; color: Theme.text-3; } Text { text: App.cf-meta-total; font-size: 15px; font-weight: 600; color: Theme.text; } }
-                    VerticalLayout { horizontal-stretch: 1; spacing: 1px; Text { text: "分块数"; font-size: 10.5px; color: Theme.text-3; } Text { text: App.cf-meta-chunks; font-size: 15px; font-weight: 600; color: Theme.text; } }
+                    VerticalLayout { horizontal-stretch: 1; spacing: 1px; Text { text: "云端总占用"; font-size: 10px; font-weight: 400; color: Theme.text-3; } Text { text: App.cf-meta-total; font-size: 12.5px; font-weight: 500; color: Theme.text; overflow: elide; } }
+                    VerticalLayout { horizontal-stretch: 1; spacing: 1px; Text { text: "分块数"; font-size: 10px; font-weight: 400; color: Theme.text-3; } Text { text: App.cf-meta-chunks; font-size: 12.5px; font-weight: 500; color: Theme.text; overflow: elide; } }
                 }
-                VerticalLayout { spacing: 1px; Text { text: "代号"; font-size: 10.5px; color: Theme.text-3; } Text { text: App.cf-meta-generation; font-size: 15px; font-weight: 600; color: Theme.text; } }
-                VerticalLayout { spacing: 1px; Text { text: "上次推送设备 / 时间"; font-size: 10.5px; color: Theme.text-3; } Text { text: App.cf-meta-device-time; font-size: 12.5px; font-weight: 600; color: Theme.text; overflow: elide; } }
+                VerticalLayout { spacing: 1px; Text { text: "代号"; font-size: 10px; font-weight: 400; color: Theme.text-3; } Text { text: App.cf-meta-generation; font-size: 12.5px; font-weight: 500; color: Theme.text; overflow: elide; } }
+                VerticalLayout { spacing: 1px; Text { text: "上次推送设备 / 时间"; font-size: 10px; font-weight: 400; color: Theme.text-3; } Text { text: App.cf-meta-device-time; font-size: 11.5px; font-weight: 400; color: Theme.text-2; overflow: elide; } }
             }
         }
 
@@ -7251,9 +7292,9 @@ component CfSyncPanel inherits Rectangle {
                     HorizontalLayout {
                         x: 10px; width: parent.width - 20px; height: parent.height; spacing: 6px;
                         alignment: stretch; cross-axis-alignment: center;
-                        Text { text: "同步内容（已选 \{root.sel-count}/10 项）"; font-size: 13px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-                        Text { text: "推送 / 拉取共用"; font-size: 11px; color: Theme.text-3; vertical-alignment: center; }
-                        GlyphIcon { d: root.content-open ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"; tint: Theme.text-3; sz: 10px; sw: 2.2px; }
+                        Text { text: "同步内容（已选 \{root.sel-count}/10 项）"; font-size: 13px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; overflow: elide; }
+                        Text { text: "推送 / 拉取共用"; font-size: 11px; color: Theme.text-3; vertical-alignment: center; horizontal-stretch: 0; }
+                        GlyphIcon { d: root.content-open ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"; tint: Theme.text-3; sz: 10px; sw: 2.2px; horizontal-stretch: 0; }
                     }
                     TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.content-open = !root.content-open; } }
                 }
@@ -8423,7 +8464,7 @@ component SetupPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.14";
+    title: "Alan Slint V1.1.15";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -8515,7 +8556,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.14";
+    in property <string> version-label: "Alan Slint V1.1.15";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -10144,7 +10185,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.13 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.15 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
