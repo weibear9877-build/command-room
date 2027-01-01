@@ -21,6 +21,50 @@ static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
 /// 退出时后台收尾（存窗口状态 / core shutdown）完成通知：主线程最多等 1.5s 即强制结束进程
 static SHUTDOWN_WAIT: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
 
+/// V1.1.13：轻量分段启动耗时日志（写入数据目录 startup_perf.log + stderr），方便真机定位启动瓶颈。
+/// 只在每次进程启动首次调用时截断重建日志文件，之后逐行追加；任何 IO 失败都不影响启动。
+pub(crate) fn startup_mark(stage: &str) {
+  use std::io::Write as _;
+  use std::sync::atomic::AtomicBool as PerfAtomicBool;
+  static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+  static FIRST_WRITE: PerfAtomicBool = PerfAtomicBool::new(true);
+  let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis();
+  let line = format!("[{ms:>6} ms] {stage}\n");
+  eprint!("[startup] {line}");
+  let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+  if let Some(appdata) = std::env::var_os("APPDATA") {
+    candidates.push(
+      std::path::PathBuf::from(appdata)
+        .join("com.commandroom.app")
+        .join("startup_perf.log"),
+    );
+  }
+  if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+    candidates.push(
+      std::path::PathBuf::from(local)
+        .join("AlanNative")
+        .join("startup_perf.log"),
+    );
+  }
+  candidates.push(std::env::temp_dir().join("alan-slint-startup.log"));
+  let first = FIRST_WRITE.swap(false, Ordering::SeqCst);
+  for path in candidates {
+    if let Some(parent) = path.parent() {
+      let _ = std::fs::create_dir_all(parent);
+    }
+    let file = if first {
+      std::fs::File::create(&path)
+    } else {
+      std::fs::OpenOptions::new().create(true).append(true).open(&path)
+    };
+    if let Ok(mut f) = file {
+      if f.write_all(line.as_bytes()).is_ok() {
+        break;
+      }
+    }
+  }
+}
+
 fn process_name() -> String {
   std::env::current_exe()
     .ok()
@@ -181,6 +225,7 @@ fn install_panic_log_hook() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+  startup_mark("main_enter");
   // V1.1.4（P0）：最先安装 panic 日志钩子，万一再遇闪退能 1 秒锁定行号（不影响正常流程）
   install_panic_log_hook();
   // 0) 渲染后端：默认软件渲染（winit-software）——远程桌面 / 核显 / 高缩放下不做 OpenGL 上下文与着色器编译，
@@ -224,11 +269,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   app::set_runtime(rt.handle().clone());
 
   let app_data_dir = host::host().app_data_dir.clone();
+  startup_mark("host_and_runtime_ready");
 
   // 5) Slint 主窗
   let ui = MainWindow::new()?;
+  startup_mark("main_window_created");
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1.1.9"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1.13"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]
@@ -239,27 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = slint::invoke_from_event_loop(move || f());
   }));
 
-  // 7) 托盘
-  let tray_weak_slot: Arc<Mutex<Option<slint::Weak<AlanTray>>>> = Arc::new(Mutex::new(None));
-  let tray = AlanTray::new()?;
-  if let Ok(mut slot) = tray_weak_slot.lock() {
-    *slot = Some(tray.as_weak());
-  }
-  host::set_tray_ops(Arc::new(TrayOpsImpl {
-    tray: Arc::clone(&tray_weak_slot),
-  }));
-  {
-    let ui_weak = ui.as_weak();
-    tray.on_toggle_requested(move || {
-      if ui_weak.upgrade().is_none() {
-        return;
-      }
-      alan_core::SessionManager::toggle_main_window(&tauri::AppHandle::<tauri::Wry>::new());
-    });
-  }
-  tray.on_quit_requested(move || {
-    quit_app_ui_thread();
-  });
+  // 7) 应用状态（偏好 native-ui-prefs.json）—— 先建状态、先亮窗口；托盘 / 回调注册 / core 重初始化全部推迟到 ui.show() 之后
 
   // 8) 应用状态（偏好 native-ui-prefs.json）—— 先建状态、先亮窗口，core 重初始化放到后台线程（启动秒开）
   let prefs = app::load_prefs(&app_data_dir);
@@ -269,7 +296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app_data_dir: app_data_dir.clone(),
   });
   app::boot(&ui, &ctx);
-  app::wire(&ui, &ctx);
+  startup_mark("ui_boot_models_done");
 
   // App 全局 data-transfer 回调（侧栏拖拽排序 / 拖入分屏格）
   {
@@ -385,6 +412,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // 11) 先显示窗口（骨架秒弹），紧接着第一时间安装无边框框架 + 初始几何（不再等 250ms 二次重绘）
   apply_initial_geometry(&ui, &app_data_dir);
   ui.show()?;
+  startup_mark("ui_shown");
   let frame_installed = Arc::new(AtomicBool::new(false));
   #[cfg(windows)]
   {
@@ -393,6 +421,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       frame_installed.store(true, Ordering::SeqCst);
     }
   }
+  startup_mark("frame_installed");
+
+  // 11.1) V1.1.13：托盘 + 全部交互回调（app::wire）全部推迟到窗口先亮出之后再创建/注册，不阻塞首屏；
+  //       首屏骨架在 ui.show() 前已由 app::boot 建好，这里只挂事件回调，不改变任何首屏状态。
+  let tray_weak_slot: Arc<Mutex<Option<slint::Weak<AlanTray>>>> = Arc::new(Mutex::new(None));
+  let tray = AlanTray::new()?;
+  if let Ok(mut slot) = tray_weak_slot.lock() {
+    *slot = Some(tray.as_weak());
+  }
+  host::set_tray_ops(Arc::new(TrayOpsImpl {
+    tray: Arc::clone(&tray_weak_slot),
+  }));
+  {
+    let ui_weak = ui.as_weak();
+    tray.on_toggle_requested(move || {
+      if ui_weak.upgrade().is_none() {
+        return;
+      }
+      alan_core::SessionManager::toggle_main_window(&tauri::AppHandle::<tauri::Wry>::new());
+    });
+  }
+  tray.on_quit_requested(move || {
+    quit_app_ui_thread();
+  });
+  startup_mark("tray_ready");
+  app::wire(&ui, &ctx);
+  startup_mark("wire_registered");
 
   // 12) 250ms 节拍：框架兜底安装 / DPI / 最大化 / 焦点 / 几何上报 + toast 过期 + 偏好落盘
   let timer = Timer::default();
@@ -401,8 +456,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let last_geom: Arc<Mutex<Option<(i32, i32, u32, u32)>>> = Arc::new(Mutex::new(None));
   let ctx_timer = Arc::clone(&ctx);
   let frame_installed_timer = Arc::clone(&frame_installed);
+  let timer_started_at = std::time::Instant::now();
+  let first_tick_marked = Arc::new(AtomicBool::new(false));
+  let boot_fallback_done = Arc::new(AtomicBool::new(false));
+  let first_tick_marked_t = Arc::clone(&first_tick_marked);
+  let boot_fallback_done_t = Arc::clone(&boot_fallback_done);
   timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
     let Some(ui) = ui_timer.upgrade() else { return };
+    if !first_tick_marked_t.swap(true, Ordering::SeqCst) {
+      startup_mark("first_ui_tick");
+    }
+    // V1.1.13：启动加载屏兜底超时——20 秒后若仍在 booting（且非显式启动错误）强制淡出主界面，绝不卡住不消失
+    if timer_started_at.elapsed() >= Duration::from_secs(20) && !boot_fallback_done_t.swap(true, Ordering::SeqCst) {
+      let forced = {
+        let mut st = ctx_timer.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.boot_loading && st.boot_error.is_empty() {
+          st.boot_loading = false;
+          true
+        } else {
+          false
+        }
+      };
+      if forced {
+        startup_mark("boot_loading_fallback_timeout");
+        app::refresh_now(&ctx_timer);
+      }
+    }
     #[cfg(windows)]
     {
       win32_frame::update_geometry_from_ui(&ui);
@@ -457,9 +536,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::thread::Builder::new()
       .name("alan-bootstrap".into())
       .spawn(move || {
+        startup_mark("bootstrap_thread_start");
         let app_handle = tauri::AppHandle::<tauri::Wry>::new();
         match alan_core::bootstrap(&app_handle) {
           Ok(mgr) => {
+            startup_mark("bootstrap_core_done");
             // 让 SessionManager 存活到进程结束（进程退出由操作系统回收）
             Box::leak(Box::new(mgr));
             let ctx_mail = Arc::clone(&ctx_boot);
@@ -470,6 +551,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rt_boot.spawn(async move {
               match alan_core::dispatch("get_manager_state", serde_json::json!({})).await {
                 Ok(value) => {
+                  startup_mark("first_snapshot_fetched");
                   let _ = slint::invoke_from_event_loop(move || {
                     app::on_snapshot_event(&ctx2, value);
                   });
@@ -524,6 +606,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // 14) 进入 Slint 事件循环（V1.1.1 修复：此前漏掉这一行，程序会直接落到下面的退出清理并秒退）
   //     run_event_loop_until_quit 在 quit_event_loop() 被调用（quit_app_ui_thread / 托盘退出 / 关闭请求）时返回，
   //     随后正常执行下面的 drop(tray) 与后台收尾清理。
+  startup_mark("event_loop_enter");
   let _ = slint::run_event_loop_until_quit();
 
   // 退出：托盘图标随 tray 释放移除；等待后台收尾（最多 1.5s）后强制结束进程，绝不残留幽灵托盘/进程

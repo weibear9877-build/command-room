@@ -3,7 +3,7 @@
 //! 数据来源：`alan_core::dispatch("get_manager_state")` 与 `manager-state-changed` 事件的 `ManagerSnapshot`
 //! （与旧版 v39.7.5 同一份 JSON 结构）。所有命令调用走 `alan_core::dispatch(cmd, JSON)`，命令体零改动。
 
-use crate::{App, AttItem, CacheItem, DlgItem, MailAccItem, MailItem, MainWindow, MenuItem, MsgItem, NavItem, RowItem, SetupRow, SlotItem};
+use crate::{App, AttItem, CacheItem, CodeItem, DlgItem, MailAccItem, MailItem, MainWindow, MenuItem, MsgItem, NavItem, RowItem, SetupRow, SlotItem};
 use alan_core::mailbox::{self, MailAccount, MailSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -3975,6 +3975,71 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
   rows
 }
 
+/// V1.1.13：从消息正文提取围栏代码块（```lang ... ``` / ~~~ ... ~~~），返回（剩余正文, [(语言, 代码)]）。
+/// 提取出的代码块由 Slint 原生 CodeBlock 组件渲染（圆角深色 + 语言标签 + 一键复制）。
+fn extract_fenced_code_blocks(content: &str) -> (String, Vec<(String, String)>) {
+  fn clean_lang(raw: &str) -> String {
+    let first = raw.split_whitespace().next().unwrap_or("");
+    first
+      .chars()
+      .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '+' | '#' | '-' | '_' | '.'))
+      .take(16)
+      .collect()
+  }
+  let src = content.replace("\r\n", "\n").replace('\r', "\n");
+  let lines: Vec<&str> = src.split('\n').collect();
+  let mut prose: Vec<&str> = Vec::new();
+  let mut blocks: Vec<(String, String)> = Vec::new();
+  let mut i = 0usize;
+  while i < lines.len() {
+    let line = lines[i];
+    let trimmed = line.trim_start();
+    let fence_ch = if trimmed.starts_with("```") {
+      Some('`')
+    } else if trimmed.starts_with("~~~") {
+      Some('~')
+    } else {
+      None
+    };
+    if let Some(ch) = fence_ch {
+      let fence_len = trimmed.chars().take_while(|c| *c == ch).count();
+      let info = trimmed[fence_len.min(trimmed.len())..].trim();
+      let lang = clean_lang(info);
+      let mut code: Vec<&str> = Vec::new();
+      let mut j = i + 1;
+      let mut closed = false;
+      while j < lines.len() {
+        let t2 = lines[j].trim_start();
+        let l2 = t2.chars().take_while(|c| *c == ch).count();
+        if l2 >= fence_len && t2[l2.min(t2.len())..].trim().is_empty() {
+          closed = true;
+          j += 1;
+          break;
+        }
+        code.push(lines[j]);
+        j += 1;
+      }
+      if !code.is_empty() || closed {
+        let _ = closed;
+        while code.last().is_some_and(|l| l.trim().is_empty()) {
+          code.pop();
+        }
+        if !code.is_empty() {
+          blocks.push((lang, code.join("\n")));
+        }
+        if prose.last().is_some_and(|l| !l.trim().is_empty()) {
+          prose.push("");
+        }
+        i = j;
+        continue;
+      }
+    }
+    prose.push(line);
+    i += 1;
+  }
+  (prose.join("\n"), blocks)
+}
+
 /// V1.1.6：把 LLM 常见的扩展 Markdown（标题 / 围栏代码块 / 引用 / 表格 / 分隔线 / 任务列表 / 图片 / HTML / Setext 标题）
 /// 归一化为 Slint StyledText 支持的子集（段落 / 粗体 / 斜体 / 删除线 / 链接 / 列表 / 行内代码）。
 /// 根因：Slint 的 from_markdown 碰到 headings / code blocks / tables / block quotes / hr / html 会报错，
@@ -4652,12 +4717,24 @@ fn build_slot_messages(
     if !is_own {
       body_text = fold_legacy_binary_garbage(&body_text);
     }
-    let has_body_final = !body_text.trim().is_empty();
-    let body = if has_body_final {
-      styled_for(h, &id, &body_text)
+    // V1.1.13：围栏代码块单独抽出交给原生 CodeBlock 渲染（语言标签 + 一键复制），剩余正文走 Markdown 气泡文本
+    let (body_prose, code_blocks) = extract_fenced_code_blocks(&body_text);
+    let has_body_final = !body_prose.trim().is_empty() || !code_blocks.is_empty();
+    let body = if !body_prose.trim().is_empty() {
+      styled_for(h, &id, &body_prose)
     } else {
       slint::StyledText::default()
     };
+    let code_items: Vec<CodeItem> = code_blocks
+      .iter()
+      .enumerate()
+      .map(|(ci, (lang, code))| CodeItem {
+        id: SharedString::from(format!("{id}:c{ci}")),
+        lang: SharedString::from(lang.clone()),
+        code: SharedString::from(code.clone()),
+      })
+      .collect();
+    let codes: ModelRc<CodeItem> = ModelRc::new(VecModel::from(code_items));
     let sender = if is_own {
       "我".to_string()
     } else {
@@ -4750,6 +4827,7 @@ fn build_slot_messages(
       avatar_color: avatar_col,
       body,
       has_body: has_body_final,
+      codes,
       raw: SharedString::from(content.clone()),
       status_kind,
       status_text: SharedString::from(status_text),
@@ -4885,6 +4963,7 @@ fn msg_default(slot: i32) -> MsgItem {
     avatar_color: slint::Color::from_rgb_u8(142, 142, 147),
     body: slint::StyledText::default(),
     has_body: false,
+    codes: ModelRc::new(VecModel::<CodeItem>::from(Vec::<CodeItem>::new())),
     raw: SharedString::default(),
     status_kind: 0,
     status_text: SharedString::default(),
@@ -10772,6 +10851,17 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     });
   }
   {
+    // V1.1.13：代码块一键复制
+    let ctx = Arc::clone(ctx);
+    ui.on_copy_code(move |code| {
+      let c = code.to_string();
+      if !c.is_empty() {
+        copy_text(&c);
+        toast(&ctx, "已复制代码");
+      }
+    });
+  }
+  {
     let ctx = Arc::clone(ctx);
     ui.on_media_download(move |_kind, name, local, url| {
       let name_s = name.to_string();
@@ -16152,7 +16242,9 @@ pub fn on_snapshot_event(ctx: &Arc<AppCtx>, payload: Value) {
     st.boot_error.clear();
   }
   apply_snapshot(ctx, snap);
+  crate::startup_mark("snapshot_applied");
   refresh_now(ctx);
+  crate::startup_mark("first_screen_painted");
 }
 
 /// 全局左下角错误 toast（对齐 v39.7.5 .app-toast：6s 自动消失，可点整块或 × 关闭）
