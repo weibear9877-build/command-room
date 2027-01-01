@@ -253,6 +253,8 @@ pub enum DlgAction {
   /// V1.1.10：协议缓存二次确认（仅删本机缓存文件，不影响账号与聊天记录）
   CacheClear(String),
   CacheDelete(String),
+  /// V1.1.11：重命名邮箱账号（只改本机备注名）
+  RenameMail(String),
 }
 
 pub struct AppState {
@@ -1082,15 +1084,16 @@ fn mail_provider_label(provider: &str) -> String {
   }
 }
 
-/// V1.1.10：拉起某邮箱账号的独立 Moltskin 指纹浏览器窗口并打开网页登录页（Cookie 自动持久化在独立资料目录）
+/// V1.1.11：拉起某邮箱账号的独立 Moltskin 指纹浏览器窗口并打开干净网页入口（与 AI 账号同一条 launch_account_page 链路：
+/// 统一窗口大小与阶梯错开 / 同一套 FP# 种子 / 资料目录 / 代理 / TZ 时区 / --lang；已在运行则直接置顶），Cookie 自动持久化在独立资料目录。
 fn launch_mail_web_login(ctx: &Arc<AppCtx>, mail_id: &str) {
   let id = mail_id.to_string();
   let ctx2 = Arc::clone(ctx);
   ctx.rt.spawn(async move {
-    let res = mailbox::open_web_login_window(&id);
+    let res = mailbox::open_web_login_window(&id).await;
     let _ = slint::invoke_from_event_loop(move || {
       match res {
-        Ok(true) => toast_on_ui(&ctx2, "已拉起邮箱独立指纹浏览器窗口，登录后 Cookie 自动保存"),
+        Ok(true) => toast_on_ui(&ctx2, "已拉起邮箱独立指纹浏览器窗口（Moltskin 159），登录后 Cookie 自动保存"),
         Ok(false) => toast_on_ui(&ctx2, "未找到 Moltskin 指纹内核，请先到 设置 → 电脑指纹内核 安装内核"),
         Err(e) => toast_on_ui(&ctx2, &format!("打开邮箱浏览器失败：{}", e.chars().take(100).collect::<String>())),
       }
@@ -3083,30 +3086,72 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
         acc.unread
       };
       let mode = g.state.mail_modes.get(&mid).cloned().unwrap_or_else(|| "协议".to_string());
+      let pv = acc.provider.to_ascii_lowercase();
+      let mail_kind_key = if pv == "gmail" || pv == "google" {
+        "gmail"
+      } else if pv == "outlook" || pv == "hotmail" || pv == "office365" {
+        "outlook"
+      } else {
+        "mail"
+      };
       item.kind = 6;
       item.title = SharedString::from(label.clone());
       item.provider = SharedString::from(mail_provider_label(&acc.provider));
       item.initial = SharedString::from(initial_of(&label));
-      item.avatar_color = avatar_color(if acc.provider.eq_ignore_ascii_case("gmail") {
-        "gmail"
-      } else if acc.provider.eq_ignore_ascii_case("outlook") {
-        "outlook"
+      item.avatar_color = avatar_color(mail_kind_key);
+      // V1.1.11：顶栏头像改官方 Outlook / Gmail 商标图标（不再灰底字母 O）
+      item.avatar_glyph = SharedString::from(if mail_kind_key == "gmail" {
+        "@gmail"
+      } else if mail_kind_key == "outlook" {
+        "@outlook"
       } else {
-        "mail"
+        ""
       });
-      item.presence_tone = if acc.connected && acc.last_error.is_empty() { 1 } else { 0 };
+      // 与 AI 账号 presence 同口径：1 在线绿 / 4 异常红 / 0 待登录灰
+      item.presence_tone = if acc.connected && acc.last_error.is_empty() {
+        1
+      } else if !acc.last_error.is_empty() {
+        4
+      } else {
+        0
+      };
       item.supports_mode = true;
       item.mode = SharedString::from(if mode == "网页" { "网页" } else { "协议" });
-      item.node = SharedString::from(if acc.proxy_url.trim().is_empty() {
-        if acc.proxy_mode == "pool" { "代理池".to_string() } else { "直连".to_string() }
+      let proxy_empty = acc.proxy_url.trim().is_empty();
+      item.node = SharedString::from(if acc.proxy_mode == "pool" && !acc.pool_id.trim().is_empty() {
+        "代理池".to_string()
+      } else if proxy_empty {
+        "直连".to_string()
       } else {
         "独立代理".to_string()
       });
       item.quota = SharedString::from(if unread > 0 { format!("未读 {unread}") } else { String::new() });
-      item.fp_status = SharedString::from(if mode == "网页" { "已在独立指纹浏览器打开网页登录页".to_string() } else { String::new() });
-      item.fp_proxy = SharedString::from(if acc.proxy_url.trim().is_empty() { "跟随代理池 / 直连".to_string() } else { acc.proxy_url.clone() });
+      item.fp_running = mailbox::is_web_window_running(&acc.id);
+      item.fp_seed = SharedString::from(if acc.fp_seed > 0 {
+        format!("FP #{}", acc.fp_seed)
+      } else {
+        String::new()
+      });
+      item.fp_status = SharedString::from(if item.fp_running {
+        "浏览器窗口运行中".to_string()
+      } else if mode == "网页" {
+        "已在独立指纹浏览器打开网页登录页".to_string()
+      } else {
+        "浏览器窗口已休眠".to_string()
+      });
+      item.fp_proxy = SharedString::from(if acc.proxy_mode == "pool" && !acc.pool_id.trim().is_empty() {
+        "代理池（跟随所选节点）".to_string()
+      } else if proxy_empty {
+        "直连".to_string()
+      } else {
+        acc.proxy_url.clone()
+      });
       item.fp_timezone = SharedString::from(acc.timezone.clone());
-      item.fp_lang = SharedString::from(acc.lang.clone());
+      item.fp_lang = SharedString::from(match acc.lang.trim() {
+        "" | "system" => "跟随系统".to_string(),
+        "proxy" => "跟随代理".to_string(),
+        other => other.to_string(),
+      });
     }
     _ => {}
   }
@@ -3744,42 +3789,43 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
             "未连接".to_string()
           };
           let key = format!("m:{}", a.id);
-            let mail_opened = opened_keys.contains(&key);
-            rows.push(RowItem {
-              kind: 6,
-              key: SharedString::from(key.clone()),
-              title: SharedString::from(label.clone()),
-              meta: SharedString::from("邮箱"),
-              preview: SharedString::from(a.email.clone()),
-              initial: SharedString::from(initial_of(&label)),
-              avatar_glyph: SharedString::default(),
-              provider: SharedString::from(provider.to_string()),
-              provider_label: SharedString::from("邮箱"),
-              mode_label: SharedString::from("协议"),
-              latency: SharedString::default(),
-              latency_tone: 0,
-              quota: SharedString::from(status),
-              selected: active_key == key,
-              opened: mail_opened,
-              lit: if mail_opened || ok { 1 } else { 0 },
-              online: ok,
-              presence_tone: if ok { 1 } else { 0 },
-              collapsed: false,
-              avatar_color: avatar_color(provider),
-              unread,
-              pinned: false,
-              running: false,
-              checked: false,
-              badge: SharedString::default(),
-              removable: false,
-              is_cue: false,
-              sub: SharedString::default(),
-              time: SharedString::from(if a.last_sync_at > 0 { format_conv_time(a.last_sync_at) } else { String::new() }),
-              quota_bar: -1,
-              quota_tone: 0,
-              quota_reset: SharedString::default(),
-              can_proto: false,
-              can_web: false,
+          let mail_opened = opened_keys.contains(&key);
+          let mail_mode = g.state.mail_modes.get(&a.id).cloned().unwrap_or_else(|| "协议".to_string());
+          rows.push(RowItem {
+            kind: 6,
+            key: SharedString::from(key.clone()),
+            title: SharedString::from(label.clone()),
+            meta: SharedString::from("邮箱"),
+            preview: SharedString::from(a.email.clone()),
+            initial: SharedString::from(initial_of(&label)),
+            avatar_glyph: SharedString::default(),
+            provider: SharedString::from(provider.to_string()),
+            provider_label: SharedString::from("邮箱"),
+            mode_label: SharedString::from(if mail_mode == "网页" { "网页" } else { "协议" }),
+            latency: SharedString::default(),
+            latency_tone: 0,
+            quota: SharedString::from(status),
+            selected: active_key == key,
+            opened: mail_opened,
+            lit: if mail_opened || ok { if mail_mode == "网页" { 2 } else { 1 } } else { 0 },
+            online: ok,
+            presence_tone: if ok { 1 } else if !a.last_error.is_empty() { 4 } else { 0 },
+            collapsed: false,
+            avatar_color: avatar_color(provider),
+            unread,
+            pinned: g.state.prefs.pinned.contains(&key),
+            running: false,
+            checked: false,
+            badge: SharedString::default(),
+            removable: false,
+            is_cue: false,
+            sub: SharedString::default(),
+            time: SharedString::from(if a.last_sync_at > 0 { format_conv_time(a.last_sync_at) } else { String::new() }),
+            quota_bar: -1,
+            quota_tone: 0,
+            quota_reset: SharedString::default(),
+            can_proto: true,
+            can_web: true,
               preview_warn: false,
               group_avatar: false,
               ga1: SharedString::default(),
@@ -5269,7 +5315,7 @@ fn apply_slot_drop(ctx: &Arc<AppCtx>, s: usize, d: &str) {
     }
     return;
   }
-  if d.starts_with("a:") || d.starts_with("g:") {
+  if d.starts_with("a:") || d.starts_with("g:") || d.starts_with("m:") {
     open_key_in_slot(ctx, s, d);
   }
 }
@@ -5428,6 +5474,44 @@ fn open_split_picker_for(ctx: &Arc<AppCtx>, s: usize) {
           collapsed: false,
         });
       }
+    }
+    // V1.1.11：分屏「+ 选号」也列出邮箱账号（与 AI 账号同权）
+    for a in st.mail_accounts.iter() {
+      let key = format!("m:{}", a.id);
+      let label = if a.alias.trim().is_empty() {
+        if a.email.trim().is_empty() {
+          format!("{} 邮箱", mail_provider_label(&a.provider))
+        } else {
+          a.email.clone()
+        }
+      } else {
+        a.alias.clone()
+      };
+      let mut sub = format!("{} 邮箱", mail_provider_label(&a.provider));
+      for (i, slotk) in st.slots.iter().enumerate() {
+        if slotk.as_deref() == Some(key.as_str()) {
+          sub = format!("{} 邮箱 · 已在第 {} 格", mail_provider_label(&a.provider), i + 1);
+        }
+      }
+      let pv = a.provider.to_ascii_lowercase();
+      let mkey = if pv == "gmail" || pv == "google" {
+        "gmail"
+      } else if pv == "outlook" || pv == "hotmail" || pv == "office365" {
+        "outlook"
+      } else {
+        "mail"
+      };
+      out.push(DlgItem {
+        id: SharedString::from(key),
+        label: SharedString::from(label.clone()),
+        sub: SharedString::from(sub),
+        glyph: SharedString::from(initial_of(&label)),
+        color: avatar_color(mkey),
+        removable: false,
+        checked: false,
+        danger: false,
+        collapsed: false,
+      });
     }
     out
   };
@@ -6539,10 +6623,12 @@ fn open_account_form(ctx: &Arc<AppCtx>, mode: &str, pid: &str, uuid: &str) {
     (st.snapshot.clone().unwrap_or(Value::Null), seed)
   };
   let acc = if mode == "edit" { snap_account(&snap, pid, uuid).cloned() } else { None };
+  // V1.1.11：邮箱账号（m:<id>）也走同一个 AccountModal 编辑（备注 / 代理 / 代理池 / 时区 / 语言 / 浏览器环境）。
+  let mail_acc = if mode == "edit" && acc.is_none() { mailbox::find_account(uuid) } else { None };
   {
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.af_mode = mode.to_string();
-    st.af_provider = pid.to_string();
+    st.af_provider = if let Some(ma) = mail_acc.as_ref() { ma.provider.clone() } else { pid.to_string() };
     st.af_uuid = uuid.to_string();
     st.af_status.clear();
     st.af_error.clear();
@@ -6575,6 +6661,31 @@ fn open_account_form(ctx: &Arc<AppCtx>, mode: &str, pid: &str, uuid: &str) {
       st.af_env = if env == "mobile" { "mobile".into() } else if env == "desktop" { "desktop".into() } else { "follow".into() };
       st.af_fp_seed = if fp_seed > 0 { format!("FP #{fp_seed}") } else { String::new() };
       st.af_raw_cookies.clear();
+    } else if let Some(ma) = mail_acc.as_ref() {
+      st.af_alias = ma.alias.clone();
+      let pool_id = ma.pool_id.clone();
+      let proxy_url = ma.proxy_url.clone();
+      st.af_proxy_mode = if ma.proxy_mode == "pool" && !pool_id.is_empty() {
+        "pool".into()
+      } else if !proxy_url.is_empty() {
+        "manual".into()
+      } else if ma.proxy_mode == "pool" {
+        "pool".into()
+      } else {
+        "direct".into()
+      };
+      st.af_pool_id = pool_id;
+      st.af_pool_node = ma.pool_node.clone();
+      st.af_proxy_url = proxy_url;
+      let tz = ma.timezone.trim().to_string();
+      st.af_tz_mode = if tz.is_empty() { "proxy".into() } else { "manual".into() };
+      st.af_tz = tz;
+      let lang = ma.lang.trim().to_string();
+      st.af_lang = if lang.is_empty() { "system".into() } else { lang };
+      let env = ma.browser_env.trim().to_string();
+      st.af_env = if env == "mobile" { "mobile".into() } else if env == "desktop" { "desktop".into() } else { "follow".into() };
+      st.af_fp_seed = if ma.fp_seed > 0 { format!("FP #{}", ma.fp_seed) } else { String::new() };
+      st.af_raw_cookies.clear();
     } else {
       st.af_alias.clear();
       st.af_raw_cookies.clear();
@@ -6588,15 +6699,27 @@ fn open_account_form(ctx: &Arc<AppCtx>, mode: &str, pid: &str, uuid: &str) {
       st.af_env = "follow".into();
       st.af_fp_seed.clear();
     }
-    let prov_short = if pid == "outlook" || pid == "gmail" { mail_provider_label(pid) } else { provider_short(&snap, pid) };
+    let prov_short = if let Some(ma) = mail_acc.as_ref() {
+      mail_provider_label(&ma.provider)
+    } else if pid == "outlook" || pid == "gmail" {
+      mail_provider_label(pid)
+    } else {
+      provider_short(&snap, pid)
+    };
     st.dlg = DialogState {
       kind: 10,
-      title: if mode == "add" { format!("新增 {prov_short} 账号") } else { "账号设置".to_string() },
+      title: if mode == "add" {
+        format!("新增 {prov_short} 账号")
+      } else if mail_acc.is_some() {
+        "邮箱设置".to_string()
+      } else {
+        "账号设置".to_string()
+      },
       ..Default::default()
     };
   }
   refresh_now(ctx);
-  if mode == "edit" && !uuid.is_empty() {
+  if mode == "edit" && !uuid.is_empty() && mail_acc.is_none() {
     let ctx2 = Arc::clone(ctx);
     let uuid_s = uuid.to_string();
     run_cmd(ctx, "get_fp_account_state", json!({ "uuid": uuid_s }), move |ctx, res| {
@@ -6814,6 +6937,65 @@ fn handle_acct_form_action(ctx: &Arc<AppCtx>, action: &str) {
       } else {
         String::new()
       };
+      if mode == "edit" && mailbox::find_account(&uuid).is_some() {
+        // V1.1.11：邮箱账号设置保存（与 AI 账号同一个 AccountModal）：备注 / 代理方式 / 代理池 / 时区 / 语言 / 浏览器环境
+        let snap_now = ctx
+          .state
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .snapshot
+          .clone()
+          .unwrap_or(Value::Null);
+        let proxy_eff = match pmode.as_str() {
+          "pool" => {
+            if pool.trim().is_empty() {
+              String::new()
+            } else {
+              resolve_mail_pool_proxy_any(&snap_now, &pool, &node, &alias)
+            }
+          }
+          "manual" => purl.clone(),
+          _ => String::new(),
+        };
+        let proxy_mode_eff = if pmode == "pool" && !pool.trim().is_empty() {
+          "pool"
+        } else if proxy_eff.trim().is_empty() {
+          "direct"
+        } else {
+          "manual"
+        };
+        let cur_email = mailbox::find_account(&uuid).map(|a| a.email).unwrap_or_default();
+        let lang_eff = if lang.trim().is_empty() { "system".to_string() } else { lang.clone() };
+        let save_res = mailbox::update_account_settings(
+          &uuid,
+          &alias,
+          &cur_email,
+          &proxy_eff,
+          proxy_mode_eff,
+          if proxy_mode_eff == "pool" { pool.as_str() } else { "" },
+          if proxy_mode_eff == "pool" { node.as_str() } else { "" },
+          &tz_final,
+          &lang_eff,
+          &env,
+        );
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.af_busy = false;
+        match save_res {
+          Ok(_) => {
+            st.dlg = DialogState::default();
+            drop(st);
+            mail_set_accounts_refresh(ctx);
+            refresh_now(ctx);
+            toast(ctx, "邮箱设置已保存");
+          }
+          Err(e) => {
+            st.af_error = format!("保存失败：{}", e.chars().take(140).collect::<String>());
+            drop(st);
+            refresh_now(ctx);
+          }
+        }
+        return;
+      }
       if mode == "add" && (pid == "outlook" || pid == "gmail") {
         // V1.1.10：Outlook / Gmail 统一走 AccountModal → 建邮箱账号 → 自动拉起独立指纹浏览器登录并持久化 Cookie
         let snap_now = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone().unwrap_or(Value::Null);
@@ -7652,6 +7834,18 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
       }
       mail_set_accounts_refresh(ctx);
       refresh_now(ctx);
+      // V1.1.11：协议模式下打开邮箱槽位立即刷新一次收件箱（网页 Cookie / 令牌 / 密码自动选路）
+      let is_proto = ctx
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mail_modes
+        .get(&pid)
+        .map(|m| m == "协议")
+        .unwrap_or(true);
+      if is_proto {
+        handle_mail_refresh(ctx, false);
+      }
     }
     _ => {}
   }
@@ -9156,14 +9350,22 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let Some(key) = key else { return };
       let (kind, pid, uuid) = split_slot_key(&key);
       if kind == 'm' {
-        // V1.1.10：邮箱槽位 协议 | 网页 切换（网页 = 拉起该邮箱独立指纹浏览器窗口）
+        // V1.1.11：邮箱槽位 协议 | 网页 切换：网页 = 拉起该邮箱独立指纹浏览器窗口（已在运行则置顶）；
+        // 协议 = 切回收件箱并立即刷新一次（网页 Cookie / 令牌 / 密码任一登录态自动选路）。
         let to_proto = mode_s == "协议";
         {
           let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
           st.mail_modes.insert(pid.clone(), if to_proto { "协议".to_string() } else { "网页".to_string() });
+          if to_proto {
+            st.mail_active = pid.clone();
+            st.mail_summaries = mailbox::load_cache(&pid);
+            st.mail_selected = 0;
+          }
         }
         if !to_proto {
           launch_mail_web_login(&ctx, &pid);
+        } else {
+          handle_mail_refresh(&ctx, false);
         }
         refresh_now(&ctx);
         return;
@@ -9315,8 +9517,15 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if kind == 'a' {
         run_cmd_snapshot(&ctx, "set_account_lightweight_chat", json!({ "providerId": pid, "uuid": uuid, "enabled": true }));
       } else if kind == 'm' {
-        ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mail_modes.insert(pid, "协议".to_string());
+        {
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          st.mail_modes.insert(pid.clone(), "协议".to_string());
+          st.mail_active = pid.clone();
+          st.mail_summaries = mailbox::load_cache(&pid);
+          st.mail_selected = 0;
+        }
         refresh_now(&ctx);
+        handle_mail_refresh(&ctx, false);
       }
     });
   }
@@ -10978,7 +11187,6 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       }
       refresh_now(&ctx);
       let ctx2 = Arc::clone(&ctx);
-      let id = acc.id.clone();
       ctx.rt.spawn(async move {
         let res = alan_core::mailbox::test_imap(&acc).await;
         let _ = slint::invoke_from_event_loop(move || {
@@ -10987,12 +11195,11 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
             st.mail_busy = false;
             match res {
               Ok(()) => {
-                st.mail_status = format!("{} 连接测试成功 ✓", id);
-                if let Some(a) = st.mail_accounts.iter_mut().find(|a| a.id == id) {
+                st.mail_status = format!("{} 连接测试成功 ✓", acc.email);
+                if let Some(a) = st.mail_accounts.iter_mut().find(|a| a.id == acc.id) {
                   a.connected = true;
                   a.last_error.clear();
                 }
-                alan_core::mailbox::set_account_proxy(&id, &alan_core::mailbox::find_account(&id).map(|a| a.proxy_url).unwrap_or_default()).ok();
               }
               Err(e) => {
                 st.mail_status = format!("连接测试失败：{}", e.chars().take(120).collect::<String>());
@@ -11726,6 +11933,69 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_row_op(move |key, kind, op| {
       let key_s = key.to_string();
       let op_s = op.to_string();
+      if kind == 6 {
+        // V1.1.11：邮箱行悬停操作胶囊（与 AI 账号完全一致：打开协议 / 打开网页指纹浏览器 / 置顶 / 删除）
+        let (k, mid, _) = split_slot_key(&key_s);
+        if k != 'm' {
+          return;
+        }
+        match op_s.as_str() {
+          "proto" => {
+            let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot.clamp(0, 3) as usize;
+            ctx
+              .state
+              .lock()
+              .unwrap_or_else(|e| e.into_inner())
+              .mail_modes
+              .insert(mid.clone(), "协议".to_string());
+            open_key_in_slot(&ctx, slot, &key_s);
+          }
+          "web" => {
+            let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot.clamp(0, 3) as usize;
+            ctx
+              .state
+              .lock()
+              .unwrap_or_else(|e| e.into_inner())
+              .mail_modes
+              .insert(mid.clone(), "网页".to_string());
+            open_key_in_slot(&ctx, slot, &key_s);
+            launch_mail_web_login(&ctx, &mid);
+          }
+          "pin" => {
+            {
+              let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+              if let Some(pos) = st.prefs.pinned.iter().position(|x| x == &key_s) {
+                st.prefs.pinned.remove(pos);
+              } else {
+                st.prefs.pinned.push(key_s.clone());
+              }
+              st.prefs_dirty = true;
+            }
+            refresh_now(&ctx);
+          }
+          "del" => {
+            let label = ctx
+              .state
+              .lock()
+              .unwrap_or_else(|e| e.into_inner())
+              .mail_accounts
+              .iter()
+              .find(|a| a.id == mid)
+              .map(|a| if a.alias.trim().is_empty() { a.email.clone() } else { a.alias.clone() })
+              .unwrap_or_default();
+            open_confirm(
+              &ctx,
+              "移除该账号",
+              &format!("确定移除邮箱「{label}」吗？会关闭它的独立指纹浏览器窗口，并清除本机登录态与邮件缓存（不会删除远端邮箱账号）。"),
+              "移除",
+              true,
+              DlgAction::MailDelete(mid),
+            );
+          }
+          _ => {}
+        }
+        return;
+      }
       if kind == 1 {
         let (k, pid, uuid) = split_slot_key(&key_s);
         if k != 'a' {
@@ -12442,6 +12712,46 @@ fn open_row_menu(ctx: &Arc<AppCtx>, key: &str, kind: i32, x: f32, y: f32) {
     items.push(menu_item("编辑账号（备注 / 代理 / 时区 / 语言 / 代理池）", &format!("acct:edit:{key}"), "\u{E70F}", false));
     items.push(menu_item(if pinned { "取消置顶" } else { "置顶" }, &format!("acct:pin:{key}"), "\u{E840}", false));
     items.push(menu_item("移除该账号", &format!("acct:remove:{key}"), "\u{E74D}", true));
+  } else if kind == 6 {
+    // V1.1.11：邮箱账号右键菜单（与 AI 账号右键菜单样式与交互完全统一）
+    let (k, mid, _) = split_slot_key(key);
+    if k != 'm' {
+      return;
+    }
+    let (mail_title, mail_mode, pinned) = {
+      let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      let Some(a) = st.mail_accounts.iter().find(|a| a.id == mid) else { return };
+      let label = if a.alias.trim().is_empty() {
+        if a.email.trim().is_empty() {
+          format!("{} 邮箱", mail_provider_label(&a.provider))
+        } else {
+          a.email.clone()
+        }
+      } else {
+        a.alias.clone()
+      };
+      (
+        label,
+        st.mail_modes.get(&mid).cloned().unwrap_or_else(|| "协议".to_string()),
+        st.prefs.pinned.iter().any(|x| x.as_str() == key),
+      )
+    };
+    title = mail_title;
+    items.push(menu_item("打开协议聊天", &format!("mailm:open:{mid}"), "\u{E8BD}", false));
+    items.push(menu_item("打开网页指纹浏览器", &format!("mailm:web:{mid}"), "\u{E774}", false));
+    items.push(menu_item(
+      if mail_mode == "网页" { "切回协议模式" } else { "切到网页模式" },
+      &format!("mailm:mode:{mid}"),
+      "\u{E8AB}",
+      false,
+    ));
+    items.push(menu_item("刷新收件箱", &format!("mailm:refresh:{mid}"), "\u{E72C}", false));
+    items.push(menu_item("编辑账号（备注 / 代理 / 时区 / 语言 / 代理池）", &format!("mailm:edit:{mid}"), "\u{E70F}", false));
+    items.push(menu_item("重命名", &format!("mailm:rename:{mid}"), "\u{E8AC}", false));
+    items.push(menu_item("换新指纹", &format!("mailm:rotate:{mid}"), "\u{E8D7}", false));
+    items.push(menu_item("复制 Cookie", &format!("mailm:cookie:{mid}"), "\u{E8C8}", false));
+    items.push(menu_item(if pinned { "取消置顶" } else { "置顶" }, &format!("mailm:pin:{mid}"), "\u{E840}", false));
+    items.push(menu_item("移除该账号", &format!("mailm:remove:{mid}"), "\u{E74D}", true));
   } else if kind == 2 {
     // 群聊
     let (k, gid, _) = split_slot_key(key);
@@ -12771,6 +13081,143 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
   }
   if value == "qa:manage" {
     open_manage_panel(ctx);
+    return;
+  }
+  if let Some(rest) = value.strip_prefix("mailm:") {
+    // V1.1.11：邮箱右键菜单动作（与 AI 账号 acct:* 菜单同一套交互）
+    let (action, mid) = match rest.split_once(':') {
+      Some((a, k)) => (a.to_string(), k.to_string()),
+      None => return,
+    };
+    let slot = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).active_slot.clamp(0, 3) as usize;
+    let mail_key = format!("m:{mid}");
+    match action.as_str() {
+      "open" => {
+        ctx
+          .state
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .mail_modes
+          .insert(mid.clone(), "协议".to_string());
+        open_key_in_slot(ctx, slot, &mail_key);
+      }
+      "web" => {
+        ctx
+          .state
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .mail_modes
+          .insert(mid.clone(), "网页".to_string());
+        open_key_in_slot(ctx, slot, &mail_key);
+        launch_mail_web_login(ctx, &mid);
+      }
+      "mode" => {
+        let cur = ctx
+          .state
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .mail_modes
+          .get(&mid)
+          .cloned()
+          .unwrap_or_else(|| "协议".to_string());
+        if cur == "网页" {
+          ctx
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mail_modes
+            .insert(mid.clone(), "协议".to_string());
+          refresh_now(ctx);
+          handle_mail_refresh(ctx, false);
+        } else {
+          ctx
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mail_modes
+            .insert(mid.clone(), "网页".to_string());
+          open_key_in_slot(ctx, slot, &mail_key);
+          launch_mail_web_login(ctx, &mid);
+        }
+      }
+      "refresh" => {
+        {
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          st.mail_active = mid.clone();
+          st.mail_summaries = mailbox::load_cache(&mid);
+          st.mail_selected = 0;
+          st.mail_status.clear();
+        }
+        handle_mail_refresh(ctx, false);
+      }
+      "edit" => {
+        let prov = mailbox::find_account(&mid).map(|a| a.provider).unwrap_or_else(|| "outlook".to_string());
+        open_account_form(ctx, "edit", &prov, &mid);
+      }
+      "rename" => {
+        let cur = mailbox::find_account(&mid).map(|a| a.alias).unwrap_or_default();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.dlg = DialogState {
+          kind: 2,
+          title: "重命名邮箱".into(),
+          text: "输入新的备注名称（只改本机显示名，不影响邮箱账号）".into(),
+          input: cur,
+          ok_text: "保存".into(),
+          ..Default::default()
+        };
+        st.dlg_action = DlgAction::RenameMail(mid);
+        drop(st);
+        refresh_now(ctx);
+      }
+      "rotate" => match mailbox::rotate_account_seed(&mid) {
+        Ok(seed) => {
+          mail_set_accounts_refresh(ctx);
+          refresh_now(ctx);
+          toast(ctx, &format!("已换新指纹种子 FP #{seed}（下次打开网页生效）"));
+        }
+        Err(e) => toast(ctx, &format!("换新指纹失败：{}", e.chars().take(90).collect::<String>())),
+      },
+      "cookie" => match mailbox::cookie_header_for_copy(&mid) {
+        Ok(h) => {
+          copy_text(&h);
+          toast(ctx, "已复制 Cookie");
+        }
+        Err(e) => toast(ctx, &format!("复制失败：{}", e.chars().take(90).collect::<String>())),
+      },
+      "pin" => {
+        {
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          if let Some(pos) = st.prefs.pinned.iter().position(|x| x == &mail_key) {
+            st.prefs.pinned.remove(pos);
+          } else {
+            st.prefs.pinned.push(mail_key.clone());
+          }
+          st.prefs_dirty = true;
+          st.persist(&ctx.app_data_dir);
+        }
+        refresh_now(ctx);
+      }
+      "remove" => {
+        let label = ctx
+          .state
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .mail_accounts
+          .iter()
+          .find(|a| a.id == mid)
+          .map(|a| if a.alias.trim().is_empty() { a.email.clone() } else { a.alias.clone() })
+          .unwrap_or_default();
+        open_confirm(
+          ctx,
+          "移除该账号",
+          &format!("确定移除邮箱「{label}」吗？会关闭它的独立指纹浏览器窗口，并清除本机登录态与邮件缓存（不会删除远端邮箱账号）。"),
+          "移除",
+          true,
+          DlgAction::MailDelete(mid),
+        );
+      }
+      _ => {}
+    }
     return;
   }
   if let Some(rest) = value.strip_prefix("acct:") {
@@ -13443,6 +13890,24 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       }
       run_cmd_snapshot(ctx, "rename_account", json!({ "providerId": pid, "uuid": uuid, "alias": alias }));
     }
+    DlgAction::RenameMail(id) => {
+      let alias = input.trim().to_string();
+      close_dlg(ctx);
+      if alias.is_empty() {
+        return;
+      }
+      match mailbox::rename_account(&id, &alias) {
+        Ok(_) => {
+          mail_set_accounts_refresh(ctx);
+          refresh_now(ctx);
+          toast(ctx, "邮箱已重命名");
+        }
+        Err(e) => {
+          toast(ctx, &format!("重命名失败：{}", e.chars().take(90).collect::<String>()));
+          refresh_now(ctx);
+        }
+      }
+    }
     DlgAction::AddAccount(pid) => {
       let alias = input.trim().to_string();
       let short = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone().map(|s| provider_short(&s, &pid)).unwrap_or_default();
@@ -13713,7 +14178,22 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
     }
     DlgAction::MailDelete(id) => {
       close_dlg(ctx);
+      mailbox::close_web_window(&id);
       let _ = mailbox::remove_account(&id);
+      {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("m:{id}");
+        for s in 0..4 {
+          if st.slots[s].as_deref() == Some(key.as_str()) {
+            st.slots[s] = None;
+          }
+        }
+        st.mail_modes.remove(&id);
+        st.mail_active.clear();
+        let pinned_key = format!("m:{id}");
+        st.prefs.pinned.retain(|k| k != &pinned_key);
+        st.prefs_dirty = true;
+      }
       mail_set_accounts_refresh(ctx);
       refresh_now(ctx);
       toast(ctx, "邮箱已删除");
@@ -14356,7 +14836,7 @@ fn handle_dlg_item_action(ctx: &Arc<AppCtx>, id: &str, action: &str) {
       let slot = *slot;
       let key = id.to_string();
       close_dlg(ctx);
-      if key.starts_with("a:") || key.starts_with("g:") {
+      if key.starts_with("a:") || key.starts_with("g:") || key.starts_with("m:") {
         open_key_in_slot(ctx, slot, &key);
       }
       return;
@@ -16135,8 +16615,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.10", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.10 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.11", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.11 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
