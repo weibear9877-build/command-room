@@ -147,6 +147,9 @@ pub struct MailSummary {
   pub unread: bool,
   #[serde(default)]
   pub message_id: String,
+  /// V1.1.17（第 10 项）：所属文件夹 —— "" / "inbox" = 收件箱， "sent" = 已发送（发件箱）
+  #[serde(default)]
+  pub folder: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -583,7 +586,7 @@ pub fn mark_read(id: &str, uid: u32) -> Vec<MailSummary> {
   }
   if changed {
     save_cache(id, &list);
-    let unread = list.iter().filter(|m| m.unread).count() as i32;
+    let unread = list.iter().filter(|m| m.unread && m.folder != "sent").count() as i32;
     update_account(id, |a| a.unread = unread);
   }
   list
@@ -1560,39 +1563,138 @@ fn parse_message(uid: u32, raw: &[u8], unread: bool) -> MailSummary {
     code,
     unread,
     message_id,
+    folder: "inbox".to_string(),
   }
 }
 
 // ---------------------------------------------------------------------------
 // 验证码自动正则提取（纯手写，不引入 regex 依赖）
 // ---------------------------------------------------------------------------
+/// V1.1.17（第 8 项）：修复「UTF-8 字节被当成 Latin-1/Windows-1252 解码」产生的乱码
+/// （如 `1ä½ å¥½` → `1你好`，`å è ª æ ç` → `发自`）。
+/// 判定很保守：字符串里 ≥2 个 U+0080..U+00FF 字符、全部字符都 ≤ U+00FF、且按字节重新拼回后是合法 UTF-8 才替换。
+pub fn fix_mojibake(s: &str) -> String {
+  if s.is_ascii() {
+    return s.to_string();
+  }
+  let mut suspicious = 0usize;
+  let mut bytes: Vec<u8> = Vec::with_capacity(s.len());
+  for c in s.chars() {
+    let cp = c as u32;
+    if cp < 0x80 {
+      bytes.push(cp as u8);
+    } else if cp <= 0xFF {
+      suspicious += 1;
+      bytes.push(cp as u8);
+    } else {
+      return s.to_string();
+    }
+  }
+  if suspicious < 2 {
+    return s.to_string();
+  }
+  match std::str::from_utf8(&bytes) {
+    Ok(fixed) if fixed != s => fixed.to_string(),
+    _ => s.to_string(),
+  }
+}
+
+/// V1.1.17（第 8 项）：按原始字节解码 HTTP 响应体 —— 永远先按严格 UTF-8 解（JSON/OWA 就是 UTF-8），
+/// 绝不信任响应头里的错误 charset（如 iso-8859-1），失败再尝试修复 latin1 双重编码，最后才 lossy。
+pub fn decode_text_bytes(bytes: &[u8], _content_type: &str) -> String {
+  let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+  if let Ok(s) = std::str::from_utf8(b) {
+    return fix_mojibake(s);
+  }
+  // 非法 UTF-8：可能是 latin1/windows-1252 文本（逐字节映射），若还能修复成 UTF-8 则修复
+  let latin: String = b.iter().map(|&x| x as char).collect();
+  let fixed = fix_mojibake(&latin);
+  if fixed != latin {
+    return fixed;
+  }
+  if b.iter().any(|&x| x >= 0x80) && !b.contains(&0) {
+    latin
+  } else {
+    String::from_utf8_lossy(b).to_string()
+  }
+}
+
+/// V1.1.17（第 9 项）：严格验证码提取 ——
+/// 1) 先截掉引用原文（`--- Original ---` / `-------- 原始邮件 --------` / `From:` / `发件人:` / `写道:` 之后一律不看）；
+/// 2) 先把邮箱地址（如 `polarbear0013@outlook.com`）与 URL 从文本里抹掉，数字再也不会从地址里被误提；
+/// 3) 只有紧邻（±60 字符内）真出现验证码关键词才提取 4–8 位数字；
+/// 4) 彻底取消「没有关键词就乱抓第一个数字」的兜底。提取不到返回 None。
 pub fn extract_code(text: &str) -> Option<String> {
   const KEYWORDS: &[&str] = &[
-    "验证码", "校验码", "动态码", "确认码", "安全码", "登录码", "激活码", "一次性", "verification code",
-    "security code", "code is", "your code", "one-time", "passcode", "otp", "pin code", "code:",
+    "验证码", "校验码", "动态码", "安全码", "登录码", "确认码", "激活码", "一次性密码",
+    "verification code", "security code", "passcode", "one-time", "your code", "code:", "code is",
+    "pin code", "otp",
   ];
   let chars: Vec<char> = text.chars().collect();
-  let lower: String = text.to_lowercase();
-  let lower_chars: Vec<char> = lower.chars().collect();
-  let is_digit = |c: char| c.is_ascii_digit();
+  let lower_str: String = text.to_lowercase();
+  let lower_chars: Vec<char> = lower_str.chars().collect();
+  let aligned = chars.len() == lower_chars.len();
 
-  // 收集所有 4–8 位纯数字片段
+  // 1) 截掉引用原文：取所有分隔标记里最靠前的那个位置
+  let mut end_char = chars.len();
+  if aligned {
+    const CUTS: &[&str] = &[
+      "-------- 原始邮件",
+      "-----原始邮件-----",
+      "-----original message-----",
+      "--- original ---",
+      "- - - - - - - - - - - - - - - - - - - - - -",
+      "发件人:",
+      "发件人：",
+      "from:",
+      "wrote:",
+      "写道",
+    ];
+    for pat in CUTS {
+      if let Some(pos) = lower_str.find(pat) {
+        let ci = lower_str[..pos].chars().count();
+        if ci < end_char {
+          end_char = ci;
+        }
+      }
+    }
+  }
+
+  // 2) 抹掉邮箱地址与 URL（保留其余字符位置不变，用空格替换）
+  let mut masked: Vec<char> = chars[..end_char].to_vec();
+  mask_tokens(&mut masked);
+  let masked_str: String = masked.iter().collect();
+  let masked_lower: Vec<char> = masked_str.to_lowercase().chars().collect();
+  if masked_lower.len() != masked.len() {
+    return None;
+  }
+
+  // 3) 收集所有 4–8 位纯数字片段（排除小数/版本号/日期等粘连）
+  let is_digit = |c: char| c.is_ascii_digit();
   let mut candidates: Vec<(usize, String)> = Vec::new();
   let mut i = 0;
-  while i < chars.len() {
-    if is_digit(chars[i]) {
+  while i < masked.len() {
+    if is_digit(masked[i]) {
       let start = i;
-      while i < chars.len() && is_digit(chars[i]) {
+      while i < masked.len() && is_digit(masked[i]) {
         i += 1;
       }
       let len = i - start;
       if (4..=8).contains(&len) {
-        let before = if start > 0 { chars[start - 1] } else { ' ' };
-        let after = if i < chars.len() { chars[i] } else { ' ' };
-        let glued = matches!(before, '-' | '/' | '.' | ':' | '#' | '¥' | '$') || matches!(after, '-' | '/' | '.' | '%');
+        let before = if start > 0 { masked[start - 1] } else { ' ' };
+        let after = if i < masked.len() { masked[i] } else { ' ' };
+        // 句末的 "." 不算粘连（如 "code is 8062."）；只有后面紧跟数字/字母的 "." 才当版本号/小数排除
+        let after_dot_glued = after == '.'
+          && masked.get(i + 1).map(|c| c.is_ascii_alphanumeric()).unwrap_or(false);
+        let before_dot_glued = before == '.'
+          && start >= 2
+          && masked[start - 2].is_ascii_digit();
+        let glued = matches!(before, '-' | '/' | ':' | '#' | '¥' | '$' | '_')
+          || matches!(after, '-' | '/' | '%' | '_')
+          || after_dot_glued
+          || before_dot_glued;
         if !glued {
-          let s: String = chars[start..i].iter().collect();
-          candidates.push((start, s));
+          candidates.push((start, masked[start..i].iter().collect()));
         }
       }
     } else {
@@ -1602,37 +1704,109 @@ pub fn extract_code(text: &str) -> Option<String> {
   if candidates.is_empty() {
     return None;
   }
-  // 1) 靠近关键词的候选优先（窗口 48 字符）
-  let mut best: Option<(usize, String)> = None;
+
+  // 4) 必须附近真有验证码关键词（±60 字符）才提取，取离关键词最近的那个
+  let mut best: Option<(usize, usize, String)> = None; // (dist, pos, code)
   for (pos, cand) in &candidates {
-    let lo = pos.saturating_sub(48);
-    let hi = (*pos + cand.chars().count() + 48).min(lower_chars.len());
-    let window: String = lower_chars[lo..hi].iter().collect();
-    if KEYWORDS.iter().any(|k| window.contains(k)) {
-      let dist = KEYWORDS
-        .iter()
-        .filter_map(|k| window.find(k))
-        .map(|p| p.abs_diff(48.min(*pos - lo)))
-        .min()
-        .unwrap_or(999);
+    let clen = cand.chars().count();
+    let lo = pos.saturating_sub(60);
+    let hi = (*pos + clen + 60).min(masked_lower.len());
+    let window: String = masked_lower[lo..hi].iter().collect();
+    let mut min_dist: Option<usize> = None;
+    for k in KEYWORDS {
+      let mut from = 0usize;
+      while let Some(off) = window[from..].find(k) {
+        let abs_hit = lo + window[..from + off].chars().count();
+        // ASCII 短关键词要求词边界（避免 "otp" 命中其他单词内部）
+        let ascii_word = k.chars().all(|c| c.is_ascii_alphabetic());
+        let mut ok_hit = true;
+        if ascii_word {
+          let pre = if abs_hit > 0 { masked_lower[abs_hit - 1] } else { ' ' };
+          let post_idx = abs_hit + k.chars().count();
+          let post = if post_idx < masked_lower.len() { masked_lower[post_idx] } else { ' ' };
+          if pre.is_ascii_alphanumeric() || post.is_ascii_alphanumeric() {
+            ok_hit = false;
+          }
+        }
+        if ok_hit {
+          let hit_end = abs_hit + k.chars().count();
+          let dist = if *pos >= hit_end {
+            *pos - hit_end
+          } else if abs_hit >= *pos + clen {
+            abs_hit - (*pos + clen)
+          } else {
+            0
+          };
+          min_dist = Some(min_dist.map_or(dist, |m: usize| m.min(dist)));
+        }
+        from += off + k.len();
+        if from >= window.len() {
+          break;
+        }
+      }
+    }
+    if let Some(dist) = min_dist {
       let better = match &best {
-        Some((bd, _)) => dist < *bd,
+        Some((bd, bp, _)) => dist < *bd || (dist == *bd && *pos < *bp),
         None => true,
       };
       if better {
-        best = Some((dist, cand.clone()));
+        best = Some((dist, *pos, cand.clone()));
       }
     }
   }
-  if let Some((_, code)) = best {
-    return Some(code);
+  best.map(|(_, _, c)| c)
+}
+
+/// V1.1.17（第 9 项）：把邮箱地址（xxx@yyy.zzz）与 http(s) URL 整段替换为空格，保留字符下标不动。
+fn mask_tokens(chars: &mut [char]) {
+  let is_addr_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@');
+  // 邮箱：从 '@' 向左右扩展
+  let mut i = 0;
+  while i < chars.len() {
+    if chars[i] == '@' {
+      let mut l = i;
+      while l > 0 && is_addr_char(chars[l - 1]) && chars[l - 1] != '@' {
+        l -= 1;
+      }
+      let mut r = i + 1;
+      while r < chars.len() && (chars[r].is_ascii_alphanumeric() || chars[r] == '.' || chars[r] == '-') {
+        r += 1;
+      }
+      if l < i && r > i + 1 {
+        for c in chars.iter_mut().take(r).skip(l) {
+          *c = ' ';
+        }
+      }
+      i = r.max(i + 1);
+    } else {
+      i += 1;
+    }
   }
-  // 2) 没有关键词 → 取文本中第一个 6 位（或 4–8 位）数字
-  candidates
-    .iter()
-    .find(|(_, c)| c.len() == 6)
-    .or_else(|| candidates.first())
-    .map(|(_, c)| c.clone())
+  // URL：http:// 或 https:// 之后到空白
+  let s: String = chars.iter().collect();
+  let lower = s.to_ascii_lowercase();
+  let mut start = 0usize;
+  while let Some(p) = lower[start..].find("http") {
+    let at = start + p;
+    let rest = &lower[at..];
+    if rest.starts_with("http://") || rest.starts_with("https://") {
+      let mut r = at;
+      let lc: Vec<char> = lower.chars().collect();
+      while r < lc.len() && !lc[r].is_whitespace() {
+        r += 1;
+      }
+      for c in chars.iter_mut().take(r).skip(at) {
+        *c = ' ';
+      }
+      start = r;
+    } else {
+      start = at + 4;
+    }
+    if start >= lower.len() {
+      break;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3230,10 +3404,26 @@ async fn owa_send(
   req: reqwest::RequestBuilder,
   stage: &str,
 ) -> Result<OwaResponse, String> {
-  let resp = req
-    .send()
-    .await
-    .map_err(|e| format!("{stage} 请求失败：{e}"))?;
+  // V1.1.17（第 14 项）：临时网络抖动（连接中断 / 超时 / error sending request for url）自动静默重试 1 次
+  let retry_req = req.try_clone();
+  let resp = match req.send().await {
+    Ok(r) => r,
+    Err(e) => {
+      let msg = format!("{e}");
+      let transient = e.is_connect() || e.is_timeout() || msg.contains("error sending request for url") || msg.contains("connection closed") || msg.contains("reset by peer");
+      if transient {
+        if let Some(r2) = retry_req {
+          crate::observability::log_event("INFO", "mail", &format!("{stage} 网络抖动，静默重试 1 次"));
+          tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+          r2.send().await.map_err(|e2| format!("{stage} 请求失败：{e2}"))?
+        } else {
+          return Err(format!("{stage} 请求失败：{e}"));
+        }
+      } else {
+        return Err(format!("{stage} 请求失败：{e}"));
+      }
+    }
+  };
   let final_url = resp.url().to_string();
   let status = resp.status();
   let code = status.as_u16();
@@ -3244,7 +3434,15 @@ async fn owa_send(
     .iter()
     .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.trim().to_string())))
     .collect();
-  let text = resp.text().await.unwrap_or_default();
+  // V1.1.17（第 8 项）：按原始字节严格 UTF-8 解码，绝不跟随错误 charset 把中文解成 `1ä½ å¥½`
+  let content_type = resp
+    .headers()
+    .get(reqwest::header::CONTENT_TYPE)
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("")
+    .to_string();
+  let raw_bytes = resp.bytes().await.unwrap_or_default();
+  let text = decode_text_bytes(&raw_bytes, &content_type);
   let json = if text.trim_start().starts_with('{') || text.trim_start().starts_with('[') {
     serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::Null)
   } else {
@@ -3826,13 +4024,13 @@ fn header_value_from_pairs(resp: &OwaResponse, name: &str) -> String {
     .unwrap_or_default()
 }
 
-fn owa_item_to_summary(v: &serde_json::Value) -> Option<MailSummary> {
+fn owa_item_to_summary(v: &serde_json::Value, folder: &str) -> Option<MailSummary> {
   let item_id = json_path_text(v, &["ItemId", "Id"]);
   if item_id.is_empty() {
     return None;
   }
   let uid = fnv32_u32(&item_id) & 0x7fff_ffff;
-  let subject = json_text(v.get("Subject"));
+  let subject = fix_mojibake(&json_text(v.get("Subject")));
   let from_name = {
     let n = json_path_text(v, &["From", "Mailbox", "Name"]);
     if n.is_empty() {
@@ -3866,12 +4064,12 @@ fn owa_item_to_summary(v: &serde_json::Value) -> Option<MailSummary> {
       b
     }
   };
-  let body = tidy_text(&strip_html(&body_html));
+  let body = tidy_text(&strip_html(&fix_mojibake(&body_html)));
   let code = extract_code(&format!("{subject}\n{body}")).unwrap_or_default();
   let unread = !v.get("IsRead").and_then(|x| x.as_bool()).unwrap_or(true);
   Some(MailSummary {
     uid,
-    from: if from_name.is_empty() { from_addr.clone() } else { from_name },
+    from: if from_name.is_empty() { from_addr.clone() } else { fix_mojibake(&from_name) },
     from_addr,
     subject,
     date_ms,
@@ -3880,6 +4078,7 @@ fn owa_item_to_summary(v: &serde_json::Value) -> Option<MailSummary> {
     code,
     unread,
     message_id: item_id,
+    folder: folder.to_string(),
   })
 }
 
@@ -3890,6 +4089,25 @@ async fn outlook_web_fetch(
 ) -> Result<Vec<MailSummary>, String> {
   let client = http_client(acc, 30)?;
   let mut session = outlook_prepare_session(&client, acc, specs.to_vec(), cookie.to_string()).await?;
+  // V1.1.17（第 10 项）：一次建连后，收件箱（inbox）与发件箱（sentitems）各做一次 FindItem + 逐封 GetItem；
+  // 发件箱失败不影响收件箱（只记日志）。
+  let mut out = outlook_web_fetch_folder(&client, acc, &mut session, "inbox", "inbox").await?;
+  match outlook_web_fetch_folder(&client, acc, &mut session, "sentitems", "sent").await {
+    Ok(mut sent) => out.append(&mut sent),
+    Err(e) => {
+      crate::observability::log_event("WARN", "mail", &format!("发件箱 sentitems 拉取失败（忽略）：{}", e.chars().take(120).collect::<String>()));
+    }
+  }
+  Ok(out)
+}
+
+async fn outlook_web_fetch_folder(
+  client: &reqwest::Client,
+  acc: &MailAccount,
+  session: &mut OutlookSession,
+  owa_folder: &str,
+  folder_label: &str,
+) -> Result<Vec<MailSummary>, String> {
   // V1.1.15：新版 OWA 信封（RequestServerVersion V2018_01_08 + PropertyUri + SortResults）：
   // 列表只取 IdOnly + 轻量属性（Subject/From/DateTimeReceived/IsRead/HasAttachments/Preview），正文逐封 GetItem 补。
   let find_body = serde_json::json!({
@@ -3905,13 +4123,14 @@ async fn outlook_web_fetch(
           { "__type": "PropertyUri:#Exchange", "FieldURI": "From" },
           { "__type": "PropertyUri:#Exchange", "FieldURI": "Sender" },
           { "__type": "PropertyUri:#Exchange", "FieldURI": "DateTimeReceived" },
+          { "__type": "PropertyUri:#Exchange", "FieldURI": "DateTimeSent" },
           { "__type": "PropertyUri:#Exchange", "FieldURI": "IsRead" },
           { "__type": "PropertyUri:#Exchange", "FieldURI": "HasAttachments" },
           { "__type": "PropertyUri:#Exchange", "FieldURI": "Preview" }
         ]
       },
       "ParentFolderIds": [
-        { "__type": "DistinguishedFolderId:#Exchange", "Id": "inbox" }
+        { "__type": "DistinguishedFolderId:#Exchange", "Id": owa_folder }
       ],
       "Traversal": "Shallow",
       "ViewFilter": "All",
@@ -3931,14 +4150,15 @@ async fn outlook_web_fetch(
       ]
     }
   });
-  let resp = outlook_service_call(&client, acc, &mut session, "FindItem", &find_body).await?;
+  let resp = outlook_service_call(client, acc, session, "FindItem", &find_body).await?;
   let msgs = owa_response_messages(&resp);
   let first = msgs.first().cloned().unwrap_or(serde_json::Value::Null);
   let class = json_text(first.get("ResponseClass"));
   if !class.is_empty() && !class.eq_ignore_ascii_case("Success") {
     let msg = json_text(first.get("MessageText"));
     return Err(format!(
-      "Outlook 收件箱读取失败：{}",
+      "Outlook {}读取失败：{}",
+      if folder_label == "sent" { "发件箱" } else { "收件箱" },
       if msg.is_empty() {
         first.to_string()
       } else {
@@ -3947,7 +4167,10 @@ async fn outlook_web_fetch(
     ));
   }
   let items = owa_message_items(&first);
-  let mut out: Vec<MailSummary> = items.iter().filter_map(owa_item_to_summary).collect();
+  let mut out: Vec<MailSummary> = items
+    .iter()
+    .filter_map(|v| owa_item_to_summary(v, folder_label))
+    .collect();
   // FindItem 不带正文（IdOnly）：对最新的至多 12 封逐封 GetItem 补正文与验证码。
   let mut fetched_bodies = 0usize;
   for idx in 0..out.len() {
@@ -3976,6 +4199,7 @@ async fn outlook_web_fetch(
             { "__type": "PropertyUri:#Exchange", "FieldURI": "From" },
             { "__type": "PropertyUri:#Exchange", "FieldURI": "Sender" },
             { "__type": "PropertyUri:#Exchange", "FieldURI": "DateTimeReceived" },
+            { "__type": "PropertyUri:#Exchange", "FieldURI": "DateTimeSent" },
             { "__type": "PropertyUri:#Exchange", "FieldURI": "IsRead" },
             { "__type": "PropertyUri:#Exchange", "FieldURI": "Body" },
             { "__type": "PropertyUri:#Exchange", "FieldURI": "UniqueBody" }
@@ -3984,11 +4208,11 @@ async fn outlook_web_fetch(
         "ItemIds": [ { "__type": "ItemId:#Exchange", "Id": iid } ]
       }
     });
-    if let Ok(g) = outlook_service_call(&client, acc, &mut session, "GetItem", &get_body).await {
+    if let Ok(g) = outlook_service_call(client, acc, session, "GetItem", &get_body).await {
       let gmsgs = owa_response_messages(&g);
       if let Some(gm) = gmsgs.first() {
         if let Some(item) = owa_message_items(gm).into_iter().next() {
-          if let Some(full) = owa_item_to_summary(&item) {
+          if let Some(full) = owa_item_to_summary(&item, folder_label) {
             let body = full.body;
             let code = full.code;
             out[idx].body = body;
@@ -4115,6 +4339,7 @@ async fn gmail_web_fetch(acc: &MailAccount, cookie: &str) -> Result<Vec<MailSumm
       code,
       unread: false,
       message_id: id,
+      folder: "inbox".to_string(),
     });
   }
   Ok(out)
@@ -4130,10 +4355,16 @@ async fn fetch_summaries_web(acc: &MailAccount, _only_new: bool) -> Result<Vec<M
   };
   let cached = load_cache(&acc.id);
   let mut merged: BTreeMap<u32, MailSummary> = BTreeMap::new();
-  for m in fetched {
+  for mut m in fetched {
+    if m.folder.is_empty() {
+      m.folder = "inbox".to_string();
+    }
     merged.insert(m.uid, m);
   }
-  for m in cached {
+  for mut m in cached {
+    if m.folder.is_empty() {
+      m.folder = "inbox".to_string();
+    }
     merged.entry(m.uid).or_insert(m);
   }
   let mut list: Vec<MailSummary> = merged.into_values().collect();
@@ -4287,6 +4518,16 @@ async fn fetch_summaries(acc: &MailAccount, only_new: bool) -> Result<Vec<MailSu
   Ok(list)
 }
 
+/// V1.1.17（第 14 项）：启动期代理池 / 本地 sing-box 转发端口尚未就绪 —— 静默等待重试，不当作真报错。
+pub fn is_transient_startup_error(err: &str) -> bool {
+  let e = err.to_ascii_lowercase();
+  err.contains("尚未就绪")
+    || err.contains("转发端口未启动")
+    || err.contains("端口未启动")
+    || e.contains("connection refused")
+    || (e.contains("sing-box") && (e.contains("端口") || e.contains("port") || e.contains("proxy")))
+}
+
 /// 刷新收件箱：拉取最新邮件并更新本地缓存；返回 summaries（最新在前）与本次新增的邮件。
 pub async fn fetch_inbox(id: &str, only_new: bool) -> Result<FetchOutcome, String> {
   let acc = find_account(id).ok_or_else(|| "邮箱账号不存在".to_string())?;
@@ -4294,14 +4535,17 @@ pub async fn fetch_inbox(id: &str, only_new: bool) -> Result<FetchOutcome, Strin
   let list = match fetch_summaries(&acc, only_new && !before.is_empty()).await {
     Ok(l) => l,
     Err(err) => {
-      update_account(id, |a| {
-        a.last_error = err.clone();
-      });
+      // V1.1.17（第 14 项）：启动期 sing-box / 代理端口尚未就绪属于临时状态，不写入账号报错（不弹红条）
+      if !is_transient_startup_error(&err) {
+        update_account(id, |a| {
+          a.last_error = err.clone();
+        });
+      }
       return Err(err);
     }
   };
   let new_items: Vec<MailSummary> = list.iter().filter(|m| !before.contains(&m.uid)).cloned().collect();
-  let unread = list.iter().filter(|m| m.unread).count() as i32;
+  let unread = list.iter().filter(|m| m.unread && m.folder != "sent").count() as i32;
   let last_uid = list.iter().map(|m| m.uid).max().unwrap_or(0);
   update_account(id, |a| {
     a.last_sync_at = now_ms();
@@ -4923,5 +5167,52 @@ mod tests {
     let (_n, _v, del2) = parse_set_cookie_line("foo=; Max-Age=0").unwrap();
     assert!(del2);
     assert!(parse_set_cookie_line("no-equals-sign").is_none());
+  }
+
+  // ---------- V1.1.17：严格验证码提取 + UTF-8 乱码修复 ----------
+
+  #[test]
+  fn v1117_code_ignores_email_and_plain_numbers() {
+    let t = "Polar Bear <polarbear0013@outlook.com>\nRe: 1你好\n\nGood job —— 发自 iPhone\nUID 1775545840";
+    assert_eq!(extract_code(t), None);
+    let t2 = "From: Polar Bear <polarbear0013@outlook.com>\nSubject: Re: 1你好\n\nGood job";
+    assert_eq!(extract_code(t2), None);
+    assert_eq!(extract_code("订单号 12345678 已发货，快递 4321"), None);
+  }
+
+  #[test]
+  fn v1117_code_requires_keyword_nearby() {
+    assert_eq!(extract_code("您的验证码为 482913，5 分钟内有效。").as_deref(), Some("482913"));
+    assert_eq!(extract_code("Your verification code is 8062. Do not share it.").as_deref(), Some("8062"));
+    assert_eq!(extract_code("验证码：1234").as_deref(), Some("1234"));
+    // 引用原文里的验证码不提取
+    assert_eq!(extract_code("你好\n-------- 原始邮件 --------\n您的验证码是 482913"), None);
+    // 关键词离得太远不提取
+    let far = format!("验证码{}", "x".repeat(120)) + " 482913";
+    assert_eq!(extract_code(&far), None);
+  }
+
+  #[test]
+  fn v1117_repairs_utf8_latin1_mojibake() {
+    let bad_subject = "1\u{e4}\u{bd}\u{a0}\u{e5}\u{a5}\u{bd}";
+    assert_eq!(fix_mojibake(bad_subject), "1你好");
+    let bad_sig = "\u{e5}\u{8f}\u{91}\u{e8}\u{87}\u{aa} iPhone";
+    assert_eq!(fix_mojibake(bad_sig), "发自 iPhone");
+    // 正常中文 / 英文不受影响
+    assert_eq!(fix_mojibake("正常中文"), "正常中文");
+    assert_eq!(fix_mojibake("hello"), "hello");
+    assert_eq!(fix_mojibake("café résumé"), "café résumé");
+  }
+
+  #[test]
+  fn v1117_decode_text_bytes_ignores_wrong_charset() {
+    let bytes = "Subject: Re: 1你好 —— 发自 iPhone".as_bytes();
+    let out = decode_text_bytes(bytes, "application/json; charset=iso-8859-1");
+    assert_eq!(out, "Subject: Re: 1你好 —— 发自 iPhone");
+    // 已经是 latin1 双重编码的文本（1ä½ å¥½）再修复
+    let broken: String = "你好".as_bytes().iter().map(|&b| b as char).collect();
+    assert_eq!(decode_text_bytes(format!("1{broken}").as_bytes(), "text/plain"), "1你好");
+    // 真正的 windows-1252 文本不丢字
+    assert_eq!(decode_text_bytes(&[b'c', b'a', b'f', 0xE9], "text/plain; charset=iso-8859-1"), "café");
   }
 }
