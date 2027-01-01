@@ -32,7 +32,8 @@ url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # V1.1.1 UI-15：同步配置码 148×148 PNG 二维码位图（与 alan-core 使用同一锁定版本，复用 Cargo.lock）
 qrcode = { version = "0.14", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png"] }
+# V1.1.16（第 6 项）：气泡缩略图用 image 解码后缩放到最长边 480px（jpeg/webp 已在 Cargo.lock 中，无需新增依赖）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [build-dependencies]
 slint-build = "=1.19.1"

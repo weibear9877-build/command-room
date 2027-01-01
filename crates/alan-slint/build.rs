@@ -25,7 +25,39 @@ fn embed_windows_icon() {
     let rc_file = out_dir.join("alan_icon.rc");
     let res_file = out_dir.join("alan_icon.res");
     let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
-    let rc_text = format!("1 ICON \"{}\"\n", ico_escaped);
+    // V1.1.16（第 9 项）：同一份 .rc 里补写标准 Win32 VERSIONINFO，
+    // 让任务管理器 / 文件属性显示正确的「Alan Slint V1.1.16」（不再是旧的 Alan Slint V1.1.1）。
+    let rc_text = format!(
+        "1 ICON \"{}\"\n\
+1 VERSIONINFO\n\
+FILEVERSION 1,1,16,0\n\
+PRODUCTVERSION 1,1,16,0\n\
+FILEFLAGSMASK 0x3fL\n\
+FILEFLAGS 0x0L\n\
+FILEOS 0x40004L\n\
+FILETYPE 0x1L\n\
+FILESUBTYPE 0x0L\n\
+BEGIN\n\
+  BLOCK \"StringFileInfo\"\n\
+  BEGIN\n\
+    BLOCK \"040904b0\"\n\
+    BEGIN\n\
+      VALUE \"CompanyName\", \"Alan\"\n\
+      VALUE \"FileDescription\", \"Alan Slint V1.1.16\"\n\
+      VALUE \"FileVersion\", \"1.1.16.0\"\n\
+      VALUE \"InternalName\", \"AlanNative\"\n\
+      VALUE \"OriginalFilename\", \"AlanNative.exe\"\n\
+      VALUE \"ProductName\", \"Alan\"\n\
+      VALUE \"ProductVersion\", \"1.1.16.0\"\n\
+    END\n\
+  END\n\
+  BLOCK \"VarFileInfo\"\n\
+  BEGIN\n\
+    VALUE \"Translation\", 0x409, 1200\n\
+  END\n\
+END\n",
+        ico_escaped
+    );
     if std::fs::write(&rc_file, rc_text).is_err() {
         println!("cargo:warning=failed to write alan_icon.rc, skip icon embedding");
         return;
