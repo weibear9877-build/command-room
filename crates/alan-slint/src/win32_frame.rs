@@ -622,6 +622,8 @@ impl WindowOps for MainWindowOps {
       let _ = ui.window().show();
       VISIBLE.store(true, Ordering::SeqCst);
     });
+    // V1.1.16（第 6 项）：从托盘 / 最小化恢复后重建被释放的气泡缩略图
+    crate::app::refresh_from_any_thread();
   }
 
   fn hide(&self) {
@@ -629,6 +631,8 @@ impl WindowOps for MainWindowOps {
       let _ = ui.window().hide();
       VISIBLE.store(false, Ordering::SeqCst);
       FOCUSED.store(false, Ordering::SeqCst);
+      // V1.1.16（第 6 项）：最小化到托盘立刻释放气泡缩略图缓存
+      crate::app::release_media_image_cache();
     });
   }
 
@@ -645,6 +649,8 @@ impl WindowOps for MainWindowOps {
   fn minimize(&self) {
     with_ui(&self.ui, |ui| {
       ui.window().set_minimized(true);
+      // V1.1.16（第 6 项）：最小化同样释放气泡缩略图缓存
+      crate::app::release_media_image_cache();
     });
     MINIMIZED.store(true, Ordering::SeqCst);
   }
