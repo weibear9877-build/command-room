@@ -6367,6 +6367,9 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     // V1.1.8：协议缓存文件浏览弹窗（分类筛选 + 缩略图）
     let cache_filter_s = st.cache_filter.clone();
     let cache_files_v = st.cache_files.clone();
+    // V1.1.14：+ 菜单排序开关状态（在 drop(st) 前取出局部变量）
+    let menu_sortable_v = menu_kind == 4;
+    let menu_sort_mode_v = st.menu_sort_mode;
     let cache_dir_s = st
       .setup_inputs
       .get("cache_stats")
@@ -6571,8 +6574,8 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       ui.set_menu_x(menu_x);
       ui.set_menu_y(menu_y);
       ui.set_menu_title(SharedString::from(menu_title));
-      ui.set_menu_sortable(menu_kind == 4);
-      ui.set_menu_sort_mode(st.menu_sort_mode);
+      ui.set_menu_sortable(menu_sortable_v);
+      ui.set_menu_sort_mode(menu_sort_mode_v);
       ui.set_menu_items(ModelRc::new(VecModel::from(menu_items)));
     }
     if h.dlg_sig != dlg_sig {
