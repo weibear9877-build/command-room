@@ -4391,15 +4391,18 @@ impl SessionManager {
       }
     } else if key.provider_id.is_muse() {
       let sid = thread_url.and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
-      if let ProtocolOutcome::Ok((reply, created_at_ms)) =
-        crate::protocol_muse::sync_session_reply_or_approval(proxy_url, cookie_header, sid.as_deref()).await
+      // V1.1.16（第 13 项）：Muse 多条同步（发后补拉同样拿回本轮全部 assistant 消息，各自真实时间戳 + remote_id 防重）
+      if let ProtocolOutcome::Ok(list) =
+        crate::protocol_muse::sync_session_replies_since(proxy_url, cookie_header, sid.as_deref(), since_ms).await
       {
-        // V1.1.4：必须带真实 created_at_ms 且晚于本次发送时间（since_ms）；无有效时间戳时绝不把历史旧回复填 0 重塞底部
-        if (!reply.text.trim().is_empty() || !reply.media.is_empty())
-          && created_at_ms > 0
-          && created_at_ms.saturating_add(3_000) >= since_ms
-        {
-          out.push((None, reply.text, reply.media, created_at_ms));
+        for (reply, created_at_ms, remote_id) in list {
+          // V1.1.4：必须带真实 created_at_ms 且晚于本次发送时间（since_ms）；无有效时间戳时绝不把历史旧回复填 0 重塞底部
+          if (!reply.text.trim().is_empty() || !reply.media.is_empty())
+            && created_at_ms > 0
+            && created_at_ms.saturating_add(3_000) >= since_ms
+          {
+            out.push((remote_id, reply.text, reply.media, created_at_ms));
+          }
         }
       }
     } else if key.provider_id.is_hark() {
@@ -6303,6 +6306,13 @@ impl SessionManager {
         chat.thread_url = None;
         chat.last_remote_event_id = None;
         chat.messages.clear();
+        // V1.1.16（第 11 项）：记下本会话 cleared_at_ms 清空水位线 —— 之后自动轮询与默认「↻」同步
+        // 跳过 created_ms <= cleared_at_ms 的旧消息，绝不把清空前的记录再捞回来（不动远端数据）。
+        crate::cache_guard::set_cleared_at_ms(
+          &locked.app_data_dir,
+          &crate::cache_guard::direct_watermark_key(provider_id.as_str(), &uuid),
+          now_ms(),
+        );
       }
       if provider_id.is_xiaodou() {
         locked.xiaodou_pending_clear.insert(AccountKey {

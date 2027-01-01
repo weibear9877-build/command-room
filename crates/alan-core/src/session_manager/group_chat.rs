@@ -1468,6 +1468,12 @@ impl SessionManager {
     locked
       .group_member_context_ids
       .retain(|(gid, _), _| gid != &group_id);
+    // V1.1.16（第 11 项）：记下群聊 cleared_at_ms 清空水位线（默认轮询/同步不再捞回清空前的旧消息）
+    crate::cache_guard::set_cleared_at_ms(
+      &locked.app_data_dir,
+      &crate::cache_guard::group_watermark_key(&group_id),
+      now_ms(),
+    );
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
     self.cancel_group_cue_watchers_for_group(&group_id);

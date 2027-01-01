@@ -1255,6 +1255,18 @@ impl SessionManager {
   ) {
     // v31.8：先补全这批消息的 Agent 发送者名（未知 id 自动刷新 ListAgentsV2）。
     let mut remote_msgs = remote_msgs;
+    // V1.1.16（第 11 项）：清空水位线 —— 历史同步 / 实时推送回补合并时，跳过 created_ms <= cleared_at_ms 的旧消息，
+    // 清空前的记录绝不再被自动合并回来（不动远端数据）。
+    let cleared_cutoff_ms = {
+      let locked = self.inner.lock().await;
+      crate::cache_guard::cleared_at_ms(
+        &locked.app_data_dir,
+        &crate::cache_guard::direct_watermark_key("cue", uuid),
+      )
+    };
+    if cleared_cutoff_ms > 0 {
+      remote_msgs.retain(|m| m.created_at_ms == 0 || m.created_at_ms > cleared_cutoff_ms);
+    }
     // v35.2（P2）：同一帧 / 同一批收到的多条回复按 created_at_ms 稳定排序后再合并下发，
     // 不再让消息 ID 字典序决定展示顺序（实时推送与历史同步共用）。
     remote_msgs.sort_by_key(|m| m.created_at_ms);
@@ -1886,24 +1898,31 @@ impl SessionManager {
         .and_then(|aid| acc.cue_agents.iter().find(|p| p.agent_uid == aid))
         .or_else(|| acc.cue_agents.iter().find(|p| !p.is_channel))
         .or_else(|| acc.cue_agents.first());
+      // V1.1.16（第 10 项）：激活 profile 有明确 session_uid 且非自定义时，即使刚「清空记录」导致
+      // thread_url 为 None（thread_sid 变 None），也必须严格只用该 active_prof.session_uid 拉取，
+      // 绝不让 resolve_session_uid 兜底到默认主会话把「默认话题」里的旧记录串回来。
+      let mut bound_thread = thread;
       if let Some(p) = active_prof {
         let sid = p.session_uid.trim();
-        let thread_sid = thread
+        let thread_sid = bound_thread
           .as_deref()
           .and_then(crate::protocol_cue::extract_session_uid_from_url);
         if p.is_channel {
           if sid.is_empty() || thread_sid.as_deref() != Some(sid) {
             return;
           }
-        } else if !p.is_custom
-          && thread_sid.is_some()
-          && !sid.is_empty()
-          && thread_sid.as_deref() != Some(sid)
-        {
-          return;
+        } else if !p.is_custom && !sid.is_empty() {
+          if let Some(ts) = thread_sid.as_deref() {
+            if ts != sid {
+              return;
+            }
+          } else {
+            // 清空后 thread_url 丢失：用 /chat/<sid> 形式钉死该 profile 自己的会话
+            bound_thread = Some(format!("https://www.manus.im/chat/{sid}"));
+          }
         }
       }
-      (proxy, thread)
+      (proxy, bound_thread)
     };
     let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await.unwrap_or_default();
     if crate::protocol_cue::extract_cue_token(&cookie_header).is_none() {

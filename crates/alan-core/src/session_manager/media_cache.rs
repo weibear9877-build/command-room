@@ -335,16 +335,61 @@ impl SessionManager {
     Ok(Self::media_cache_overview_for(&app_data_dir, 0, 0))
   }
 
+  /// V1.1.16（第 12 项）：从会话记录里找出被清理文件关联的远端 URL（写进清理黑名单，防轮询 / 同步自动拉回）。
+  fn media_urls_for_files(store: &crate::storage::AccountsStoreFile, files: &[String]) -> Vec<String> {
+    let want: std::collections::HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
+    let mut hits: Vec<String> = Vec::new();
+    {
+      let mut inspect = |msgs: &[crate::storage::GroupChatMessage]| {
+        for m in msgs {
+          for md in &m.media {
+            if let Some(lp) = md.local_path.as_deref() {
+              if want.contains(lp.trim()) {
+                let u = md.url.trim();
+                if !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")) {
+                  if !hits.iter().any(|x| x == u) {
+                    hits.push(u.to_string());
+                  }
+                }
+              }
+            }
+          }
+        }
+      };
+      for g in &store.group_chats {
+        inspect(&g.messages);
+      }
+      for dc in &store.cue_direct_chats {
+        inspect(&dc.messages);
+        for t in &dc.archived_topics {
+          inspect(&t.messages);
+        }
+      }
+    }
+    hits
+  }
+
   /// v33.2：删除协议缓存中勾选的若干文件。
+  /// V1.1.16（第 12 项）：删除的同时把文件名与关联 URL 写进清理黑名单 `media_cache_deleted.json`，
+  /// 后台自动下载 / 轮询 / 同步命中黑名单一律跳过，绝不偷偷重新下载回来。
   pub async fn delete_media_cache_files(&self, filenames: Vec<String>) -> Result<MediaCacheOverview, String> {
     let app_data_dir = self.app_data_dir().await;
     let dir = Self::resolve_media_cache_dir(&app_data_dir);
+    let mut deleted: Vec<String> = Vec::new();
     for raw in &filenames {
       let safe = Self::validate_media_cache_filename(raw)?;
       let path = dir.join(safe);
       if path.is_file() {
         let _ = std::fs::remove_file(&path);
       }
+      deleted.push(safe.to_string());
+    }
+    if !deleted.is_empty() {
+      let urls = {
+        let locked = self.inner.lock().await;
+        Self::media_urls_for_files(&locked.store, &deleted)
+      };
+      crate::cache_guard::add_media_blacklist(&app_data_dir, &deleted, &urls);
     }
     // v38（H2）：删过缓存文件——清空文件存在性缓存。
     self.refresh_media_cache_caches(None).await;
@@ -356,6 +401,7 @@ impl SessionManager {
     let app_data_dir = self.app_data_dir().await;
     let dir = Self::resolve_media_cache_dir(&app_data_dir);
     let want = category.trim().to_ascii_lowercase();
+    let mut deleted: Vec<String> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&dir) {
       for ent in rd.flatten() {
         let Ok(meta) = ent.metadata() else {
@@ -369,8 +415,17 @@ impl SessionManager {
         let cat = media_cache_category_for_ext(&ext);
         if want == "all" || want == cat {
           let _ = std::fs::remove_file(ent.path());
+          deleted.push(name);
         }
       }
+    }
+    // V1.1.16（第 12 项）：分类清理同样写进清理黑名单（文件名 + 关联 URL），防轮询/同步自动拉回
+    if !deleted.is_empty() {
+      let urls = {
+        let locked = self.inner.lock().await;
+        Self::media_urls_for_files(&locked.store, &deleted)
+      };
+      crate::cache_guard::add_media_blacklist(&app_data_dir, &deleted, &urls);
     }
     // v38（H2）：按分类清理后清空文件存在性缓存。
     self.refresh_media_cache_caches(None).await;
@@ -1122,6 +1177,12 @@ impl SessionManager {
         continue;
       }
       let trimmed_url = item.url.trim().to_string();
+      // V1.1.16（第 12 项）：已被用户从「协议缓存」清理掉的媒体（黑名单命中）——后台自动缓存 / 轮询 / 同步一律跳过，
+      // 绝不偷偷重新下载回来；只有用户主动点「下载」或「打开大图」才允许重新拉取。
+      if crate::cache_guard::media_blacklist_contains(app_data_dir, item.name.as_deref(), Some(&trimmed_url)) {
+        out.push(item);
+        continue;
+      }
       let mut fetched_mime = item.mime_type.clone();
       let mut bytes_opt: Option<Vec<u8>> = None;
 
@@ -1491,6 +1552,10 @@ impl SessionManager {
   ) -> Result<PathBuf, String> {
     let (app_data_dir, blob_sha_opt, sh_cfg) = {
       let locked = self.inner.lock().await;
+      // V1.1.16（第 12 项）：黑名单里的缓存文件（用户主动清理过）——云同步后台补回时一律跳过
+      if crate::cache_guard::media_blacklist_contains(&locked.app_data_dir, Some(safe_name), None) {
+        return Err("缓存媒体文件已按用户清理（黑名单，不自动补回）".to_string());
+      }
       let path = Self::resolve_media_cache_dir(&locked.app_data_dir).join(safe_name);
       if path.exists() {
         return Ok(path);

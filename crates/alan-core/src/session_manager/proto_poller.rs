@@ -25,6 +25,22 @@ pub(super) enum PullReason {
   Interrupted,
 }
 
+/// V1.1.16（第 11 项）：平时自动轮询 / 默认「↻」同步严守 72 小时（3 天）硬上限；
+/// 只有用户在 `↻ ▾` 菜单里主动选「找回最近 1/3/5 天」或「恢复全部」的那一次手动同步才临时放宽。
+pub(super) const PULL_WINDOW_CAP_MS: u64 = 3 * 24 * 3600 * 1000;
+
+/// 计算本轮拉取的时间下界（floor_ms）：
+/// - None（自动轮询 / 默认 ↻）：now − 72h；
+/// - Some(ms)（用户主动找回 N 天）：now − ms；
+/// - Some(0)（恢复全部）：0，以远端接口实际返回为准。
+fn override_floor_ms(window_override_ms: Option<u64>, now: u64) -> u64 {
+  match window_override_ms {
+    Some(0) => 0,
+    Some(ms) => now.saturating_sub(ms),
+    None => now.saturating_sub(PULL_WINDOW_CAP_MS),
+  }
+}
+
 #[derive(Clone)]
 pub(super) struct FollowupWatcher {
   pub key: AccountKey,
@@ -237,6 +253,7 @@ impl SessionManager {
     anchor_msg_id: Option<&str>,
     hint_thread_url: Option<&str>,
     hint_timezone: Option<&str>,
+    window_override_ms: Option<u64>,
   ) -> PullStats {
     if key.provider_id.is_pickle() {
       return PullStats::skip();
@@ -287,6 +304,8 @@ impl SessionManager {
       last_ts: u64,
       last_remote_id: Option<String>,
       alias: String,
+      /// V1.1.16（第 11 项）：本会话 cleared_at_ms 清空水位线
+      cleared_at_ms: u64,
     }
     let ctx = {
       let locked = self.inner.lock().await;
@@ -357,6 +376,10 @@ impl SessionManager {
       } else {
         None
       };
+      let cleared_at_ms = crate::cache_guard::cleared_at_ms(
+        &locked.app_data_dir,
+        &crate::cache_guard::direct_watermark_key(key.provider_id.as_str(), &key.uuid),
+      );
       Ctx {
         proxy_url,
         timezone,
@@ -366,6 +389,7 @@ impl SessionManager {
         last_ts,
         last_remote_id,
         alias: acc.alias.clone(),
+        cleared_at_ms,
       }
     };
     let _ = &ctx.dot_profile_dir;
@@ -400,9 +424,12 @@ impl SessionManager {
     }
 
     // 3) 统一远端拉取（每轮只发这一份请求）
-    // 时间线硬约束：所有远端拉取窗口绝不超过最近 3 天（72 小时）
-    let floor_ms = now_ms().saturating_sub(3 * 24 * 3600 * 1000);
-    // V1.1.14：手动点「↻ 同步」时强制从 3 天前（floor_ms）全量补拉，绝不因本地刚发过消息（last_ts 跳到当前）而假报无新消息；
+    // 时间线硬约束：平时（自动轮询 / 默认手动同步）所有远端拉取窗口绝不超过最近 3 天（72 小时）；
+    // V1.1.16（第 11 项）：只有用户主动从 `↻ ▾` 菜单选了「找回 1/3/5 天」或「恢复全部」的那一次手动同步才临时放宽。
+    let floor_ms = override_floor_ms(window_override_ms, now_ms());
+    // 清空水位线：默认（自动轮询 / 默认 ↻）跳过 created_ms <= cleared_at_ms 的旧消息；用户主动找回时临时放行。
+    let cleared_cutoff_ms = if window_override_ms.is_some() { 0 } else { ctx.cleared_at_ms };
+    // V1.1.14：手动点「↻ 同步」时强制从 floor_ms 全量补拉，绝不因本地刚发过消息（last_ts 跳到当前）而假报无新消息；
     // 自动后台轮询仍沿用 last_ts.max(floor_ms)，只拉新增。
     let effective_since_ms = effective_pull_since_ms(reason, ctx.last_ts, floor_ms);
     let (candidates, rate_limited, fetch_failed) = self
@@ -546,10 +573,14 @@ impl SessionManager {
       let mut appended = false;
       let mut replaced_any = false;
 
-      let floor_check_ms = now_ms().saturating_sub(3 * 24 * 3600 * 1000);
+      let floor_check_ms = override_floor_ms(window_override_ms, now_ms());
       for cand in prepared {
-        // 72 小时硬约束：客户端落库前再严格过滤一次（超过 3 天的历史消息一律不插入、不弹通知）
+        // 窗口硬约束：客户端落库前再严格过滤一次（默认超过 3 天的历史消息一律不插入、不弹通知）
         if cand.created_ms > 0 && cand.created_ms < floor_check_ms {
+          continue;
+        }
+        // V1.1.16（第 11 项）：清空水位线 —— 清空前的旧消息默认绝不捞回
+        if cleared_cutoff_ms > 0 && cand.created_ms > 0 && cand.created_ms <= cleared_cutoff_ms {
           continue;
         }
         let role = if cand.role == "user" { "user" } else { "assistant" };
@@ -800,7 +831,7 @@ impl SessionManager {
     key: &AccountKey,
   ) -> PullStats {
     self
-      .proto_pull_chat(app, key, PullReason::Interrupted, None, None, None)
+      .proto_pull_chat(app, key, PullReason::Interrupted, None, None, None, None)
       .await
   }
 
@@ -861,19 +892,23 @@ impl SessionManager {
       }
     } else if key.provider_id.is_muse() {
       let sid = thread_url.and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
-      match crate::protocol_muse::sync_session_reply_or_approval(proxy_url, cookie_header, sid.as_deref()).await {
-        ProtocolOutcome::Ok((reply, created_at_ms)) => {
-          if (!reply.text.trim().is_empty() || !reply.media.is_empty())
-            && created_at_ms > 0
-            && created_at_ms.saturating_add(3_000) >= since_ms
-          {
-            out.push(RemoteCandidate {
-              remote_id: None,
-              role: "assistant".to_string(),
-              text: reply.text,
-              media: reply.media,
-              created_ms: created_at_ms,
-            });
+      // V1.1.16（第 13 项）：Muse 多条同步 —— 一次同步拿回本轮全部 assistant 消息（每条各自 remote_id 防重），
+      // 不再像旧版只拿回拼成一条的 1 条消息。
+      match crate::protocol_muse::sync_session_replies_since(proxy_url, cookie_header, sid.as_deref(), since_ms).await {
+        ProtocolOutcome::Ok(list) => {
+          for (reply, created_at_ms, remote_id) in list {
+            if (!reply.text.trim().is_empty() || !reply.media.is_empty())
+              && created_at_ms > 0
+              && created_at_ms.saturating_add(3_000) >= since_ms
+            {
+              out.push(RemoteCandidate {
+                remote_id,
+                role: "assistant".to_string(),
+                text: reply.text,
+                media: reply.media,
+                created_ms: created_at_ms,
+              });
+            }
           }
         }
         ProtocolOutcome::NeedsAuth(_) => failed = true,
@@ -1010,6 +1045,7 @@ async fn proto_poll_scheduler_tick(mgr: &Arc<SessionManager>, app: &AppHandle) {
         Some(&w.assistant_msg_id),
         w.thread_url.as_deref(),
         w.timezone.as_deref(),
+        None,
       )
       .await;
     let t = now_ms();
@@ -1105,7 +1141,7 @@ async fn proto_poll_scheduler_tick(mgr: &Arc<SessionManager>, app: &AppHandle) {
       continue;
     }
     let _ = mgr
-      .proto_pull_chat(app, &key, PullReason::Proactive, None, None, None)
+      .proto_pull_chat(app, &key, PullReason::Proactive, None, None, None, None)
       .await;
     // 每拍最多主动轮询 1 个账号，自然错峰
     polled_account = true;
@@ -1132,7 +1168,7 @@ async fn proto_poll_scheduler_tick(mgr: &Arc<SessionManager>, app: &AppHandle) {
     if !due {
       continue;
     }
-    let _ = mgr.proto_pull_group(app, &gid, PullReason::Proactive).await;
+    let _ = mgr.proto_pull_group(app, &gid, PullReason::Proactive, None).await;
     break;
   }
 }
@@ -1153,6 +1189,7 @@ impl SessionManager {
     app: &AppHandle,
     group_id: &str,
     reason: PullReason,
+    window_override_ms: Option<u64>,
   ) -> PullStats {
     if group_id.trim().is_empty() {
       return PullStats::dead();
@@ -1177,7 +1214,7 @@ impl SessionManager {
       }
     }
     // 收集群成员绑定与上次时间戳（有成员正在输出时跳过，避免与流式写入冲突）
-    let (bindings, last_ts, last_remote_by_member, group_alive) = {
+    let (bindings, last_ts, last_remote_by_member, group_alive, cleared_at_ms) = {
       let locked = self.inner.lock().await;
       let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
         return PullStats::dead();
@@ -1212,7 +1249,11 @@ impl SessionManager {
         })
         .map(|b| (b.member.clone(), b.thread_url.clone()))
         .collect();
-      (bindings, last_ts, by_member, true)
+      let cleared_at_ms = crate::cache_guard::cleared_at_ms(
+        &locked.app_data_dir,
+        &crate::cache_guard::group_watermark_key(group_id),
+      );
+      (bindings, last_ts, by_member, true, cleared_at_ms)
     };
     if !group_alive || bindings.is_empty() {
       return PullStats {
@@ -1220,8 +1261,10 @@ impl SessionManager {
         ..PullStats::default()
       };
     }
-    let floor_ms = now_ms().saturating_sub(3 * 24 * 3600 * 1000);
-    // V1.1.14：群聊同样 —— 手动「↻ 同步」强制 3 天全量窗口，自动轮询沿用增量窗口
+    let floor_ms = override_floor_ms(window_override_ms, now_ms());
+    // 清空水位线：默认（自动轮询 / 默认 ↻）跳过清空前的旧消息；用户主动找回时临时放行。
+    let cleared_cutoff_ms = if window_override_ms.is_some() { 0 } else { cleared_at_ms };
+    // V1.1.14：群聊同样 —— 手动「↻ 同步」强制 floor_ms 全量窗口，自动轮询沿用增量窗口
     let effective_since = effective_pull_since_ms(reason, last_ts, floor_ms);
     let mut collected: Vec<(AccountKey, String, RemoteCandidate)> = Vec::new();
     let mut rate_limited = false;
@@ -1365,10 +1408,14 @@ impl SessionManager {
       let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
         return PullStats::dead();
       };
-      let floor_check = now_ms().saturating_sub(3 * 24 * 3600 * 1000);
+      let floor_check = override_floor_ms(window_override_ms, now_ms());
       let mut appended = false;
       for (member, alias, c) in prepared {
         if c.created_ms > 0 && c.created_ms < floor_check {
+          continue;
+        }
+        // V1.1.16（第 11 项）：清空水位线 —— 清空前的旧消息默认绝不捞回
+        if cleared_cutoff_ms > 0 && c.created_ms > 0 && c.created_ms <= cleared_cutoff_ms {
           continue;
         }
         let norm_cand = norm_text(&c.text);
@@ -1476,8 +1523,11 @@ pub(crate) async fn refresh_group_chat_incremental_cmd(
   mgr: &Arc<SessionManager>,
   app: &AppHandle,
   group_id: &str,
+  window_override_ms: Option<u64>,
 ) -> Result<serde_json::Value, String> {
-  let stats = mgr.proto_pull_group(app, group_id, PullReason::Manual).await;
+  let stats = mgr
+    .proto_pull_group(app, group_id, PullReason::Manual, window_override_ms)
+    .await;
   let added = stats.added_assistant + stats.added_user;
   Ok(serde_json::json!({
     "added": added,
@@ -1513,6 +1563,7 @@ pub(crate) async fn refresh_direct_chat_incremental_cmd(
   app: &AppHandle,
   provider_id: &str,
   uuid: &str,
+  window_override_ms: Option<u64>,
 ) -> Result<serde_json::Value, String> {
   let pid = ProviderId::parse(provider_id).ok_or_else(|| "无效的服务标识".to_string())?;
   if pid.is_pickle() {
@@ -1524,7 +1575,7 @@ pub(crate) async fn refresh_direct_chat_incremental_cmd(
     uuid: uuid_norm,
   };
   let stats = mgr
-    .proto_pull_chat(app, &key, PullReason::Manual, None, None, None)
+    .proto_pull_chat(app, &key, PullReason::Manual, None, None, None, window_override_ms)
     .await;
   let added = stats.added_assistant + stats.added_user;
   Ok(serde_json::json!({
