@@ -31,6 +31,13 @@ mod proxy_bridge;
 mod self_hosted_sync;
 mod session_manager;
 mod singbox_sidecar;
+
+/// V1.1.18（A2）：立即取消全部进行中的节点测速并杀光临时 sing-box.exe（主代理进程不受影响）。
+#[cfg(desktop)]
+pub fn cancel_singbox_node_tests() {
+  singbox_sidecar::cancel_node_tests();
+}
+
 mod site_adapters;
 mod storage;
 mod sync_bundle;

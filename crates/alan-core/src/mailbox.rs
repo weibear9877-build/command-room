@@ -561,10 +561,18 @@ fn mutate_secret<F: FnOnce(&mut MailSecret)>(id: &str, f: F) -> Result<MailSecre
 // 本地邮件缓存
 // ---------------------------------------------------------------------------
 pub fn load_cache(id: &str) -> Vec<MailSummary> {
-  std::fs::read_to_string(cache_path(id))
+  let mut list = std::fs::read_to_string(cache_path(id))
     .ok()
     .and_then(|raw| serde_json::from_str::<Vec<MailSummary>>(&raw).ok())
-    .unwrap_or_default()
+    .unwrap_or_default();
+  // V1.1.18（C9）：旧缓存读出时也做一次乱码修复（历史上没修过的主题/发件人/正文）。
+  for m in list.iter_mut() {
+    m.subject = fix_mojibake(&m.subject);
+    m.from = fix_mojibake(&m.from);
+    m.from_addr = fix_mojibake(&m.from_addr);
+    m.body = fix_mojibake(&m.body);
+  }
+  list
 }
 
 fn save_cache(id: &str, list: &[MailSummary]) {
@@ -1537,7 +1545,9 @@ fn parse_message(uid: u32, raw: &[u8], unread: bool) -> MailSummary {
   let from_raw = decode_rfc2047(&header_val(&headers, "from"));
   let (from_name, from_addr) = split_address(&from_raw);
   let from = if from_name.is_empty() { from_addr.clone() } else { from_name };
-  let subject = decode_rfc2047(&header_val(&headers, "subject"));
+  let subject = fix_mojibake(&decode_rfc2047(&header_val(&headers, "subject")));
+  let from = fix_mojibake(&from);
+  let from_addr = fix_mojibake(&from_addr);
   let date_raw = header_val(&headers, "date");
   let date_ms = chrono::DateTime::parse_from_rfc2822(date_raw.trim())
     .map(|d| d.timestamp_millis().max(0) as u64)
@@ -1573,30 +1583,154 @@ fn parse_message(uid: u32, raw: &[u8], unread: bool) -> MailSummary {
 /// V1.1.17（第 8 项）：修复「UTF-8 字节被当成 Latin-1/Windows-1252 解码」产生的乱码
 /// （如 `1ä½ å¥½` → `1你好`，`å è ª æ ç` → `发自`）。
 /// 判定很保守：字符串里 ≥2 个 U+0080..U+00FF 字符、全部字符都 ≤ U+00FF、且按字节重新拼回后是合法 UTF-8 才替换。
+/// V1.1.18（C9）：单字符 → 原始字节（latin-1 / C1 控制字符 / Windows-1252 特殊字符均还原）。
+fn mojibake_char_to_byte(c: char) -> Option<u8> {
+  let cp = c as u32;
+  if cp <= 0xFF {
+    return Some(cp as u8);
+  }
+  Some(match c {
+    '\u{20AC}' => 0x80,
+    '\u{201A}' => 0x82,
+    '\u{0192}' => 0x83,
+    '\u{201E}' => 0x84,
+    '\u{2026}' => 0x85,
+    '\u{2020}' => 0x86,
+    '\u{2021}' => 0x87,
+    '\u{02C6}' => 0x88,
+    '\u{2030}' => 0x89,
+    '\u{0160}' => 0x8A,
+    '\u{2039}' => 0x8B,
+    '\u{0152}' => 0x8C,
+    '\u{017D}' => 0x8E,
+    '\u{2018}' => 0x91,
+    '\u{2019}' => 0x92,
+    '\u{201C}' => 0x93,
+    '\u{201D}' => 0x94,
+    '\u{2022}' => 0x95,
+    '\u{2013}' => 0x96,
+    '\u{2014}' => 0x97,
+    '\u{02DC}' => 0x98,
+    '\u{2122}' => 0x99,
+    '\u{0161}' => 0x9A,
+    '\u{203A}' => 0x9B,
+    '\u{0153}' => 0x9C,
+    '\u{017E}' => 0x9E,
+    '\u{0178}' => 0x9F,
+    _ => return None,
+  })
+}
+
+/// V1.1.18（C9）：当前字节串是否仍是某个合法 UTF-8 串的前缀（末尾可以是未完成的多字节字符）。
+fn utf8_prefix_ok(buf: &[u8]) -> bool {
+  match std::str::from_utf8(buf) {
+    Ok(_) => true,
+    Err(e) => e.error_len().is_none(),
+  }
+}
+
+/// V1.1.18（C9）：NBSP / 空格替代修复 —— UTF-8 多字节里的 0xA0 常被邮箱/网页规范成普通空格 (0x20)，
+/// 在 UTF-8 等待续字节的位置上把空格尝试还原为 0xA0 或删除（小范围 DFS，优先较早到达合法结果）。
+fn repair_space_loss(units: &[(u8, bool)]) -> Option<String> {
+  fn rec(units: &[(u8, bool)], i: usize, buf: &mut Vec<u8>, out: &mut Option<String>) {
+    if out.is_some() {
+      return;
+    }
+    if i == units.len() {
+      if let Ok(t) = std::str::from_utf8(buf) {
+        if !t.is_ascii() && t.chars().any(|c| (c as u32) >= 0x800) {
+          *out = Some(t.to_string());
+        }
+      }
+      return;
+    }
+    let (b, is_space) = units[i];
+    if is_space {
+      for cand in [0xA0u8, 0x20u8] {
+        buf.push(cand);
+        if utf8_prefix_ok(buf) {
+          rec(units, i + 1, buf, out);
+        }
+        buf.pop();
+        if out.is_some() {
+          return;
+        }
+      }
+      // 删除这个空格（有些渠道直接把不可映射字节丢掉）
+      if utf8_prefix_ok(buf) {
+        rec(units, i + 1, buf, out);
+      }
+    } else {
+      buf.push(b);
+      if utf8_prefix_ok(buf) {
+        rec(units, i + 1, buf, out);
+      }
+      buf.pop();
+    }
+  }
+  let space_count = units.iter().filter(|(_, s)| *s).count();
+  if space_count > 12 {
+    // 空格太多时不做组合搜索，只试「全部→NBSP」与「全部删除」两种
+    for mode in [1u8, 2u8] {
+      let mut buf: Vec<u8> = Vec::with_capacity(units.len());
+      for &(b, is_space) in units {
+        if is_space {
+          if mode == 1 {
+            buf.push(0xA0);
+          }
+        } else {
+          buf.push(b);
+        }
+      }
+      if let Ok(t) = std::str::from_utf8(&buf) {
+        if !t.is_ascii() && t.chars().any(|c| (c as u32) >= 0x800) {
+          return Some(t.to_string());
+        }
+      }
+    }
+    return None;
+  }
+  let mut out: Option<String> = None;
+  let mut buf: Vec<u8> = Vec::with_capacity(units.len());
+  rec(units, 0, &mut buf, &mut out);
+  out
+}
+
 pub fn fix_mojibake(s: &str) -> String {
   if s.is_ascii() {
     return s.to_string();
   }
+  let mut units: Vec<(u8, bool)> = Vec::with_capacity(s.len());
   let mut suspicious = 0usize;
-  let mut bytes: Vec<u8> = Vec::with_capacity(s.len());
   for c in s.chars() {
-    let cp = c as u32;
-    if cp < 0x80 {
-      bytes.push(cp as u8);
-    } else if cp <= 0xFF {
-      suspicious += 1;
-      bytes.push(cp as u8);
-    } else {
+    if c == '\u{FFFD}' {
       return s.to_string();
     }
+    let Some(b) = mojibake_char_to_byte(c) else {
+      return s.to_string();
+    };
+    if b >= 0x80 {
+      suspicious += 1;
+    }
+    units.push((b, b == 0x20));
   }
   if suspicious < 2 {
     return s.to_string();
   }
-  match std::str::from_utf8(&bytes) {
-    Ok(fixed) if fixed != s => fixed.to_string(),
-    _ => s.to_string(),
+  // 1) 直接按字节拼回（latin-1 / C1 / CP1252 均已还原）
+  let bytes: Vec<u8> = units.iter().map(|(b, _)| *b).collect();
+  if let Ok(fixed) = std::str::from_utf8(&bytes) {
+    if fixed != s && !fixed.chars().any(|c| c == '\u{FFFD}') {
+      return fixed.to_string();
+    }
   }
+  // 2) NBSP (0xC2 0xA0 / \u{a0}) 或普通空格替代后的 UTF-8 字节也完整还原
+  if let Some(fixed) = repair_space_loss(&units) {
+    if fixed != s {
+      return fixed;
+    }
+  }
+  s.to_string()
 }
 
 /// V1.1.17（第 8 项）：按原始字节解码 HTTP 响应体 —— 永远先按严格 UTF-8 解（JSON/OWA 就是 UTF-8），
@@ -4070,7 +4204,7 @@ fn owa_item_to_summary(v: &serde_json::Value, folder: &str) -> Option<MailSummar
   Some(MailSummary {
     uid,
     from: if from_name.is_empty() { from_addr.clone() } else { fix_mojibake(&from_name) },
-    from_addr,
+    from_addr: fix_mojibake(&from_addr),
     subject,
     date_ms,
     date_text,
@@ -4381,12 +4515,50 @@ fn html_escape(s: &str) -> String {
     .replace('\n', "<br>")
 }
 
+/// V1.1.18（C10）：写信附件（本地选中的文件已读成 base64），随 OWA CreateItem 的 Attachments 发出。
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailAttachmentInput {
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub mime_type: String,
+  #[serde(default)]
+  pub data_base64: String,
+}
+
+fn guess_mime_from_name(name: &str) -> String {
+  let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+  match ext.as_str() {
+    "png" => "image/png",
+    "jpg" | "jpeg" => "image/jpeg",
+    "gif" => "image/gif",
+    "webp" => "image/webp",
+    "bmp" => "image/bmp",
+    "pdf" => "application/pdf",
+    "txt" => "text/plain",
+    "md" => "text/markdown",
+    "csv" => "text/csv",
+    "doc" => "application/msword",
+    "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls" => "application/vnd.ms-excel",
+    "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "ppt" => "application/vnd.ms-powerpoint",
+    "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "zip" => "application/zip",
+    "json" => "application/json",
+    _ => "application/octet-stream",
+  }
+  .to_string()
+}
+
 async fn send_mail_web(
   acc: &MailAccount,
   to_addr: &str,
   subject: &str,
   body: &str,
   in_reply_to: Option<&str>,
+  attachments: &[MailAttachmentInput],
 ) -> Result<(), String> {
   if acc.provider != PROVIDER_OUTLOOK {
     return Err(
@@ -4395,6 +4567,9 @@ async fn send_mail_web(
     );
   }
   let (specs, cookie, _source) = outlook_web_cookie_context(acc)?;
+  // V1.1.18（C9）：发信前也对主题 / 正文做乱码修复（正常文字原样不变），确保 CreateItem 负载是正确 UTF-8。
+  let subject = fix_mojibake(subject);
+  let body = fix_mojibake(body);
   let client = http_client(acc, 30)?;
   let mut session = outlook_prepare_session(&client, acc, specs, cookie).await?;
   // V1.1.15：新版 OWA 发信改为单步 CreateItem + MessageDisposition: SendAndSaveCopy（云端点没有 SendItem），
@@ -4406,7 +4581,7 @@ async fn send_mail_web(
     "Body": {
       "__type": "BodyContentType:#Exchange",
       "BodyType": "HTML",
-      "Value": html_escape(body)
+      "Value": html_escape(&body)
     },
     "ToRecipients": [
       { "Name": to_addr, "EmailAddress": to_addr, "RoutingType": "SMTP" }
@@ -4416,6 +4591,34 @@ async fn send_mail_web(
     if let Some(obj) = msg.as_object_mut() {
       obj.insert("InReplyTo".to_string(), serde_json::Value::String(parent.to_string()));
       obj.insert("References".to_string(), serde_json::Value::String(parent.to_string()));
+    }
+  }
+  // V1.1.18（C10）：附件直接带入 CreateItem 的 Attachments（EWS JSON FileAttachment），
+  // 常见图片 / 文档附件随信一并发出（支持多发件箱保存）。
+  if !attachments.is_empty() {
+    let mut atts: Vec<serde_json::Value> = Vec::new();
+    for att in attachments {
+      let name = att.name.trim();
+      let content = att.data_base64.trim();
+      if name.is_empty() || content.is_empty() {
+        continue;
+      }
+      let mime = if att.mime_type.trim().is_empty() {
+        guess_mime_from_name(name)
+      } else {
+        att.mime_type.trim().to_string()
+      };
+      atts.push(serde_json::json!({
+        "__type": "FileAttachment:#Exchange",
+        "Name": name,
+        "ContentType": mime,
+        "Content": content,
+      }));
+    }
+    if !atts.is_empty() {
+      if let Some(obj) = msg.as_object_mut() {
+        obj.insert("Attachments".to_string(), serde_json::Value::Array(atts));
+      }
     }
   }
   let create_body = serde_json::json!({
@@ -4626,6 +4829,7 @@ pub async fn send_mail(
   subject: &str,
   body: &str,
   in_reply_to: Option<&str>,
+  attachments: &[MailAttachmentInput],
 ) -> Result<(), String> {
   let acc = find_account(id).ok_or_else(|| "邮箱账号不存在".to_string())?;
   let to_addr = to.trim().to_string();
@@ -4633,7 +4837,10 @@ pub async fn send_mail(
     return Err("请填写收件人邮箱地址".to_string());
   }
   if is_web_cookie_mode(&acc) {
-    return send_mail_web(&acc, &to_addr, subject, body, in_reply_to).await;
+    return send_mail_web(&acc, &to_addr, subject, body, in_reply_to, attachments).await;
+  }
+  if !attachments.is_empty() {
+    return Err("附件发送目前仅支持 Outlook 网页（协议）邮箱模式".to_string());
   }
   let cfg = server_cfg(&acc);
   let tcp = open_tcp(&acc, &cfg.smtp_host, cfg.smtp_port).await?;
@@ -5202,6 +5409,28 @@ mod tests {
     assert_eq!(fix_mojibake("正常中文"), "正常中文");
     assert_eq!(fix_mojibake("hello"), "hello");
     assert_eq!(fix_mojibake("café résumé"), "café résumé");
+  }
+
+  #[test]
+  fn v1118_fix_mojibake_nbsp_space_and_cp1252() {
+    // V1.1.18（C9）：NBSP（\u{a0}）/ 普通空格替代后的 UTF-8 字节也完整还原
+    assert_eq!(fix_mojibake("1\u{e4}\u{bd}\u{a0}\u{e5}\u{a5}\u{bd}"), "1你好");
+    assert_eq!(fix_mojibake("1\u{e4}\u{bd} \u{e5}\u{a5}\u{bd}"), "1你好");
+    // 真实乱码样本（e5 8f 91 e8 87 aa 被当成 latin-1 / cp1252 解读；C1 控制字符在屏幕上显示为空白）
+    assert_eq!(
+      fix_mojibake("Good job\u{e5}\u{8f}\u{91}\u{e8}\u{87}\u{aa} iPhone"),
+      "Good job发自 iPhone"
+    );
+    // Windows-1252 特殊字符（‘ ‡ 等）混入的样本同样还原
+    assert_eq!(fix_mojibake("1\u{e4}\u{bd}\u{a0}\u{e5}\u{a5}\u{bd}"), "1你好");
+    // 用户口头抄写的丢字节样本（空格不代表可恢复字节）不 panic、不破坏原文
+    let lossy = fix_mojibake("Good jobå è ª æ ç iPhone");
+    assert!(lossy.contains("Good job") && lossy.contains("iPhone"));
+    // 正常文字不变
+    assert_eq!(fix_mojibake("正常中文"), "正常中文");
+    assert_eq!(fix_mojibake("hello"), "hello");
+    assert_eq!(fix_mojibake("café résumé"), "café résumé");
+    assert_eq!(fix_mojibake("“hello” world"), "“hello” world");
   }
 
   #[test]

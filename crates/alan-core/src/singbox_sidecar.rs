@@ -2300,6 +2300,105 @@ mod desktop_runtime {
   /// v35.1：最近一次 sync_runtime 拿到的 AppHandle（看门狗自动拉起恢复后也用它通知前端补测延迟）。
   static LATENCY_REFRESH_APP: OnceLock<AppHandle> = OnceLock::new();
 
+  /// V1.1.18（A1）：绕过 TUN 的物理网卡探测缓存 —— 60 秒内最多查 1 次 PowerShell，平时 0 个 PowerShell。
+  /// 互斥锁保证并发调用时只有一个真正去跑 PowerShell，其余等待后直接命中缓存。
+  static BYPASS_IFACE_CACHE: OnceLock<Mutex<Option<(std::time::Instant, Option<String>)>>> =
+    OnceLock::new();
+  const BYPASS_IFACE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+  /// V1.1.18（A2）：全部临时测速/探针 sing-box 子进程登记表（id → PID），取消时按 PID 立即结束。
+  static TEMP_CHILD_SEQ: AtomicU64 = AtomicU64::new(1);
+  static TEMP_CHILD_PIDS: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();
+  /// V1.1.18（A2）：测速取消令牌 —— 每次 `cancel_node_tests()` 自增；
+  /// 测速任务启动时快照 epoch，发现 epoch 变化立即收手（不再发起新请求）。
+  static TEST_CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+  fn test_cancel_epoch() -> u64 {
+    TEST_CANCEL_EPOCH.load(Ordering::SeqCst)
+  }
+
+  fn test_epoch_cancelled(epoch: u64) -> bool {
+    TEST_CANCEL_EPOCH.load(Ordering::SeqCst) != epoch
+  }
+
+  #[cfg(windows)]
+  fn terminate_pid(pid: u32) {
+    type Handle = *mut core::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+      fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+      fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
+      fn CloseHandle(h_object: Handle) -> i32;
+    }
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    unsafe {
+      let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+      if !h.is_null() {
+        let _ = TerminateProcess(h, 1);
+        let _ = CloseHandle(h);
+      }
+    }
+  }
+
+  #[cfg(not(windows))]
+  fn terminate_pid(_pid: u32) {}
+
+  /// V1.1.18（A2）：临时 sing-box 子进程 RAII 守卫 —— 任何退出路径（成功 / 失败 / 超时 /
+  /// 取消 / future 被 drop）都会 `kill() + wait()` 收尸并删除临时配置，绝不残留僵尸进程。
+  struct TempChildGuard {
+    id: u64,
+    child: Option<Child>,
+    cfg_path: PathBuf,
+  }
+
+  impl TempChildGuard {
+    fn new(child: Child, cfg_path: PathBuf) -> Self {
+      let id = TEMP_CHILD_SEQ.fetch_add(1, Ordering::Relaxed);
+      let map = TEMP_CHILD_PIDS.get_or_init(|| Mutex::new(HashMap::new()));
+      if let Ok(mut g) = map.lock() {
+        g.insert(id, child.id());
+      }
+      Self { id, child: Some(child), cfg_path }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+      self.child.as_mut().expect("temp sing-box child")
+    }
+
+    fn stop(&mut self) {
+      if let Some(mut c) = self.child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+      }
+      if let Some(map) = TEMP_CHILD_PIDS.get() {
+        if let Ok(mut g) = map.lock() {
+          g.remove(&self.id);
+        }
+      }
+      let _ = std::fs::remove_file(&self.cfg_path);
+    }
+  }
+
+  impl Drop for TempChildGuard {
+    fn drop(&mut self) {
+      self.stop();
+    }
+  }
+
+  /// V1.1.18（A2）：取消全部进行中的节点测速 / 探针 → 立即杀光所有临时 sing-box.exe。
+  /// 主代理常驻 sing-box 不在 TEMP_CHILD_PIDS 里，绝不会被误杀（后台只保留 1 个主进程）。
+  pub fn cancel_node_tests() {
+    TEST_CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let pids: Vec<u32> = TEMP_CHILD_PIDS
+      .get()
+      .and_then(|m| m.lock().ok())
+      .map(|g| g.values().copied().collect())
+      .unwrap_or_default();
+    for pid in pids {
+      terminate_pid(pid);
+    }
+  }
+
   /// v35.1：sing-box 启动 / 端口监听就绪后 emit `fp-proxy-latency` 并带 `force: true`，
   /// 让侧栏立即对已配置代理的账号在后台补测一次（前端收到 force 会跳过 5 分钟缓存重测）。
   fn emit_proxy_latency_force(app: &AppHandle, source: &str) {
@@ -2681,6 +2780,8 @@ mod desktop_runtime {
 
   pub fn shutdown_all() {
     SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+    // V1.1.18（A2）：退出时先杀掉全部临时测速 sing-box，只留主进程收尾。
+    cancel_node_tests();
     if let Some(lock) = CHILD_STATE.get() {
       if let Ok(mut guard) = lock.lock() {
         if let Some(mut managed) = guard.take() {
@@ -2909,7 +3010,22 @@ mod desktop_runtime {
     Ok(dir)
   }
 
+  /// V1.1.18（A1）：带 60 秒内存缓存 + 互斥锁的物理网卡探测。
+  /// 整批测速最多只跑 1 次 PowerShell；平时 0 个 PowerShell；并发调用共享同一次结果。
   fn detect_physical_bypass_interface() -> Option<String> {
+    let cache = BYPASS_IFACE_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, cached)) = guard.as_ref() {
+      if at.elapsed() < BYPASS_IFACE_CACHE_TTL {
+        return cached.clone();
+      }
+    }
+    let detected = detect_physical_bypass_interface_uncached();
+    *guard = Some((std::time::Instant::now(), detected.clone()));
+    detected
+  }
+
+  fn detect_physical_bypass_interface_uncached() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
       for family in ["inet", "inet6"] {
@@ -3354,17 +3470,16 @@ mod desktop_runtime {
     std::fs::write(&cfg_path, cfg_bytes)
       .map_err(|e| format!("写入链式测速配置失败: {e}"))?;
 
-    let mut child = match spawn_singbox_process(&bin, &cfg_path) {
+    let child = match spawn_singbox_process(&bin, &cfg_path) {
       Ok(c) => c,
       Err(err) => {
         let _ = std::fs::remove_file(&cfg_path);
         return Err(err);
       }
     };
-    if let Err(err) = wait_ports_ready(&cfg_json, &[port], &mut child).await {
-      let _ = child.kill();
-      let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
+    // V1.1.18（A2）：RAII 守卫 —— 任何提前返回 / 超时取消 / future drop 都会 kill()+wait()。
+    let mut guard = TempChildGuard::new(child, cfg_path);
+    if let Err(err) = wait_ports_ready(&cfg_json, &[port], guard.child_mut()).await {
       return Err(err);
     }
 
@@ -3374,9 +3489,7 @@ mod desktop_runtime {
       crate::platform::probe_proxy_exit_ip(&local_proxy)
     );
 
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
+    guard.stop();
 
     let result = res?;
     let route_tag = format!("中转({}) → 落地代理", relay_spec.label);
@@ -3420,17 +3533,16 @@ mod desktop_runtime {
     std::fs::write(&cfg_path, cfg_bytes)
       .map_err(|e| format!("写入节点测速配置失败: {e}"))?;
 
-    let mut child = match spawn_singbox_process(&bin, &cfg_path) {
+    let child = match spawn_singbox_process(&bin, &cfg_path) {
       Ok(c) => c,
       Err(err) => {
         let _ = std::fs::remove_file(&cfg_path);
         return Err(err);
       }
     };
-    if let Err(err) = wait_ports_ready(&cfg_json, &[port], &mut child).await {
-      let _ = child.kill();
-      let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
+    // V1.1.18（A2）：RAII 守卫，保证 kill()+wait()。
+    let mut guard = TempChildGuard::new(child, cfg_path);
+    if let Err(err) = wait_ports_ready(&cfg_json, &[port], guard.child_mut()).await {
       return Err(err);
     }
 
@@ -3440,12 +3552,95 @@ mod desktop_runtime {
       crate::platform::probe_proxy_exit_ip(&local_proxy)
     );
 
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
+    guard.stop();
 
     let result = res?;
     Ok(apply_probe_route_info(result, route_tag, exit_info))
+  }
+
+  /// V1.1.18（A2）：批量出口地区 / 时区探测 —— 只起 1 个 sing-box（每个节点一个本地 mixed 端口），
+  /// 不再为每个成功节点单独 spawn 一个 sing-box；全程 RAII 收尸、可取消。
+  pub async fn probe_nodes_geo_temp(
+    app: &AppHandle,
+    nodes: &[&SubscriptionNode],
+    bypass_tun: bool,
+    enable_ipv6: bool,
+  ) -> HashMap<String, (Option<String>, Option<String>, Option<String>)> {
+    let mut out: HashMap<String, (Option<String>, Option<String>, Option<String>)> = HashMap::new();
+    if nodes.is_empty() {
+      return out;
+    }
+    let epoch = test_cancel_epoch();
+    let Ok(bin) = resolve_singbox_binary() else { return out };
+    let Ok(rt_dir) = runtime_dir(app) else { return out };
+    let bypass_iface = if bypass_tun {
+      detect_physical_bypass_interface()
+    } else {
+      None
+    };
+    let Ok(ports) = allocate_free_ports(nodes.len()) else { return out };
+    let entries: Vec<(u16, &SubscriptionNode, bool)> = ports
+      .iter()
+      .copied()
+      .zip(nodes.iter().map(|n| *n))
+      .map(|(p, n)| (p, n, bypass_tun))
+      .collect();
+    let cfg_json = build_singbox_config_full(
+      &entries,
+      None,
+      None,
+      &[],
+      bypass_iface.as_deref(),
+      enable_ipv6,
+    );
+    let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cfg_path = rt_dir.join(format!("sing-box-geo-{seq}.json"));
+    let Ok(cfg_bytes) = serde_json::to_vec_pretty(&cfg_json) else { return out };
+    if std::fs::write(&cfg_path, cfg_bytes).is_err() {
+      return out;
+    }
+    let child = match spawn_singbox_process(&bin, &cfg_path) {
+      Ok(c) => c,
+      Err(_) => {
+        let _ = std::fs::remove_file(&cfg_path);
+        return out;
+      }
+    };
+    let mut guard = TempChildGuard::new(child, cfg_path);
+    if wait_ports_ready(&cfg_json, &ports, guard.child_mut()).await.is_err() {
+      return out;
+    }
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(24));
+    let mut tasks = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+      let port = ports[i];
+      let nid = node.id.clone();
+      let permit = std::sync::Arc::clone(&sem);
+      tasks.push(tokio::spawn(async move {
+        let _permit = permit.acquire_owned().await;
+        if test_epoch_cancelled(epoch) {
+          return (nid, None);
+        }
+        let local = format!("http://127.0.0.1:{port}");
+        let geo = match tokio::time::timeout(
+          Duration::from_secs(6),
+          crate::platform::probe_proxy_exit_ip(&local),
+        )
+        .await
+        {
+          Ok(Some(v)) => Some(v),
+          _ => None,
+        };
+        (nid, geo)
+      }));
+    }
+    for t in tasks {
+      if let Ok((nid, Some(g))) = t.await {
+        out.insert(nid, (Some(g.0), g.1, g.2));
+      }
+    }
+    guard.stop();
+    out
   }
 
   #[derive(Clone, serde::Serialize)]
@@ -3489,17 +3684,20 @@ mod desktop_runtime {
     active: &[&SubscriptionNode],
     bypass_iface: Option<&str>,
     enable_ipv6: bool,
+    epoch: u64,
   ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
     const PROBE_URLS: [&str; 3] = [
       "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
       "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
       "http%3A%2F%2Fconnectivitycheck.gstatic.com%2Fgenerate_204",
     ];
-    // v25.2：单节点整体测速截止 6s（并发 8），避免死节点串联 3 个探测 URL 拖到 18s
-    // v39.6.2：加入「预热后计第二次」，截止放宽到 8s
-    const NODE_TEST_DEADLINE: Duration = Duration::from_secs(8);
-    const NODE_TEST_CONCURRENCY: usize = 8;
+    // V1.1.18（A2）：恢复「几秒完成一整批」——并发 32、单节点截止 5s（死节点超时即判失败，不再串 3 个 URL × 6s）。
+    const NODE_TEST_DEADLINE: Duration = Duration::from_secs(5);
+    const NODE_TEST_CONCURRENCY: usize = 32;
 
+    if test_epoch_cancelled(epoch) {
+      return Err("已取消测速".to_string());
+    }
     let rt_dir = runtime_dir(app)?;
     let mut invalid_results: Vec<(String, String, Result<(u64, String), String>)> = Vec::new();
     let valid_nodes: Vec<&SubscriptionNode> = if check_nodes_subset(
@@ -3540,17 +3738,16 @@ mod desktop_runtime {
     std::fs::write(&cfg_path, cfg_bytes)
       .map_err(|e| format!("写入测速配置失败: {e}"))?;
 
-    let mut child = match spawn_singbox_process(bin, &cfg_path) {
+    let child = match spawn_singbox_process(bin, &cfg_path) {
       Ok(c) => c,
       Err(err) => {
         let _ = std::fs::remove_file(&cfg_path);
         return Err(err);
       }
     };
-    if let Err(err) = wait_ports_ready(&cfg_json, &[clash_api_port], &mut child).await {
-      let _ = child.kill();
-      let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
+    // V1.1.18（A2）：RAII 守卫，任何退出路径都 kill()+wait()。
+    let mut guard = TempChildGuard::new(child, cfg_path);
+    if let Err(err) = wait_ports_ready(&cfg_json, &[clash_api_port], guard.child_mut()).await {
       return Err(err);
     }
 
@@ -3558,7 +3755,7 @@ mod desktop_runtime {
       .http1_only()
       .no_proxy()
       .connect_timeout(Duration::from_secs(2))
-      .timeout(Duration::from_secs(9))
+      .timeout(Duration::from_secs(6))
       .build()
       .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
 
@@ -3578,11 +3775,18 @@ mod desktop_runtime {
       let app_ev = app.clone();
       tasks.push(tokio::spawn(async move {
         let _permit = permit_sem.acquire_owned().await;
+        if test_epoch_cancelled(epoch) {
+          return (node_id, label, Err("已取消测速".to_string()));
+        }
         let probe = async {
           let mut final_res: Result<(u64, String), String> = Err("节点连接超时".to_string());
           for probe_encoded in PROBE_URLS {
+            if test_epoch_cancelled(epoch) {
+              final_res = Err("已取消测速".to_string());
+              break;
+            }
             let api_url = format!(
-              "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url={probe_encoded}&timeout=6000"
+              "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url={probe_encoded}&timeout=3000"
             );
             match cli.get(&api_url).send().await {
               Ok(resp) => {
@@ -3590,10 +3794,10 @@ mod desktop_runtime {
                 let body: Value = resp.json().await.unwrap_or(Value::Null);
                 if status.is_success() {
                   if let Some(delay) = body.get("delay").and_then(|v| v.as_u64()).filter(|d| *d > 0) {
-                    // v39.6.2：预热后计第二次——首次已把节点连接跑热，立即用同一 api_url 再测一次；
-                    // 第二次成功取第二次延迟（去掉冷握手底噪），失败则平滑回退第一次延迟。
+                    // v39.6.2：预热后计第二次——首次已把节点连接跑热，立即再测一次；
+                    // V1.1.18：超时收紧到 2000ms，不拖慢整批。
                     let retry_url = format!(
-                      "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url={probe_encoded}&timeout=4000"
+                      "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url={probe_encoded}&timeout=2000"
                     );
                     let warm_delay = match cli.get(&retry_url).send().await {
                       Ok(retry_resp) if retry_resp.status().is_success() => {
@@ -3615,9 +3819,12 @@ mod desktop_runtime {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                  final_res = if status.as_u16() == 504 || msg.eq_ignore_ascii_case("Timeout") {
-                    Err("节点连接超时".to_string())
-                  } else if !msg.is_empty() {
+                  // V1.1.18（A2）：死节点 / 超时立即判失败，不再串联 3 个 URL 拖成 18s。
+                  if status.as_u16() == 504 || msg.eq_ignore_ascii_case("Timeout") {
+                    final_res = Err("节点连接超时".to_string());
+                    break;
+                  }
+                  final_res = if !msg.is_empty() {
                     Err(format!("节点不可用: {msg}"))
                   } else {
                     Err(format!("节点不可用 (HTTP {})", status.as_u16()))
@@ -3626,14 +3833,15 @@ mod desktop_runtime {
               }
               Err(err) => {
                 let is_connect = err.is_connect();
-                final_res = if err.is_timeout() {
+                let is_timeout = err.is_timeout();
+                final_res = if is_timeout {
                   Err("本地测速响应超时".to_string())
                 } else if is_connect {
                   Err("本地测速进程连接失败".to_string())
                 } else {
                   Err(format!("测速请求失败: {}", err.without_url()))
                 };
-                if is_connect {
+                if is_connect || is_timeout {
                   break;
                 }
               }
@@ -3645,7 +3853,9 @@ mod desktop_runtime {
           Ok(res) => res,
           Err(_) => Err("节点连接超时".to_string()),
         };
-        emit_pool_node_test_progress(&app_ev, &node_id, &label, &final_res);
+        if !test_epoch_cancelled(epoch) {
+          emit_pool_node_test_progress(&app_ev, &node_id, &label, &final_res);
+        }
         (node_id, label, final_res)
       }));
     }
@@ -3658,9 +3868,10 @@ mod desktop_runtime {
     }
     results.extend(invalid_results);
 
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
+    guard.stop();
+    if test_epoch_cancelled(epoch) {
+      return Err("已取消测速".to_string());
+    }
     Ok(results)
   }
 
@@ -3684,8 +3895,12 @@ mod desktop_runtime {
     } else {
       None
     };
+    let epoch = test_cancel_epoch();
     let mut results =
-      run_singbox_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await?;
+      run_singbox_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6, epoch).await?;
+    if test_epoch_cancelled(epoch) {
+      return Err("已取消测速".to_string());
+    }
     if bypass_iface.is_some() {
       let failed_ids: HashSet<String> = results
         .iter()
@@ -3699,7 +3914,7 @@ mod desktop_runtime {
           .filter(|n| failed_ids.contains(&n.id))
           .collect();
         if let Ok(fallback_results) =
-          run_singbox_test_batch(app, &bin, &retry_nodes, None, enable_ipv6).await
+          run_singbox_test_batch(app, &bin, &retry_nodes, None, enable_ipv6, epoch).await
         {
           let fallback_ok: HashMap<String, (String, (u64, String))> = fallback_results
             .into_iter()
@@ -3718,6 +3933,9 @@ mod desktop_runtime {
         }
       }
     }
+    if test_epoch_cancelled(epoch) {
+      return Err("已取消测速".to_string());
+    }
     Ok(results)
   }
 }
@@ -3725,10 +3943,10 @@ mod desktop_runtime {
 #[cfg(desktop)]
 #[allow(unused_imports)]
 pub use desktop_runtime::{
-  get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
-  get_skipped_pool_node_reason, probe_chained_proxy_temp, probe_subscription_node_temp,
-  runtime_owns_local_port, shutdown_all, sync_pools, sync_runtime, sync_runtime_with_extra_pins,
-  test_subscription_nodes_temp,
+  cancel_node_tests, get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies,
+  get_relay_local_proxy, get_skipped_pool_node_reason, probe_chained_proxy_temp,
+  probe_nodes_geo_temp, probe_subscription_node_temp, runtime_owns_local_port, shutdown_all,
+  sync_pools, sync_runtime, sync_runtime_with_extra_pins, test_subscription_nodes_temp,
 };
 
 #[cfg(desktop)]
@@ -3749,6 +3967,19 @@ pub use mobile_runtime::{
   probe_subscription_node_temp, runtime_owns_local_port, shutdown_all, sync_runtime,
   test_subscription_nodes_temp, validate_subscription_nodes,
 };
+
+#[cfg(mobile)]
+pub fn cancel_node_tests() {}
+
+#[cfg(mobile)]
+pub async fn probe_nodes_geo_temp(
+  _app: &tauri::AppHandle,
+  _nodes: &[&SubscriptionNode],
+  _bypass_tun: bool,
+  _enable_ipv6: bool,
+) -> std::collections::HashMap<String, (Option<String>, Option<String>, Option<String>)> {
+  std::collections::HashMap::new()
+}
 
 #[cfg(not(any(desktop, mobile)))]
 pub fn runtime_owns_local_port(_port: u16) -> bool {
