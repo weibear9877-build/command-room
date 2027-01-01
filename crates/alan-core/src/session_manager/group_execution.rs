@@ -3720,16 +3720,38 @@ impl SessionManager {
 
       if let Some((snapshot, jobs)) = worker_jobs {
         self.emit_snapshot(&app, &snapshot);
+        // V1.1.14：群聊同时 @ 多个 Muse 账号时，按 Muse 出现顺序错峰 1.2–2 秒再握手，
+        // 降低同秒多路 Noise WS 握手撞 429 的概率（不改代理节点、不改请求头/指纹）。
+        let muse_order: Vec<String> = jobs
+          .iter()
+          .filter(|(member, _, _)| member.provider_id.is_muse())
+          .map(|(member, _, _)| member.uuid.clone())
+          .collect();
         let worker_futs = jobs.into_iter().enumerate().map(|(idx, (member, msg_id, instruction))| {
           let manager = &self;
           let app = &app;
           let group_id = &group_id;
           let user_msg_id = &user_msg_id;
           let prompt = &raw_user_content;
+          let muse_pos = if member.provider_id.is_muse() {
+            muse_order.iter().position(|u| u == &member.uuid)
+          } else {
+            None
+          };
         async move {
+          let mut wait_ms: u64 = 0;
           if idx > 0 {
             // v34：群聊多成员接力错峰（原固定 idx*150）叠加 40–200ms 随机抖动
-            let wait_ms = (idx as u64) * 150 + crate::protocol_client::jitter_ms(40, 200);
+            wait_ms = (idx as u64) * 150 + crate::protocol_client::jitter_ms(40, 200);
+          }
+          if let Some(mi) = muse_pos {
+            if mi > 0 {
+              // 同一群多个 Muse：第 2 个起依次错峰 1600ms（±200ms 抖动），落在 1.2–2s 区间
+              let muse_wait = (mi as u64) * 1600 + crate::protocol_client::jitter_ms(0, 300);
+              wait_ms = wait_ms.max(muse_wait);
+            }
+          }
+          if wait_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
           }
           manager

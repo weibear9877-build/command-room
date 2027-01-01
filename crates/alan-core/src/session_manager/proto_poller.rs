@@ -402,7 +402,9 @@ impl SessionManager {
     // 3) 统一远端拉取（每轮只发这一份请求）
     // 时间线硬约束：所有远端拉取窗口绝不超过最近 3 天（72 小时）
     let floor_ms = now_ms().saturating_sub(3 * 24 * 3600 * 1000);
-    let effective_since_ms = ctx.last_ts.max(floor_ms);
+    // V1.1.14：手动点「↻ 同步」时强制从 3 天前（floor_ms）全量补拉，绝不因本地刚发过消息（last_ts 跳到当前）而假报无新消息；
+    // 自动后台轮询仍沿用 last_ts.max(floor_ms)，只拉新增。
+    let effective_since_ms = effective_pull_since_ms(reason, ctx.last_ts, floor_ms);
     let (candidates, rate_limited, fetch_failed) = self
       .fetch_direct_remote_candidates(
         key,
@@ -1210,7 +1212,8 @@ impl SessionManager {
       };
     }
     let floor_ms = now_ms().saturating_sub(3 * 24 * 3600 * 1000);
-    let effective_since = last_ts.max(floor_ms);
+    // V1.1.14：群聊同样 —— 手动「↻ 同步」强制 3 天全量窗口，自动轮询沿用增量窗口
+    let effective_since = effective_pull_since_ms(reason, last_ts, floor_ms);
     let mut collected: Vec<(AccountKey, String, RemoteCandidate)> = Vec::new();
     let mut rate_limited = false;
     let mut any_failed = false;
@@ -1586,4 +1589,39 @@ pub(crate) async fn set_onscreen_muse_accounts_cmd(
   let count = tags.len();
   crate::protocol_muse::set_onscreen_muse_tags(tags);
   Ok(serde_json::json!({ "onscreenMuseCount": count }))
+}
+
+
+/// V1.1.14：聊天拉取起点计算（纯函数，便于单测）。
+/// - 手动点击「↻ 同步」(PullReason::Manual)：强制使用 3 天前窗口 floor_ms（依靠既有去重与因果排序保证零重复、不倒挂）；
+/// - 自动后台轮询：使用 max(last_ts, floor_ms)。
+fn effective_pull_since_ms(reason: PullReason, last_ts: u64, floor_ms: u64) -> u64 {
+  match reason {
+    PullReason::Manual => floor_ms,
+    _ => last_ts.max(floor_ms),
+  }
+}
+
+#[cfg(test)]
+mod pull_window_tests {
+  use super::*;
+
+  #[test]
+  fn manual_uses_three_day_floor_even_when_last_ts_is_recent() {
+    let now = 1_700_000_000_000u64;
+    let floor = now - 3 * 86_400_000;
+    // 用户刚在本地发过消息 → last_ts 接近 now
+    assert_eq!(effective_pull_since_ms(PullReason::Manual, now - 1_000, floor), floor);
+    // 即便 last_ts 早于 floor，手动也用 floor
+    assert_eq!(effective_pull_since_ms(PullReason::Manual, floor - 99_000, floor), floor);
+  }
+
+  #[test]
+  fn auto_uses_last_ts_when_newer_than_floor() {
+    let now = 1_700_000_000_000u64;
+    let floor = now - 3 * 86_400_000;
+    let last = now - 60_000;
+    assert_eq!(effective_pull_since_ms(PullReason::Proactive, last, floor), last);
+    assert_eq!(effective_pull_since_ms(PullReason::Proactive, floor - 5_000, floor), floor);
+  }
 }
