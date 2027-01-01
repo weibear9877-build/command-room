@@ -1,4 +1,4 @@
-// Alan Slint V1.1.15 · 原生桌面壳界面（第 2 回合：P2+P3 主力）
+// Alan Slint V1.1.16 · 原生桌面壳界面（第 2 回合：P2+P3 主力）
 // 视觉令牌对照 v39.7.5 src/styles.css 的 :root / [data-theme="dark"] 与实拍图 1:1 复刻。
 // 关键交互：消息视图 / 通讯录视图（批量、测速、置顶、右键、拖拽排序）；舞台单屏 / 2 分屏 / 4 分屏（每格自带小顶栏）；
 // 协议直聊 + 群聊（Markdown 气泡可局部划选复制、右键菜单 选择·复制·引用、悬停已读/重发、多选删除、附件卡片、审批卡）；
@@ -4065,6 +4065,8 @@ component Pane inherits Rectangle {
     callback msg-avatar-clicked(string);
     callback export-md(int);
     callback refresh-slot(int);
+    // V1.1.16（第 11 项）：↻ ▾ 5 档找回菜单（槽位, 打开位置 x, y）
+    callback sync-menu(int, length, length);
     // V1.1.10：邮箱槽位回调（转发到 MainWindow 既有 mail-* 回调 → Rust）
     callback mail-filter-set(string);
     callback mail-refresh();
@@ -4110,7 +4112,8 @@ component Pane inherits Rectangle {
     property <bool> hdr-has-sync: (root.s.kind == 1 || root.s.kind == 2 || root.s.kind == 6) && root.s.provider != "Pickle" && (root.active || App.layout-mode > 1) && root.show-hdr-tools;
     property <bool> hdr-sync-compact: App.layout-mode == 4 || root.width < 330px;
     // V1.1.14：顶栏同步按钮统一改为纯图标 ↻（24×24，无「同步」文字），悬浮提示保留在 Pane 顶层 overlay
-    property <length> hdr-sync-w: 24px;
+    // V1.1.16（第 11 项）：↻ 按钮右侧紧挨一个超小 ▾（24px ↻ + 12px ▾）
+    property <length> hdr-sync-w: 36px;
     property <bool> hdr-has-pick: root.s.kind == 0 && root.show-pick-dot;
     property <bool> hdr-has-newchat: (root.s.kind == 1 || root.s.kind == 2) && root.show-sec2;
     property <bool> hdr-has-multi: (root.s.kind == 1 || root.s.kind == 2) && root.show-sec2;
@@ -4508,14 +4511,30 @@ component Pane inherits Rectangle {
                             d: "M4 12a8 8 0 0 1 13.66-5.66L20 8 M20 4v4h-4 M20 12a8 8 0 0 1-13.66 5.66L4 16 M4 20v-4h4";
                             tint: root.s.sync-busy ? #007aff : Theme.text-2;
                             sz: 13px; sw: 1.8px;
-                            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                            x: (24px - self.width) / 2; y: (parent.height - self.height) / 2;
+                        }
+                        // V1.1.16（第 11 项）：紧挨 ↻ 的超小 ▾ —— 5 档找回菜单（右键 ↻ 也能打开）
+                        Text {
+                            x: 24px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            text: "▾";
+                            font-size: 8.5px;
+                            color: Theme.text-2;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
                         }
                     }
                     rf-touch := TouchArea {
-                        x: 0; y: 0; width: 100%; height: 100%; z: 1;
+                        x: 0; y: 0; width: 24px; height: 100%; z: 2;
                         mouse-cursor: root.s.sync-busy ? default : pointer;
                         enabled: !root.s.sync-busy;
                         clicked => { root.refresh-slot(root.slot-index); }
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                root.sync-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height);
+                            }
+                        }
                         changed has-hover => {
                             root.hdr-sync-hover = self.has-hover;
                             if (self.has-hover) {
@@ -4523,6 +4542,11 @@ component Pane inherits Rectangle {
                                 root.hdr-tip-y = self.absolute-position.y - root.absolute-position.y + self.height + 5px;
                             }
                         }
+                    }
+                    dm-touch := TouchArea {
+                        x: 24px; y: 0; width: parent.width - 24px; height: 100%; z: 3;
+                        mouse-cursor: pointer;
+                        clicked => { root.sync-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
                     }
                 }
 
@@ -6284,7 +6308,7 @@ component Pane inherits Rectangle {
             x: 10px;
             y: 0;
             height: parent.height;
-            text: root.s.sync-busy ? "正在同步网页消息…" : "立即与网页消息同步拉取（仅拉取最近 3 天）";
+            text: root.s.sync-busy ? "正在同步网页消息…" : "同步新消息（跳过已清空 · 72h 内）· 点 ▾ 或右键可选找回 1/3/5 天或全部";
             font-size: 11.5px;
             color: Theme.text;
             vertical-alignment: center;
@@ -6370,6 +6394,8 @@ component Workspace inherits Rectangle {
     callback msg-avatar-clicked(string);
     callback export-md(int);
     callback refresh-slot(int);
+    // V1.1.16（第 11 项）：↻ ▾ 5 档找回菜单（槽位, 打开位置 x, y）
+    callback sync-menu(int, length, length);
     callback split-ratio-changed(float);
     callback grid-ratio-changed(float);
     callback mail-filter-set(string);
@@ -6490,6 +6516,7 @@ component Workspace inherits Rectangle {
         msg-avatar-clicked(id) => { root.msg-avatar-clicked(id); }
         export-md(sl) => { root.export-md(sl); }
         refresh-slot(sl) => { root.refresh-slot(sl); }
+        sync-menu(sl, sx, sy) => { root.sync-menu(sl, sx, sy); }
         mail-filter-set(v) => { root.mail-filter-set(v); }
         mail-refresh => { root.mail-refresh(); }
         mail-open(i) => { root.mail-open(i); }
@@ -7251,6 +7278,30 @@ component CfSyncPanel inherits Rectangle {
         padding-right: 2px;
         padding-bottom: 4px;
 
+        // V1.1.16（第 4 项）：同步页左上角补回分组标题「Cloudflare Worker 实时同步」
+        // （与下方 Google Drive 同步 / 本地备份与导出 的分组标题同款视觉：▾ + 12.5px/600 灰黑标题）
+        Rectangle {
+            height: 32px;
+            background: transparent;
+            HorizontalLayout {
+                x: 4px;
+                width: parent.width - 8px;
+                height: parent.height;
+                spacing: 5px;
+                alignment: stretch; cross-axis-alignment: center;
+                GlyphIcon { d: "M6 9l6 6 6-6"; tint: Theme.text-3; sz: 11px; sw: 2.3px; }
+                Text {
+                    text: "Cloudflare Worker 实时同步";
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+
         // ① 云端占用卡片（顶行：标题 + 刷新占用 / 预估各类体积）
         Rectangle {
             height: cf1.preferred-height + 22px;
@@ -7815,7 +7866,8 @@ component SetupPage inherits Rectangle {
                                         overflow: elide;
                                         horizontal-stretch: 1;
                                     }
-                                    if r.collapsed : Text { text: "已收起"; font-size: 10px; color: Theme.text-3; vertical-alignment: center; }
+                                    // V1.1.16（第 12 项）：展开态绝不再显示「已收起」—— 改成纯文本三元（与左侧箭头同一响应式路径）
+                                    Text { text: r.collapsed ? "已收起" : ""; font-size: 10px; color: Theme.text-3; vertical-alignment: center; }
                                 }
                                 g0-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.setup-card-toggle(r.id); } }
                             }
@@ -8395,7 +8447,7 @@ component SetupPage inherits Rectangle {
                                             Text { text: "清理其他"; font-size: 11.5px; font-weight: 500; color: Theme.text; horizontal-alignment: center; vertical-alignment: center; }
                                             TouchArea { mouse-cursor: pointer; clicked => { root.setup-action("cache_clear_other", ""); } }
                                         }
-                                        Text { text: "清理只删本机缓存文件，绝不影响账号与聊天记录"; font-size: 10.5px; color: Theme.text-3; vertical-alignment: center; }
+                                        Text { text: "清理只删本机缓存文件，不影响账号与文字记录；已清理的文件不会再被轮询或同步自动拉回"; font-size: 10.5px; color: Theme.text-3; vertical-alignment: center; }
                                     }
                                 }
                             }
@@ -8464,7 +8516,7 @@ component SetupPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.15";
+    title: "Alan Slint V1.1.16";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -8556,7 +8608,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.15";
+    in property <string> version-label: "Alan Slint V1.1.16";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -8762,6 +8814,8 @@ export component MainWindow inherits Window {
     callback msg-avatar-clicked(string);
     callback export-md(int);
     callback refresh-slot(int);
+    // V1.1.16（第 11 项）：↻ ▾ 5 档找回菜单（槽位, 打开位置 x, y）
+    callback sync-menu(int, length, length);
     callback split-ratio-changed(float);
     callback grid-ratio-changed(float);
 
@@ -8934,6 +8988,7 @@ export component MainWindow inherits Window {
                 msg-avatar-clicked(id) => { root.msg-avatar-clicked(id); }
                 export-md(sl) => { root.export-md(sl); }
                 refresh-slot(sl) => { root.refresh-slot(sl); }
+                sync-menu(sl, sx, sy) => { root.sync-menu(sl, sx, sy); }
                 mail-filter-set(v) => { root.mail-filter-set(v); }
                 mail-refresh => { root.mail-refresh(); }
                 mail-open(i) => { root.mail-open(i); }
@@ -10185,7 +10240,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.15 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.16 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
