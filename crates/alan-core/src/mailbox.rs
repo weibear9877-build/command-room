@@ -2580,7 +2580,7 @@ fn msal_scan_profile(acc: &MailAccount, specs: &[crate::platform::ImportedCookie
   let mut decrypted_ok: usize = 0;
   let mut decrypt_fail: usize = 0;
 
-  let mut push_entry = |e: MsalEntry, access: &mut Vec<MsalEntry>, refresh: &mut Vec<MsalEntry>| {
+  let push_entry = |e: MsalEntry, access: &mut Vec<MsalEntry>, refresh: &mut Vec<MsalEntry>| {
     let mut e = e;
     if e.client_id.is_empty() {
       e.client_id = OWA_CLIENT_ID.to_string();
