@@ -7341,12 +7341,12 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     }
 
     ui.set_menu_wide(menu_wide);
-    ui.set_pool_title(SharedString::from(pool_title));
-    ui.set_pool_name(SharedString::from(pool_name));
-    ui.set_pool_tz(SharedString::from(pool_tz));
-    ui.set_pool_sub(SharedString::from(pool_sub));
-    ui.set_pool_manual(SharedString::from(pool_manual));
-    ui.set_pool_bind(SharedString::from(pool_bind));
+    ui.set_pool_title(SharedString::from(pool_title.clone()));
+    ui.set_pool_name(SharedString::from(pool_name.clone()));
+    ui.set_pool_tz(SharedString::from(pool_tz.clone()));
+    ui.set_pool_sub(SharedString::from(pool_sub.clone()));
+    ui.set_pool_manual(SharedString::from(pool_manual.clone()));
+    ui.set_pool_bind(SharedString::from(pool_bind.clone()));
     {
       let app_g0 = ui.global::<App>();
       app_g0.set_pool_stats(SharedString::from(pool_stats_txt));
