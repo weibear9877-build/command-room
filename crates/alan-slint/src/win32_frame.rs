@@ -829,6 +829,60 @@ fn _consts() {
 }
 
 /// 回复提示音（Windows 系统提示音兜底；不同预设映射不同提示音型）
+/// V1.1.14：原生文件选择框（导入代理池节点文件用）。返回选中的本地绝对路径；取消返回 None。
+#[cfg(windows)]
+pub fn pick_file_path(title: &str, filters: &[(&str, &str)]) -> Option<String> {
+  use windows::core::HSTRING;
+  use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+  };
+  use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+  use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
+  };
+  unsafe {
+    // 可能已由主线程初始化过 COM；无论初值是否成功，结束时只在本次成功初始化时反初始化。
+    let init_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+    let run = || -> Option<String> {
+      let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+      let mut opts = dlg.GetOptions().ok()?;
+      opts |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+      let _ = dlg.SetOptions(opts);
+      let _ = dlg.SetTitle(&HSTRING::from(title));
+      // 持有 HSTRING 所有权，确保 SetFileTypes 调用期间指针有效
+      let owned: Vec<(HSTRING, HSTRING)> = filters
+        .iter()
+        .map(|(name, pat)| (HSTRING::from(*name), HSTRING::from(*pat)))
+        .collect();
+      let owned_specs: Vec<COMDLG_FILTERSPEC> = owned
+        .iter()
+        .map(|(name, pat)| COMDLG_FILTERSPEC {
+          pszName: windows::core::PCWSTR(name.as_ptr()),
+          pszSpec: windows::core::PCWSTR(pat.as_ptr()),
+        })
+        .collect();
+      let _ = dlg.SetFileTypes(&owned_specs);
+      if dlg.Show(None).is_err() {
+        return None;
+      }
+      let item = dlg.GetResult().ok()?;
+      let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+      let s = path.to_string().ok()?;
+      Some(s)
+    };
+    let out = run();
+    if init_ok {
+      CoUninitialize();
+    }
+    out
+  }
+}
+
+#[cfg(not(windows))]
+pub fn pick_file_path(_title: &str, _filters: &[(&str, &str)]) -> Option<String> {
+  None
+}
+
 pub fn notify_beep(preset: &str) {
   use windows::Win32::System::Diagnostics::Debug::Beep;
   if preset == "silent" {

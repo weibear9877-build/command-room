@@ -64,6 +64,8 @@ pub struct NativeUiPrefs {
   #[serde(default)]
   pub active_slot: Option<usize>,
   #[serde(default)]
+  pub quick_add_order: Vec<String>,
+  #[serde(default)]
   pub mail_polling: Option<bool>,
   #[serde(default)]
   pub mail_notify: Option<bool>,
@@ -208,6 +210,7 @@ pub enum DlgAction {
   PoolDelete(String),
   GroupRename(String),
   GroupClear(String),
+  DirectClear(String, String),
   GroupWorkflow(String),
   TopicDelete(String, String, String),
   AccountEdit(String, String),
@@ -301,6 +304,8 @@ pub struct AppState {
   pub group_pick: Vec<String>,
   pub group_pick_selected: HashSet<String>,
   pub prefs_dirty: bool,
+  /// V1.1.14：+ 快速新建菜单「排序」模式（显示 ↑/↓ 即时调整并持久化）
+  pub menu_sort_mode: bool,
   // ---- 第 3 回合：同步页 / 设置页 ----
   pub setup_inputs: HashMap<String, String>,
   pub setup_toggles: HashMap<String, bool>,
@@ -440,6 +445,11 @@ pub struct AppState {
   /// V1.1.10：账号弹窗「测试代理连通性」返回的出口时区 / 地区（联动 时区/语言 跟随代理提示与保存）
   pub af_test_tz: String,
   pub af_test_region: String,
+  /// V1.1.14：代理池下拉展开态 + 当前实际已绑定（保存/最近一次点选）的池与节点（临时切池浏览时摘要条仍显示绑定项）
+  pub af_pool_open: bool,
+  pub af_pool_bound: String,
+  pub af_pool_bound_id: String,
+  pub af_pool_bound_node: String,
   // 自定义平台表单
   pub pf_mode: String,
   pub pf_id: String,
@@ -478,6 +488,19 @@ pub struct AppState {
   pub mail_modes: HashMap<String, String>,
   /// V1.1.10：代理池编辑器测速结果文本（手动节点 + 订阅节点出口地区汇总）
   pub pool_test_text: String,
+  /// V1.1.14：代理池「就地测速反馈」—— 正在测速的池 id + 每池最近一次状态摘要（显示在该池行内）
+  pub pool_testing_id: String,
+  pub pool_test_result: HashMap<String, String>,
+  /// V1.1.14：编辑代理池弹窗内「测速」进行中（按钮显示 测速中… 并防重复点击）
+  pub pool_edit_testing: bool,
+  /// V1.1.14：编辑代理池弹窗内的节点搜索 / 过滤关键词（只影响显示，不影响勾选）
+  pub pool_edit_query: String,
+  /// V1.1.14：同步页「云端占用」卡片与「同步内容」各项预估体积（真实接口返回，未拉取时显示 -）
+  pub cf_ui_meta_total: String,
+  pub cf_ui_meta_chunks: String,
+  pub cf_ui_meta_generation: String,
+  pub cf_ui_meta_device_time: String,
+  pub cf_ui_est_labels: Vec<String>,
 }
 
 impl AppState {
@@ -557,6 +580,7 @@ impl AppState {
       group_pick: Vec::new(),
       group_pick_selected: HashSet::new(),
       prefs_dirty: false,
+      menu_sort_mode: false,
       setup_inputs: HashMap::new(),
       setup_toggles: HashMap::new(),
       setup_status: String::new(),
@@ -604,6 +628,11 @@ impl AppState {
       setup_collapsed: HashSet::new(),
       setup_expanded: HashSet::new(),
       pool_node_latency: HashMap::new(),
+      cf_ui_meta_total: "-".to_string(),
+      cf_ui_meta_chunks: "-".to_string(),
+      cf_ui_meta_generation: "-".to_string(),
+      cf_ui_meta_device_time: "-".to_string(),
+      cf_ui_est_labels: vec![String::new(); 10],
       prev_rail: 0,
       drawer_open: false,
       drawer_slot: 0,
@@ -681,6 +710,10 @@ impl AppState {
       af_cookie_import: String::new(),
       af_test_tz: String::new(),
       af_test_region: String::new(),
+      af_pool_open: false,
+      af_pool_bound: String::new(),
+      af_pool_bound_id: String::new(),
+      af_pool_bound_node: String::new(),
       pf_mode: "new".into(),
       pf_id: String::new(),
       pf_name: String::new(),
@@ -710,6 +743,10 @@ impl AppState {
       mail_quick_draft: String::new(),
       mail_modes: HashMap::new(),
       pool_test_text: String::new(),
+      pool_testing_id: String::new(),
+      pool_test_result: HashMap::new(),
+      pool_edit_testing: false,
+      pool_edit_query: String::new(),
     }
   }
 
@@ -2709,6 +2746,7 @@ fn slot_item_default(slot: i32) -> SlotItem {
     is_auth_window_provider: false,
     hint: SharedString::default(),
     hint_ok: false,
+    last_error: SharedString::default(),
     busy: false,
     sync_busy: false,
     has_topic: false,
@@ -3186,6 +3224,8 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
       } else {
         0
       };
+      // V1.1.14：完整报错透传给 MailPage 顶部报错条
+      item.last_error = SharedString::from(acc.last_error.clone());
       item.supports_mode = true;
       item.mode = SharedString::from(if mode == "网页" { "网页" } else { "协议" });
       let proxy_empty = acc.proxy_url.trim().is_empty();
@@ -3859,6 +3899,32 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
           let key = format!("m:{}", a.id);
           let mail_opened = opened_keys.contains(&key);
           let mail_mode = g.state.mail_modes.get(&a.id).cloned().unwrap_or_else(|| "协议".to_string());
+          // V1.1.14：邮箱行第一行右侧补齐「代理测速延迟胶囊」+「最新邮件时间」（与 Muse 同款口径）
+          let mp_pool = a.pool_id.trim();
+          let mp_node = a.pool_node.trim();
+          let mail_lat_ms: Option<u64> = if !mp_pool.is_empty() {
+            g
+              .state
+              .pool_node_latency
+              .get(&format!("{mp_pool}:{mp_node}"))
+              .copied()
+              .or_else(|| g.state.pool_node_latency.get(&format!("mail:{}", a.id)).copied())
+          } else {
+            g.state.pool_node_latency.get(&format!("mail:{}", a.id)).copied()
+          };
+          let (mail_lat_txt, mail_lat_tone) = match mail_lat_ms {
+            Some(ms) => {
+              let tone = if ms < 300 { 1 } else if ms < 800 { 2 } else { 3 };
+              (format!("{ms}ms"), tone)
+            }
+            None => (String::new(), 0),
+          };
+          let mail_latest_ms = if a.id == g.state.mail_active && !g.state.mail_summaries.is_empty() {
+            g.state.mail_summaries.iter().map(|m| m.date_ms).max().unwrap_or(0)
+          } else {
+            0
+          };
+          let mail_time_ms = if mail_latest_ms > 0 { mail_latest_ms } else { a.last_sync_at };
           rows.push(RowItem {
             kind: 6,
             key: SharedString::from(key.clone()),
@@ -3870,8 +3936,8 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
             provider: SharedString::from(provider.to_string()),
             provider_label: SharedString::from("邮箱"),
             mode_label: SharedString::from(if mail_mode == "网页" { "网页" } else { "协议" }),
-            latency: SharedString::default(),
-            latency_tone: 0,
+            latency: SharedString::from(mail_lat_txt),
+            latency_tone: mail_lat_tone,
             quota: SharedString::from(status),
             selected: active_key == key,
             opened: mail_opened,
@@ -3888,7 +3954,7 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
             removable: false,
             is_cue: false,
             sub: SharedString::default(),
-            time: SharedString::from(if a.last_sync_at > 0 { format_conv_time(a.last_sync_at) } else { String::new() }),
+            time: SharedString::from(if mail_time_ms > 0 { format_conv_time(mail_time_ms) } else { String::new() }),
             quota_bar: -1,
             quota_tone: 0,
             quota_reset: SharedString::default(),
@@ -4503,6 +4569,29 @@ fn build_slot_messages(
   let mut all: Vec<Value> = Vec::new();
   all.extend(older);
   all.extend(msgs.iter().cloned());
+  // V1.1.14：整条气泡重复去重（同角色 / 同发送者 / 规范化正文相同 / 2.5 秒时间窗内只保留一条）
+  {
+    let mut kept: Vec<Value> = Vec::with_capacity(all.len());
+    for m in all.into_iter() {
+      let dup = kept.last().is_some_and(|prev| {
+        let same_role = jstr(prev, "role") == jstr(&m, "role");
+        let same_sender = jstr(prev, "sender") == jstr(&m, "sender");
+        let norm = |x: &Value| jstr(x, "content").trim().to_string();
+        let pa = norm(prev);
+        let pb = norm(&m);
+        if pa.is_empty() || pa != pb {
+          return false;
+        }
+        let ta = prev.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0);
+        let tb = m.get("createdAtMs").and_then(Value::as_u64).unwrap_or(0);
+        same_role && same_sender && ta > 0 && tb > 0 && ta.abs_diff(tb) <= 2500
+      });
+      if !dup {
+        kept.push(m);
+      }
+    }
+    all = kept;
+  }
   // V1.1.4：公用渲染层排序兜底 —— 渲染前按 createdAtMs 稳定升序排序。
   // createdAtMs 为 0 的消息沿用「它前面最近一条的有效时间」作为排序键（保持原有相对位置，不跑到最前也不倒挂）。
   {
@@ -4576,6 +4665,8 @@ fn build_slot_messages(
       if pid_here == "muse" {
         content = strip_internal_widget_tags(&content);
       }
+      // V1.1.14：助手气泡内连续重复行折叠（防流式累加 / 终稿回填把同一句拼两次）
+      content = dedupe_consecutive_duplicate_lines(&content);
     }
     let has_body = !content.trim().is_empty();
     let (status_kind, status_text): (i32, String) = if fallback || is_stopped {
@@ -4951,6 +5042,37 @@ fn build_slot_messages(
     out.retain(|m| (m.kind == 0 || m.kind == 1) && (m.raw.to_lowercase().contains(&cq) || m.sender.to_lowercase().contains(&cq)));
   }
   out
+}
+
+/// V1.1.14：同一气泡内连续重复行去重（保守策略：只在非代码围栏内、整行去除首尾空白后完全相同、
+/// 长度 ≤ 80 字符、且连续出现时折叠为一行；不触碰代码块与普通用户的重复文本）。
+fn dedupe_consecutive_duplicate_lines(text: &str) -> String {
+  if text.is_empty() {
+    return String::new();
+  }
+  let mut out: Vec<&str> = Vec::new();
+  let mut in_fence = false;
+  let mut prev_norm: Option<String> = None;
+  for raw in text.split('\n') {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+      in_fence = !in_fence;
+      prev_norm = None;
+      out.push(raw);
+      continue;
+    }
+    if !in_fence && !trimmed.is_empty() && trimmed.chars().count() <= 80 {
+      if prev_norm.as_deref() == Some(trimmed) {
+        // 跳过与上一行完全相同的重复行
+        continue;
+      }
+      prev_norm = Some(trimmed.to_string());
+    } else {
+      prev_norm = None;
+    }
+    out.push(raw);
+  }
+  out.join("\n")
 }
 
 fn msg_default(slot: i32) -> MsgItem {
@@ -5995,7 +6117,19 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       .dlg
       .items
       .iter()
-      .map(|it| {
+      .enumerate()
+      .filter(|(_, it)| {
+        // V1.1.14：编辑代理池弹窗节点搜索 / 过滤（只过滤显示，勾选状态保存在 st.dlg.items 原始下标上不受影响）
+        if dlg_kind != 7 {
+          return true;
+        }
+        let q = st.pool_edit_query.trim().to_lowercase();
+        if q.is_empty() {
+          return true;
+        }
+        it.label.to_lowercase().contains(&q) || it.sub.to_lowercase().contains(&q)
+      })
+      .map(|(_, it)| {
         let mut c = it.clone();
         if c.glyph.is_empty() && !c.label.is_empty() {
           c.glyph = SharedString::from(initial_of(c.label.as_str()));
@@ -6003,7 +6137,17 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
         c
       })
       .collect();
-    let dlg_sig = format!("{}:{}:{}:{}:{}:{}", dlg_kind, dlg_title, dlg_text, dlg_hint, dlg_input, dlg_items.len()).to_string();
+    let mut dlg_sig = format!("{}:{}:{}:{}:{}:{}", dlg_kind, dlg_title, dlg_text, dlg_hint, dlg_input, dlg_items.len());
+    for it in &dlg_items {
+      dlg_sig.push('|');
+      dlg_sig.push_str(it.id.as_str());
+      dlg_sig.push(':');
+      dlg_sig.push_str(it.label.as_str());
+      dlg_sig.push(':');
+      dlg_sig.push_str(it.sub.as_str());
+      dlg_sig.push(if it.checked { '1' } else { '0' });
+      dlg_sig.push(if it.danger { '!' } else { '.' });
+    }
     let picker_items: Vec<DlgItem> = if dlg_kind == 4 {
       CUE_AVATAR_PRESETS
         .iter()
@@ -6399,6 +6543,8 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       ui.set_menu_x(menu_x);
       ui.set_menu_y(menu_y);
       ui.set_menu_title(SharedString::from(menu_title));
+      ui.set_menu_sortable(menu_kind == 4);
+      ui.set_menu_sort_mode(st.menu_sort_mode);
       ui.set_menu_items(ModelRc::new(VecModel::from(menu_items)));
     }
     if h.dlg_sig != dlg_sig {
@@ -6420,6 +6566,25 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       push_v115_props(&ui, &st2, &snap);
     }
   });
+}
+
+/// V1.1.14：Cloudflare 同步页时间格式（本地 `YYYY/M/D HH:MM`；0 → "-"）
+fn fmt_cf_ts(ms: u64) -> String {
+  if ms == 0 {
+    return "-".to_string();
+  }
+  use chrono::{Datelike, Local, TimeZone, Timelike};
+  match Local.timestamp_millis_opt(ms as i64).single() {
+    Some(dt) => format!(
+      "{}/{}/{} {:02}:{:02}",
+      dt.year(),
+      dt.month(),
+      dt.day(),
+      dt.hour(),
+      dt.minute()
+    ),
+    None => "-".to_string(),
+  }
 }
 
 /// V1.1.5：一屏表单 / 管理账号与平台 / 新对话框属性的模型同步
@@ -6458,6 +6623,13 @@ fn push_v115_props(ui: &MainWindow, st: &AppState, snap: &Value) {
         .collect()
     })
     .unwrap_or_default();
+  // V1.1.14：单一下拉框显示当前代理池名 + 固定已选摘要 + 节点的协议/延迟小标签
+  let af_pool_label = pools
+    .iter()
+    .find(|p| p.id == st.af_pool_id)
+    .map(|p| p.label.to_string())
+    .unwrap_or_default();
+  ui.set_af_pool_label(SharedString::from(af_pool_label));
   ui.set_af_pools(ModelRc::new(VecModel::from(pools)));
   // V1.1.8：选中代理池后直接给出该池真实节点列表（首项自动轮询，可搜索过滤）
   let af_nodes = if st.af_pool_id.is_empty() {
@@ -6465,6 +6637,19 @@ fn push_v115_props(ui: &MainWindow, st: &AppState, snap: &Value) {
   } else {
     pool_nodes_for(snap, &st.af_pool_id, &st.af_node_query, &st.af_pool_node, true, true)
   };
+  ui.set_af_pool_open(st.af_pool_open);
+  let bound_text = if st.af_pool_bound.trim().is_empty() {
+    "尚未选择节点".to_string()
+  } else {
+    st.af_pool_bound.clone()
+  };
+  ui.set_af_pool_bound_text(SharedString::from(bound_text));
+  let af_node_tag = af_nodes
+    .iter()
+    .find(|n| n.checked && !n.id.is_empty())
+    .map(|n| n.sub.to_string())
+    .unwrap_or_default();
+  ui.set_af_pool_node_tag(SharedString::from(af_node_tag));
   ui.set_af_pool_nodes(ModelRc::new(VecModel::from(af_nodes)));
   ui.set_af_node_query(SharedString::from(st.af_node_query.clone()));
   ui.set_af_tz_mode(SharedString::from(st.af_tz_mode.clone()));
@@ -6552,7 +6737,65 @@ fn push_v115_props(ui: &MainWindow, st: &AppState, snap: &Value) {
     ui.set_mail_active_idx(-1);
   }
   ui.set_mail_quick_draft(SharedString::from(st.mail_quick_draft.clone()));
-  ui.global::<App>().set_mail_quick_text(SharedString::from(st.mail_quick_draft.clone()));
+  let app_g = ui.global::<App>();
+  app_g.set_mail_quick_text(SharedString::from(st.mail_quick_draft.clone()));
+  // V1.1.14：Cloudflare 同步页（云端占用卡片 / 同步内容 / 输入框 / 底部元数据）
+  let cf_url_val = st
+    .setup_inputs
+    .get("cf_url")
+    .cloned()
+    .unwrap_or_else(|| snap.pointer("/settings/cfSync/url").and_then(Value::as_str).unwrap_or("").to_string());
+  let cf_pass_val = st
+    .setup_inputs
+    .get("cf_pass")
+    .cloned()
+    .unwrap_or_else(|| snap.pointer("/settings/cfSync/passphrase").and_then(Value::as_str).unwrap_or("").to_string());
+  app_g.set_cf_url(SharedString::from(cf_url_val));
+  app_g.set_cf_pass(SharedString::from(cf_pass_val));
+  let cf = snap.get("cfSyncStatus").cloned().unwrap_or(Value::Null);
+  app_g.set_cf_last_sync(SharedString::from(fmt_cf_ts(cf.get("lastSyncAtMs").and_then(Value::as_u64).unwrap_or(0))));
+  app_g.set_cf_last_push(SharedString::from(fmt_cf_ts(cf.get("lastPushAtMs").and_then(Value::as_u64).unwrap_or(0))));
+  let cf_room = jstr(&cf, "roomId").trim().to_string();
+  app_g.set_cf_room_id(SharedString::from(if cf_room.is_empty() { "-".to_string() } else { cf_room }));
+  app_g.set_cf_meta_total(SharedString::from(st.cf_ui_meta_total.clone()));
+  app_g.set_cf_meta_chunks(SharedString::from(st.cf_ui_meta_chunks.clone()));
+  app_g.set_cf_meta_generation(SharedString::from(st.cf_ui_meta_generation.clone()));
+  app_g.set_cf_meta_device_time(SharedString::from(st.cf_ui_meta_device_time.clone()));
+  let est_labels_ss: Vec<SharedString> = st.cf_ui_est_labels.iter().map(|x| SharedString::from(x.clone())).collect();
+  app_g.set_cf_est_labels(ModelRc::new(VecModel::from(est_labels_ss)));
+  app_g.set_pool_testing(st.pool_edit_testing);
+  app_g.set_pool_edit_query(SharedString::from(st.pool_edit_query.clone()));
+}
+
+/// V1.1.14：把「代理池 id + 节点 id」格式化为界面摘要（如 `赔钱机场2T · SG新加坡02-0.1倍｜电信联通推荐` / `池名 · 自动轮询`）。
+fn pool_binding_summary(snap: &Value, pool_id: &str, node_id: &str) -> String {
+  let pool_id = pool_id.trim();
+  let node_id = node_id.trim();
+  if pool_id.is_empty() {
+    return "尚未选择节点".to_string();
+  }
+  let pool = snap
+    .get("proxyPools")
+    .and_then(Value::as_array)
+    .and_then(|a| a.iter().find(|p| jstr(p, "id") == pool_id));
+  let pname = pool.map(|p| jstr(p, "name").to_string()).unwrap_or_else(|| "代理池".to_string());
+  if node_id.is_empty() {
+    return format!("{pname} · 自动轮询");
+  }
+  if let Some(raw) = node_id.strip_prefix("manual:") {
+    let host = url::Url::parse(raw)
+      .ok()
+      .and_then(|u| u.host_str().map(|h| format!("{}{}", h, u.port().map(|p| format!(":{p}")).unwrap_or_default())))
+      .unwrap_or_else(|| raw.to_string());
+    return format!("{pname} · {host}");
+  }
+  let nname = pool
+    .and_then(|p| p.get("subscriptionNodes").and_then(Value::as_array))
+    .and_then(|a| a.iter().find(|n| jstr(n, "id") == node_id))
+    .map(|n| jstr(n, "name").to_string())
+    .filter(|x| !x.trim().is_empty())
+    .unwrap_or_else(|| node_id.to_string());
+  format!("{pname} · {nname}")
 }
 
 /// V1.1.8：某代理池的真实节点列表（第一项「自动轮询」id=""）；allow_sub=true 时一并列出订阅节点（账号表单用）
@@ -6605,6 +6848,15 @@ fn pool_nodes_for(snap: &Value, pool_id: &str, query: &str, selected: &str, allo
         }
         let id = jstr(n, "id").to_string();
         out.push(mk(&id, &label, jstr(n, "protocol"), selected == id));
+      }
+    }
+  }
+  // V1.1.14：未搜索时把「当前选中的节点」置顶到「自动轮询」紧下方，打开编辑弹窗一眼就能看到当前选择
+  if q.is_empty() && allow_auto {
+    if let Some(pos) = out.iter().position(|it| !it.id.is_empty() && it.checked) {
+      if pos > 1 {
+        let item = out.remove(pos);
+        out.insert(1, item);
       }
     }
   }
@@ -6725,6 +6977,44 @@ fn launch_login_browser_for_new_account(ctx: &Arc<AppCtx>, pid: &str, uuid: &str
 
 fn build_mg_rows(st: &AppState, snap: &Value) -> Vec<DlgItem> {
   let mut out: Vec<DlgItem> = Vec::new();
+  // V1.1.14：邮箱账号（Outlook / Gmail）也纳入管理面板，与 AI 账号统一查看 / 新增 / 删除
+  for (mpid, mlabel) in [("outlook", "Outlook 邮箱"), ("gmail", "Gmail 邮箱")] {
+    let m_accs: Vec<&MailAccount> = st
+      .mail_accounts
+      .iter()
+      .filter(|a| a.provider.eq_ignore_ascii_case(mpid))
+      .collect();
+    let gid = format!("mail:{}", mpid);
+    let collapsed_m = st.mg_collapsed.contains(&gid);
+    out.push(DlgItem {
+      id: SharedString::from(gid.clone()),
+      label: SharedString::from(mlabel.to_string()),
+      sub: SharedString::from(format!("{} 个账号 · 内置邮箱", m_accs.len())),
+      glyph: SharedString::from("H"),
+      color: slint::Color::default(),
+      removable: false,
+      checked: false,
+      danger: false,
+      collapsed: collapsed_m,
+    });
+    if collapsed_m {
+      continue;
+    }
+    for a in m_accs {
+      let alias = if a.alias.trim().is_empty() { a.email.clone() } else { a.alias.clone() };
+      out.push(DlgItem {
+        id: SharedString::from(format!("mailacc:{}:{}", mpid, a.id)),
+        label: SharedString::from(alias),
+        sub: SharedString::from(a.email.clone()),
+        glyph: SharedString::from("A"),
+        color: slint::Color::default(),
+        removable: false,
+        checked: false,
+        danger: false,
+        collapsed: false,
+      });
+    }
+  }
   let accounts = snap.get("accounts").and_then(Value::as_array).cloned().unwrap_or_default();
   for p in snap.get("providers").and_then(Value::as_array).cloned().unwrap_or_default() {
     let pid = jstr(&p, "id").to_string();
@@ -6884,6 +7174,10 @@ fn open_account_form(ctx: &Arc<AppCtx>, mode: &str, pid: &str, uuid: &str) {
       st.af_env = "follow".into();
       st.af_fp_seed.clear();
     }
+    st.af_pool_open = false;
+    st.af_pool_bound = pool_binding_summary(&snap, &st.af_pool_id, &st.af_pool_node);
+    st.af_pool_bound_id = st.af_pool_id.clone();
+    st.af_pool_bound_node = st.af_pool_node.clone();
     let prov_short = if let Some(ma) = mail_acc.as_ref() {
       mail_provider_label(&ma.provider)
     } else if pid == "outlook" || pid == "gmail" {
@@ -7716,6 +8010,11 @@ fn handle_manage_action(ctx: &Arc<AppCtx>, action: &str, id: &str) {
       open_provider_form(ctx, "new", "");
     }
     "edit" => {
+      // V1.1.14：管理面板里的邮箱分组 → 直接打开新增邮箱表单（Outlook / Gmail）
+      if let Some(mpid) = id.strip_prefix("mail:") {
+        open_account_form(ctx, "add", if mpid == "gmail" { "gmail" } else { "outlook" }, "");
+        return;
+      }
       ctx.state.lock().unwrap_or_else(|e| e.into_inner()).mg_edit_was_open = true;
       open_provider_form(ctx, "edit", id);
     }
@@ -7792,6 +8091,25 @@ fn handle_manage_action(ctx: &Arc<AppCtx>, action: &str, id: &str) {
       refresh_now(ctx);
     }
     "remove-account" => {
+      // V1.1.14：管理面板里的邮箱账号 → 沿用邮箱删除确认（删除本机令牌与缓存，不动远端邮箱）
+      if let Some(rest) = id.strip_prefix("mailacc:") {
+        let mail_id = rest.split_once(':').map(|(_, b)| b.to_string()).unwrap_or_default();
+        let email = {
+          let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          st.mail_accounts.iter().find(|a| a.id == mail_id).map(|a| a.email.clone()).unwrap_or_default()
+        };
+        if !email.is_empty() {
+          open_confirm(
+            ctx,
+            "删除邮箱",
+            &format!("确定删除邮箱「{email}」吗？将同时删除该邮箱在本机保存的加密令牌与本地邮件缓存（不影响远端邮箱）。"),
+            "删除",
+            true,
+            DlgAction::MailDelete(mail_id),
+          );
+        }
+        return;
+      }
       let (pid, uuid) = match id.split_once(':') {
         Some((a, b)) => (a.to_string(), b.to_string()),
         None => return,
@@ -8610,6 +8928,8 @@ fn open_pool_editor(ctx: &Arc<AppCtx>, pool_id: &str) {
     .collect();
   let node_count = nodes.len();
   st.pool_edit_nodes = nodes;
+  st.pool_edit_query.clear();
+  st.pool_edit_testing = false;
   st.dlg = DialogState {
     kind: 7,
     title: if pool_id.is_empty() { "新建代理池".to_string() } else { format!("编辑代理池 · {name0}") },
@@ -8764,9 +9084,15 @@ fn start_pool_test_run(
   }
   {
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.pool_test_text = "正在测速（并探测出口地区 / 时区）…".to_string();
+    // V1.1.14：就地反馈 —— 只在被测的那个池子行内显示「正在测速…」，不再写全局孤立状态行
+    st.pool_test_text.clear();
+    st.pool_testing_id = pool_id.trim().to_string();
+    if !pool_id.trim().is_empty() {
+      st.pool_test_result.insert(pool_id.trim().to_string(), "正在测速…".to_string());
+    }
     if from_editor && st.dlg.kind == 7 {
       st.dlg.hint = "测速中…".to_string();
+      st.pool_edit_testing = true;
     }
   }
   refresh_now(ctx);
@@ -8814,16 +9140,47 @@ fn start_pool_test_run(
               text.push_str(l);
             }
             st.pool_test_text = text;
+            if st.pool_testing_id == pool_id.trim() {
+              st.pool_testing_id.clear();
+            }
+            if from_editor {
+              st.pool_edit_testing = false;
+            }
+            if !pool_id.trim().is_empty() {
+              let short = if let Some(rest) = summary.strip_prefix("测速完成：") {
+                format!("测速完成（{}）", rest)
+              } else {
+                summary.clone()
+              };
+              st.pool_test_result.insert(pool_id.trim().to_string(), short);
+            }
             if from_editor && st.dlg.kind == 7 {
               st.dlg.hint = summary.clone();
               let n_nodes = st.pool_edit_nodes.len().min(st.dlg.items.len());
               for i in 0..n_nodes {
                 let nid = jstr(&st.pool_edit_nodes[i], "id").to_string();
                 if let Some(detail) = sub_map.get(&nid) {
-                  let ty = jstr(&st.pool_edit_nodes[i], "type").to_string();
-                  let ok = arr.iter().any(|r| jstr(r, "nodeId") == nid.as_str() && r.get("ok").and_then(Value::as_bool).unwrap_or(false));
+                  let _ = detail;
+                  let ty = jstr(&st.pool_edit_nodes[i], "type").trim().to_string();
+                  let sep = if ty.is_empty() { "" } else { " · " };
+                  let hit = arr.iter().find(|r| jstr(r, "nodeId") == nid.as_str());
+                  let ok = hit.map(|r| r.get("ok").and_then(Value::as_bool).unwrap_or(false)).unwrap_or(false);
+                  let ms = hit.and_then(|r| r.get("latencyMs").and_then(Value::as_u64)).unwrap_or(0);
                   st.pool_edit_nodes[i]["_ok"] = Value::Bool(ok);
-                  st.dlg.items[i].sub = SharedString::from(if ty.is_empty() { detail.clone() } else { format!("{detail} · {ty}") });
+                  // V1.1.14：结果直接显示在节点行最右侧（绿 142ms / 橙慢节点 / 红 超时），仍保留协议便于搜索过滤
+                  if ok {
+                    st.dlg.items[i].sub = SharedString::from(format!("{ty}{sep}{ms}ms"));
+                    st.dlg.items[i].danger = false;
+                    st.dlg.items[i].color = if ms < 300 {
+                      slint::Color::from_rgb_u8(0x34, 0xc7, 0x59)
+                    } else {
+                      slint::Color::from_rgb_u8(0xff, 0x95, 0x00)
+                    };
+                  } else {
+                    st.dlg.items[i].sub = SharedString::from(format!("{ty}{sep}超时"));
+                    st.dlg.items[i].danger = true;
+                    st.dlg.items[i].color = slint::Color::from_rgb_u8(0xff, 0x3b, 0x30);
+                  }
                 }
               }
             }
@@ -8838,6 +9195,18 @@ fn start_pool_test_run(
           {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.pool_test_text = msg.clone();
+            if st.pool_testing_id == pool_id.trim() {
+              st.pool_testing_id.clear();
+            }
+            if from_editor {
+              st.pool_edit_testing = false;
+            }
+            if !pool_id.trim().is_empty() {
+              st.pool_test_result.insert(
+                pool_id.trim().to_string(),
+                format!("测速失败：{}", msg.chars().take(36).collect::<String>()),
+              );
+            }
             if from_editor && st.dlg.kind == 7 {
               st.dlg.hint = msg.clone();
             }
@@ -9411,6 +9780,42 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       refresh_now(&ctx);
     });
   }
+  {
+    // V1.1.14：+ 快速新建菜单「排序」开关（仅影响 kind==4）
+    let ctx = Arc::clone(ctx);
+    ui.on_menu_sort_toggle(move || {
+      {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.menu_sort_mode = !st.menu_sort_mode;
+      }
+      refresh_now(&ctx);
+    });
+  }
+  {
+    // V1.1.14：+ 快速新建菜单 ↑ / ↓ 排序（即时生效并持久化到 prefs.quick_add_order）
+    let ctx = Arc::clone(ctx);
+    ui.on_menu_move_item(move |value, dir| {
+      let val = value.to_string();
+      {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.menu.kind != 4 {
+          return;
+        }
+        let Some(idx) = st.menu.items.iter().position(|it| it.value.as_str() == val.as_str()) else { return };
+        let target = if dir < 0 {
+          if idx == 0 { return; }
+          idx - 1
+        } else {
+          if idx + 1 >= st.menu.items.len() { return; }
+          idx + 1
+        };
+        st.menu.items.swap(idx, target);
+        st.prefs.quick_add_order = st.menu.items.iter().map(|it| it.value.to_string()).collect();
+        st.prefs_dirty = true;
+      }
+      refresh_now(&ctx);
+    });
+  }
 
   // ---- 舞台 / 分屏格 ----
   {
@@ -9884,6 +10289,110 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   }
   // ===== C-15 代理池编辑器 =====
   {
+    // V1.1.14：编辑代理池节点搜索 / 过滤（只更新显示过滤词）
+    let ctx = Arc::clone(ctx);
+    ui.on_pool_edit_search(move |q| {
+      {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pool_edit_query = q.to_string();
+      }
+      refresh_now(&ctx);
+    });
+  }
+  {
+    // V1.1.14：代理池编辑器「导入文件」—— 原生文件选择框（.yaml/.yml/.txt/.json）→ 读入内容 → 复用现有解析逻辑自动解析节点
+    let ctx = Arc::clone(ctx);
+    ui.on_pool_import_file(move || {
+      let picked = crate::win32_frame::pick_file_path(
+        "导入代理池节点文件（Clash YAML / Base64 订阅 / sing-box JSON / URI 列表）",
+        &[("代理池节点文件", "*.yaml;*.yml;*.txt;*.json;*.conf")],
+      );
+      let Some(path) = picked else { return };
+      let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) => {
+          toast(&ctx, &format!("读取文件失败：{e}"));
+          return;
+        }
+      };
+      if !meta.is_file() {
+        toast(&ctx, "请选择有效的节点文件");
+        return;
+      }
+      if meta.len() > 10 * 1024 * 1024 {
+        toast(&ctx, "文件过大（超过 10 MB），请精简后再导入");
+        return;
+      }
+      let content = match std::fs::read(&path) {
+        Ok(b) => String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').to_string(),
+        Err(e) => {
+          toast(&ctx, &format!("读取文件失败：{e}"));
+          return;
+        }
+      };
+      if content.trim().is_empty() {
+        toast(&ctx, "文件内容为空");
+        return;
+      }
+      // 若当前有搜索过滤词，先记下来（导入后列表会被重置）
+      toast(&ctx, "正在解析导入的节点文件…");
+      let ctx2 = Arc::clone(&ctx);
+      run_cmd(&ctx2, "fetch_subscription_nodes", json!({ "source": content.trim() }), move |ctx, res| match res {
+        Ok(v) => {
+          let mut arr = v
+            .as_array()
+            .cloned()
+            .or_else(|| v.get("nodes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+          for (i, n) in arr.iter_mut().enumerate() {
+            if jstr(n, "id").is_empty() {
+              n["id"] = Value::String(format!("n{i}"));
+            }
+            if jstr(n, "type").is_empty() {
+              n["type"] = Value::String("auto".to_string());
+            }
+            if n.get("enabled").and_then(Value::as_bool).is_none() {
+              n["enabled"] = Value::Bool(true);
+            }
+          }
+          let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+          let n = arr.len();
+          if n == 0 {
+            drop(st);
+            toast(ctx, "未从文件中解析到可用节点（支持 Clash YAML / Base64 订阅 / sing-box JSON / URI 列表）");
+            refresh_now(ctx);
+            return;
+          }
+          st.pool_edit_nodes = arr.clone();
+          st.dlg.items = arr
+            .iter()
+            .enumerate()
+            .map(|(i, d)| DlgItem {
+              id: SharedString::from(i.to_string()),
+              label: SharedString::from(format!("{}. {}", i + 1, jstr(d, "name"))),
+              sub: SharedString::from(jstr(d, "type").to_string()),
+              glyph: SharedString::default(),
+              color: slint::Color::from_rgb_u8(142, 142, 147),
+              removable: false,
+              checked: d.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+              danger: false,
+              collapsed: false,
+            })
+            .collect();
+          st.dlg.hint = format!("共 {n} 个节点 · 单池运行时最多同时启用前 64 个节点");
+          st.pool_edit_query.clear();
+          drop(st);
+          toast(ctx, &format!("已从文件解析导入 {n} 个节点"));
+          refresh_now(ctx);
+        }
+        Err(e) => {
+          toast(ctx, &format!("解析节点文件失败：{}", e.chars().take(120).collect::<String>()));
+          refresh_now(ctx);
+        }
+      });
+    });
+  }
+  {
     let ctx = Arc::clone(ctx);
     ui.on_pool_field(move |key, val| {
       let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -10257,11 +10766,16 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           run_cmd_snapshot(&ctx, "start_group_new_topic", json!({ "groupId": pid, "keepSharedContext": true }));
         }
         'a' => {
-          if pid == "cue" {
-            run_cmd_snapshot(&ctx, "clear_cue_direct_chat", json!({ "uuid": uuid }));
-          } else {
-            run_cmd_snapshot(&ctx, "clear_direct_chat", json!({ "providerId": pid, "uuid": uuid }));
-          }
+          // V1.1.14：清空记录前二次确认，防误删
+          let what = if pid == "cue" { "Cue 对话记录" } else { "当前单聊记录" };
+          open_confirm(
+            &ctx,
+            "清空记录",
+            &format!("确定清空{}吗？清空后本地与协议会话记录将被重置（不会删除远端账号），且无法撤销。", what),
+            "清空记录",
+            true,
+            DlgAction::DirectClear(pid, uuid),
+          );
         }
         _ => {}
       }
@@ -10299,6 +10813,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
                   color: slint::Color::default(),
                   sub: SharedString::from(if jb(a, "isManus") { "Manus".to_string() } else if jb(a, "isCustom") { "自定义".to_string() } else { String::new() }),
                   separator: false,
+                  icon: SharedString::default(),
                 }
               })
               .collect()
@@ -10325,6 +10840,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         color: slint::Color::default(),
         sub: SharedString::from(sub.to_string()),
         separator: false,
+        icon: SharedString::default(),
       };
       // V1.1.8：真细线分隔（separator 类型）+ 文案精简利落 + 去掉挤爆左字的右侧长副文 + 宽菜单（标题左对齐）
       if !items.is_empty() {
@@ -10338,6 +10854,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           color: slint::Color::default(),
           sub: SharedString::default(),
           separator: true,
+          icon: SharedString::default(),
         });
       }
       items.push(mk("同步 Agent", format!("cue:sync:{uuid}"), "", false));
@@ -10398,6 +10915,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               color: slint::Color::default(),
               sub: SharedString::from("群聊".to_string()),
               separator: false,
+              icon: SharedString::default(),
             });
             items.push(MenuItem {
               label: SharedString::from(format!("管理群成员：{name}…")),
@@ -10409,6 +10927,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               color: slint::Color::default(),
               sub: SharedString::from("添加 / 移出成员".to_string()),
               separator: false,
+              icon: SharedString::default(),
             });
           }
         }
@@ -10423,6 +10942,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         color: slint::Color::default(),
         sub: SharedString::from(sub.to_string()),
         separator: false,
+        icon: SharedString::default(),
       };
       if !items.is_empty() {
         items.push(MenuItem {
@@ -10435,6 +10955,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           color: slint::Color::default(),
           sub: SharedString::default(),
           separator: true,
+          icon: SharedString::default(),
         });
       } else {
         items.push(mk("还没有建好的群聊（点下方同步 Agent 与群聊列表拉取）", "noop".into(), "", false));
@@ -10488,6 +11009,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               color: slint::Color::default(),
               sub: SharedString::from("当前"),
               separator: false,
+              icon: SharedString::default(),
             });
           }
           if let Some(topics) = chat.get("archivedTopics").and_then(Value::as_array) {
@@ -10508,6 +11030,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
                 color: slint::Color::default(),
                 sub: SharedString::from(format_conv_time(updated)),
                 separator: false,
+                icon: SharedString::default(),
               });
             }
           }
@@ -10522,6 +11045,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
               color: slint::Color::default(),
               sub: SharedString::from("仅删除本机话题记录"),
               separator: false,
+              icon: SharedString::default(),
             });
           }
         }
@@ -11519,6 +12043,27 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       }
       copy_text(&c);
       toast(&ctx, "已复制验证码");
+    });
+  }
+  {
+    // V1.1.14：MailPage 顶部报错条「复制报错」
+    let ctx = Arc::clone(ctx);
+    ui.on_mail_copy_error(move |text| {
+      let t = if text.trim().is_empty() {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.mail_accounts
+          .iter()
+          .find(|a| a.id == st.mail_active)
+          .map(|a| a.last_error.clone())
+          .unwrap_or_default()
+      } else {
+        text.to_string()
+      };
+      if t.trim().is_empty() {
+        return;
+      }
+      copy_text(&t);
+      toast(&ctx, "已复制报错信息");
     });
   }
   {
@@ -12767,21 +13312,37 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           st.af_test_tz.clear();
           st.af_test_region.clear();
         }
+        "pool-toggle" => {
+          // V1.1.14：单个代理池下拉框展开 / 收起
+          st.af_pool_open = !st.af_pool_open;
+        }
         "pool-id" => {
-          let next = if st.af_pool_id == v { String::new() } else { v };
-          // V1.1.8：换池/清池必须清空旧节点与搜索词，避免带着上一池的节点保存
+          // V1.1.14：下拉选择某个池 → 立即切出对应订阅节点列表并收起下拉；
+          // 若切回「原本绑定的池」则恢复原选中节点，否则清空旧节点与搜索词（摘要条仍显示原绑定，避免误以为已换）
+          let next = v;
           if st.af_pool_id != next {
-            st.af_pool_node.clear();
             st.af_node_query.clear();
+            if !st.af_pool_bound_id.is_empty() && st.af_pool_bound_id == next {
+              st.af_pool_node = st.af_pool_bound_node.clone();
+            } else {
+              st.af_pool_node.clear();
+            }
           }
           st.af_pool_id = next;
+          st.af_pool_open = false;
           st.af_status.clear();
           st.af_test_tz.clear();
           st.af_test_region.clear();
         }
         "node-query" => st.af_node_query = v,
         "pool-node" => {
-          st.af_pool_node = v;
+          st.af_pool_node = v.clone();
+          st.af_pool_open = false;
+          // 用户真正点选了节点 → 更新「当前绑定」摘要（自动轮询 id 为空也视为一次明确选择）
+          let snap_now = st.snapshot.clone().unwrap_or(Value::Null);
+          st.af_pool_bound = pool_binding_summary(&snap_now, &st.af_pool_id, &v);
+          st.af_pool_bound_id = st.af_pool_id.clone();
+          st.af_pool_bound_node = v;
           st.af_status.clear();
           st.af_test_tz.clear();
           st.af_test_region.clear();
@@ -12855,6 +13416,7 @@ fn menu_item(label: &str, value: &str, glyph: &str, danger: bool) -> MenuItem {
     color: slint::Color::default(),
     sub: SharedString::default(),
     separator: false,
+    icon: SharedString::default(),
   }
 }
 
@@ -12869,15 +13431,22 @@ fn menu_item_sub(label: &str, value: &str, sub: &str, checked: bool, disabled: b
     color: slint::Color::default(),
     sub: SharedString::from(sub.to_string()),
     separator: false,
+    icon: SharedString::default(),
   }
 }
 
 fn open_quick_add_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
   let mut items: Vec<MenuItem> = Vec::new();
-  // V1.1.9：不再叫「内置隔离邮箱」—— 直接按邮箱类型新增（复用统一账号弹窗流程）
-  items.push(menu_item("新增 Outlook 邮箱", "qa:mail-outlook", "\u{E715}", false));
-  items.push(menu_item("新增 Gmail 邮箱", "qa:mail-gmail", "\u{E715}", false));
-  items.push(menu_item("发起多 AI 群聊", "qa:new-group", "\u{E716}", false));
+  // V1.1.14：顺序调整 —— 「发起多 AI 群聊」置顶，其后是 Outlook / Gmail 邮箱入口；均带官方图标
+  let mut grp = menu_item("发起多 AI 群聊", "qa:new-group", "\u{E716}", false);
+  grp.icon = SharedString::from("group");
+  items.push(grp);
+  let mut mo = menu_item("新增 Outlook 邮箱", "qa:mail-outlook", "", false);
+  mo.icon = SharedString::from("outlook");
+  items.push(mo);
+  let mut mg = menu_item("新增 Gmail 邮箱", "qa:mail-gmail", "", false);
+  mg.icon = SharedString::from("gmail");
+  items.push(mg);
   let (providers, hidden): (Vec<(String, String)>, HashSet<String>) = {
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(snap) = st.snapshot.as_ref() else { return };
@@ -12909,11 +13478,36 @@ fn open_quick_add_menu(ctx: &Arc<AppCtx>, x: f32, y: f32) {
     if !seen_ids.insert(pid.to_lowercase()) || !seen_names.insert(name.trim().to_lowercase()) {
       continue;
     }
-    items.push(menu_item(&format!("新增 {name} 账号"), &format!("qa:add:{pid}"), "\u{E710}", false));
+    // V1.1.14：区分「邮箱」与「网页账号」，避免「新增 Outlook 邮箱 / 新增 Outlook 账号」混淆
+    let display_name = if pid.eq_ignore_ascii_case("outlook") {
+      "Outlook 网页".to_string()
+    } else if pid.eq_ignore_ascii_case("google") || name.eq_ignore_ascii_case("Google") {
+      "Google 网页".to_string()
+    } else {
+      name
+    };
+    let mut item = menu_item(&format!("新增 {display_name} 账号"), &format!("qa:add:{pid}"), "\u{E710}", false);
+    item.icon = SharedString::from(pid.clone());
+    items.push(item);
   }
   items.push(menu_item("新增自定义平台…", "qa:custom-provider", "\u{E710}", false));
   items.push(menu_item("管理账号与平台…", "qa:manage", "\u{E713}", false));
   let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+  // V1.1.14：按用户持久化顺序重排（未记录过的项保持默认相对顺序排在后面）
+  let order = st.prefs.quick_add_order.clone();
+  if !order.is_empty() {
+    let mut indexed: Vec<(usize, usize, MenuItem)> = items
+      .into_iter()
+      .enumerate()
+      .map(|(i, it)| {
+        let pos = order.iter().position(|v| v == it.value.as_str()).unwrap_or(usize::MAX / 2 + i);
+        (pos, i, it)
+      })
+      .collect();
+    indexed.sort_by_key(|(pos, i, _)| (*pos, *i));
+    items = indexed.into_iter().map(|(_, _, it)| it).collect();
+  }
+  st.menu_sort_mode = false;
   st.menu = MenuState {
     kind: 4,
     x,
@@ -13224,11 +13818,15 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
               run_cmd_snapshot(ctx, "start_group_new_topic", json!({ "groupId": pid, "keepSharedContext": true }));
             }
             'a' => {
-              if pid == "cue" {
-                run_cmd_snapshot(ctx, "clear_cue_direct_chat", json!({ "uuid": uuid }));
-              } else {
-                run_cmd_snapshot(ctx, "clear_direct_chat", json!({ "providerId": pid, "uuid": uuid }));
-              }
+              let what = if pid == "cue" { "Cue 对话记录" } else { "当前单聊记录" };
+              open_confirm(
+                ctx,
+                "清空记录",
+                &format!("确定清空{}吗？清空后本地与协议会话记录将被重置（不会删除远端账号），且无法撤销。", what),
+                "清空记录",
+                true,
+                DlgAction::DirectClear(pid, uuid),
+              );
             }
             _ => {}
           }
@@ -14442,6 +15040,14 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
     DlgAction::GroupClear(gid) => {
       close_dlg(ctx);
       run_cmd_snapshot(ctx, "clear_group_messages", json!({ "group_id": gid }));
+    }
+    DlgAction::DirectClear(pid, uuid) => {
+      close_dlg(ctx);
+      if pid == "cue" {
+        run_cmd_snapshot(ctx, "clear_cue_direct_chat", json!({ "uuid": uuid }));
+      } else {
+        run_cmd_snapshot(ctx, "clear_direct_chat", json!({ "providerId": pid, "uuid": uuid }));
+      }
     }
     DlgAction::TopicDelete(pid, uuid, tid) => {
       close_dlg(ctx);
@@ -16518,54 +17124,6 @@ fn sync_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   let flags = sync_flags_of(st, snap);
   let sel_count: i32 = (0..10).map(|i| ((flags >> i) & 1) as i32).sum();
 
-  // ===== 面板 1：Cloudflare Worker 实时同步（V1.1.12 对齐 v39.7.5：全部收归本栏目内）=====
-  // 展开后顺序：① 小绿点同步状态 → ② 核心同步锁定行（账号 · 代理 · 群聊）→ ③ 2×5 同步内容勾选格
-  r.push(srow_g("cf", 0, "hdr_cf", "Cloudflare Worker 实时同步", "", "", false, false));
-  let cf_state = format!(
-    "{} · {} · 房间 {} · 上次同步 {}",
-    if enabled { "已开启" } else { "未开启" },
-    if connected { "已连接（实时推送中）" } else if enabled { "等待连接" } else { "未连接" },
-    if jstr(&cf, "roomId").is_empty() { "—" } else { jstr(&cf, "roomId") },
-    {
-      let ts = cf.get("lastSyncAtMs").and_then(Value::as_u64).unwrap_or(0);
-      if ts > 0 { format_conv_time(ts) } else { "—".to_string() }
-    }
-  );
-  r.push(srow_g("cf", 31, "cf_state", "", "", &cf_state, enabled && connected, false));
-  r.push(srow_g(
-    "cf",
-    9,
-    "cf_core_locked",
-    "核心同步（账号 · 代理 · 群聊）",
-    "账号与登录态（Cookie）· 代理与代理池配置 · 群聊名单与配置 —— 默认开启，不可关闭",
-    "已开启",
-    true,
-    false,
-  ));
-  r.push(srow_g(
-    "cf",
-    24,
-    "cf_grid",
-    &format!("同步内容 · 已选 {sel_count}/10 项（推送 / 拉取共用，取消勾选绝不删除本机数据）"),
-    "",
-    "",
-    false,
-    false,
-  ));
-  let err = jstr(&cf, "lastError");
-  if !err.is_empty() {
-    r.push(srow_g("cf", 1, "", "", &format!("最近错误：{err}"), "", false, false));
-  }
-  r.push(srow_g("cf", 1, "", "", "填 Worker 地址 + 房间加密口令：内容 AES-256-GCM 加密后按 2MB 分段实时互通，Windows 与手机填同一个口令即可。", "", false, false));
-  r.push(srow_g("cf", 5, "cf_url", "Worker 地址", "", st.setup_inputs.get("cf_url").map(|s| s.as_str()).unwrap_or(""), false, false));
-  r.push(srow_g("cf", 5, "cf_pass", "房间加密口令", "", st.setup_inputs.get("cf_pass").map(|s| s.as_str()).unwrap_or(""), false, false));
-  r.push(srow_g("cf", 7, "cf_start", if enabled { "保存并重连" } else { "开启实时同步" }, "", "", false, false));
-  r.push(srow_g("cf", 4, "cf_stop", "停止实时同步", "", "", false, !enabled));
-  r.push(srow_g("cf", 4, "cf_now", "立即同步", "", "", false, false));
-  r.push(srow_g("cf", 4, "cf_meta", "刷新云端占用", "", "", false, false));
-  r.push(srow_g("cf", 4, "cf_est", "预估各类体积", "", "", false, false));
-  r.push(srow_g("cf", 6, "cf_clear", "清空云端房间数据（只清云端密文，本机不受影响）", "", "", false, false));
-
   // ===== 面板 2：Google Drive 同步 =====
   r.push(srow_g("gdrive", 0, "hdr_gdrive", "Google Drive 同步", "", "", false, false));
   let gd_status = format!(
@@ -16920,7 +17478,6 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   // V1.1.8：「新建代理池」挪到列表最上面（紧凑横栏 [名称][订阅链接(可选)][+ 新建] + 全部健康检查），去掉底部大蓝条与多余「应用」；
   //         每个代理池 = 单行紧凑条（左 名称 + 灰字 节点数 · 订阅状态 ｜ 右 [测速][节点][编辑][导入][删除] 同行）
   let pools = snap.get("proxyPools").and_then(Value::as_array).cloned().unwrap_or_default();
-  r.push(srow_g("proxy", 0, "grp_proxy_list", &format!("代理池（{} 个）", pools.len()), "", "", false, false));
   let pool_name_in = st.setup_inputs.get("pool_name").cloned().unwrap_or_default();
   let pool_sub_in = st.setup_inputs.get("pool_sub").cloned().unwrap_or_default();
   r.push(srow_g("proxy", 25, "pool_new", "", &pool_sub_in, &pool_name_in, false, false));
@@ -16935,9 +17492,6 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
     let status = if sub.is_empty() { "未配置订阅".to_string() } else { "已配置订阅".to_string() };
     r.push(srow_g("proxy", 19, &pid, name.as_str(), &status, &format!("{nodes} 节点"), false, false));
     let _ = tz;
-  }
-  if !st.pool_test_text.trim().is_empty() {
-    r.push(srow_g("proxy", 1, "pool_test_text", "", st.pool_test_text.as_str(), "", false, false));
   }
   if let Some(hr) = st.setup_inputs.get("health_result") {
     r.push(srow_g("proxy", 1, "health_result", "", "", hr.as_str(), false, false));
@@ -16975,8 +17529,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.13", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.13 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.14", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.14 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
@@ -17106,7 +17660,8 @@ fn build_round3_models(st: &AppState) -> R3Models {
     Vec::new()
   } else {
     let sec = active_section_id(st, true);
-    shape_setup_rows(sync_rows(st, &snap), &sec, st, false)
+    // V1.1.14：同步页所有折叠栏目（Google Drive / 本地备份 / 允许补回）也默认收起
+    shape_setup_rows(sync_rows(st, &snap), &sec, st, true)
   };
   let settings_rows_v = if snap.is_null() {
     Vec::new()
@@ -17811,14 +18366,51 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       let ctx2 = Arc::clone(ctx);
       run_cmd(&ctx2, "cf_sync_room_meta", json!({}), move |ctx, res| match res {
         Ok(v) => {
+          let total = v.get("totalBytes").and_then(Value::as_u64).unwrap_or(0);
+          let chunks = v
+            .get("chunkCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(v.get("chunks").and_then(Value::as_u64).unwrap_or(0));
+          let gen = v.get("generation").and_then(Value::as_u64).unwrap_or(0);
+          let dev = jstr(&v, "deviceName").trim().to_string();
+          let plat = jstr(&v, "platform").trim().to_string();
+          let updated_raw = v.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+          let updated_ms = if updated_raw > 0 && updated_raw < 10_000_000_000 { updated_raw * 1000 } else { updated_raw };
+          let mut dev_time = String::new();
+          if !dev.is_empty() {
+            dev_time.push_str(&dev);
+          }
+          if !plat.is_empty() {
+            if !dev_time.is_empty() {
+              dev_time.push_str(" · ");
+            }
+            dev_time.push_str(&plat);
+          }
+          if updated_ms > 0 {
+            if !dev_time.is_empty() {
+              dev_time.push_str(" · ");
+            }
+            dev_time.push_str(&fmt_cf_ts(updated_ms));
+          }
+          if dev_time.is_empty() {
+            dev_time = "-".to_string();
+          }
+          {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cf_ui_meta_total = format_bytes(total);
+            st.cf_ui_meta_chunks = format!("{} 块", chunks);
+            st.cf_ui_meta_generation = if gen > 0 { format!("#{gen}") } else { "-".to_string() };
+            st.cf_ui_meta_device_time = dev_time;
+          }
           let text = format!(
             "云端占用：{} · 总量 {} · {} 块 · 代号 #{}",
             if jb(&v, "hasSnapshot") { "有快照" } else { "暂无快照" },
-            format_bytes(v.get("totalBytes").and_then(Value::as_u64).unwrap_or(0)),
-            v.get("chunkCount").and_then(Value::as_u64).unwrap_or(v.get("chunks").and_then(Value::as_u64).unwrap_or(0)),
-            v.get("generation").and_then(Value::as_u64).unwrap_or(0)
+            format_bytes(total),
+            chunks,
+            gen
           );
           set_setup_status(ctx, &text);
+          refresh_now(ctx);
         }
         Err(e) => set_setup_status(ctx, &format!("读取云端占用失败：{e}")),
       });
@@ -17829,11 +18421,24 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       run_cmd(&ctx2, "cf_sync_estimate_sizes", json!({}), move |ctx, res| match res {
         Ok(v) => {
           let total = v.get("totalBytes").and_then(Value::as_u64).unwrap_or(0);
+          let mut labels: Vec<String> = Vec::with_capacity(10);
+          for key in [
+            "chatText", "mediaImage", "mediaVideo", "mediaAudio", "mediaWord", "mediaPpt",
+            "mediaExcel", "mediaPdf", "mediaArchive", "mediaOther",
+          ] {
+            let b = v.get(key).and_then(Value::as_u64).unwrap_or(0);
+            labels.push(if b > 0 { format_bytes(b) } else { String::new() });
+          }
+          {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cf_ui_est_labels = labels;
+          }
           let summary: String = v
             .as_object()
             .map(|o| o.iter().filter(|(_, val)| val.is_number()).take(4).map(|(k, val)| format!("{k}={val}")).collect::<Vec<_>>().join(" · "))
             .unwrap_or_default();
           set_setup_status(ctx, &format!("体积预估：合计约 {}（{summary}）", format_bytes(total)));
+          refresh_now(ctx);
         }
         Err(e) => set_setup_status(ctx, &format!("体积预估失败：{e}")),
       });
