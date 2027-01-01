@@ -12,7 +12,7 @@ on:
       - native-slint-win
     paths:
       - 'crates/**'
-      - ''
+      - '.github/workflows/native-slint.yml'
 
 permissions:
   contents: write
