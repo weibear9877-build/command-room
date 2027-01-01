@@ -34,6 +34,9 @@ struct HarkMsgState {
   first_seen_order: u64,
   /// V1.1.4：从 Hark 消息帧解析出的真实创建时间（毫秒，0 = 未知）。
   created_at_ms: u64,
+  /// V1.1.13：panel_add / panel_update / tool_use_add / tool_use_update 等非审批卡片
+  /// （折叠步骤卡 / 多层黑卡 / 代码块卡）渲染出的可读文本，按卡片键去重挂载到对应助手消息。
+  panel_cards: Vec<(String, String)>,
 }
 
 fn allocate_hark_seen_order(messages: &HashMap<String, HarkMsgState>, id: &str) -> u64 {
@@ -831,6 +834,7 @@ fn upsert_hark_approval_state(
       pending_approval: Some(req),
       first_seen_order: seen_order,
       created_at_ms: 0,
+      panel_cards: Vec::new(),
     },
   );
 }
@@ -912,6 +916,7 @@ fn apply_hark_frame_val_with_ctx(
                     pending_approval: None,
                     first_seen_order: seen_order,
                     created_at_ms: 0,
+                    panel_cards: Vec::new(),
                   },
                 );
               }
@@ -1009,6 +1014,9 @@ fn apply_hark_frame_val_with_ctx(
                   messages.remove(&k);
                 }
               }
+              // V1.1.13：非审批卡片（折叠步骤白卡 / 多层黑卡 / 代码块卡）不再直接丢弃——
+              // 抽出标题 + 步骤 + 代码块，按卡片键去重挂载到对应助手消息，防止落回「收到，主人」。
+              apply_hark_panel_card_patch(p, messages);
             }
           }
           _ => {}
@@ -1044,68 +1052,563 @@ fn is_hark_assistant_role(role: &str) -> bool {
   matches!(r.as_str(), "assistant" | "ai" | "model" | "bot" | "agent")
 }
 
-/// v40（第 2 回合）：Hark 消息正文宽松抽取。
-/// - 字符串直接返回；
-/// - 数组（文本块 / parts / content blocks）：逐块抽取、按序换行去重拼接；
-/// - 对象：优先 text / content / value / body / message，再退 parts / segments / blocks / data；
-/// - 顶层依次查 content / text / message / body / parts / blocks。
-/// 仅用于把「真实存在的回复正文」读出来，不臆造任何字段。
-fn hark_extract_message_text(m: &Value) -> String {
-  fn from_val(v: &Value, depth: u8) -> String {
-    if depth == 0 {
-      return String::new();
-    }
-    match v {
-      Value::String(s) => s.clone(),
-      Value::Array(arr) => {
-        let mut parts: Vec<String> = Vec::new();
-        for it in arr {
-          let t = from_val(it, depth - 1);
-          let t = t.trim();
-          if !t.is_empty() && !parts.iter().any(|p| p == t) {
-            parts.push(t.to_string());
-          }
-        }
-        parts.join("\n")
+/// V1.1.13：把代码块渲染成标准 Markdown 三反引号代码块（保留换行与缩进）。
+fn hark_render_fenced_code(raw: &str, lang: &str) -> String {
+  let body = raw.replace("\r\n", "\n").replace('\r', "\n");
+  let body = body.trim_matches('\n');
+  if body.trim().is_empty() {
+    return String::new();
+  }
+  let lang = lang.trim();
+  if lang.is_empty() {
+    format!("```\n{body}\n```")
+  } else {
+    format!("```{lang}\n{body}\n```")
+  }
+}
+
+const HARK_CODE_KEYS: &[&str] = &[
+  "code",
+  "codeBlock",
+  "code_block",
+  "codeBlocks",
+  "code_blocks",
+  "snippet",
+  "command",
+  "shell",
+  "terminal",
+  "pre",
+  "lines",
+];
+
+fn hark_obj_is_code_block(map: &serde_json::Map<String, Value>) -> bool {
+  if HARK_CODE_KEYS
+    .iter()
+    .any(|k| map.get(*k).is_some_and(|v| !v.is_null()))
+  {
+    return true;
+  }
+  map
+    .get("type")
+    .and_then(|v| v.as_str())
+    .map(|t| t.trim().to_ascii_lowercase())
+    .is_some_and(|t| {
+      matches!(
+        t.as_str(),
+        "code"
+          | "codeblock"
+          | "code_block"
+          | "code-block"
+          | "snippet"
+          | "terminal"
+          | "shell"
+          | "command"
+          | "pre"
+      )
+    })
+}
+
+fn hark_code_lang(map: &serde_json::Map<String, Value>) -> String {
+  for k in ["language", "lang", "syntax", "mimeType", "mime_type", "mime"] {
+    if let Some(s) = map.get(k).and_then(|v| v.as_str()) {
+      let s = s.trim();
+      if !s.is_empty() {
+        return s.to_string();
       }
-      Value::Object(map) => {
-        for k in ["text", "content", "value", "body", "message", "delta", "markdown", "caption"] {
-          if let Some(sub) = map.get(k) {
-            let t = from_val(sub, depth - 1);
-            if !t.trim().is_empty() {
-              return t;
-            }
-          }
-        }
-        // V1.1.6：结构化卡片（如「增持结果公告校对意见」嵌套卡）：依次展开 title / description / items / rows / sections 等
-        let mut parts: Vec<String> = Vec::new();
-        for k in [
-          "title", "headline", "subtitle", "description", "summary", "label",
-          "parts", "segments", "blocks", "data", "items", "children", "elements",
-          "sections", "fields", "rows", "cells", "columns", "card", "cards", "richCard", "rich_card", "payload", "metadata", "result", "output",
-        ] {
-          if let Some(sub) = map.get(k) {
-            let t = from_val(sub, depth - 1);
-            let t = t.trim();
-            if !t.is_empty() && !parts.iter().any(|p| p == t) {
-              parts.push(t.to_string());
-            }
-          }
-        }
-        parts.join("\n")
-      }
-      _ => String::new(),
     }
   }
-  for key in ["content", "text", "message", "body", "parts", "blocks", "cards", "card", "richCard", "rich_card", "metadata", "payload"] {
+  String::new()
+}
+
+fn hark_code_raw_from_val(v: &Value, depth: u8) -> Option<String> {
+  if depth == 0 {
+    return None;
+  }
+  match v {
+    Value::String(s) => Some(s.clone()),
+    Value::Number(n) => Some(n.to_string()),
+    Value::Array(arr) => {
+      let parts: Vec<String> = arr
+        .iter()
+        .filter_map(|it| hark_code_raw_from_val(it, depth - 1))
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+      if parts.is_empty() {
+        None
+      } else {
+        Some(parts.join("\n"))
+      }
+    }
+    Value::Object(map) => {
+      for k in [
+        "code", "codeBlock", "code_block", "snippet", "command", "shell", "terminal", "pre",
+        "lines", "text", "content", "value",
+      ] {
+        if let Some(sub) = map.get(k) {
+          if let Some(s) = hark_code_raw_from_val(sub, depth - 1) {
+            if !s.trim().is_empty() {
+              return Some(s);
+            }
+          }
+        }
+      }
+      None
+    }
+    _ => None,
+  }
+}
+
+fn hark_obj_code_raw(map: &serde_json::Map<String, Value>, depth: u8) -> Option<String> {
+  if depth == 0 {
+    return None;
+  }
+  for k in HARK_CODE_KEYS {
+    if let Some(sub) = map.get(*k) {
+      if let Some(s) = hark_code_raw_from_val(sub, depth - 1) {
+        if !s.trim().is_empty() {
+          return Some(s);
+        }
+      }
+    }
+  }
+  None
+}
+
+/// V1.1.13：Hark 卡片/代码块渲染深度（原 4 → 8，防止多层折叠卡片 / 黑卡被截断抽空）。
+const HARK_TEXT_MAX_DEPTH: u8 = 8;
+
+/// V1.1.13：递归抽取 Hark 消息 / 折叠步骤卡片 / 多层黑卡 / 代码块的可读文本。
+/// - 字符串原样返回；数组去重换行拼接；
+/// - 代码块对象（code / codeBlock / snippet / command / shell / terminal / pre / lines 等）
+///   输出标准 Markdown 三反引号代码块（带 language/lang 语言标签，保留换行与缩进）；
+/// - 折叠步骤卡片（steps / substeps / guide / accordion / collapsible / panel / panels / tabs / tab / details / heading）
+///   输出「标题 + 第 1. 2. 3. 步 + 代码块」完整可读文本。
+fn hark_text_from_val(v: &Value, depth: u8) -> String {
+  if depth == 0 {
+    return String::new();
+  }
+  match v {
+    Value::String(s) => s.clone(),
+    Value::Number(n) => n.to_string(),
+    Value::Bool(_) | Value::Null => String::new(),
+    Value::Array(arr) => {
+      let mut parts: Vec<String> = Vec::new();
+      for it in arr {
+        let t = hark_text_from_val(it, depth - 1);
+        let t = t.trim();
+        if !t.is_empty() && !parts.iter().any(|p| p == t) {
+          parts.push(t.to_string());
+        }
+      }
+      parts.join("\n")
+    }
+    Value::Object(map) => {
+      // V1.1.13：代码块 / 终端卡对象 → Markdown 三反引号代码块（可选前置标题）
+      if hark_obj_is_code_block(map) {
+        if let Some(raw) = hark_obj_code_raw(map, depth) {
+          let lang = hark_code_lang(map);
+          let fenced = hark_render_fenced_code(&raw, &lang);
+          if !fenced.trim().is_empty() {
+            let mut lead: Vec<String> = Vec::new();
+            for k in ["title", "heading", "label", "description", "caption"] {
+              if let Some(sub) = map.get(k) {
+                let t = hark_text_from_val(sub, depth - 1);
+                let t = t.trim();
+                if !t.is_empty() && !lead.iter().any(|p| p == t) && t != fenced.trim() {
+                  lead.push(t.to_string());
+                }
+              }
+            }
+            lead.push(fenced);
+            return lead.join("\n");
+          }
+        }
+      }
+      // 1) 主文本字段
+      let mut primary = String::new();
+      for k in ["text", "content", "value", "body", "message", "delta", "markdown", "caption"] {
+        if let Some(sub) = map.get(k) {
+          let t = hark_text_from_val(sub, depth - 1);
+          if !t.trim().is_empty() {
+            primary = t;
+            break;
+          }
+        }
+      }
+      // V1.1.13：折叠步骤卡片常见结构（标题 + 步骤列表 + 代码块）；带这些结构化字段时，
+      // 即使同时存在主文本字段，也把标题/步骤/代码按顺序完整拼上（标题在前、正文其次、结构在后）。
+      let has_structured = [
+        "title",
+        "heading",
+        "headline",
+        "subtitle",
+        "steps",
+        "step",
+        "substeps",
+        "guide",
+        "accordion",
+        "collapsible",
+        "panel",
+        "panels",
+        "tabs",
+        "tab",
+        "details",
+        "code",
+        "codeBlock",
+        "code_block",
+        "codeBlocks",
+        "code_blocks",
+        "snippet",
+        "command",
+        "shell",
+        "terminal",
+        "pre",
+        "lines",
+      ]
+      .iter()
+      .any(|k| map.get(*k).is_some_and(|v| !v.is_null()));
+      if !primary.is_empty() && !has_structured {
+        return primary;
+      }
+      let mut parts: Vec<String> = Vec::new();
+      let push_part = |parts: &mut Vec<String>, t: String| {
+        let t = t.trim();
+        if !t.is_empty() && !parts.iter().any(|p| p == t) {
+          parts.push(t.to_string());
+        }
+      };
+      for k in ["title", "heading", "headline", "subtitle"] {
+        if let Some(sub) = map.get(k) {
+          push_part(&mut parts, hark_text_from_val(sub, depth - 1));
+        }
+      }
+      if !primary.is_empty() {
+        push_part(&mut parts, primary.clone());
+      }
+      for k in [
+        "description",
+        "summary",
+        "label",
+        "steps",
+        "step",
+        "substeps",
+        "guide",
+        "accordion",
+        "collapsible",
+        "panel",
+        "panels",
+        "tabs",
+        "tab",
+        "details",
+        "code",
+        "codeBlock",
+        "code_block",
+        "codeBlocks",
+        "code_blocks",
+        "snippet",
+        "command",
+        "shell",
+        "terminal",
+        "pre",
+        "lines",
+        "parts",
+        "segments",
+        "blocks",
+        "data",
+        "items",
+        "children",
+        "elements",
+        "sections",
+        "fields",
+        "rows",
+        "cells",
+        "columns",
+        "card",
+        "cards",
+        "richCard",
+        "rich_card",
+        "payload",
+        "metadata",
+        "result",
+        "output",
+        "input",
+        "arguments",
+        "args",
+        "params",
+      ] {
+        if let Some(sub) = map.get(k) {
+          let is_code_key = HARK_CODE_KEYS.contains(&k);
+          if is_code_key {
+            if let Value::String(raw) = sub {
+              let lang = hark_code_lang(map);
+              push_part(&mut parts, hark_render_fenced_code(raw, &lang));
+              continue;
+            }
+          }
+          // 步骤类数组：按 1. 2. 3. 编号拼接，读起来像网页端的步骤卡片
+          if matches!(k, "steps" | "step" | "substeps" | "guide" | "accordion" | "collapsible")
+            && matches!(sub, Value::Array(a) if a.len() > 1)
+          {
+            if let Some(arr) = sub.as_array() {
+              let mut numbered: Vec<String> = Vec::new();
+              for (idx, it) in arr.iter().enumerate() {
+                let item = hark_text_from_val(it, depth - 1);
+                let item = item.trim();
+                if item.is_empty() {
+                  continue;
+                }
+                let cont = item.replace('\n', "\n   ");
+                numbered.push(format!("{}. {}", idx + 1, cont));
+              }
+              if !numbered.is_empty() {
+                push_part(&mut parts, numbered.join("\n"));
+              }
+              continue;
+            }
+          }
+          push_part(&mut parts, hark_text_from_val(sub, depth - 1));
+        }
+      }
+      parts.join("\n")
+    }
+  }
+}
+
+/// v40（第 2 回合）：Hark 消息正文宽松抽取。
+/// V1.1.13：补齐折叠步骤卡 / 多层黑卡 / 代码块字段，递归深度 4 → 8。
+fn hark_extract_message_text(m: &Value) -> String {
+  for key in [
+    "content",
+    "text",
+    "message",
+    "body",
+    "parts",
+    "blocks",
+    "cards",
+    "card",
+    "richCard",
+    "rich_card",
+    "metadata",
+    "payload",
+    "steps",
+    "panels",
+    "tabs",
+    "accordion",
+    "collapsible",
+    "details",
+    "guide",
+  ] {
     if let Some(v) = m.get(key) {
-      let t = from_val(v, 4);
+      let t = hark_text_from_val(v, HARK_TEXT_MAX_DEPTH);
       if !t.trim().is_empty() {
         return t;
       }
     }
   }
+  // V1.1.13：顶层对象本身就是卡片 / 代码块结构时兜底整体抽取
+  let t = hark_text_from_val(m, HARK_TEXT_MAX_DEPTH);
+  if !t.trim().is_empty() {
+    return t;
+  }
   String::new()
+}
+
+/// V1.1.13：Hark 消息最终可展示文本 = 主正文 + 已挂载的折叠步骤 / 代码块卡片（自动去重）。
+fn hark_msg_effective_content(m: &HarkMsgState) -> String {
+  let base = m.content.trim();
+  let mut parts: Vec<String> = Vec::new();
+  if !base.is_empty() {
+    parts.push(base.to_string());
+  }
+  for (_, t) in &m.panel_cards {
+    let t = t.trim();
+    if t.is_empty() {
+      continue;
+    }
+    if parts.iter().any(|p| p == t || p.contains(t)) {
+      continue;
+    }
+    // 若新卡片内容更完整并包含旧片段，则替换旧片段
+    parts.retain(|p| !t.contains(p.as_str()));
+    parts.push(t.to_string());
+  }
+  parts.join("\n\n")
+}
+
+/// V1.1.13：panel_add / panel_update / tool_use_add / tool_use_update 中非审批卡片
+/// （折叠步骤白卡 / 多层黑卡 / 独立代码块卡）抽取可读文本，并按卡片键去重挂载到对应助手消息。
+fn apply_hark_panel_card_patch(p: &Value, messages: &mut HashMap<String, HarkMsgState>) {
+  let fields = p.get("fields").filter(|v| v.is_object());
+  let op = p.get("op").and_then(|v| v.as_str()).unwrap_or("panel");
+  const ID_KEYS: &[&str] = &[
+    "panelId",
+    "panel_id",
+    "toolUseId",
+    "tool_use_id",
+    "toolCallId",
+    "tool_call_id",
+    "dispatchId",
+    "dispatch_id",
+    "requestId",
+    "request_id",
+    "messageId",
+    "message_id",
+    "id",
+  ];
+  let from_p = ID_KEYS.iter().find_map(|k| {
+    p.get(*k)
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string)
+  });
+  let from_f = fields.and_then(|f| {
+    ID_KEYS.iter().find_map(|k| {
+      f.get(*k)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    })
+  });
+  let card_id = from_p.or(from_f);
+  // 卡片正文来源：fields 优先，其次 panel / toolUse / value / card / data，最后整个补丁对象
+  let mut text = String::new();
+  let mut src_candidates: Vec<&Value> = Vec::new();
+  if let Some(f) = fields {
+    src_candidates.push(f);
+  }
+  for k in ["panel", "toolUse", "tool_use", "toolCall", "tool_call", "value", "card", "data"] {
+    if let Some(v) = p.get(k) {
+      if v.is_object() || v.is_array() {
+        src_candidates.push(v);
+      }
+    }
+  }
+  src_candidates.push(p);
+  for src in src_candidates {
+    let t = hark_text_from_val(src, HARK_TEXT_MAX_DEPTH);
+    let t = t.trim();
+    if !t.is_empty() {
+      text = t.to_string();
+      break;
+    }
+  }
+  let text = text.trim().to_string();
+  if text.is_empty() {
+    return;
+  }
+  let low = text.to_ascii_lowercase();
+  if matches!(
+    low.as_str(),
+    "running"
+      | "pending"
+      | "completed"
+      | "done"
+      | "failed"
+      | "error"
+      | "cancelled"
+      | "canceled"
+      | "resolved"
+      | "in_progress"
+  ) {
+    return;
+  }
+  let card_key = format!(
+    "{op}:{}",
+    card_id.unwrap_or_else(|| {
+      let mut h: u64 = 1469598103934665603;
+      for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+      }
+      format!("auto-{h:x}")
+    })
+  );
+  let pick = |keys: &[&str]| -> Option<String> {
+    keys.iter()
+      .find_map(|k| {
+        p.get(*k)
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string)
+      })
+      .or_else(|| {
+        fields.and_then(|f| {
+          keys.iter().find_map(|k| {
+            f.get(*k)
+              .and_then(|v| v.as_str())
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .map(str::to_string)
+          })
+        })
+      })
+  };
+  let msg_id_hint = pick(&["messageId", "message_id"]);
+  let dispatch_hint = pick(&["dispatchId", "dispatch_id"]);
+  let mut target_id: Option<String> = msg_id_hint;
+  if target_id.is_none() {
+    if let Some(did) = dispatch_hint.as_deref() {
+      if let Some((id, _)) = messages.iter().find(|(_, m)| {
+        is_hark_assistant_role(&m.role)
+          && m
+            .pending_approval
+            .as_ref()
+            .and_then(|pa| pa.dispatch_id.as_deref())
+            == Some(did)
+      }) {
+        target_id = Some(id.clone());
+      } else {
+        target_id = Some(format!("hark-dispatch-{did}"));
+      }
+    }
+  }
+  if target_id.is_none() {
+    target_id = messages
+      .values()
+      .filter(|m| is_hark_assistant_role(&m.role))
+      .max_by_key(|m| m.first_seen_order)
+      .map(|m| m.id.clone());
+  }
+  let target_id = target_id.unwrap_or_else(|| format!("hark-card-{card_key}"));
+  if !messages.contains_key(&target_id) {
+    let seen_order = allocate_hark_seen_order(messages, &target_id);
+    messages.insert(
+      target_id.clone(),
+      HarkMsgState {
+        id: target_id.clone(),
+        role: "assistant".to_string(),
+        content: String::new(),
+        is_streaming: false,
+        job_status: String::new(),
+        error: None,
+        artifacts: Vec::new(),
+        attachments: Vec::new(),
+        pending_approval: None,
+        first_seen_order: seen_order,
+        created_at_ms: 0,
+        panel_cards: Vec::new(),
+      },
+    );
+  }
+  if let Some(m) = messages.get_mut(&target_id) {
+    let already_in_base = m.content.contains(&text);
+    if already_in_base {
+      return;
+    }
+    if let Some(slot) = m.panel_cards.iter_mut().find(|(k, _)| *k == card_key) {
+      if slot.1 != text {
+        slot.1 = text;
+      }
+      return;
+    }
+    if m.panel_cards.iter().any(|(_, t)| *t == text) {
+      return;
+    }
+    m.panel_cards.push((card_key, text));
+  }
 }
 
 fn upsert_hark_msg_with_ctx(
@@ -1141,6 +1644,11 @@ fn upsert_hark_msg_with_ctx(
   let parsed_created = hark_msg_created_at_ms(m);
   let prev_created = messages.get(id).map(|p| p.created_at_ms).unwrap_or(0);
   let created_at_ms = if parsed_created > 0 { parsed_created } else { prev_created };
+  // V1.1.13：同一消息再次 upsert 时保留已挂载的折叠步骤 / 代码块卡片，绝不丢卡片也不重复插
+  let prev_panel_cards = messages
+    .get(id)
+    .map(|p| p.panel_cards.clone())
+    .unwrap_or_default();
   messages.insert(
     id.to_string(),
     HarkMsgState {
@@ -1155,6 +1663,7 @@ fn upsert_hark_msg_with_ctx(
       pending_approval,
       first_seen_order: seen_order,
       created_at_ms,
+      panel_cards: prev_panel_cards,
     },
   );
 }
@@ -1763,7 +2272,7 @@ fn hark_messages_progress_sig(
       format!(
         "{}:{}:{}",
         m.id,
-        m.content.chars().count(),
+        hark_msg_effective_content(m).chars().count(),
         m.artifacts.len() + m.attachments.len()
       )
     })
@@ -1949,7 +2458,7 @@ async fn poll_hark_reply(
     // v39.7.3：本轮已收到非空回复正文（审批恢复时旧正文不算），且连续静默无新文本 / 无状态变化
     // 达到 HARK_SILENT_COMPLETE_SECS → 正常完成并返回 Ok(reply) 落定 Done，不再无限续期 idle_deadline。
     if last_progress_at.elapsed() >= Duration::from_secs(HARK_SILENT_COMPLETE_SECS) {
-      let mut fresh_parts: Vec<&str> = Vec::new();
+      let mut fresh_parts: Vec<String> = Vec::new();
       let mut all_media_items: Vec<Value> = Vec::new();
       for m in messages.values() {
         if before_ids.contains(&m.id) || dynamic_before_ids.contains(&m.id) {
@@ -1958,14 +2467,15 @@ async fn poll_hark_reply(
         if !is_hark_assistant_role(&m.role) {
           continue;
         }
-        let t = m.content.trim();
-        if !t.is_empty() && !fresh_parts.iter().any(|existing| *existing == t) {
+        let eff = hark_msg_effective_content(m);
+        let t = eff.trim();
+        if !t.is_empty() && !fresh_parts.iter().any(|existing| existing == t) {
           if let Some(pt) = pre_texts.as_ref() {
             if pt.get(&m.id).is_some_and(|old| old.trim() == t) {
               continue;
             }
           }
-          fresh_parts.push(t);
+          fresh_parts.push(t.to_string());
           all_media_items.extend(m.artifacts.iter().cloned());
           all_media_items.extend(m.attachments.iter().cloned());
         }
@@ -2095,7 +2605,8 @@ pub async fn fetch_recent_assistant_messages(
     .values()
     .filter(|m| is_hark_assistant_role(&m.role))
     .filter_map(|m| {
-      let t = m.content.trim();
+      let eff = hark_msg_effective_content(m);
+      let t = eff.trim();
       if t.is_empty() {
         None
       } else {
@@ -2520,7 +3031,7 @@ pub async fn resolve_approval_and_resume_with_ignored(
         }
         for (id, m) in &messages {
           if is_hark_assistant_role(&m.role) {
-            pre_texts.insert(id.clone(), m.content.clone());
+            pre_texts.insert(id.clone(), hark_msg_effective_content(m));
           }
           let low = m.job_status.to_ascii_lowercase();
           let is_active = m.is_streaming
@@ -2764,21 +3275,43 @@ fn evaluate_hark_poll_state_inner(
       .then_with(|| a.id.cmp(&b.id))
   });
 
+  let effective_of: HashMap<&str, String> = new_assistant
+    .iter()
+    .map(|m| (m.id.as_str(), hark_msg_effective_content(m)))
+    .collect();
   let combined_text: String = {
-    let mut parts: Vec<&str> = Vec::new();
+    // V1.1.13：叠挂面板卡片后的有效正文；若后一段包含前一段（更完整），替换旧段，严防同一张卡片重复出现
+    let mut parts: Vec<String> = Vec::new();
     for m in &new_assistant {
-      let t = m.content.trim();
-      if !t.is_empty() && !parts.iter().any(|existing| *existing == t) {
-        parts.push(t);
+      let eff = effective_of.get(m.id.as_str()).cloned().unwrap_or_default();
+      let t = eff.trim();
+      if t.is_empty() {
+        continue;
       }
+      if parts.iter().any(|existing| existing == t || existing.contains(t)) {
+        continue;
+      }
+      parts.retain(|existing| !t.contains(existing.as_str()));
+      parts.push(t.to_string());
     }
     parts.join("\n\n")
   };
 
   let best_payload = new_assistant
     .iter()
-    .filter(|m| !m.content.trim().is_empty() || !m.artifacts.is_empty() || !m.attachments.is_empty())
-    .max_by_key(|m| (m.content.len(), m.artifacts.len() + m.attachments.len()));
+    .filter(|m| {
+      !effective_of
+        .get(m.id.as_str())
+        .is_none_or(|t| t.trim().is_empty())
+        || !m.artifacts.is_empty()
+        || !m.attachments.is_empty()
+    })
+    .max_by_key(|m| {
+      (
+        effective_of.get(m.id.as_str()).map(|t| t.len()).unwrap_or(0),
+        m.artifacts.len() + m.attachments.len(),
+      )
+    });
 
   let any_active = new_assistant.iter().any(|m| {
     let low = m.job_status.to_ascii_lowercase();
@@ -2793,7 +3326,11 @@ fn evaluate_hark_poll_state_inner(
     if any_active
       || new_assistant
         .iter()
-        .any(|m| pre_texts.get(&m.id).is_none_or(|old| old != &m.content))
+        .any(|m| {
+          pre_texts
+            .get(&m.id)
+            .is_none_or(|old| old != effective_of.get(m.id.as_str()).map(String::as_str).unwrap_or(""))
+        })
     {
       *saw_change = true;
     }
@@ -2807,7 +3344,9 @@ fn evaluate_hark_poll_state_inner(
       let partial = if !combined_text.is_empty() {
         combined_text.clone()
       } else {
-        best_payload.map(|b| b.content.clone()).unwrap_or_default()
+        best_payload
+          .map(|b| effective_of.get(b.id.as_str()).cloned().unwrap_or_default())
+          .unwrap_or_default()
       };
       return Some(HarkPollDecision::NeedsApproval(partial, req.clone()));
     }
@@ -3272,6 +3811,7 @@ mod tests {
         pending_approval: None,
         first_seen_order: 1,
         created_at_ms: 0,
+        panel_cards: Vec::new(),
       },
     );
     split_msgs.insert(
@@ -3288,6 +3828,7 @@ mod tests {
         pending_approval: None,
         first_seen_order: 2,
         created_at_ms: 0,
+        panel_cards: Vec::new(),
       },
     );
     let mut emitted = String::new();
@@ -3508,6 +4049,7 @@ mod tests {
         pending_approval: None,
         first_seen_order: 1,
         created_at_ms: 0,
+        panel_cards: Vec::new(),
       },
     );
     let mut emitted_pre = String::new();
@@ -3538,6 +4080,7 @@ mod tests {
         pending_approval: None,
         first_seen_order: 2,
         created_at_ms: 0,
+        panel_cards: Vec::new(),
       },
     );
     let res_match_exp = evaluate_hark_poll_state_inner(
@@ -3567,6 +4110,7 @@ mod tests {
         pending_approval: None,
         first_seen_order: 3,
         created_at_ms: 0,
+        panel_cards: Vec::new(),
       },
     );
     let res_multi = evaluate_hark_poll_state_inner(
