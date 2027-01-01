@@ -1897,7 +1897,13 @@ impl SessionManager {
                     .max(base_ts)
                     .max(prev_max_ts.saturating_add(1));
                   msgs.push(GroupChatMessage {
-                    id: format!("cue-{}", bubble.remote_id),
+                    // V1.1.18（B4）：同 id 撞名时加短 uuid 后缀，保证消息 id 唯一。
+                    id: {
+                      let base = format!("cue-{}", bubble.remote_id);
+                      if msgs.iter().any(|m| m.id == base) {
+                        format!("cue-{}-{}", bubble.remote_id, &uuid::Uuid::new_v4().simple().to_string()[..8])
+                      } else { base }
+                    },
                     role: "assistant".to_string(),
                     sender: Some(key.clone()),
                     sender_name: sender_name.unwrap_or_else(|| fallback_name.clone()),
@@ -4068,7 +4074,13 @@ impl SessionManager {
                         .max(bubble_floor_ts)
                         .max(prev_max_ts.saturating_add(1));
                       let extra_msg = GroupChatMessage {
-                        id: format!("cue-{}", bubble.remote_id),
+                        // V1.1.18（B4）：同 id 撞名时加短 uuid 后缀，保证消息 id 唯一。
+                        id: {
+                          let base = format!("cue-{}", bubble.remote_id);
+                          if msgs.iter().any(|m| m.id == base) {
+                            format!("cue-{}-{}", bubble.remote_id, &uuid::Uuid::new_v4().simple().to_string()[..8])
+                          } else { base }
+                        },
                         role: "assistant".to_string(),
                         sender: Some(key.clone()),
                         sender_name: clean_name.unwrap_or_else(|| anchor_fallback_name.clone()),
@@ -6296,11 +6308,20 @@ impl SessionManager {
           .info
           .short_name
       };
+      // V1.1.18（B5）：清空记录时一并收集该会话引用的媒体文件 / URL，稍后删掉本机缓存并拉黑。
+      let mut cleared_media_plan: Option<(Vec<String>, Vec<String>, Option<String>)> = None;
       if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
           && c.account_uuid == uuid
       }) {
+        let (ref_files, ref_urls) = Self::collect_media_refs(&chat.messages);
+        let had_messages = !chat.messages.is_empty();
         Self::archive_current_direct_topic(chat);
+        let archived_tid = if had_messages {
+          chat.archived_topics.first().map(|t| t.id.clone())
+        } else {
+          None
+        };
         chat.active_topic_id = Some(format!("topic-{}", Uuid::new_v4().simple()));
         chat.active_topic_title = None;
         chat.thread_url = None;
@@ -6313,6 +6334,22 @@ impl SessionManager {
           &crate::cache_guard::direct_watermark_key(provider_id.as_str(), &uuid),
           now_ms(),
         );
+        cleared_media_plan = Some((ref_files, ref_urls, archived_tid));
+      }
+      // V1.1.18（B5）：刚归档的那批消息不算「其他引用」——只要文件未被其他会话 / 其他归档话题引用，
+      // 立即删除 media_cache/ 原文件 + thumbs 缩略图，并写入 media_cache_deleted.json 黑名单。
+      if let Some((ref_files, ref_urls, archived_tid)) = cleared_media_plan {
+        if !ref_files.is_empty() || !ref_urls.is_empty() {
+          let skip_topic = archived_tid.as_deref().map(|tid| (uuid.as_str(), tid));
+          Self::purge_cleared_media_refs(
+            &locked.store,
+            &locked.app_data_dir,
+            &ref_files,
+            &ref_urls,
+            None,
+            skip_topic,
+          );
+        }
       }
       if provider_id.is_xiaodou() {
         locked.xiaodou_pending_clear.insert(AccountKey {

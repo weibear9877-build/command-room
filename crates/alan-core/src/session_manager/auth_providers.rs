@@ -1730,7 +1730,19 @@ impl SessionManager {
           } else {
             (raw_ts as i64 + history_offset_ms).max(0) as u64
           };
-          let local_msg_id = format!("cue-{}", m.id);
+          // V1.1.18（B4）：确保每条消息生成唯一 id —— 空远端 id 用 uuid 兑底，
+          // 同 id 已被占用（不同远端事件撞名）时加短 uuid 后缀，绝不产生重复消息 id。
+          let remote_key = m.id.trim().to_string();
+          let local_msg_id = if remote_key.is_empty() {
+            format!("cue-ev-{}", uuid::Uuid::new_v4().hyphenated())
+          } else {
+            let base = format!("cue-{remote_key}");
+            if msgs.iter().any(|lm| lm.id == base) {
+              format!("cue-{remote_key}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+            } else {
+              base
+            }
+          };
           if only_assistant_push
             && m.role == "assistant"
             && !crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty()
@@ -1769,7 +1781,7 @@ impl SessionManager {
             auto_routed_channel: None,
             media,
             pending_approval: None,
-            remote_id: Some(m.id),
+            remote_id: if remote_key.is_empty() { None } else { Some(m.id.clone()) },
             note_actions: Vec::new(),
             reply_to_id: None,
             task: None,

@@ -1686,9 +1686,6 @@ impl SessionManager {
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let pid_str = provider_id.as_str().to_string();
-    let probe_entry_url: String = resolve_provider(&provider_id)
-      .map(|spec| spec.info.entry_url.to_string())
-      .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
     // V1.1.10：出口地区 / 时区探针 —— 成功节点补上 exitIp / exitLocation / timezone，界面展示 JP/US/SG 等地区并联动时区/语言。
     async fn probe_exit_geo(proxy: &str) -> (Option<String>, Option<String>, Option<String>) {
       match tokio::time::timeout(std::time::Duration::from_secs(6), platform::probe_proxy_exit_ip(proxy)).await {
@@ -1777,40 +1774,22 @@ impl SessionManager {
         effective_ipv6,
       )
       .await?;
-      // V1.1.10：对测速成功的订阅节点补探出口地区 / 时区（复用单节点探针，最多 6 路并行，避免拖慢整批）。
-      let node_map: HashMap<String, SubscriptionNode> = sub_nodes.iter().map(|n| (n.id.clone(), n.clone())).collect();
-      let geo_sem = Arc::new(tokio::sync::Semaphore::new(6));
-      let mut geo_tasks = Vec::new();
-      for (node_id, _label, outcome) in &sub_res {
-        if outcome.is_err() {
-          continue;
-        }
-        let Some(node) = node_map.get(node_id).cloned() else { continue };
-        let permit_sem = Arc::clone(&geo_sem);
-        let app_c = app.clone();
-        let entry = probe_entry_url.clone();
-        let tag = format!("节点({})", node.name);
-        let nid = node_id.clone();
-        geo_tasks.push(tokio::spawn(async move {
-          let _permit = permit_sem.acquire_owned().await;
-          let geo = match tokio::time::timeout(
-            std::time::Duration::from_secs(9),
-            crate::singbox_sidecar::probe_subscription_node_temp(&app_c, &node, &entry, bypass_tun, effective_ipv6, &tag),
-          )
-          .await
-          {
-            Ok(Ok(pr)) => Some((pr.exit_ip, pr.exit_location, pr.timezone)),
-            _ => None,
-          };
-          (nid, geo)
-        }));
-      }
-      let mut geo_map: HashMap<String, (Option<String>, Option<String>, Option<String>)> = HashMap::new();
-      for t in geo_tasks {
-        if let Ok((nid, Some(g))) = t.await {
-          geo_map.insert(nid, g);
-        }
-      }
+      // V1.1.18（A2）：出口地区 / 时区补探改为「只起 1 个 sing-box 批量探测」——
+      // 不再每个成功节点单独 spawn 一个 sing-box（之前 40+ 残留进程与整批拖到几十秒的主因）。
+      let node_map: HashMap<String, SubscriptionNode> =
+        sub_nodes.iter().map(|n| (n.id.clone(), n.clone())).collect();
+      let ok_nodes: Vec<&SubscriptionNode> = sub_res
+        .iter()
+        .filter(|(_, _, outcome)| outcome.is_ok())
+        .filter_map(|(node_id, _, _)| node_map.get(node_id))
+        .collect();
+      let mut geo_map = crate::singbox_sidecar::probe_nodes_geo_temp(
+        app,
+        &ok_nodes,
+        bypass_tun,
+        effective_ipv6,
+      )
+      .await;
       for (node_id, label, outcome) in sub_res {
         match outcome {
           Ok((ms, msg)) => {

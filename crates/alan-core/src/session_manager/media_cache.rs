@@ -71,6 +71,9 @@ pub struct MediaCacheFileItem {
 pub(crate) fn media_cache_category_for_ext(ext: &str) -> &'static str {
   match ext.to_ascii_lowercase().as_str() {
     "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "avif" | "heic" | "heif" | "ico" => "image",
+    // V1.1.18（B7）：视频 / 音频分类（对齐协议缓存管理 全部/图片/视频/音频/文档/其他 六个标签）
+    "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "flv" | "wmv" | "ts" | "3gp" => "video",
+    "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma" => "audio",
     "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "markdown" | "csv"
     | "tsv" | "json" | "xml" | "yaml" | "yml" | "log" | "html" | "htm" | "css" | "sql" | "sh"
     | "toml" | "ini" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" => "document",
@@ -232,7 +235,7 @@ impl SessionManager {
   ) -> Result<Vec<MediaCacheFileItem>, String> {
     let dir = Self::resolve_media_cache_dir(app_data_dir);
     let want = match filter.as_deref().map(str::trim).unwrap_or("all") {
-      "image" | "document" | "other" => filter.as_deref().map(str::trim).unwrap_or("all"),
+      "image" | "video" | "audio" | "document" | "other" => filter.as_deref().map(str::trim).unwrap_or("all"),
       _ => "all",
     };
     let mut items: Vec<MediaCacheFileItem> = Vec::new();
@@ -367,6 +370,169 @@ impl SessionManager {
       }
     }
     hits
+  }
+
+  /// V1.1.18（B6）：图片按内容 SHA-256 去重命名 —— 字节完全相同（哪怕换了带签名的 URL）只存一份。
+  /// 返回 (文件名, 是否新写入)。
+  fn write_content_addressed_image(
+    cache_dir: &std::path::Path,
+    bytes: &[u8],
+    ext: &str,
+  ) -> Option<(String, bool)> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+    let name = format!("img-{}.{}", &hex[..32], ext);
+    let path = cache_dir.join(&name);
+    if path.is_file() {
+      if let Ok(md) = std::fs::metadata(&path) {
+        if md.len() as usize == bytes.len() {
+          return Some((name, false));
+        }
+      }
+    }
+    if std::fs::write(&path, bytes).is_ok() {
+      Some((name, true))
+    } else {
+      None
+    }
+  }
+
+  /// V1.1.18（B5）：收集一批消息引用的媒体本机文件名（local_path 的 basename）与远端 URL。
+  pub(super) fn collect_media_refs(msgs: &[crate::storage::GroupChatMessage]) -> (Vec<String>, Vec<String>) {
+    let mut files: Vec<String> = Vec::new();
+    let mut urls: Vec<String> = Vec::new();
+    for m in msgs {
+      for md in &m.media {
+        if let Some(lp) = md.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+          let base = std::path::Path::new(lp)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| lp.to_string());
+          if !base.is_empty() && !files.iter().any(|x| x == &base) {
+            files.push(base);
+          }
+        }
+        let u = md.url.trim();
+        if (u.starts_with("http://") || u.starts_with("https://")) && !urls.iter().any(|x| x == u) {
+          urls.push(u.to_string());
+        }
+      }
+    }
+    (files, urls)
+  }
+
+  /// V1.1.18（B5）：「清空记录」时彻底清理该会话引用的本机媒体缓存 ——
+  /// 只删「未被其他任何会话 / 归档引用」的文件；同时删除 media_cache/ 原文件 + 对应 thumbs/ 缩略图；
+  /// 并把删掉的文件名与 URL 写入 media_cache_deleted.json 黑名单（轮询 / 同步绝不拉回）。
+  pub(super) fn purge_cleared_media_refs(
+    store: &crate::storage::AccountsStoreFile,
+    app_data_dir: &std::path::Path,
+    files: &[String],
+    urls: &[String],
+    skip_group_id: Option<&str>,
+    skip_cue_topic: Option<(&str, &str)>,
+  ) -> usize {
+    use std::collections::HashSet;
+    if files.is_empty() && urls.is_empty() {
+      return 0;
+    }
+    let mut still_files: HashSet<String> = HashSet::new();
+    let mut still_urls: HashSet<String> = HashSet::new();
+    let mut scan = |msgs: &[crate::storage::GroupChatMessage]| {
+      for m in msgs {
+        for md in &m.media {
+          if let Some(lp) = md.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let base = std::path::Path::new(lp)
+              .file_name()
+              .map(|s| s.to_string_lossy().to_string())
+              .unwrap_or_else(|| lp.to_string());
+            if !base.is_empty() {
+              still_files.insert(base);
+            }
+          }
+          let u = md.url.trim();
+          if !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")) {
+            still_urls.insert(u.to_string());
+          }
+        }
+      }
+    };
+    for g in &store.group_chats {
+      if Some(g.id.as_str()) == skip_group_id {
+        continue;
+      }
+      scan(&g.messages);
+    }
+    for dc in &store.cue_direct_chats {
+      let skip_acc = skip_cue_topic.is_some_and(|(u, _)| u == dc.account_uuid);
+      if !skip_acc {
+        scan(&dc.messages);
+      }
+      for t in &dc.archived_topics {
+        if skip_acc && skip_cue_topic.is_some_and(|(_, tid)| tid == t.id) {
+          continue;
+        }
+        scan(&t.messages);
+      }
+    }
+    let dir = Self::resolve_media_cache_dir(app_data_dir);
+    let thumbs = app_data_dir.join("media_cache").join("thumbs");
+    let mut deleted_files: Vec<String> = Vec::new();
+    let mut deleted_urls: Vec<String> = Vec::new();
+    for f in files {
+      if still_files.contains(f) {
+        continue;
+      }
+      let path = dir.join(f);
+      let mut touched = false;
+      if path.is_file() {
+        let _ = std::fs::remove_file(&path);
+        touched = true;
+        if let Some(tp) = Self::thumb_path_for_media_file(&dir, &thumbs, f) {
+          if tp.is_file() {
+            let _ = std::fs::remove_file(&tp);
+          }
+        }
+      }
+      let _ = touched;
+      deleted_files.push(f.clone());
+    }
+    for u in urls {
+      if !still_urls.contains(u) {
+        deleted_urls.push(u.clone());
+      }
+    }
+    if !deleted_files.is_empty() || !deleted_urls.is_empty() {
+      crate::cache_guard::add_media_blacklist(app_data_dir, &deleted_files, &deleted_urls);
+    }
+    deleted_files.len()
+  }
+
+  /// V1.1.18（B5）：按与前端缩略图缓存完全相同的规则（文件名 + mtime 秒 + 大小 + 360 边长）
+  /// 推出 thumbs/t<hash>.jpg 路径，以便清空记录时一并删除对应缩略图。
+  fn thumb_path_for_media_file(
+    dir: &std::path::Path,
+    thumbs_dir: &std::path::Path,
+    fname: &str,
+  ) -> Option<std::path::PathBuf> {
+    let p = dir.join(fname);
+    let md = std::fs::metadata(&p).ok()?;
+    if !md.is_file() {
+      return None;
+    }
+    let mtime = md
+      .modified()
+      .ok()
+      .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+      .map(|d| d.as_secs())
+      .unwrap_or(0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(fname, &mut hasher);
+    std::hash::Hash::hash(&mtime, &mut hasher);
+    std::hash::Hash::hash(&md.len(), &mut hasher);
+    std::hash::Hash::hash(&360u32, &mut hasher);
+    Some(thumbs_dir.join(format!("t{:x}.jpg", std::hash::Hasher::finish(&hasher))))
   }
 
   /// v33.2：删除协议缓存中勾选的若干文件。
@@ -580,12 +746,26 @@ impl SessionManager {
         .ok_or_else(|| "拉取失败：文件过大或读取失败".to_string())?;
     }
     let ext = Self::safe_media_cache_ext(mime.as_deref(), filename_hint.as_deref(), &raw_url);
-    let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
     let app_data_dir = self.app_data_dir().await;
     let cache_dir = Self::resolve_media_cache_dir(&app_data_dir);
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("创建媒体缓存目录失败: {e}"))?;
-    let path = cache_dir.join(&cache_name);
-    std::fs::write(&path, &bytes).map_err(|e| format!("写入媒体缓存失败: {e}"))?;
+    // V1.1.18（B6）：图片按内容 SHA-256 去重命名（同一张图换签名 URL 也只存一份）。
+    let is_image = crate::protocol_client::classify_media_kind(
+      &raw_url,
+      mime.as_deref(),
+      filename_hint.as_deref(),
+    ) == "image";
+    let cache_name = if is_image {
+      match Self::write_content_addressed_image(&cache_dir, &bytes, ext) {
+        Some((name, _)) => name,
+        None => return Err("写入媒体缓存失败".to_string()),
+      }
+    } else {
+      let name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+      std::fs::write(cache_dir.join(&name), &bytes)
+        .map_err(|e| format!("写入媒体缓存失败: {e}"))?;
+      name
+    };
     Self::prune_media_cache_for(&app_data_dir, &cache_dir);
     // v38（H2）：新文件已写入但可能触发了裁剪——清空存在性缓存让下次快照重新校验。
     self.refresh_media_cache_caches(None).await;
@@ -914,8 +1094,17 @@ impl SessionManager {
                   .unwrap_or_else(|| "file.bin".to_string());
                 let kind = crate::protocol_client::classify_media_kind("", None, Some(&file_name));
                 let ext = Self::safe_media_cache_ext(None, Some(&file_name), "");
-                let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
-                if std::fs::write(cache_dir.join(&cache_name), &bytes).is_ok() {
+                // V1.1.18（B6）：图片按内容 SHA-256 去重命名。
+                let cache_write_ok = if kind == "image" {
+                  match Self::write_content_addressed_image(&cache_dir, &bytes, ext) {
+                    Some((name, _)) => Some(name),
+                    None => None,
+                  }
+                } else {
+                  let name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+                  if std::fs::write(cache_dir.join(&name), &bytes).is_ok() { Some(name) } else { None }
+                };
+                if let Some(cache_name) = cache_write_ok {
                   seen_paths.insert(canonical);
                   let resolved_mime = Self::mime_from_cache_filename(&cache_name).to_string();
                   let text_preview =
@@ -1249,9 +1438,16 @@ impl SessionManager {
           item.name.as_deref(),
           &trimmed_url,
         );
-        let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
-        let cache_path = cache_dir.join(&cache_name);
-        if std::fs::write(&cache_path, &bytes).is_ok() {
+        // V1.1.18（B6）：图片按内容 SHA-256 去重命名（同一张图换签名 URL 也只存一份）。
+        let cache_name_opt = if item.kind == "image"
+          || crate::protocol_client::classify_media_kind(&trimmed_url, fetched_mime.as_deref(), item.name.as_deref()) == "image"
+        {
+          Self::write_content_addressed_image(&cache_dir, &bytes, ext).map(|(n, _)| n)
+        } else {
+          let name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+          if std::fs::write(cache_dir.join(&name), &bytes).is_ok() { Some(name) } else { None }
+        };
+        if let Some(cache_name) = cache_name_opt {
           wrote_file = true;
           item.local_path = Some(cache_name);
           item.size_bytes = Some(bytes.len() as u64);
@@ -1368,9 +1564,20 @@ impl SessionManager {
         .decode(att.data_base64.trim())
         .map_err(|e| format!("解析上传附件「{}」失败: {e}", att.name))?;
       let ext = Self::safe_media_cache_ext(mime_opt, Some(&att.name), &att.name);
-      let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
-      let cache_path = cache_dir.join(&cache_name);
-      std::fs::write(&cache_path, &bytes).map_err(|e| format!("缓存上传附件「{}」失败: {e}", att.name))?;
+      // V1.1.18（B6）：图片按内容 SHA-256 去重命名。
+      let is_img = crate::protocol_client::classify_media_kind("", mime_opt, Some(&att.name)) == "image";
+      let cache_name = if is_img {
+        match Self::write_content_addressed_image(&cache_dir, &bytes, ext) {
+          Some((name, _)) => name,
+          None => return Err(format!("缓存上传附件「{}」失败", att.name)),
+        }
+      } else {
+        let name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+        let cache_path = cache_dir.join(&name);
+        std::fs::write(&cache_path, &bytes)
+          .map_err(|e| format!("缓存上传附件「{}」失败: {e}", att.name))?;
+        name
+      };
       let text_preview = att
         .extracted_text
         .as_deref()
@@ -2960,7 +3167,13 @@ impl SessionManager {
                         let last_ts = g.messages.iter().map(|lm| lm.created_at_ms).max().unwrap_or(0);
                         let created_at_ms = m.created_at_ms.max(last_ts.saturating_add(1));
                         g.messages.push(GroupChatMessage {
-                          id: format!("cue-grp-{}", m.id),
+                          // V1.1.18（B4）：同 id 撞名时加短 uuid 后缀，保证消息 id 唯一。
+                          id: {
+                            let base = format!("cue-grp-{}", m.id);
+                            if g.messages.iter().any(|gm| gm.id == base) {
+                              format!("cue-grp-{}-{}", m.id, &uuid::Uuid::new_v4().simple().to_string()[..8])
+                            } else { base }
+                          },
                           role: "assistant".to_string(),
                           sender: Some(member_key.clone()),
                           sender_name: alias,

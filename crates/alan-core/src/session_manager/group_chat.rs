@@ -1456,8 +1456,7 @@ impl SessionManager {
     if let Err(err) = locked.persist_metadata() {
       locked.store.group_chats[idx].messages = prev;
       return Err(err);
-    }
-    if let Ok(mut map) = self.group_webview_interactions.lock() {
+    }    if let Ok(mut map) = self.group_webview_interactions.lock() {
       for m in &prev {
         map.remove(&m.id);
       }
@@ -1474,6 +1473,19 @@ impl SessionManager {
       &crate::cache_guard::group_watermark_key(&group_id),
       now_ms(),
     );
+    // V1.1.18（B5）：清空记录时彻底清理该群引用的本机媒体 —— 未被其他会话 / 归档引用的文件
+    // 立即删 media_cache/ 原文件 + thumbs/ 缩略图，并写入 media_cache_deleted.json 黑名单。
+    let (ref_files, ref_urls) = Self::collect_media_refs(&prev);
+    if !ref_files.is_empty() || !ref_urls.is_empty() {
+      Self::purge_cleared_media_refs(
+        &locked.store,
+        &locked.app_data_dir,
+        &ref_files,
+        &ref_urls,
+        Some(group_id.as_str()),
+        None,
+      );
+    }
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
     self.cancel_group_cue_watchers_for_group(&group_id);
