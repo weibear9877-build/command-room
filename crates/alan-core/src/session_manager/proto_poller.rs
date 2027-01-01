@@ -831,7 +831,16 @@ impl SessionManager {
       match crate::protocol_cue::fetch_session_messages(proxy_url, cookie_header, thread_url).await {
         ProtocolOutcome::Ok((_, _, msgs, _)) => {
           for m in msgs {
-            if m.content.trim().is_empty() {
+            // V1.1.15：Cue 可能先发文字、再单独补发一张纯图片消息（content 为空、只有 attachments）。
+            // 以前这里 `content.is_empty() → continue` 且 `media: Vec::new()` 把补发的图片整条扔掉；
+            // 现在先用 Cue 自己的附件转换（与首轮拉取同一套：鉴权 Cookie 只发给 Cue 域 / 图片内联成 data URL），
+            // 纯图消息照常保留并带入候选，随后由统一的媒体缓存落盘。
+            let media = if m.attachments.is_empty() {
+              Vec::new()
+            } else {
+              crate::protocol_cue::convert_attachments_to_media(proxy_url, cookie_header, &m.content, m.attachments.clone()).await
+            };
+            if m.content.trim().is_empty() && media.is_empty() {
               continue;
             }
             if m.created_at_ms > 0 && m.created_at_ms.saturating_add(3_000) < since_ms {
@@ -841,7 +850,7 @@ impl SessionManager {
               remote_id: Some(m.id),
               role: if m.role == "user" { "user".to_string() } else { "assistant".to_string() },
               text: m.content,
-              media: Vec::new(),
+              media,
               created_ms: m.created_at_ms,
             });
           }
