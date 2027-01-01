@@ -170,6 +170,8 @@ pub(super) struct PullStats {
   pub added_user: usize,
   pub added_assistant: usize,
   pub rate_limited: bool,
+  /// V1.1.13：Muse 429 冷却剩余秒数（>0 时气泡/提示直接给友好冷却倒计时）
+  pub rate_limit_wait_secs: u64,
   pub failed: bool,
   pub chat_alive: bool,
   pub user_newer_after_anchor: bool,
@@ -376,6 +378,27 @@ impl SessionManager {
       return PullStats::dead();
     }
 
+    // V1.1.13：Muse 发消息优先，后台轮询/自动补拉让路——
+    // 同账号正在发送/等待回复，或处于 429 冷却期时，后台主动轮询与自动补拉直接静默跳过，绝不抢隧道、不撞网关。
+    if key.provider_id.is_muse() {
+      if let Some(secs) = crate::protocol_muse::muse_cooldown_remaining_secs(&cookie_header) {
+        if matches!(reason, PullReason::Manual | PullReason::Interrupted) {
+          return PullStats {
+            rate_limited: true,
+            rate_limit_wait_secs: secs,
+            chat_alive: true,
+            ..PullStats::default()
+          };
+        }
+        return PullStats::skip();
+      }
+      if matches!(reason, PullReason::Followup | PullReason::Proactive)
+        && crate::protocol_muse::muse_account_busy(&cookie_header)
+      {
+        return PullStats::skip();
+      }
+    }
+
     // 3) 统一远端拉取（每轮只发这一份请求）
     // 时间线硬约束：所有远端拉取窗口绝不超过最近 3 天（72 小时）
     let floor_ms = now_ms().saturating_sub(3 * 24 * 3600 * 1000);
@@ -406,6 +429,11 @@ impl SessionManager {
       book.backoff_until_ms = now_ms().saturating_add(wait_ms);
       return PullStats {
         rate_limited,
+        rate_limit_wait_secs: if rate_limited && key.provider_id.is_muse() {
+          crate::protocol_muse::muse_cooldown_remaining_secs(&cookie_header).unwrap_or(0)
+        } else {
+          0
+        },
         failed: true,
         ..PullStats::default()
       };
@@ -929,6 +957,10 @@ impl SessionManager {
       tokio::time::sleep(tokio::time::Duration::from_secs(8)).await;
       loop {
         tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+        // V1.1.13：每拍回收闲置超过 150 秒（或总存活超 10 分钟）的 Muse 单账号 Noise WS 活连接，自动关闭释放
+        // （当前屏幕可见槽位里正在展示的 Muse 账号持续保活，不回收；约每 45 秒做一次轻量心跳检查）
+        crate::protocol_muse::reap_muse_ws_pool();
+        crate::protocol_muse::heartbeat_onscreen_muse_pool().await;
         proto_poll_scheduler_tick(&mgr, &app).await;
       }
     });
@@ -1218,6 +1250,10 @@ impl SessionManager {
       if cookie.trim().is_empty() && !base.provider_id.is_dot() {
         continue;
       }
+      // V1.1.13：该 Muse 成员正处于 429 冷却期或正在发消息/等回复时，本轮静默跳过不抢隧道
+      if base.provider_id.is_muse() && crate::protocol_muse::muse_background_blocked(&cookie) {
+        continue;
+      }
       let dot_meta = if base.provider_id.is_dot() {
         crate::protocol_dot::extract_dot_room_id_from_thread_url(Some(thread_url.as_str())).map(|rid| {
           crate::protocol_dot::DotFollowupMeta {
@@ -1440,17 +1476,21 @@ pub(crate) async fn refresh_group_chat_incremental_cmd(
     "skipped": stats.skipped,
     "chatAlive": stats.chat_alive,
     "message": if stats.skipped {
-      "正在同步中或刚刚已同步过，请稍后再试"
+      "正在同步中或刚刚已同步过，请稍后再试".to_string()
     } else if stats.rate_limited {
-      "对方接口限流（HTTP 429），已自动退避，请稍后再试"
+      if stats.rate_limit_wait_secs > 0 {
+        format!("Muse 限流冷却中（约 {} 秒后可重试）", stats.rate_limit_wait_secs)
+      } else {
+        "对方接口限流（HTTP 429），已自动退避，请稍后再试".to_string()
+      }
     } else if stats.failed && added == 0 {
-      "拉取失败（登录态或网络异常），请检查账号状态后重试"
+      "拉取失败（登录态或网络异常），请检查账号状态后重试".to_string()
     } else if added > 0 {
-      "已同步，新增消息"
+      "已同步，新增消息".to_string()
     } else if !stats.chat_alive {
-      "未找到该群聊"
+      "未找到该群聊".to_string()
     } else {
-      "已与网页端同步，无新消息"
+      "已与网页端同步，无新消息".to_string()
     },
   }))
 }
@@ -1484,17 +1524,21 @@ pub(crate) async fn refresh_direct_chat_incremental_cmd(
     "skipped": stats.skipped,
     "chatAlive": stats.chat_alive,
     "message": if stats.skipped {
-      "正在同步中或刚刚已同步过，请稍后再试"
+      "正在同步中或刚刚已同步过，请稍后再试".to_string()
     } else if stats.rate_limited {
-      "对方接口限流（HTTP 429），已自动退避，请稍后再试"
+      if stats.rate_limit_wait_secs > 0 {
+        format!("Muse 限流冷却中（约 {} 秒后可重试）", stats.rate_limit_wait_secs)
+      } else {
+        "对方接口限流（HTTP 429），已自动退避，请稍后再试".to_string()
+      }
     } else if stats.failed && added == 0 {
-      "拉取失败（登录态或网络异常），请检查账号状态后重试"
+      "拉取失败（登录态或网络异常），请检查账号状态后重试".to_string()
     } else if added > 0 {
-      "已同步，新增消息"
+      "已同步，新增消息".to_string()
     } else if !stats.chat_alive {
-      "未找到对应会话或账号未登录"
+      "未找到对应会话或账号未登录".to_string()
     } else {
-      "已与网页端同步，无新消息"
+      "已与网页端同步，无新消息".to_string()
     },
   }))
 }
@@ -1513,4 +1557,33 @@ pub(crate) async fn save_protocol_poll_settings_cmd(
     .persist()
     .map_err(|e| format!("保存主动轮询设置失败：{e}"))?;
   Ok(serde_json::json!({ "enabled": enabled, "intervalSecs": interval }))
+}
+
+/// V1.1.13 追加（1:1 复刻真网页版 Muse）：同步「当前屏幕可见槽位里正在展示的 Muse 账号」——
+/// 这些账号的 Noise WS 复用通道持续保活不回收（切走/关闭/不在屏幕立即恢复 150s 空闲回收）。
+pub(crate) async fn set_onscreen_muse_accounts_cmd(
+  mgr: &Arc<SessionManager>,
+  app: &AppHandle,
+  uuids: Vec<String>,
+) -> Result<serde_json::Value, String> {
+  let mut tags: Vec<String> = Vec::new();
+  for uuid in uuids.into_iter().take(8) {
+    let clean = normalize_uuid(&uuid).unwrap_or_else(|| uuid.trim().to_string());
+    if clean.is_empty() {
+      continue;
+    }
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: clean,
+    };
+    if let Ok(cookie) = mgr.read_protocol_cookie_header_for_key(app, &key).await {
+      let tag = crate::protocol_muse::muse_cookie_tag(&cookie);
+      if !tag.is_empty() && !tags.contains(&tag) {
+        tags.push(tag);
+      }
+    }
+  }
+  let count = tags.len();
+  crate::protocol_muse::set_onscreen_muse_tags(tags);
+  Ok(serde_json::json!({ "onscreenMuseCount": count }))
 }

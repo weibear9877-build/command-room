@@ -4287,6 +4287,13 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
           // v39.7：若是本机代理端口拒连，明确提示具体端口（内置 sing-box 已尝试唤醒；外部端口如 7897 未开启一目了然）。
           let msg = crate::protocol_client::decorate_local_proxy_refused_message(proxy_url.as_ref(), msg);
+          // V1.1.13：Muse 任何形式的 HTTP 429 统一转成友好中文冷却提示（含剩余秒数），不再只甩冷冰冰的 HTTP 429；
+          // 已有流式正文不覆盖（content 传 None），保留原「重试」按钮。
+          let msg = if key.provider_id.is_muse() {
+            crate::protocol_muse::humanize_muse_error(&cookie_header, msg)
+          } else {
+            msg
+          };
           mgr
             .update_direct_reply(
               &app_handle,
