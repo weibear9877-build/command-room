@@ -228,6 +228,11 @@ pub fn remove_account(id: &str) -> Result<(), String> {
   save_accounts(&list);
   let _ = std::fs::remove_file(cache_path(id));
   let _ = std::fs::remove_file(secrets_dir().join(format!("{id}.bin")));
+  // V1.1.11：与 AI 账号 remove_account 一致——关掉并彻底清理该邮箱的指纹浏览器会话 / Cookie / 独立资料目录，
+  // 避免删除后旧登录态复活或残留孤儿窗口。
+  let key = browser_key_for(id);
+  crate::fp_browser::purge_account_kernel_session(&key);
+  let _ = std::fs::remove_dir_all(profile_dir_for(id));
   Ok(())
 }
 
@@ -271,6 +276,9 @@ pub fn add_account(
   };
   let profile_dir = profile_dir_for(&id);
   let _ = std::fs::create_dir_all(&profile_dir);
+  // V1.1.11：把该邮箱的 FP # 指纹种子写入独立资料目录（与 AI 账号同一套 .fp_seed_override），
+  // 保证「编辑账号 / 复制 FP# / 换新指纹 / 网页状态卡」显示的种子与实际指纹浏览器内核种子 100% 一致。
+  let _ = crate::fp_browser::write_seed_override(&profile_dir, fp_seed);
   let has_proxy = !proxy_url.is_empty();
   let default_alias = if provider == PROVIDER_GMAIL { "Gmail 邮箱".to_string() } else { "Outlook 邮箱".to_string() };
   let acc = MailAccount {
@@ -370,6 +378,102 @@ pub fn set_account_proxy(id: &str, proxy_url: &str) -> Result<(), String> {
   })
   .ok_or_else(|| "账号不存在".to_string())?;
   Ok(())
+}
+
+/// V1.1.11：邮箱「账号设置」（对齐 AI 账号的 AccountModal 编辑）——备注/邮箱地址/代理/代理池/时区/语言/浏览器环境一次性落库。
+pub fn update_account_settings(
+  id: &str,
+  alias: &str,
+  email: &str,
+  proxy_url: &str,
+  proxy_mode: &str,
+  pool_id: &str,
+  pool_node: &str,
+  timezone: &str,
+  lang: &str,
+  browser_env: &str,
+) -> Result<MailAccount, String> {
+  let email_clean = email.trim().to_string();
+  if !email_clean.is_empty() && !email_clean.contains('@') {
+    return Err("请填写完整的邮箱地址".to_string());
+  }
+  let proxy = normalize_proxy(proxy_url)?;
+  let alias_s = alias.trim().to_string();
+  let pm = proxy_mode.trim().to_string();
+  let pid = pool_id.trim().to_string();
+  let pn = pool_node.trim().to_string();
+  let tz = timezone.trim().to_string();
+  let lg = lang.trim().to_string();
+  let env = browser_env.trim().to_string();
+  let updated = update_account(id, move |a| {
+    a.alias = alias_s.clone();
+    if !email_clean.is_empty() {
+      a.email = email_clean.clone();
+    }
+    a.proxy_url = proxy.clone();
+    if !pm.is_empty() {
+      a.proxy_mode = pm.clone();
+    }
+    a.pool_id = pid.clone();
+    a.pool_node = pn.clone();
+    a.timezone = tz.clone();
+    if !lg.is_empty() {
+      a.lang = lg.clone();
+    }
+    if !env.is_empty() {
+      a.browser_env = env.clone();
+    }
+  });
+  let Some(acc) = updated else {
+    return Err("账号不存在".to_string());
+  };
+  Ok(acc)
+}
+
+/// V1.1.11：重命名邮箱账号（只改本机备注名）。
+pub fn rename_account(id: &str, alias: &str) -> Result<MailAccount, String> {
+  let alias_s = alias.trim().to_string();
+  if alias_s.is_empty() {
+    return Err("备注名称不能为空".to_string());
+  }
+  let updated = update_account(id, |a| {
+    a.alias = alias_s.clone();
+  });
+  updated.ok_or_else(|| "账号不存在".to_string())
+}
+
+/// V1.1.11：换新指纹（与 AI 账号 rotate_fp_seed 同一套：关闭该邮箱指纹浏览器窗口 → 清理渲染缓存 → 写新种子）。
+pub fn rotate_account_seed(id: &str) -> Result<u32, String> {
+  let acc = find_account(id).ok_or_else(|| "账号不存在".to_string())?;
+  let key = browser_key_for(id);
+  let profile = account_profile_dir(&acc);
+  let _ = std::fs::create_dir_all(&profile);
+  let new_seed = crate::fp_browser::rotate_seed(&key, &profile)?;
+  let _ = update_account(id, |a| {
+    a.fp_seed = new_seed;
+  });
+  Ok(new_seed)
+}
+
+/// V1.1.11：该邮箱的独立指纹浏览器窗口当前是否在运行。
+pub fn is_web_window_running(id: &str) -> bool {
+  crate::fp_browser::is_running(&browser_key_for(id))
+}
+
+/// V1.1.11：休眠/关闭该邮箱的独立指纹浏览器窗口（Cookie 正常落盘，账号与登录态保留）。
+pub fn sleep_web_window(id: &str) -> Result<bool, String> {
+  crate::fp_browser::sleep_account_sync(&browser_key_for(id))
+}
+
+/// V1.1.11：移除邮箱时一并关掉它正在运行的独立指纹浏览器窗口，避免删除后仍有孤儿窗口。
+pub fn close_web_window(id: &str) {
+  crate::fp_browser::close_account(&browser_key_for(id));
+}
+
+/// V1.1.11：供右键菜单「复制 Cookie」使用——只读返回该邮箱当前登录 Cookie 请求头（不落盘、不展示）。
+pub fn cookie_header_for_copy(id: &str) -> Result<String, String> {
+  let acc = find_account(id).ok_or_else(|| "账号不存在".to_string())?;
+  web_cookie_header(&acc)
 }
 
 // ---------------------------------------------------------------------------
@@ -678,6 +782,7 @@ pub fn add_custom_account(
   };
   let profile_dir = profile_dir_for(&id);
   let _ = std::fs::create_dir_all(&profile_dir);
+  let _ = crate::fp_browser::write_seed_override(&profile_dir, fp_seed);
   let has_proxy = !proxy_url.is_empty();
   let acc = MailAccount {
     id: id.clone(),
@@ -722,7 +827,7 @@ async fn refresh_access_token(acc: &MailAccount) -> Result<String, String> {
   }
   let refresh = sec.refresh_token.trim().to_string();
   if refresh.is_empty() {
-    return Err("尚未完成授权登录（没有 refresh_token），请先点「浏览器授权（OAuth2）」".to_string());
+    return Err("尚未在指纹浏览器中登录，请切到网页模式登录".to_string());
   }
   let client_id = acc.client_id.trim().to_string();
   if client_id.is_empty() {
@@ -1421,15 +1526,657 @@ pub fn extract_code(text: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// V1.1.11：网页 Cookie 协议模式（Outlook OWA / Gmail Web）
+// 当账号既没有 OAuth refresh_token 也没有应用专用密码时，不再直接报「尚未完成授权登录」，
+// 而是纯磁盘只读复用该邮箱独立 Moltskin 指纹浏览器资料目录（account-mail-<id>）里已登录的 Cookie
+// （与 AI 账号同一套零 CDP 磁盘解密链路，绝不拉起 WebView2），直接访问网页接口读取收件 / 正文 / 状态。
+// ---------------------------------------------------------------------------
+const MAIL_ERR_NOT_LOGGED_IN: &str = "尚未在指纹浏览器中登录，请切到网页模式登录";
+const OUTLOOK_WEB_ENTRY: &str = "https://outlook.live.com/mail/0/";
+const GMAIL_WEB_ENTRY: &str = "https://mail.google.com/mail/u/0/";
+
+/// 该邮箱在指纹浏览器里的实例键（与 AI 账号 uuid 同权：mail-<id>）。
+pub fn browser_key_for(id: &str) -> String {
+  format!("mail-{id}")
+}
+
+/// 邮箱网页登录入口（干净入口：Outlook 直接 outlook.live.com/mail/0/，Gmail 直接 mail.google.com/mail/u/0/）。
+pub fn web_entry_url(acc: &MailAccount) -> &'static str {
+  if acc.provider == PROVIDER_GMAIL {
+    GMAIL_WEB_ENTRY
+  } else {
+    OUTLOOK_WEB_ENTRY
+  }
+}
+
+/// 没有任何 OAuth 令牌 / 应用专用密码 → 走网页 Cookie 直读协议。
+fn is_web_cookie_mode(acc: &MailAccount) -> bool {
+  let sec = load_secret(&acc.id);
+  sec.refresh_token.trim().is_empty() && sec.app_password.trim().is_empty()
+}
+
+fn account_profile_dir(acc: &MailAccount) -> PathBuf {
+  if acc.profile_dir.trim().is_empty() {
+    profile_dir_for(&acc.id)
+  } else {
+    PathBuf::from(&acc.profile_dir)
+  }
+}
+
+/// 纯磁盘只读读取该邮箱独立指纹浏览器资料目录（account-mail-<id> 或 profiles/mail-<id>/fp-chromium）里
+/// 已登录 Cookie，按实际要请求的接口 URL 生成 Cookie 请求头。
+fn web_cookie_header(acc: &MailAccount) -> Result<String, String> {
+  let key = browser_key_for(&acc.id);
+  let profile = account_profile_dir(acc);
+  let api_url = if acc.provider == PROVIDER_GMAIL {
+    "https://mail.google.com/mail/u/0/"
+  } else {
+    "https://outlook.live.com/owa/0/service.svc"
+  };
+  match crate::fp_browser::read_login_cookies_from_disk(&profile, &key, "mail", api_url) {
+    Ok((header, _specs, _source)) if !header.trim().is_empty() => Ok(header),
+    Ok(_) => Err(MAIL_ERR_NOT_LOGGED_IN.to_string()),
+    Err(e) => {
+      crate::observability::log_event(
+        "WARN",
+        "mail",
+        &format!("读取邮箱网页 Cookie 失败（{}）：{}", acc.id, e),
+      );
+      Err(MAIL_ERR_NOT_LOGGED_IN.to_string())
+    }
+  }
+}
+
+/// 带 Moltskin 159 Chrome 指纹请求头 + 该邮箱 Cookie 的 reqwest 请求构造器（走该邮箱自己的独立代理）。
+fn web_request(
+  client: &reqwest::Client,
+  method: reqwest::Method,
+  url: &str,
+  cookie: &str,
+) -> reqwest::RequestBuilder {
+  let mut req = client.request(method, url);
+  let headers = crate::fp_browser::protocol_chrome_headers();
+  for (name, value) in headers.iter() {
+    req = req.header(name.clone(), value.clone());
+  }
+  req.header("Cookie", cookie)
+}
+
+fn fnv32_u32(s: &str) -> u32 {
+  let mut h: u32 = 2166136261;
+  for b in s.as_bytes() {
+    h ^= *b as u32;
+    h = h.wrapping_mul(16777619);
+  }
+  h
+}
+
+fn parse_date_ms(text: &str) -> Option<u64> {
+  let t = text.trim();
+  if t.is_empty() {
+    return None;
+  }
+  if let Ok(d) = chrono::DateTime::parse_from_rfc3339(t) {
+    return Some(d.timestamp_millis().max(0) as u64);
+  }
+  for fmt in ["%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%.fZ"] {
+    if let Ok(d) = chrono::NaiveDateTime::parse_from_str(t, fmt) {
+      return Some(d.and_utc().timestamp_millis().max(0) as u64);
+    }
+  }
+  None
+}
+
+fn json_text(v: Option<&serde_json::Value>) -> String {
+  match v {
+    Some(serde_json::Value::String(s)) => s.clone(),
+    Some(serde_json::Value::Number(n)) => n.to_string(),
+    Some(other) if !other.is_null() => other.to_string(),
+    _ => String::new(),
+  }
+}
+
+fn json_path_text(v: &serde_json::Value, path: &[&str]) -> String {
+  let mut cur = v;
+  for key in path {
+    match cur.get(*key) {
+      Some(next) => cur = next,
+      None => return String::new(),
+    }
+  }
+  json_text(Some(cur))
+}
+
+fn outlook_canary_from_cookie(cookie: &str) -> String {
+  for pair in cookie.split(';') {
+    let mut it = pair.splitn(2, '=');
+    let name = it.next().unwrap_or("").trim();
+    let value = it.next().unwrap_or("").trim();
+    if name.eq_ignore_ascii_case("X-OWA-CANARY") && !value.is_empty() {
+      return value.to_string();
+    }
+  }
+  String::new()
+}
+
+fn find_canary_in_json(v: &serde_json::Value) -> String {
+  match v {
+    serde_json::Value::Object(map) => {
+      for (k, val) in map.iter() {
+        if k.eq_ignore_ascii_case("canary") {
+          if let Some(s) = val.as_str() {
+            if !s.trim().is_empty() {
+              return s.trim().to_string();
+            }
+          }
+        }
+      }
+      for (_, val) in map.iter() {
+        let found = find_canary_in_json(val);
+        if !found.is_empty() {
+          return found;
+        }
+      }
+      String::new()
+    }
+    serde_json::Value::Array(arr) => {
+      for item in arr.iter() {
+        let found = find_canary_in_json(item);
+        if !found.is_empty() {
+          return found;
+        }
+      }
+      String::new()
+    }
+    _ => String::new(),
+  }
+}
+
+fn owa_header_json() -> serde_json::Value {
+  serde_json::json!({
+    "__type": "JsonRequestHeaders:#Exchange",
+    "RequestServerVersion": "Exchange2013",
+    "TimeZoneContext": {
+      "__type": "TimeZoneContext:#Exchange",
+      "TimeZoneDefinition": {
+        "__type": "TimeZoneDefinitionType:#Exchange",
+        "Id": "UTC"
+      }
+    }
+  })
+}
+
+async fn outlook_service_call(
+  client: &reqwest::Client,
+  cookie: &str,
+  canary: &str,
+  action: &str,
+  body: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+  let url = format!("https://outlook.live.com/owa/0/service.svc?action={action}&app=Mail&n=0");
+  let req = web_request(client, reqwest::Method::POST, &url, cookie)
+    .header("Action", action)
+    .header("X-OWA-CANARY", canary)
+    .header("X-Requested-With", "XMLHttpRequest")
+    .header("Origin", "https://outlook.live.com")
+    .header("Referer", OUTLOOK_WEB_ENTRY)
+    .header("Content-Type", "application/json; charset=utf-8")
+    .header("Accept", "*/*")
+    .body(body.to_string());
+  let resp = req
+    .send()
+    .await
+    .map_err(|e| format!("Outlook 网页接口请求失败（{action}）：{e}"))?;
+  let status = resp.status();
+  let text = resp.text().await.unwrap_or_default();
+  if !status.is_success() {
+    return Err(format!(
+      "Outlook 网页接口 {action} 返回 HTTP {}：{}",
+      status.as_u16(),
+      text.chars().take(160).collect::<String>()
+    ));
+  }
+  serde_json::from_str::<serde_json::Value>(&text)
+    .map_err(|e| format!("Outlook 网页接口 {action} 响应解析失败：{e}"))
+}
+
+async fn outlook_canary(client: &reqwest::Client, cookie: &str) -> Result<String, String> {
+  let from_cookie = outlook_canary_from_cookie(cookie);
+  if !from_cookie.is_empty() {
+    return Ok(from_cookie);
+  }
+  // Cookie 里没有 X-OWA-CANARY：尝试向 OWA 会话接口索取（部分账号由 GetSessionData 返回 Canary）。
+  let body = serde_json::json!({
+    "__type": "GetSessionDataJsonRequest:#Exchange",
+    "Header": {
+      "__type": "JsonRequestHeaders:#Exchange",
+      "RequestServerVersion": "Exchange2013"
+    },
+    "Body": {
+      "__type": "GetSessionDataRequest:#Exchange"
+    }
+  });
+  if let Ok(v) = outlook_service_call(client, cookie, "", "GetSessionData", &body).await {
+    let found = find_canary_in_json(&v);
+    if !found.is_empty() {
+      return Ok(found);
+    }
+  }
+  Err(
+    "已读取网页登录 Cookie，但缺少 OWA 会话令牌（X-OWA-CANARY，需要在网页端加载一次邮箱）；请切到网页模式打开一次 Outlook 邮箱后重试"
+      .to_string(),
+  )
+}
+
+fn owa_item_to_summary(v: &serde_json::Value) -> Option<MailSummary> {
+  let item_id = json_path_text(v, &["ItemId", "Id"]);
+  if item_id.is_empty() {
+    return None;
+  }
+  let uid = fnv32_u32(&item_id) & 0x7fff_ffff;
+  let subject = json_text(v.get("Subject"));
+  let from_name = {
+    let n = json_path_text(v, &["From", "Mailbox", "Name"]);
+    if n.is_empty() {
+      json_path_text(v, &["Sender", "Mailbox", "Name"])
+    } else {
+      n
+    }
+  };
+  let from_addr = {
+    let a = json_path_text(v, &["From", "Mailbox", "EmailAddress"]);
+    if a.is_empty() {
+      json_path_text(v, &["Sender", "Mailbox", "EmailAddress"])
+    } else {
+      a
+    }
+  };
+  let date_text = {
+    let d = json_text(v.get("DateTimeReceived"));
+    if d.is_empty() {
+      json_text(v.get("DateTimeSent"))
+    } else {
+      d
+    }
+  };
+  let date_ms = parse_date_ms(&date_text).unwrap_or(0);
+  let body_html = {
+    let b = json_path_text(v, &["Body", "Value"]);
+    if b.is_empty() {
+      json_path_text(v, &["UniqueBody", "Value"])
+    } else {
+      b
+    }
+  };
+  let body = tidy_text(&strip_html(&body_html));
+  let code = extract_code(&format!("{subject}\n{body}")).unwrap_or_default();
+  let unread = !v.get("IsRead").and_then(|x| x.as_bool()).unwrap_or(true);
+  Some(MailSummary {
+    uid,
+    from: if from_name.is_empty() { from_addr.clone() } else { from_name },
+    from_addr,
+    subject,
+    date_ms,
+    date_text,
+    body,
+    code,
+    unread,
+    message_id: item_id,
+  })
+}
+
+async fn outlook_web_fetch(acc: &MailAccount, cookie: &str) -> Result<Vec<MailSummary>, String> {
+  let client = http_client(acc, 30)?;
+  let canary = outlook_canary(&client, cookie).await?;
+  let find_body = serde_json::json!({
+    "__type": "FindItemJsonRequest:#Exchange",
+    "Header": owa_header_json(),
+    "Body": {
+      "__type": "FindItemRequest:#Exchange",
+      "ItemShape": {
+        "__type": "ItemResponseShapeType:#Exchange",
+        "BaseShape": "AllProperties",
+        "BodyType": "HTML"
+      },
+      "ParentFolderIds": [
+        { "__type": "DistinguishedFolderIdType:#Exchange", "Id": "inbox" }
+      ],
+      "Traversal": "Shallow",
+      "Paging": {
+        "__type": "IndexedPageViewType:#Exchange",
+        "BasePoint": "Beginning",
+        "Offset": 0,
+        "MaxEntriesReturned": 25
+      },
+      "SortOrder": [
+        {
+          "__type": "FieldOrderType:#Exchange",
+          "Order": "Descending",
+          "FieldURI": {
+            "__type": "PathToUnindexedFieldType:#Exchange",
+            "FieldURI": "item:DateTimeReceived"
+          }
+        }
+      ]
+    }
+  });
+  let resp = outlook_service_call(&client, cookie, &canary, "FindItem", &find_body).await?;
+  let first = resp
+    .pointer("/Body/ResponseMessages/0")
+    .cloned()
+    .unwrap_or(serde_json::Value::Null);
+  let class = json_text(first.get("ResponseClass"));
+  if !class.is_empty() && !class.eq_ignore_ascii_case("Success") {
+    let msg = json_text(first.get("MessageText"));
+    return Err(format!(
+      "Outlook 收件箱读取失败：{}",
+      if msg.is_empty() {
+        first.to_string()
+      } else {
+        msg
+      }
+    ));
+  }
+  let items = first
+    .get("Items")
+    .and_then(|x| x.as_array())
+    .cloned()
+    .unwrap_or_default();
+  let mut out: Vec<MailSummary> = items.iter().filter_map(owa_item_to_summary).collect();
+  // FindItem 少数情况下不带正文：对最新的至多 8 封缺正文邮件逐封 GetItem 补全。
+  let mut fetched_bodies = 0usize;
+  for idx in 0..out.len() {
+    if fetched_bodies >= 8 {
+      break;
+    }
+    if !out[idx].body.trim().is_empty() {
+      continue;
+    }
+    let iid = out[idx].message_id.clone();
+    if iid.is_empty() {
+      continue;
+    }
+    fetched_bodies += 1;
+    let get_body = serde_json::json!({
+      "__type": "GetItemJsonRequest:#Exchange",
+      "Header": owa_header_json(),
+      "Body": {
+        "__type": "GetItemRequest:#Exchange",
+        "ItemShape": {
+          "__type": "ItemResponseShapeType:#Exchange",
+          "BaseShape": "AllProperties",
+          "BodyType": "HTML"
+        },
+        "ItemIds": [ { "__type": "ItemIdType:#Exchange", "Id": iid } ]
+      }
+    });
+    if let Ok(g) = outlook_service_call(&client, cookie, &canary, "GetItem", &get_body).await {
+      if let Some(item) = g.pointer("/Body/ResponseMessages/0/Items/0") {
+        if let Some(full) = owa_item_to_summary(item) {
+          let body = full.body;
+          let code = full.code;
+          out[idx].body = body;
+          out[idx].code = code;
+        }
+      }
+    }
+  }
+  Ok(out)
+}
+
+fn xml_unescape(s: &str) -> String {
+  let mut out = String::with_capacity(s.len());
+  let mut rest = s;
+  while let Some(pos) = rest.find('&') {
+    out.push_str(&rest[..pos]);
+    let after = &rest[pos..];
+    let mut consumed = false;
+    if let Some(end) = after.find(';') {
+      if end > 1 && end <= 12 {
+        let ent = &after[1..end];
+        let decoded: Option<String> = match ent {
+          "amp" => Some("&".to_string()),
+          "lt" => Some("<".to_string()),
+          "gt" => Some(">".to_string()),
+          "quot" => Some("\"".to_string()),
+          "apos" => Some("'".to_string()),
+          _ => {
+            if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+              u32::from_str_radix(hex, 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+            } else if let Some(dec) = ent.strip_prefix('#') {
+              dec.parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+            } else {
+              None
+            }
+          }
+        };
+        if let Some(d) = decoded {
+          out.push_str(&d);
+          rest = &after[end + 1..];
+          consumed = true;
+        }
+      }
+    }
+    if !consumed {
+      out.push('&');
+      rest = &after[1..];
+    }
+  }
+  out.push_str(rest);
+  out
+}
+
+fn xml_tag_text(block: &str, tag: &str) -> String {
+  let open = format!("<{tag}");
+  let close = format!("</{tag}>");
+  let Some(s) = block.find(&open) else {
+    return String::new();
+  };
+  let Some(gt) = block[s..].find('>') else {
+    return String::new();
+  };
+  let body_start = s + gt + 1;
+  let Some(e) = block[body_start..].find(&close) else {
+    return String::new();
+  };
+  xml_unescape(block[body_start..body_start + e].trim())
+}
+
+async fn gmail_web_fetch(acc: &MailAccount, cookie: &str) -> Result<Vec<MailSummary>, String> {
+  let client = http_client(acc, 30)?;
+  let url = "https://mail.google.com/mail/u/0/feed/atom/";
+  let resp = web_request(&client, reqwest::Method::GET, url, cookie)
+    .header("Accept", "application/atom+xml,application/xml;q=0.9,*/*;q=0.8")
+    .send()
+    .await
+    .map_err(|e| format!("Gmail 网页接口请求失败：{e}"))?;
+  let status = resp.status();
+  let text = resp.text().await.unwrap_or_default();
+  if !status.is_success() {
+    return Err(format!(
+      "Gmail 网页接口返回 HTTP {}（需要 Gmail 网页端会话 / 反爬令牌）；请切到网页模式查看，或改用 Gmail 应用专用密码 / OAuth2 授权",
+      status.as_u16()
+    ));
+  }
+  if !text.contains("<feed") && !text.contains("<entry") {
+    return Err(
+      "Gmail 网页接口返回了非 Atom 内容（登录态可能已失效）；请切到网页模式重新登录，或改用 Gmail 应用专用密码 / OAuth2 授权"
+        .to_string(),
+    );
+  }
+  let mut out: Vec<MailSummary> = Vec::new();
+  for block in text.split("<entry").skip(1) {
+    let id = xml_tag_text(block, "id");
+    let subject = xml_tag_text(block, "title");
+    if id.is_empty() && subject.is_empty() {
+      continue;
+    }
+    let uid = fnv32_u32(if id.is_empty() { subject.as_str() } else { id.as_str() }) & 0x7fff_ffff;
+    let from_name = xml_tag_text(block, "name");
+    let from_addr = xml_tag_text(block, "email");
+    let modified = xml_tag_text(block, "modified");
+    let issued = xml_tag_text(block, "issued");
+    let date_raw = if modified.is_empty() { issued } else { modified };
+    let date_ms = parse_date_ms(&date_raw).unwrap_or(0);
+    let summary = xml_tag_text(block, "summary");
+    let body = tidy_text(&strip_html(&summary));
+    let code = extract_code(&format!("{subject}\n{body}")).unwrap_or_default();
+    out.push(MailSummary {
+      uid,
+      from: if from_name.is_empty() { from_addr.clone() } else { from_name },
+      from_addr,
+      subject,
+      date_ms,
+      date_text: date_raw,
+      body,
+      code,
+      unread: false,
+      message_id: id,
+    });
+  }
+  Ok(out)
+}
+
+async fn fetch_summaries_web(acc: &MailAccount, _only_new: bool) -> Result<Vec<MailSummary>, String> {
+  let header = web_cookie_header(acc)?;
+  let fetched = if acc.provider == PROVIDER_GMAIL {
+    gmail_web_fetch(acc, &header).await?
+  } else {
+    outlook_web_fetch(acc, &header).await?
+  };
+  let cached = load_cache(&acc.id);
+  let mut merged: BTreeMap<u32, MailSummary> = BTreeMap::new();
+  for m in fetched {
+    merged.insert(m.uid, m);
+  }
+  for m in cached {
+    merged.entry(m.uid).or_insert(m);
+  }
+  let mut list: Vec<MailSummary> = merged.into_values().collect();
+  list.sort_by(|a, b| b.date_ms.cmp(&a.date_ms).then_with(|| b.uid.cmp(&a.uid)));
+  list.truncate(CACHE_MAX);
+  save_cache(&acc.id, &list);
+  Ok(list)
+}
+
+fn html_escape(s: &str) -> String {
+  s.replace('&', "&amp;")
+    .replace('<', "&lt;")
+    .replace('>', "&gt;")
+    .replace('\n', "<br>")
+}
+
+async fn send_mail_web(
+  acc: &MailAccount,
+  to_addr: &str,
+  subject: &str,
+  body: &str,
+  in_reply_to: Option<&str>,
+) -> Result<(), String> {
+  if acc.provider != PROVIDER_OUTLOOK {
+    return Err(
+      "当前是网页 Cookie 模式：Gmail 网页版发信需要 Gmail 内部反爬令牌，暂不能直接发送；请在网页模式内发信，或改用 Gmail 应用专用密码 / OAuth2 授权"
+        .to_string(),
+    );
+  }
+  let cookie = web_cookie_header(acc)?;
+  let client = http_client(acc, 30)?;
+  let canary = outlook_canary(&client, &cookie).await?;
+  let mut msg = serde_json::json!({
+    "__type": "MessageType:#Exchange",
+    "ItemClass": "IPM.Note",
+    "Subject": subject,
+    "Body": {
+      "__type": "BodyContentType:#Exchange",
+      "BodyType": "HTML",
+      "Value": html_escape(body)
+    },
+    "ToRecipients": [
+      { "__type": "Mailbox:#Exchange", "EmailAddress": to_addr, "Name": to_addr }
+    ]
+  });
+  if let Some(parent) = in_reply_to.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(obj) = msg.as_object_mut() {
+      obj.insert("InReplyTo".to_string(), serde_json::Value::String(parent.to_string()));
+      obj.insert("References".to_string(), serde_json::Value::String(parent.to_string()));
+    }
+  }
+  let create_body = serde_json::json!({
+    "__type": "CreateItemJsonRequest:#Exchange",
+    "Header": owa_header_json(),
+    "Body": {
+      "__type": "CreateItemRequest:#Exchange",
+      "Items": [ msg ],
+      "SavedItemFolderId": {
+        "__type": "TargetFolderIdType:#Exchange",
+        "BaseFolderId": { "__type": "DistinguishedFolderIdType:#Exchange", "Id": "sentitems" }
+      }
+    }
+  });
+  let created = outlook_service_call(&client, &cookie, &canary, "CreateItem", &create_body).await?;
+  let item_id = created
+    .pointer("/Body/ResponseMessages/0/Items/0/ItemId/Id")
+    .and_then(|x| x.as_str())
+    .unwrap_or("")
+    .to_string();
+  if item_id.is_empty() {
+    let msg_text = created
+      .pointer("/Body/ResponseMessages/0/MessageText")
+      .and_then(|x| x.as_str())
+      .unwrap_or("未返回 ItemId");
+    return Err(format!("Outlook 网页发信（CreateItem）失败：{msg_text}"));
+  }
+  let send_body = serde_json::json!({
+    "__type": "SendItemJsonRequest:#Exchange",
+    "Header": owa_header_json(),
+    "Body": {
+      "__type": "SendItemRequest:#Exchange",
+      "ItemIds": [ { "__type": "ItemIdType:#Exchange", "Id": item_id } ],
+      "SaveItemToFolder": true
+    }
+  });
+  let sent = outlook_service_call(&client, &cookie, &canary, "SendItem", &send_body).await?;
+  let class = sent
+    .pointer("/Body/ResponseMessages/0/ResponseClass")
+    .and_then(|x| x.as_str())
+    .unwrap_or("");
+  if class.eq_ignore_ascii_case("Error") {
+    let msg_text = sent
+      .pointer("/Body/ResponseMessages/0/MessageText")
+      .and_then(|x| x.as_str())
+      .unwrap_or("未知错误");
+    return Err(format!("Outlook 网页发信失败：{msg_text}"));
+  }
+  Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // 连接测试 + 收信
 // ---------------------------------------------------------------------------
 pub async fn test_imap(acc: &MailAccount) -> Result<(), String> {
+  if is_web_cookie_mode(acc) {
+    let header = web_cookie_header(acc)?;
+    return if acc.provider == PROVIDER_GMAIL {
+      gmail_web_fetch(acc, &header).await.map(|_| ())
+    } else {
+      outlook_web_fetch(acc, &header).await.map(|_| ())
+    };
+  }
   let mut imap = Imap::open(acc).await?;
   let _ = imap.cmd("LOGOUT").await;
   Ok(())
 }
 
 async fn fetch_summaries(acc: &MailAccount, only_new: bool) -> Result<Vec<MailSummary>, String> {
+  if is_web_cookie_mode(acc) {
+    return fetch_summaries_web(acc, only_new).await;
+  }
   let mut imap = Imap::open(acc).await?;
   let cached = load_cache(&acc.id);
   let cached_max = cached.iter().map(|m| m.uid).max().unwrap_or(0);
@@ -1584,6 +2331,9 @@ pub async fn send_mail(
   let to_addr = to.trim().to_string();
   if to_addr.is_empty() || !to_addr.contains('@') {
     return Err("请填写收件人邮箱地址".to_string());
+  }
+  if is_web_cookie_mode(&acc) {
+    return send_mail_web(&acc, &to_addr, subject, body, in_reply_to).await;
   }
   let cfg = server_cfg(&acc);
   let tcp = open_tcp(&acc, &cfg.smtp_host, cfg.smtp_port).await?;
@@ -1789,20 +2539,53 @@ pub fn pool_local_proxy_for_node(pool_id: &str, node_id: &str) -> Option<String>
     .map(|n| n.url.to_string())
 }
 
-/// V1.1.10：统一新增邮箱后自动拉起该邮箱专属 Moltskin 独立指纹浏览器窗口，打开 Outlook / Gmail 网页登录页，
-/// 用户登录后 Cookie 自动持久化在该邮箱独立资料目录（account-mail-<id>），与所有 AI 账号完全同一套指纹隔离。
-pub fn open_web_login_window(account_id: &str) -> Result<bool, String> {
+/// V1.1.11：拉起该邮箱专属 Moltskin 独立指纹浏览器窗口，打开干净的 Outlook / Gmail 网页入口，
+/// 与所有 AI 账号（Hark / Muse / …）走完全同一条拉起链路 `fp_browser::launch_account_page`：
+/// 同一套独立资料目录 / FP# 种子 / 代理（含绕过 TUN 参数与本地端口就绪等待）/ TZ 时区 / `--lang` /
+/// 手机环境 / 统一窗口大小与多窗阶梯错开（native_window_placement）/ 界面样式偏好；
+/// 窗口已在运行 → 直接置顶（与 AI 账号「打开 / 置顶浏览器窗口」一致，不重建、不丢登录态）。
+/// 入口 URL：Outlook 直接用 https://outlook.live.com/mail/0/（不再走 login.live.com 旧 401 地址），
+/// Gmail 直接用 https://mail.google.com/mail/u/0/。Cookie 持久化在该邮箱独立资料目录。
+pub async fn open_web_login_window(account_id: &str) -> Result<bool, String> {
   let acc = find_account(account_id).ok_or_else(|| "邮箱账号不存在".to_string())?;
-  let url = if acc.provider == PROVIDER_GMAIL {
-    "https://accounts.google.com/ServiceLogin?service=mail&continue=https%3A%2F%2Fmail.google.com%2Fmail%2F"
-  } else {
-    "https://login.live.com/login.srf?wa=wsignin1.0&rpsnv=13&rver=7.0.6737.0&wp=MBI_SSL&wreply=https%3A%2F%2Foutlook.live.com%2Fmail%2F0%2F&lc=2052&id=64855&mkt=zh-CN&cbc=0&bk=1&uaid="
-  };
-  let uuid_key = format!("mail-{account_id}");
-  let profile = PathBuf::from(&acc.profile_dir);
+  let url = web_entry_url(&acc);
+  let uuid_key = browser_key_for(account_id);
+  let profile = account_profile_dir(&acc);
   let _ = std::fs::create_dir_all(&profile);
+  if crate::fp_browser::is_running(&uuid_key) {
+    let _ = crate::fp_browser::focus_account_window(&uuid_key);
+    return Ok(true);
+  }
+  let Some(chrome) = crate::fp_browser::resolve_chrome(&profile) else {
+    return Err("未检测到 Moltskin 159.0.8154.59 指纹内核，请先到 设置 → 电脑指纹内核 安装内核".to_string());
+  };
+  match acc.browser_env.trim() {
+    "mobile" => crate::fp_browser::set_temp_browser_env_override(&uuid_key, "mobile"),
+    "desktop" => crate::fp_browser::set_temp_browser_env_override(&uuid_key, "desktop"),
+    _ => {}
+  }
   let proxy = proxy_url_opt(&acc);
-  crate::fp_browser::open_url_with_kernel(url, Some(&uuid_key), Some(&profile), proxy.as_ref())
+  let tz = acc.timezone.trim().to_string();
+  let lang = acc.lang.trim().to_string();
+  let provider = if acc.provider == PROVIDER_GMAIL { "gmail" } else { "outlook" };
+  let app = tauri::AppHandle::<tauri::Wry>::new();
+  crate::fp_browser::launch_account_page(
+    &app,
+    &uuid_key,
+    provider,
+    &profile,
+    proxy.as_ref(),
+    url,
+    &[],
+    &chrome,
+    false,
+    false,
+    false,
+    if tz.is_empty() { None } else { Some(tz.as_str()) },
+    if lang.is_empty() { None } else { Some(lang.as_str()) },
+  )
+  .await?;
+  Ok(true)
 }
 
 /// 用授权码换取 refresh_token / access_token，并做一次 IMAP 连接测试。
