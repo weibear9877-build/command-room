@@ -108,6 +108,39 @@ struct Writer<'a> {
   messages: MessageWrites<'a>,
 }
 
+/// V1.1.18（B4）：比较两条同 id 消息谁「字段更全 / 更新」——内容更长、附件/媒体更多、状态更完成者胜。
+fn message_richness(m: &GroupChatMessage) -> (usize, u8, u64) {
+  let status_rank = match m.status {
+    GroupReplyStatus::Done => 6u8,
+    GroupReplyStatus::Error => 5,
+    GroupReplyStatus::Streaming => 4,
+    GroupReplyStatus::WaitingApproval => 3,
+    GroupReplyStatus::NeedsAuth => 3,
+    GroupReplyStatus::Sending => 2,
+    GroupReplyStatus::Queued => 1,
+  };
+  let mut score = m.content.chars().count()
+    + m.media.len() * 200
+    + m.note_actions.len() * 50
+    + m.targets.len() * 10;
+  if let Some(s) = m.stage_label.as_ref() {
+    score += s.chars().count();
+  }
+  if let Some(s) = m.error.as_ref() {
+    score += s.chars().count();
+  }
+  if m.task.is_some() {
+    score += 100;
+  }
+  if m.reply_to_id.is_some() {
+    score += 20;
+  }
+  if m.remote_id.is_some() {
+    score += 20;
+  }
+  (score, status_rank, m.created_at_ms)
+}
+
 impl Writer<'_> {
   fn put(
     &mut self, table: &'static str, owner: &str, id: &str, position: usize, record: &impl Serialize,
@@ -147,6 +180,31 @@ impl Writer<'_> {
     if messages.is_empty() {
       return Ok(());
     }
+    // V1.1.18（B4）：落库前先按 id 无损去重 —— 保留「字段更全 / 更新」的一条（首次出现的位置优先），
+    // 单条重复 id 绝不再拦死整次保存（修 Cue「发送失败: messages 中有重复记录，已取消保存」）。
+    let has_dup = {
+      let mut seen = std::collections::HashSet::with_capacity(messages.len());
+      messages.iter().any(|m| !seen.insert(m.id.as_str()))
+    };
+    let deduped_owned: Vec<GroupChatMessage>;
+    let messages: &[GroupChatMessage] = if has_dup {
+      let mut v: Vec<GroupChatMessage> = Vec::with_capacity(messages.len());
+      let mut idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+      for msg in messages {
+        if let Some(&i) = idx.get(&msg.id) {
+          if message_richness(msg) >= message_richness(&v[i]) {
+            v[i] = msg.clone();
+          }
+        } else {
+          idx.insert(msg.id.clone(), v.len());
+          v.push(msg.clone());
+        }
+      }
+      deduped_owned = v;
+      &deduped_owned
+    } else {
+      messages
+    };
     let base = self.old.starts.get(&owner).copied().unwrap_or_default();
     let start = base + cache_start(messages, limit);
     if self.next.starts.insert(owner.clone(), start).is_some() {
