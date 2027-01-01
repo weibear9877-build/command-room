@@ -3625,8 +3625,9 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
             }
             if let Some(l) = g.state.latencies.get(&format!("{mp}:{mu}")) {
               if let Some(p) = latency_pill_from_value(l) {
+                let stop = p.1 != 3;
                 pill = Some(p);
-                if p.1 != 3 {
+                if stop {
                   break;
                 }
               }
@@ -3848,8 +3849,9 @@ fn build_rows(g: &BuildCtx) -> Vec<RowItem> {
               }
               if let Some(l) = g.state.latencies.get(&format!("{mp}:{mu}")) {
                 if let Some(p) = latency_pill_from_value(l) {
+                  let stop = p.1 != 3;
                   grp_pill = Some(p);
-                  if p.1 != 3 {
+                  if stop {
                     break;
                   }
                 }
