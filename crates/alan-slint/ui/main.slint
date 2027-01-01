@@ -146,6 +146,12 @@ export struct RowItem {
     h-extra-reset: string,
 }
 
+export struct CodeItem {
+    id: string,
+    lang: string,
+    code: string,
+}
+
 export struct MsgItem {
     id: string,
     slot: int,
@@ -156,6 +162,8 @@ export struct MsgItem {
     body: styled-text,
     has-body: bool,
     raw: string,
+    // V1.1.13：从消息正文抽取的围栏代码块（```lang ... ```），原生圆角深色代码块 + 语言标签 + 一键复制
+    codes: [CodeItem],
     status-kind: int,     // 0 无 1 sending 2 streaming 3 queued 4 waiting_approval 5 needs_auth 6 error
     status-text: string,
     error-text: string,
@@ -2878,6 +2886,79 @@ component ApprovalCard inherits Rectangle {
 }
 
 // 气泡容器（底色 + 圆角由 own 决定）
+// V1.1.13：代码块 / 终端卡原生呈现（圆角深色卡片 + 语言标签 + 一键复制）
+component CodeBlock inherits Rectangle {
+    in property <string> lang;
+    in property <string> code;
+    callback copy-code(string);
+    property <bool> copied: false;
+
+    width: 100%;
+    height: cb-lay.preferred-height + 20px;
+    border-radius: 10px;
+    background: #1e1f24;
+    border-width: 1px;
+    border-color: #ffffff14;
+    clip: true;
+
+    cb-lay := VerticalLayout {
+        x: 12px;
+        y: 10px;
+        width: parent.width - 24px;
+        spacing: 7px;
+        HorizontalLayout {
+            height: 16px;
+            spacing: 6px;
+            alignment: start;
+            cross-axis-alignment: center;
+            Text {
+                text: root.lang != "" ? root.lang : "code";
+                font-size: 10.5px;
+                font-weight: 600;
+                color: #9aa4b8;
+                vertical-alignment: center;
+                letter-spacing: 0.4px;
+            }
+            Rectangle { horizontal-stretch: 1; height: 1px; background: transparent; }
+            cb-copy := Rectangle {
+                height: 18px;
+                width: cb-copy-txt.preferred-width + 16px;
+                border-radius: 6px;
+                background: cb-copy-touch.has-hover ? #ffffff24 : #ffffff14;
+                cb-copy-txt := Text {
+                    text: root.copied ? "已复制" : "复制";
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    color: root.copied ? #6ee7a8 : #d7deea;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                cb-copy-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.copied = true;
+                        root.copy-code(root.code);
+                    }
+                }
+            }
+        }
+        Text {
+            text: root.code;
+            font-family: "Consolas";
+            font-size: 12px;
+            color: #e6edf3;
+            wrap: word-wrap;
+            width: 100%;
+            horizontal-alignment: left;
+        }
+    }
+    Timer {
+        interval: 1.6s;
+        running: root.copied;
+        triggered => { root.copied = false; }
+    }
+}
+
 component FluentBubble inherits Rectangle {
     in property <bool> own: false;
     in property <length> pad-l: 12px;
@@ -2975,6 +3056,7 @@ component MsgRow inherits Rectangle {
     callback approval(string, string, string);
     callback quote-msg(string);
     callback copy-msg(string);
+    callback copy-code(string);
     callback media-download(string, string, string, string);
     callback media-preview(string, string, string, string);
     callback avatar-clicked(string);
@@ -3197,6 +3279,11 @@ component MsgRow inherits Rectangle {
                             width: Math.min(self.preferred-width + 3px, root.own-max - 28px);
                             copy-fallback => { root.copy-msg(root.m.id); }
                         }
+                        for c in root.m.codes : CodeBlock {
+                            lang: c.lang;
+                            code: c.code;
+                            copy-code(t) => { root.copy-code(t); }
+                        }
                     }
 
                     // 我方消息：已读 / 发送中… 常显（扫一眼即可看到）
@@ -3340,6 +3427,12 @@ component MsgRow inherits Rectangle {
                             sel-fg: #ffffff;
                             in-msg-id: root.m.id;
                             copy-fallback => { root.copy-msg(root.m.id); }
+                        }
+                        // V1.1.13：围栏代码块 / 终端卡 → 原生圆角深色代码块（语言标签 + 一键复制）
+                        for c in root.m.codes : CodeBlock {
+                            lang: c.lang;
+                            code: c.code;
+                            copy-code(t) => { root.copy-code(t); }
                         }
                         if !root.m.has-body && root.m.pending-text != "" : Text {
                             text: root.m.pending-text;
@@ -3866,6 +3959,7 @@ component Pane inherits Rectangle {
     callback approval(string, string, string);
     callback quote-msg(string);
     callback copy-msg(string);
+    callback copy-code(string);
     callback media-download(string, string, string, string);
     callback media-preview(string, string, string, string);
     callback multi-toggle(int);
@@ -5537,6 +5631,7 @@ component Pane inherits Rectangle {
                                 approval(id, decision, input) => { root.approval(id, decision, input); }
                                 quote-msg(id) => { root.quote-msg(id); }
                                 copy-msg(id) => { root.copy-msg(id); }
+                                copy-code(t) => { root.copy-code(t); }
                                 media-download(kind, name, local, url) => { root.media-download(kind, name, local, url); }
                                 media-preview(kind, name, local, url) => { root.media-preview(kind, name, local, url); }
                                 avatar-clicked(id) => { root.msg-avatar-clicked(id); }
@@ -6124,6 +6219,7 @@ component Workspace inherits Rectangle {
     callback approval(string, string, string);
     callback quote-msg(string);
     callback copy-msg(string);
+    callback copy-code(string);
     callback media-download(string, string, string, string);
     callback media-preview(string, string, string, string);
     callback multi-toggle(int);
@@ -6242,6 +6338,7 @@ component Workspace inherits Rectangle {
         approval(id, d, t) => { root.approval(id, d, t); }
         quote-msg(id) => { root.quote-msg(id); }
         copy-msg(id) => { root.copy-msg(id); }
+                                copy-code(t) => { root.copy-code(t); }
         media-download(k, n, l, u) => { root.media-download(k, n, l, u); }
         media-preview(k, n, l, u) => { root.media-preview(k, n, l, u); }
         multi-toggle(sl) => { root.multi-toggle(sl); }
@@ -8260,6 +8357,7 @@ export component MainWindow inherits Window {
     callback approval(string, string, string);
     callback quote-msg(string);
     callback copy-msg(string);
+    callback copy-code(string);
     callback media-download(string, string, string, string);
     callback media-preview(string, string, string, string);
     callback multi-toggle(int);
@@ -8428,6 +8526,7 @@ export component MainWindow inherits Window {
                 approval(id, d, t) => { root.approval(id, d, t); }
                 quote-msg(id) => { root.quote-msg(id); }
                 copy-msg(id) => { root.copy-msg(id); }
+                                copy-code(t) => { root.copy-code(t); }
                 media-download(k, n, l, u) => { root.media-download(k, n, l, u); }
                 media-preview(k, n, l, u) => { root.media-preview(k, n, l, u); }
                 multi-toggle(sl) => { root.multi-toggle(sl); }
@@ -8560,16 +8659,29 @@ export component MainWindow inherits Window {
         background: Theme.bg-canvas;
         VerticalLayout {
             alignment: center;
-            spacing: 12px;
-            Spinner {
-                sz: 22px;
+            spacing: 14px;
+            // V1.1.13：启动时窗口先亮出，正中间展示稍大一点的 Alan 图标（92px 圆角，干净苹果极简风）
+            Rectangle {
+                width: 92px;
+                height: 92px;
+                border-radius: 22px;
+                clip: true;
+                background: transparent;
                 x: (parent.width - self.width) / 2;
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: @image-url("../assets/logos/app-logo.png");
+                    image-fit: contain;
+                }
             }
             Text {
-                text: "正在加载 Alan…";
+                text: "Alan";
                 font-size: 13px;
-                color: Theme.text-2;
+                font-weight: 600;
+                color: Theme.text-3;
                 horizontal-alignment: center;
+                letter-spacing: 1.2px;
             }
         }
     }
