@@ -8,10 +8,39 @@
 use super::*;
 use tauri::Manager;
 
+/// V1.1.15：按名字从 args 取值 —— 先查规范 `snake_case` 原名，没有时回退到对应的 `camelCase` 键。
+/// 前端（Slint 壳 app.rs）历史上有一批调用传了 camelCase（providerId / accountUuid / configJson / suggestedName …），
+/// 而命令签名是 snake_case；这里做一次极简兼容，避免报「缺少参数」或参数被静默丢弃。
+#[inline]
+fn lookup_arg<'a>(args: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+  if let Some(v) = args.get(name) {
+    return Some(v);
+  }
+  if name.contains('_') {
+    let mut camel = String::with_capacity(name.len());
+    let mut upper_next = false;
+    for ch in name.chars() {
+      if ch == '_' {
+        upper_next = true;
+        continue;
+      }
+      if upper_next {
+        camel.extend(ch.to_uppercase());
+        upper_next = false;
+      } else {
+        camel.push(ch);
+      }
+    }
+    if camel != name {
+      return args.get(camel.as_str());
+    }
+  }
+  None
+}
+
 #[inline]
 fn take<T: serde::de::DeserializeOwned>(args: &serde_json::Value, name: &str) -> Result<T, String> {
-  let value = args
-    .get(name)
+  let value = lookup_arg(args, name)
     .cloned()
     .ok_or_else(|| format!("缺少参数 {name}"))?;
   serde_json::from_value(value).map_err(|err| format!("参数 {name} 无效: {err}"))
@@ -22,7 +51,7 @@ fn take_opt<T: serde::de::DeserializeOwned>(
   args: &serde_json::Value,
   name: &str,
 ) -> Result<Option<T>, String> {
-  match args.get(name) {
+  match lookup_arg(args, name) {
     None | Some(serde_json::Value::Null) => Ok(None),
     Some(value) => serde_json::from_value(value.clone())
       .map(Some)

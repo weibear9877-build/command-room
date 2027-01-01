@@ -2064,6 +2064,14 @@ struct OutlookSession {
   canary: String,
   origin: String,
   anchor: String,
+  /// V1.1.15：路线 1/2 拿到的 Authorization 头（MSAuth1.0 … / Bearer …）；为空表示只走路线 3 的 Cookie + canary。
+  auth_header: String,
+  auth_kind: String,
+  auth_expires_at_ms: u64,
+  client_id: String,
+  realm: String,
+  refresh_token: String,
+  auth_personal: bool,
 }
 
 impl OutlookSession {
@@ -2073,6 +2081,18 @@ impl OutlookSession {
   }
   fn current_cookie(&self) -> String {
     self.cookie.clone()
+  }
+  fn apply_auth(&mut self, a: &OwaAuth) {
+    self.auth_header = a.header.clone();
+    self.auth_kind = match a.kind {
+      OwaAuthKind::MsaTicket => "MSA_TICKET".to_string(),
+      OwaAuthKind::Bearer => "BEARER".to_string(),
+    };
+    self.auth_expires_at_ms = a.expires_at_ms;
+    self.client_id = a.client_id.clone();
+    self.realm = a.realm.clone();
+    self.refresh_token = a.refresh_token.clone();
+    self.auth_personal = a.kind == OwaAuthKind::MsaTicket;
   }
 }
 
@@ -2199,10 +2219,954 @@ fn json_path_text(v: &serde_json::Value, path: &[&str]) -> String {
   json_text(Some(cur))
 }
 
+// ---------------------------------------------------------------------------
+// V1.1.15：Outlook 协议模式「三路兜底」鉴权
+//   路线 1：读盘 MSAL 缓存（指纹资料目录 Local Storage/leveldb）→ 个人 MSAuth1.0 / 企业 Bearer；必要时 refresh_token 续期
+//   路线 2：磁盘 Cookie 手动逐跳走 login.live.com / login.microsoftonline.com 授权码 + PKCE 静默换证
+//   路线 3：保留企业/老 OWA 的 Cookie + X-OWA-CANARY 链路
+// 日志只打来源 / 数量 / 状态码 / 主机 / 到期时间戳，绝不打印 token、cookie 值、canary 值。
+// ---------------------------------------------------------------------------
+
+/// OWA 第一方 SPA 客户端 ID（MC711020：Outlook for web 新 appID；个人/企业 OWA 共用）。
+const OWA_CLIENT_ID: &str = "9199bf20-a13f-4107-85dc-02114787ef48";
+/// 个人账号 OWA 缓存里的 MSA ticket scope。
+const OWA_PERSONAL_SCOPE: &str = "service::outlook.office.com::mbi_ssl";
+const OWA_WORK_SCOPE: &str = "https://outlook.office.com/.default";
+const MSAL_ENCRYPTION_COOKIE: &str = "msal.cache.encryption";
+
+/// V1.1.15：Outlook 鉴权 / 续期的进程内全局串行锁。
+/// 预留给未来多 Outlook 账号自动续期：保证同一时刻只会有 1 个账号在走授权 / 开浏览器流程。
+static OUTLOOK_AUTH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OwaAuthKind {
+  MsaTicket,
+  Bearer,
+}
+
+#[derive(Clone, Debug)]
+struct OwaAuth {
+  /// 直接作为 `Authorization` 请求头的值（MSAuth1.0 … 或 Bearer …）。
+  header: String,
+  kind: OwaAuthKind,
+  expires_at_ms: u64,
+  refresh_token: String,
+  client_id: String,
+  realm: String,
+  /// 仅用于脱敏日志。
+  source: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MsalEntry {
+  credential_type: String,
+  secret: String,
+  target: String,
+  client_id: String,
+  realm: String,
+  username: String,
+  expires_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct MsalScan {
+  log: String,
+  access: Vec<MsalEntry>,
+  refresh: Vec<MsalEntry>,
+}
+
+/// 个人微软账号常见邮箱域名（决定默认 OWA 源 / OAuth 入口）。
+fn is_consumer_ms_email(email: &str) -> bool {
+  let e = email.trim().to_ascii_lowercase();
+  let dom = e.rsplit('@').next().unwrap_or("");
+  matches!(
+    dom,
+    "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "hotmail.co.uk" | "hotmail.fr" | "outlook.fr" | "outlook.de" | "outlook.jp" | "outlook.kr"
+  ) || dom.starts_with("outlook.")
+    || dom.starts_with("hotmail.")
+    || dom.starts_with("live.")
+}
+
+fn percent_decode_str(s: &str) -> String {
+  let b = s.as_bytes();
+  let mut out: Vec<u8> = Vec::with_capacity(b.len());
+  let mut i = 0usize;
+  while i < b.len() {
+    if b[i] == b'%' && i + 2 < b.len() {
+      if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+        out.push(v);
+        i += 3;
+        continue;
+      }
+    }
+    out.push(b[i]);
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+  use base64::Engine as _;
+  let t: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+  let t = t.trim_end_matches('=');
+  base64::engine::general_purpose::URL_SAFE_NO_PAD
+    .decode(t.as_bytes())
+    .ok()
+    .or_else(|| base64::engine::general_purpose::STANDARD_NO_PAD.decode(t.as_bytes()).ok())
+    .or_else(|| base64::engine::general_purpose::URL_SAFE.decode(t.as_bytes()).ok())
+    .or_else(|| base64::engine::general_purpose::STANDARD.decode(t.as_bytes()).ok())
+}
+
+/// HKDF-SHA256（RFC 5869）—— 用已有 hmac + sha2 手写，避免新增 crate 依赖。
+fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8]) -> Option<[u8; 32]> {
+  use hmac::{Hmac, Mac};
+  use sha2::Sha256;
+  let zero_salt = [0u8; 32];
+  let salt_bytes: &[u8] = if salt.is_empty() { &zero_salt } else { salt };
+  let mut mac = Hmac::<Sha256>::new_from_slice(salt_bytes).ok()?;
+  mac.update(ikm);
+  let prk = mac.finalize().into_bytes();
+  let mut okm = [0u8; 32];
+  let mut prev: Vec<u8> = Vec::new();
+  let mut pos = 0usize;
+  let mut counter: u8 = 1;
+  while pos < 32 {
+    let mut m = Hmac::<Sha256>::new_from_slice(&prk).ok()?;
+    m.update(&prev);
+    m.update(info);
+    m.update(&[counter]);
+    let t = m.finalize().into_bytes();
+    for b in t.iter() {
+      if pos < 32 {
+        okm[pos] = *b;
+        pos += 1;
+      }
+    }
+    prev = t.to_vec();
+    counter = counter.wrapping_add(1);
+  }
+  Some(okm)
+}
+
+/// 解 MSAL Browser v4 的 localStorage 密文：{id, nonce, data} → AES-256-GCM(HKDF-SHA256(rawKey, salt=nonce, info=clientId))，IV=12 字节全 0。
+fn decrypt_msal_v4(obj: &serde_json::Value, key_b64: &str, key_id: &str, context: &str) -> Option<serde_json::Value> {
+  use aes_gcm::aead::{Aead, KeyInit};
+  let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+  if !key_id.is_empty() && !id.is_empty() && id != key_id {
+    return None;
+  }
+  let nonce_b64 = obj.get("nonce").and_then(|v| v.as_str())?;
+  let data_b64 = obj.get("data").and_then(|v| v.as_str())?;
+  let raw_key = b64url_decode(key_b64)?;
+  let nonce = b64url_decode(nonce_b64)?;
+  let data = b64url_decode(data_b64)?;
+  let derived = hkdf_sha256(&raw_key, &nonce, context.as_bytes())?;
+  let cipher = aes_gcm::Aes256Gcm::new_from_slice(&derived).ok()?;
+  let iv = [0u8; 12];
+  let plain = cipher.decrypt(aes_gcm::Nonce::from_slice(&iv), data.as_slice()).ok()?;
+  serde_json::from_slice::<serde_json::Value>(&plain).ok()
+}
+
+fn jwt_exp_ms(token: &str) -> u64 {
+  let mut parts = token.split('.');
+  let _h = parts.next();
+  let Some(payload) = parts.next() else { return 0 };
+  let Some(bytes) = b64url_decode(payload) else { return 0 };
+  let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return 0 };
+  v.get("exp").and_then(|x| x.as_u64()).map(|s| s.saturating_mul(1000)).unwrap_or(0)
+}
+
+/// 从一段字节文本里找出「包含 needle 的最近 JSON 对象」：从 needle 处向前找 `{`（最多试 6 个候选）→ 花括号配对 → serde_json 解析。
+fn json_objects_near(text: &str, needle: &str, out: &mut Vec<serde_json::Value>, max_hits: usize) {
+  let b = text.as_bytes();
+  let mut from = 0usize;
+  let mut hits = 0usize;
+  while let Some(pos) = text[from..].find(needle) {
+    let at = from + pos;
+    from = at + needle.len();
+    hits += 1;
+    if hits > max_hits {
+      break;
+    }
+    // 向前找 '{' 候选（最近的先试，最多 6 个）
+    let lo = at.saturating_sub(6000);
+    let mut search_end = at;
+    let mut tried = 0usize;
+    while tried < 6 {
+      let Some(rel) = text[lo..search_end].rfind('{') else { break };
+      let s0 = lo + rel;
+      tried += 1;
+      if let Some(end) = match_json_object_end(text, s0) {
+        if end > at {
+          if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text[s0..=end]) {
+            if v.is_object() {
+              out.push(v);
+              break;
+            }
+          }
+        }
+      }
+      if s0 == 0 {
+        break;
+      }
+      search_end = s0;
+    }
+    let _ = b;
+  }
+}
+
+fn match_json_object_end(text: &str, start: usize) -> Option<usize> {
+  let b = text.as_bytes();
+  if b.get(start) != Some(&b'{') {
+    return None;
+  }
+  let mut depth: i32 = 0;
+  let mut in_str = false;
+  let mut esc = false;
+  let mut i = start;
+  while i < b.len() {
+    let c = b[i];
+    if in_str {
+      if esc {
+        esc = false;
+      } else if c == b'\\' {
+        esc = true;
+      } else if c == b'"' {
+        in_str = false;
+      }
+    } else {
+      match c {
+        b'"' => in_str = true,
+        b'{' => depth += 1,
+        b'}' => {
+          depth -= 1;
+          if depth == 0 {
+            return Some(i);
+          }
+        }
+        _ => {}
+      }
+    }
+    i += 1;
+  }
+  None
+}
+
+fn msal_entry_from_value(v: &serde_json::Value) -> Option<MsalEntry> {
+  let ct = v.get("credentialType").and_then(|x| x.as_str()).unwrap_or("").to_string();
+  let secret = v.get("secret").and_then(|x| x.as_str()).unwrap_or("").to_string();
+  if ct.is_empty() || secret.is_empty() {
+    return None;
+  }
+  let mut expires_ms: u64 = 0;
+  match v.get("expiresOn") {
+    Some(serde_json::Value::String(s)) => {
+      if let Ok(secs) = s.trim().parse::<u64>() {
+        expires_ms = secs.saturating_mul(1000);
+      }
+    }
+    Some(serde_json::Value::Number(n)) => {
+      if let Some(secs) = n.as_u64() {
+        expires_ms = secs.saturating_mul(1000);
+      }
+    }
+    _ => {}
+  }
+  if expires_ms == 0 {
+    expires_ms = jwt_exp_ms(&secret);
+  }
+  Some(MsalEntry {
+    credential_type: ct,
+    secret,
+    target: v.get("target").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+    client_id: v.get("clientId").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+    realm: v.get("realm").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+    username: v.get("username").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+    expires_ms,
+  })
+}
+
+fn latin1_string(bytes: &[u8]) -> String {
+  bytes.iter().map(|b| *b as char).collect()
+}
+
+fn utf16le_string(bytes: &[u8]) -> String {
+  let mut units: Vec<u16> = Vec::with_capacity(bytes.len() / 2);
+  let mut i = 0usize;
+  while i + 1 < bytes.len() {
+    units.push(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+    i += 2;
+  }
+  String::from_utf16_lossy(&units)
+}
+
+fn cookie_specs_value(specs: &[crate::platform::ImportedCookieSpec], name: &str) -> String {
+  let mut best = String::new();
+  for s in specs {
+    if s.name.eq_ignore_ascii_case(name) && !s.value.trim().is_empty() {
+      best = s.value.trim().to_string();
+    }
+  }
+  best
+}
+
+/// V1.1.15：只读扫描该邮箱指纹资料目录里的 MSAL localStorage / sessionStorage（LevelDB）。
+/// 个人账号的 OWA token 缓存是明文 JSON；企业账号常是 MSAL v4 密文 {id,nonce,data}，
+/// 用磁盘里的 `msal.cache.encryption` cookie（JSON {key,id}）按 HKDF-SHA256 + AES-256-GCM 解密。
+fn msal_scan_profile(acc: &MailAccount, specs: &[crate::platform::ImportedCookieSpec]) -> MsalScan {
+  let profile = account_profile_dir(acc);
+  let key = browser_key_for(&acc.id);
+  let ext = crate::fp_browser::auth_window_profile_dir(&key);
+  let mut dirs: Vec<PathBuf> = vec![
+    profile.join("fp-chromium").join("Default").join("Local Storage").join("leveldb"),
+    profile.join("fp-chromium").join("Default").join("Session Storage"),
+    profile.join("fp-chromium").join("Local Storage").join("leveldb"),
+    ext.join("Default").join("Local Storage").join("leveldb"),
+    ext.join("Default").join("Session Storage"),
+  ];
+  dirs.dedup();
+  let mut dir_flags: Vec<String> = Vec::new();
+  let mut files: usize = 0;
+  let mut bytes_total: u64 = 0;
+  let mut texts: Vec<String> = Vec::new();
+  for d in &dirs {
+    let exists = d.is_dir();
+    dir_flags.push(format!("{}={}", d.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), if exists { "是" } else { "否" }));
+    if !exists {
+      continue;
+    }
+    if let Ok(rd) = std::fs::read_dir(d) {
+      for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+          continue;
+        }
+        let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".ldb") || lower.ends_with(".log") || lower.ends_with(".sst")) {
+          continue;
+        }
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        if meta.len() > 32 * 1024 * 1024 || bytes_total + meta.len() > 96 * 1024 * 1024 {
+          continue;
+        }
+        let Ok(raw) = std::fs::read(&p) else { continue };
+        files += 1;
+        bytes_total += raw.len() as u64;
+        texts.push(latin1_string(&raw));
+        if raw.iter().any(|b| *b == 0) {
+          texts.push(utf16le_string(&raw));
+        }
+      }
+    }
+  }
+
+  // msal.cache.encryption cookie（可能是 URL 编码的 JSON {key,id}）
+  let enc_raw = cookie_specs_value(specs, MSAL_ENCRYPTION_COOKIE);
+  let mut enc_key_b64 = String::new();
+  let mut enc_key_id = String::new();
+  if !enc_raw.is_empty() {
+    let decoded = percent_decode_str(&enc_raw);
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&decoded) {
+      enc_key_b64 = v.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();
+      enc_key_id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    }
+  }
+
+  let mut access: Vec<MsalEntry> = Vec::new();
+  let mut refresh: Vec<MsalEntry> = Vec::new();
+  let mut msal_keys_seen: usize = 0;
+  let mut encrypted_seen: usize = 0;
+  let mut decrypted_ok: usize = 0;
+  let mut decrypt_fail: usize = 0;
+
+  let mut push_entry = |e: MsalEntry, access: &mut Vec<MsalEntry>, refresh: &mut Vec<MsalEntry>| {
+    let mut e = e;
+    if e.client_id.is_empty() {
+      e.client_id = OWA_CLIENT_ID.to_string();
+    }
+    match e.credential_type.as_str() {
+      "AccessToken" => access.push(e),
+      "RefreshToken" => refresh.push(e),
+      _ => {}
+    }
+  };
+
+  for text in &texts {
+    // 1) 明文条目：值 JSON 里带 "credentialType"
+    msal_keys_seen += text.matches("\"credentialType\"").count();
+    let mut plain_objs: Vec<serde_json::Value> = Vec::new();
+    json_objects_near(text, "\"credentialType\"", &mut plain_objs, 64);
+    for v in plain_objs {
+      if let Some(e) = msal_entry_from_value(&v) {
+        push_entry(e, &mut access, &mut refresh);
+      }
+    }
+    // 2) 密文条目：{id, nonce, data}（MSAL v4 加密的 localStorage 值）
+    let enc_count = text.matches("\"nonce\"").count();
+    if enc_count > 0 {
+      // 每个密文对象尝试定位其所属 msal 键（value 附近的键串里是否含 OWA client id）
+      let mut enc_objs: Vec<serde_json::Value> = Vec::new();
+      // 只在文本里出现 msal. 键时才尝试（避免把无关 JSON 当作密文）
+      if text.contains("msal.") {
+        json_objects_near(text, "\"nonce\"", &mut enc_objs, 32);
+        for obj in enc_objs {
+          if obj.get("data").and_then(|x| x.as_str()).is_none() || obj.get("id").and_then(|x| x.as_str()).is_none() {
+            continue;
+          }
+          encrypted_seen += 1;
+          if enc_key_b64.is_empty() {
+            decrypt_fail += 1;
+            continue;
+          }
+          let mut done = false;
+          for ctx in [OWA_CLIENT_ID, ""] {
+            if let Some(plain) = decrypt_msal_v4(&obj, &enc_key_b64, &enc_key_id, ctx) {
+              decrypted_ok += 1;
+              if let Some(e) = msal_entry_from_value(&plain) {
+                push_entry(e, &mut access, &mut refresh);
+              }
+              done = true;
+              break;
+            }
+          }
+          if !done {
+            decrypt_fail += 1;
+          }
+        }
+      }
+    }
+  }
+  let log = format!(
+    "目录存在=[{}] 文件={}({}B) msal条目≈{} 加密={} 解密成功={}/{} AccessToken={} RefreshToken={}",
+    dir_flags.join(","),
+    files,
+    bytes_total,
+    msal_keys_seen,
+    encrypted_seen,
+    decrypted_ok,
+    encrypted_seen,
+    access.len(),
+    refresh.len()
+  );
+  let _ = decrypt_fail;
+  MsalScan { log, access, refresh }
+}
+
+enum MsalPick {
+  Ready(OwaAuth),
+  NeedRefresh { refresh_token: String, client_id: String, realm: String, personal: bool },
+  None,
+}
+
+fn owa_auth_from_token(secret: &str, kind: OwaAuthKind, expires_at_ms: u64, refresh_token: &str, client_id: &str, realm: &str, source: &str) -> OwaAuth {
+  let header = match kind {
+    OwaAuthKind::MsaTicket => format!("MSAuth1.0 usertoken=\"{secret}\", type=\"MSACT\""),
+    OwaAuthKind::Bearer => format!("Bearer {secret}"),
+  };
+  OwaAuth {
+    header,
+    kind,
+    expires_at_ms,
+    refresh_token: refresh_token.to_string(),
+    client_id: client_id.to_string(),
+    realm: realm.to_string(),
+    source: source.to_string(),
+  }
+}
+
+fn pick_msal_auth(acc: &MailAccount, scan: &MsalScan) -> MsalPick {
+  let now = now_ms();
+  let email_l = acc.email.trim().to_ascii_lowercase();
+  let mut valid: Vec<&MsalEntry> = scan
+    .access
+    .iter()
+    .filter(|e| {
+      e.secret.len() > 16
+        && (e.client_id.eq_ignore_ascii_case(OWA_CLIENT_ID) || e.client_id.is_empty())
+        && e.expires_ms > now.saturating_add(60_000)
+        && (e.target.is_empty()
+          || e.target.to_ascii_lowercase().contains("outlook")
+          || e.target.to_ascii_lowercase().contains("mbi_ssl"))
+    })
+    .collect();
+  // 优先与邮箱地址匹配的条目（多账号共用同一浏览器资料目录时防串号）
+  if !email_l.is_empty() && valid.iter().any(|e| e.username.eq_ignore_ascii_case(&email_l)) {
+    valid.retain(|e| e.username.eq_ignore_ascii_case(&email_l));
+  }
+  // 个人 MSA ticket 优先（outlook.live.com 当前只认 MSAuth1.0）
+  valid.sort_by(|a, b| {
+    let pa = a.target.to_ascii_lowercase().contains("mbi_ssl");
+    let pb = b.target.to_ascii_lowercase().contains("mbi_ssl");
+    pb.cmp(&pa).then_with(|| b.expires_ms.cmp(&a.expires_ms))
+  });
+  if let Some(e) = valid.first() {
+    let personal = e.target.to_ascii_lowercase().contains("mbi_ssl") || is_consumer_ms_email(&acc.email);
+    let kind = if e.target.to_ascii_lowercase().contains("mbi_ssl") { OwaAuthKind::MsaTicket } else { OwaAuthKind::Bearer };
+    let _ = personal;
+    let rt = scan
+      .refresh
+      .iter()
+      .find(|r| r.client_id.eq_ignore_ascii_case(OWA_CLIENT_ID) && !r.secret.is_empty())
+      .map(|r| r.secret.clone())
+      .unwrap_or_default();
+    return MsalPick::Ready(owa_auth_from_token(
+      &e.secret,
+      kind,
+      e.expires_ms,
+      &rt,
+      OWA_CLIENT_ID,
+      &e.realm,
+      "msal_cache",
+    ));
+  }
+  // 没有未过期的 AccessToken：看有没有 RefreshToken 可以续期
+  let any_target = scan.access.iter().map(|e| e.target.clone()).collect::<Vec<_>>().join(" ");
+  let personal = any_target.to_ascii_lowercase().contains("mbi_ssl") || is_consumer_ms_email(&acc.email);
+  if let Some(r) = scan
+    .refresh
+    .iter()
+    .find(|r| (r.client_id.eq_ignore_ascii_case(OWA_CLIENT_ID) || r.client_id.is_empty()) && !r.secret.is_empty())
+  {
+    return MsalPick::NeedRefresh {
+      refresh_token: r.secret.clone(),
+      client_id: OWA_CLIENT_ID.to_string(),
+      realm: r.realm.clone(),
+      personal,
+    };
+  }
+  MsalPick::None
+}
+
+/// 用 refresh_token 在标准 OAuth2 token 端点续期（必须带 Origin，否则 SPA 客户端会 AADSTS9002327）。
+async fn refresh_owa_token(
+  acc: &MailAccount,
+  refresh_token: &str,
+  client_id: &str,
+  realm: &str,
+  personal: bool,
+) -> Result<OwaAuth, String> {
+  let tenant = {
+    let r = realm.trim();
+    if !r.is_empty() && r != "common" && r != "organizations" && r != "consumers" {
+      r.to_string()
+    } else if personal {
+      "consumers".to_string()
+    } else {
+      "common".to_string()
+    }
+  };
+  let url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
+  let scope = if personal {
+    format!("{OWA_PERSONAL_SCOPE} openid profile offline_access")
+  } else {
+    OWA_WORK_SCOPE.to_string()
+  };
+  let body = form_encode(&[
+    ("client_id", client_id.to_string()),
+    ("grant_type", "refresh_token".to_string()),
+    ("refresh_token", refresh_token.to_string()),
+    ("scope", scope.clone()),
+  ]);
+  let client = http_client(acc, 30)?;
+  let mut req = client
+    .post(&url)
+    .header("Content-Type", "application/x-www-form-urlencoded")
+    .header("Accept", "application/json")
+    .header("Origin", if personal { "https://outlook.live.com" } else { "https://outlook.office.com" })
+    .header("Referer", if personal { "https://outlook.live.com/mail/" } else { "https://outlook.office.com/mail/" })
+    .body(body);
+  for (name, value) in crate::fp_browser::protocol_chrome_headers().iter() {
+    req = req.header(name.clone(), value.clone());
+  }
+  let resp = req.send().await.map_err(|e| format!("refresh 请求失败：{e}"))?;
+  let status = resp.status().as_u16();
+  let text = resp.text().await.unwrap_or_default();
+  let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+  if !(200..300).contains(&status) {
+    let err = json.get("error").and_then(|x| x.as_str()).unwrap_or("");
+    return Err(format!("refresh HTTP {status} {err}"));
+  }
+  let access = json.get("access_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
+  if access.is_empty() {
+    return Err(format!("refresh HTTP {status} 响应缺少 access_token"));
+  }
+  let expires_in = json.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(3600);
+  let new_rt = json
+    .get("refresh_token")
+    .and_then(|x| x.as_str())
+    .map(|s| s.to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| refresh_token.to_string());
+  let got_scope = json.get("scope").and_then(|x| x.as_str()).unwrap_or("");
+  let ticket = personal || scope.to_ascii_lowercase().contains("mbi_ssl") || got_scope.to_ascii_lowercase().contains("mbi_ssl");
+  let kind = if ticket { OwaAuthKind::MsaTicket } else { OwaAuthKind::Bearer };
+  let exp = now_ms().saturating_add(expires_in.saturating_mul(1000));
+  Ok(owa_auth_from_token(&access, kind, exp, &new_rt, client_id, &tenant, "msal_refresh"))
+}
+
+/// 手动重定向（不自动跟随）的 HTTP 客户端：路线 2 / 路线 3 逐跳吸收 Set-Cookie 必需。
+fn http_client_no_redirect(acc: &MailAccount, timeout_s: u64) -> Result<reqwest::Client, String> {
+  let mut builder = crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(12))
+    .timeout(Duration::from_secs(timeout_s))
+    .redirect(reqwest::redirect::Policy::none());
+  // 复刻 http_client 的代理注入
+  let mut proxy_builder = crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(12))
+    .timeout(Duration::from_secs(timeout_s))
+    .redirect(reqwest::redirect::Policy::none());
+  if let Some(p) = resolve_effective_proxy_opt(acc)? {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(&p)?;
+    let proxy = reqwest::Proxy::all(effective.as_str()).map_err(|e| format!("构造代理客户端失败: {e}"))?;
+    proxy_builder = proxy_builder.proxy(proxy);
+  }
+  let _ = &mut builder;
+  proxy_builder.build().map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+fn html_unescape_min(s: &str) -> String {
+  s.replace("&amp;", "&")
+    .replace("&quot;", "\"")
+    .replace("&#39;", "'")
+    .replace("&apos;", "'")
+    .replace("&lt;", "<")
+    .replace("&gt;", ">")
+}
+
+/// 在 HTML 标签文本里找指定属性值（`name="x"` / `name='x'`）。
+fn attr_value(tag: &str, attr: &str) -> Option<String> {
+  let lower = tag.to_ascii_lowercase();
+  let pats = [format!("{}=\"", attr.to_ascii_lowercase()), format!("{}='", attr.to_ascii_lowercase())];
+  for (i, p) in pats.iter().enumerate() {
+    if let Some(pos) = lower.find(p.as_str()) {
+      let start = pos + p.len();
+      let quote = if i == 0 { '"' } else { '\'' };
+      let rest = &tag[start..];
+      let end = rest.find(quote)?;
+      return Some(html_unescape_min(&rest[..end]));
+    }
+  }
+  None
+}
+
+/// 找 name="fmHF" 的自动提交表单：返回 (绝对 action, 隐藏字段列表)。
+fn extract_named_form(html: &str, form_name: &str, base_url: &str) -> Option<(String, Vec<(String, String)>)> {
+  let lower = html.to_ascii_lowercase();
+  let pat = format!("name=\"{}\"", form_name.to_ascii_lowercase());
+  let pat2 = format!("name='{}'", form_name.to_ascii_lowercase());
+  let pos = lower.find(&pat).or_else(|| lower.find(&pat2))?;
+  // 找到该 <form ...> 标签
+  let tag_start = html[..pos].rfind("<form")?;
+  let tag_end = tag_start + html[tag_start..].find('>')? + 1;
+  let form_tag = &html[tag_start..tag_end];
+  let action_raw = attr_value(form_tag, "action")?;
+  let action = url::Url::parse(base_url).ok().and_then(|b| b.join(&action_raw).ok()).map(|u| u.to_string()).unwrap_or(action_raw);
+  let body_end = html[tag_end..].find("</form").map(|x| tag_end + x).unwrap_or(html.len());
+  let body = &html[tag_end..body_end];
+  let mut fields: Vec<(String, String)> = Vec::new();
+  let mut rest = body;
+  while let Some(i) = rest.find("<input") {
+    let after = &rest[i..];
+    let Some(j) = after.find('>') else { break };
+    let tag = &after[..=j];
+    if let Some(n) = attr_value(tag, "name") {
+      let v = attr_value(tag, "value").unwrap_or_default();
+      fields.push((n, v));
+    }
+    rest = &after[j + 1..];
+  }
+  if fields.is_empty() {
+    return None;
+  }
+  Some((action, fields))
+}
+
+/// 找登录页的 PPFT / urlPost「Continue」表单（有 PPFT 且页面没有密码框时）。
+fn extract_ppft_form(html: &str, base_url: &str) -> Option<(String, Vec<(String, String)>)> {
+  let lower = html.to_ascii_lowercase();
+  let ppft = {
+    let mut v: Option<String> = None;
+    let mut rest = html;
+    while let Some(i) = rest.find("<input") {
+      let after = &rest[i..];
+      let Some(j) = after.find('>') else { break };
+      let tag = &after[..=j];
+      if let Some(n) = attr_value(tag, "name") {
+        if n.eq_ignore_ascii_case("PPFT") {
+          v = attr_value(tag, "value");
+          break;
+        }
+      }
+      rest = &after[j + 1..];
+    }
+    v
+  }?;
+  // urlPost 可能出现在 JSON 字符串或隐藏 input
+  let mut url_post = String::new();
+  if let Some(pos) = lower.find("\"urlpost\"") {
+    let after = &html[pos + "\"urlpost\"".len()..];
+    if let Some(cpos) = after.find(':') {
+      let t = after[cpos + 1..].trim_start();
+      if let Some(stripped) = t.strip_prefix('"') {
+        if let Some(end) = stripped.find('"') {
+          url_post = html_unescape_min(&stripped[..end]);
+        }
+      }
+    }
+  }
+  if url_post.is_empty() {
+    let mut rest = html;
+    while let Some(i) = rest.find("<input") {
+      let after = &rest[i..];
+      let Some(j) = after.find('>') else { break };
+      let tag = &after[..=j];
+      if let Some(n) = attr_value(tag, "name") {
+        if n.eq_ignore_ascii_case("urlPost") {
+          url_post = attr_value(tag, "value").unwrap_or_default();
+          break;
+        }
+      }
+      rest = &after[j + 1..];
+    }
+  }
+  if url_post.is_empty() {
+    return None;
+  }
+  let action = url::Url::parse(base_url).ok().and_then(|b| b.join(&url_post).ok()).map(|u| u.to_string()).unwrap_or(url_post);
+  let fields = vec![
+    ("PPFT".to_string(), ppft),
+    ("LoginOptions".to_string(), "1".to_string()),
+    ("type".to_string(), "28".to_string()),
+  ];
+  Some((action, fields))
+}
+
+fn extract_oauth_param(rest: &str, key: &str) -> Option<String> {
+  let r = rest.trim_start_matches('#').trim_start_matches('?');
+  for kv in r.split('&') {
+    if let Some((k, v)) = kv.split_once('=') {
+      if k == key {
+        return Some(percent_decode_str(v));
+      }
+    }
+  }
+  None
+}
+
+/// 路线 2：用磁盘 Cookie 手动逐跳走 OAuth2 授权码 + PKCE（无浏览器）。
+/// 成功返回 OwaAuth（个人 MSA ticket → MSAuth1.0；企业 → Bearer）。失败返回脱敏原因（只含主机/路径/错误码）。
+async fn oauth_silent_exchange(acc: &MailAccount, specs: &[crate::platform::ImportedCookieSpec]) -> Result<OwaAuth, String> {
+  use rand::RngCore;
+  use sha2::{Digest, Sha256};
+  let personal = acc.email.trim().is_empty() || is_consumer_ms_email(&acc.email);
+  let mut vb = [0u8; 48];
+  rand::thread_rng().fill_bytes(&mut vb);
+  let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vb);
+  let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+  let mut sb = [0u8; 16];
+  rand::thread_rng().fill_bytes(&mut sb);
+  let state = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sb);
+  let mut nb = [0u8; 16];
+  rand::thread_rng().fill_bytes(&mut nb);
+  let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nb);
+  let redirect_uri = if personal { "https://outlook.live.com/mail/" } else { "https://outlook.cloud.microsoft/mail/" };
+  let scope = if personal {
+    format!("{OWA_PERSONAL_SCOPE} openid profile offline_access")
+  } else {
+    format!("{OWA_WORK_SCOPE} openid profile offline_access")
+  };
+  let mut url = if personal {
+    let q = form_encode(&[
+      ("client_id", OWA_CLIENT_ID.to_string()),
+      ("scope", scope.clone()),
+      ("redirect_uri", redirect_uri.to_string()),
+      ("response_type", "code".to_string()),
+      ("response_mode", "fragment".to_string()),
+      ("code_challenge", challenge.clone()),
+      ("code_challenge_method", "S256".to_string()),
+      ("client_info", "1".to_string()),
+      ("tenant", "common".to_string()),
+      ("state", state.clone()),
+      ("nonce", nonce.clone()),
+      ("x-client-SKU", "msal.js.browser".to_string()),
+      ("x-client-Ver", "4.28.2".to_string()),
+      ("ui_locales", "zh-CN".to_string()),
+    ]);
+    format!("https://login.live.com/oauth20_authorize.srf?{q}")
+  } else {
+    let q = form_encode(&[
+      ("client_id", OWA_CLIENT_ID.to_string()),
+      ("scope", scope.clone()),
+      ("redirect_uri", redirect_uri.to_string()),
+      ("response_type", "code".to_string()),
+      ("response_mode", "fragment".to_string()),
+      ("code_challenge", challenge.clone()),
+      ("code_challenge_method", "S256".to_string()),
+      ("client_info", "1".to_string()),
+      ("tenant", "common".to_string()),
+      ("state", state.clone()),
+      ("nonce", nonce.clone()),
+      ("x-client-SKU", "msal.js.browser".to_string()),
+      ("x-client-Ver", "4.28.2".to_string()),
+    ]);
+    format!("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?{q}")
+  };
+  let client = http_client_no_redirect(acc, 30)?;
+  let mut extra_set: Vec<String> = Vec::new();
+  let mut pending_post: Option<(String, Vec<(String, String)>)> = None;
+  let mut code: Option<String> = None;
+  for _hop in 0..14 {
+    let cookie = merge_set_cookie_into_header(&cookie_header_for_urls(specs, &[url.clone()]), &extra_set);
+    let (method, target_url, form_fields) = match pending_post.take() {
+      Some((action, fields)) => (reqwest::Method::POST, action, Some(fields)),
+      None => (reqwest::Method::GET, url.clone(), None),
+    };
+    let mut req = client
+      .request(method.clone(), &target_url)
+      .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+      .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+      .header("Upgrade-Insecure-Requests", "1")
+      .header("Sec-Fetch-Dest", "document")
+      .header("Sec-Fetch-Mode", "navigate")
+      .header("Sec-Fetch-Site", "none");
+    if !cookie.is_empty() {
+      req = req.header("Cookie", cookie);
+    }
+    if let Some(fields) = form_fields {
+      let pairs: Vec<(&str, String)> = fields.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+      req = req
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Origin", if personal { "https://login.live.com" } else { "https://login.microsoftonline.com" })
+        .header("Referer", "https://login.live.com/")
+        .header("Sec-Fetch-Site", "same-origin")
+        .body(form_encode(&pairs));
+    }
+    for (name, value) in crate::fp_browser::protocol_chrome_headers().iter() {
+      req = req.header(name.clone(), value.clone());
+    }
+    let resp = req.send().await.map_err(|e| format!("authorize 请求失败：{e}"))?;
+    let status = resp.status().as_u16();
+    let location = header_value(resp.headers(), "location");
+    let set_cookies = collect_set_cookies(resp.headers());
+    if !set_cookies.is_empty() {
+      extra_set.extend(set_cookies.iter().cloned());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if (300..400).contains(&status) {
+      if location.is_empty() {
+        return Err(format!("authorize HTTP {status} 无 Location（主机 {}）", header_host(&target_url)));
+      }
+      let next = url::Url::parse(&target_url)
+        .ok()
+        .and_then(|b| b.join(&location).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| location.clone());
+      if let Some(rest) = next.strip_prefix(redirect_uri) {
+        if let Some(c) = extract_oauth_param(rest, "code") {
+          code = Some(c);
+          break;
+        }
+        if let Some(err) = extract_oauth_param(rest, "error") {
+          let desc = extract_oauth_param(rest, "error_description").unwrap_or_default();
+          return Err(format!("authorize 返回 error={err}（{}）", desc.chars().take(120).collect::<String>()));
+        }
+        return Err(format!("authorize 回到 redirect_uri 但没有 code（主机 {}）", header_host(&next)));
+      }
+      url = next;
+      continue;
+    }
+    if (200..300).contains(&status) {
+      let lower = body.to_ascii_lowercase();
+      if lower.contains("name=\"passwd\"") || lower.contains("name='passwd'") || lower.contains("name=\"loginfmt\"") || lower.contains("urlpostmsa") {
+        return Err(format!("authorize 落在登录页（MSA 会话已失效，需网页模式重新登录一次；主机 {}）", header_host(&target_url)));
+      }
+      if let Some((action, fields)) = extract_named_form(&body, "fmHF", &target_url) {
+        url = action.clone();
+        pending_post = Some((action, fields));
+        continue;
+      }
+      if let Some((action, fields)) = extract_ppft_form(&body, &target_url) {
+        url = action.clone();
+        pending_post = Some((action, fields));
+        continue;
+      }
+      let u = url::Url::parse(&target_url).ok();
+      let path = u.as_ref().map(|x| x.path().to_string()).unwrap_or_default();
+      return Err(format!("authorize 返回 200 但既不是跳转也不是继续表单（{} {}）", header_host(&target_url), path));
+    }
+    return Err(format!("authorize HTTP {status}（主机 {}）", header_host(&target_url)));
+  }
+  let Some(code) = code else {
+    return Err("authorize 跳转次数超过上限仍未拿到 code".to_string());
+  };
+  // 授权码换 token
+  let token_url = if personal {
+    "https://login.live.com/oauth20_token.srf".to_string()
+  } else {
+    "https://login.microsoftonline.com/common/oauth2/v2.0/token".to_string()
+  };
+  let body = form_encode(&[
+    ("client_id", OWA_CLIENT_ID.to_string()),
+    ("code", code),
+    ("redirect_uri", redirect_uri.to_string()),
+    ("grant_type", "authorization_code".to_string()),
+    ("code_verifier", verifier.clone()),
+    ("client_info", "1".to_string()),
+  ]);
+  let mut req = client
+    .post(&token_url)
+    .header("Content-Type", "application/x-www-form-urlencoded")
+    .header("Accept", "application/json")
+    .header("Origin", if personal { "https://outlook.live.com" } else { "https://outlook.office.com" })
+    .header("Referer", if personal { "https://login.live.com/" } else { "https://login.microsoftonline.com/" })
+    .body(body);
+  for (name, value) in crate::fp_browser::protocol_chrome_headers().iter() {
+    req = req.header(name.clone(), value.clone());
+  }
+  let resp = req.send().await.map_err(|e| format!("token 请求失败：{e}"))?;
+  let status = resp.status().as_u16();
+  let text = resp.text().await.unwrap_or_default();
+  let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+  if !(200..300).contains(&status) {
+    let err = json.get("error").and_then(|x| x.as_str()).unwrap_or("");
+    return Err(format!("token HTTP {status} {err}"));
+  }
+  let access = json.get("access_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
+  if access.is_empty() {
+    return Err(format!("token HTTP {status} 响应缺少 access_token"));
+  }
+  let expires_in = json.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(3600);
+  let refresh_token = json.get("refresh_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
+  let got_scope = json.get("scope").and_then(|x| x.as_str()).unwrap_or("");
+  let ticket = personal || got_scope.to_ascii_lowercase().contains("mbi_ssl");
+  let kind = if ticket { OwaAuthKind::MsaTicket } else { OwaAuthKind::Bearer };
+  let realm = if personal { "consumers".to_string() } else { "common".to_string() };
+  let exp = now_ms().saturating_add(expires_in.saturating_mul(1000));
+  Ok(owa_auth_from_token(&access, kind, exp, &refresh_token, OWA_CLIENT_ID, &realm, "oauth_silent"))
+}
+
+/// V1.1.15：OWA 响应兼容两种形状：旧 `Body.ResponseMessages: [..]` 与新 `Body.ResponseMessages: { Items: [..] }`。
+fn owa_response_messages(v: &serde_json::Value) -> Vec<serde_json::Value> {
+  match v.pointer("/Body/ResponseMessages") {
+    Some(serde_json::Value::Array(a)) => a.clone(),
+    Some(serde_json::Value::Object(o)) => o.get("Items").and_then(|x| x.as_array()).cloned().unwrap_or_default(),
+    _ => Vec::new(),
+  }
+}
+
+/// 列表响应里邮件所在数组：新 FindItem 在 `RootFolder.Items`，旧/GetItem 在 `Items`。
+fn owa_message_items(msg: &serde_json::Value) -> Vec<serde_json::Value> {
+  if let Some(arr) = msg.get("RootFolder").and_then(|r| r.get("Items")).and_then(|x| x.as_array()) {
+    return arr.clone();
+  }
+  msg.get("Items").and_then(|x| x.as_array()).cloned().unwrap_or_default()
+}
+
 fn owa_header_json() -> serde_json::Value {
   serde_json::json!({
     "__type": "JsonRequestHeaders:#Exchange",
-    "RequestServerVersion": "Exchange2013",
+    "RequestServerVersion": "V2018_01_08",
     "TimeZoneContext": {
       "__type": "TimeZoneContext:#Exchange",
       "TimeZoneDefinition": {
@@ -2234,6 +3198,7 @@ fn owa_api_request(
   canary: &str,
   anchor: &str,
   action: &str,
+  auth: &str,
 ) -> reqwest::RequestBuilder {
   let referer = format!("{}/mail/0/", origin.trim_end_matches('/'));
   let mut req = web_request(client, method, url, cookie)
@@ -2253,6 +3218,10 @@ fn owa_api_request(
   }
   if !anchor.trim().is_empty() {
     req = req.header("X-AnchorMailbox", anchor.trim());
+  }
+  // V1.1.15：路线 1/2 的鉴权头（个人 `MSAuth1.0 usertoken="…", type="MSACT"`；企业 `Bearer …`）
+  if !auth.trim().is_empty() {
+    req = req.header("Authorization", auth.trim());
   }
   req
 }
@@ -2293,59 +3262,99 @@ async fn owa_send(
   })
 }
 
-/// V1.1.14：OWA service.svc 调用（使用会话里最新的 Cookie / canary / anchor，返回解析后的 JSON，并把响应头里的
-/// Set-Cookie / x-owa-canary 回写进会话）。canary 为空时不发送空的 X-OWA-CANARY 头。
+/// V1.1.15：OWA service.svc 调用（使用会话里最新的 Cookie / canary / anchor / Authorization，返回解析后的 JSON，
+/// 并把响应头里的 Set-Cookie / x-owa-canary 回写进会话）。401/440/403 且手里有 refresh_token 时自动续期重试一次。
 async fn outlook_service_call(
   client: &reqwest::Client,
+  acc: &MailAccount,
   session: &mut OutlookSession,
   action: &str,
   body: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-  let origin = session.origin.clone();
-  let url = format!("{}/owa/0/service.svc?action={action}&app=Mail&n=0", origin.trim_end_matches('/'));
-  let cookie = session.cookie_for(&url);
-  let req = owa_api_request(
-    client,
-    reqwest::Method::POST,
-    &url,
-    &cookie,
-    &origin,
-    &session.canary.clone(),
-    &session.anchor.clone(),
-    action,
-  )
-  .header("Content-Type", "application/json; charset=utf-8")
-  .body(body.to_string());
-  let resp = owa_send(req, &format!("Outlook 网页接口 {action}")).await?;
-  // 先吸收响应头里的 Set-Cookie / canary（即便这次出错也可能刷新了 canary）
-  let canary_src = absorb_owa_response(session, &resp);
-  crate::observability::log_event(
-    "INFO",
-    "mail",
-    &format!("OWA service.svc action={action} 状态={} 主机={} canary来源={}", resp.status, header_host(&resp.url), canary_src),
-  );
-  if !resp.ok {
-    let snippet: String = resp.text.chars().take(160).collect();
-    let hint = if resp.status == 401 || resp.status == 440 || resp.status == 403 {
-      "（Cookie 已过期或缺少有效 X-OWA-CANARY，请切回网页模式重新登录一次 Outlook 邮箱）"
-    } else if resp.status == 404 || resp.status == 405 {
-      "（当前 OWA 接口路径或所在主机不匹配，请先切到网页模式打开一次 Outlook 邮箱后重试）"
-    } else {
-      ""
-    };
-    return Err(format!(
-      "Outlook 网页接口 {action} 返回 HTTP {}（{origin}）：{snippet}{hint}",
-      resp.status
-    ));
+  let mut refreshed_once = false;
+  loop {
+    let origin = session.origin.clone();
+    let url = format!("{}/owa/0/service.svc?action={action}&app=Mail&n=0", origin.trim_end_matches('/'));
+    let cookie = session.cookie_for(&url);
+    let req = owa_api_request(
+      client,
+      reqwest::Method::POST,
+      &url,
+      &cookie,
+      &origin,
+      &session.canary.clone(),
+      &session.anchor.clone(),
+      action,
+      &session.auth_header.clone(),
+    )
+    .header("Content-Type", "application/json; charset=utf-8")
+    .header("Prefer", "IdType=\"ImmutableId\"")
+    .body(body.to_string());
+    let resp = owa_send(req, &format!("Outlook 网页接口 {action}")).await?;
+    // 先吸收响应头里的 Set-Cookie / canary（即便这次出错也可能刷新了 canary）
+    let canary_src = absorb_owa_response(session, &resp);
+    crate::observability::log_event(
+      "INFO",
+      "mail",
+      &format!(
+        "OWA service.svc action={action} 状态={} 主机={} canary来源={} 鉴权={}",
+        resp.status,
+        header_host(&resp.url),
+        canary_src,
+        if session.auth_kind.is_empty() { "cookie" } else { session.auth_kind.as_str() }
+      ),
+    );
+    if !resp.ok {
+      // 令牌过期 / 被拒：有 refresh_token 时自动续期一次再重试
+      if !refreshed_once
+        && (resp.status == 401 || resp.status == 440 || resp.status == 403)
+        && !session.refresh_token.is_empty()
+        && !session.client_id.is_empty()
+      {
+        refreshed_once = true;
+        let personal = session.auth_personal || session.auth_kind == "MSA_TICKET";
+        match refresh_owa_token(acc, &session.refresh_token.clone(), &session.client_id.clone(), &session.realm.clone(), personal).await {
+          Ok(a) => {
+            crate::observability::log_event(
+              "INFO",
+              "mail",
+              &format!("OWA 令牌自动续期成功（来源={} 形态={} 到期={}）", a.source, if a.kind == OwaAuthKind::MsaTicket { "MSA_TICKET" } else { "BEARER" }, a.expires_at_ms / 1000),
+            );
+            session.apply_auth(&a);
+            session.auth_personal = personal || a.kind == OwaAuthKind::MsaTicket;
+            continue;
+          }
+          Err(e) => {
+            crate::observability::log_event("WARN", "mail", &format!("OWA 令牌自动续期失败：{e}"));
+          }
+        }
+      }
+      let snippet: String = resp.text.chars().take(160).collect();
+      let hint = if resp.status == 401 || resp.status == 440 || resp.status == 403 {
+        if session.auth_header.is_empty() {
+          "（Cookie 已过期或缺少有效 X-OWA-CANARY，请切回网页模式重新登录一次 Outlook 邮箱）"
+        } else {
+          "（令牌被服务端拒绝：请切到网页模式打开一次该 Outlook 邮箱保持登录后重试）"
+        }
+      } else if resp.status == 404 || resp.status == 405 {
+        "（当前 OWA 接口路径或所在主机不匹配，请先切到网页模式打开一次 Outlook 邮箱后重试）"
+      } else {
+        ""
+      };
+      return Err(format!(
+        "Outlook 网页接口 {action} 返回 HTTP {}（{origin}）：{snippet}{hint}",
+        resp.status
+      ));
+    }
+    if resp.json.is_null() {
+      return Err(format!(
+        "Outlook 网页接口 {action} 响应不是有效 JSON（HTTP {}，{origin}）：{}",
+        resp.status,
+        resp.text.chars().take(120).collect::<String>()
+      ));
+    }
+    return Ok(resp.json);
   }
-  if resp.json.is_null() {
-    return Err(format!(
-      "Outlook 网页接口 {action} 响应不是有效 JSON（HTTP {}，{origin}）：{}",
-      resp.status,
-      resp.text.chars().take(120).collect::<String>()
-    ));
-  }
-  Ok(resp.json)
 }
 
 fn header_host(url: &str) -> String {
@@ -2355,24 +3364,91 @@ fn header_host(url: &str) -> String {
     .unwrap_or_default()
 }
 
-/// V1.1.14：多阶段获取 OWA 会话令牌（X-OWA-CANARY）与预热：
-/// 阶段 0：磁盘 Cookie 是否已带 X-OWA-CANARY；
-/// 阶段 1：GET {origin}/mail/0/（跟随重定向，检测是否跳转到登录页；取响应头 / Set-Cookie / 页面 canary，并确认实际 OWA 源）；
-/// 阶段 2：POST {origin}/owa/0/startupdata.ashx?app=Mail&n=0（取响应头 / Set-Cookie / JSON canary）；
-/// 阶段 3：POST {origin}/owa/0/service.svc?action=GetSessionData（取响应头 / Set-Cookie / JSON canary）。
-/// 全部失败时返回包含阶段名 + HTTP 状态 + 最终主机的可读原因，绝不吞错。
+/// V1.1.15：手动逐跳的 GET（不自动跟随重定向）——逐跳吸收 Set-Cookie / canary / 实际 OWA 源，
+/// 并返回最终那一跳的 OwaResponse（整段响应体进 text，便于查找 canary）。最多 8 跳。
+async fn owa_get_absorb(
+  client: &reqwest::Client,
+  session: &mut OutlookSession,
+  url: &str,
+  stage: &str,
+) -> Result<OwaResponse, String> {
+  let mut current = url.to_string();
+  let mut last: Option<OwaResponse> = None;
+  for _hop in 0..8 {
+    let cookie = session.cookie_for(&current);
+    let req = web_request(client, reqwest::Method::GET, &current, &cookie)
+      .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+      .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+      .header("Upgrade-Insecure-Requests", "1")
+      .header("Sec-Fetch-Dest", "document")
+      .header("Sec-Fetch-Mode", "navigate")
+      .header("Sec-Fetch-Site", "none");
+    let resp = owa_send(req, stage).await?;
+    let _src = absorb_owa_response(session, &resp);
+    // 页面里的 canary 也尽量找（只有没有响应头/ cookie canary 时才用）
+    if session.canary.is_empty() {
+      let c = find_canary_in_text(&resp.text);
+      if !c.is_empty() {
+        session.canary = c;
+      }
+    }
+    let location = header_value_from_pairs(&resp, "location");
+    let is_redirect = (300..400).contains(&resp.status) && !location.is_empty();
+    if is_redirect {
+      let next = url::Url::parse(&current)
+        .ok()
+        .and_then(|b| b.join(&location).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| location.clone());
+      // 若重定向落到 OWA 主机，切到实际源
+      if let Ok(u) = url::Url::parse(&next) {
+        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        let o = owa_origin_from_url(&u);
+        if host.contains("outlook.") && o != session.origin {
+          session.origin = o.clone();
+          let base = cookie_header_for_urls(&session.specs, &outlook_urls_for_origin(&o));
+          if !base.is_empty() {
+            session.cookie = merge_set_cookie_into_header(&base, &session.extra_set_cookies);
+          }
+        }
+      }
+      current = next;
+      last = Some(resp);
+      continue;
+    }
+    return Ok(resp);
+  }
+  last.ok_or_else(|| format!("{stage} 重定向次数过多"))
+}
+
+/// V1.1.15：Outlook 网页协议建连（三路兜底）：
+/// 路线 1：读盘 MSAL 缓存（个人 MSAuth1.0 / 企业 Bearer；必要时 refresh_token 续期）；
+/// 路线 2：磁盘 Cookie 手动逐跳走 OAuth2 授权码 + PKCE 静默换证；
+/// 路线 3：Cookie + X-OWA-CANARY（企业 / 老 OWA；GET /mail/0/、/owa/0/、/owa/ 手动逐跳吸收 Set-Cookie，再 startupdata / GetOwaUserConfiguration / GetSessionData）。
+/// 全部失败时返回包含每条路线具体结果的可读原因，绝不吞错。日志只含来源 / 数量 / 状态码 / 主机 / 到期时间。
 async fn outlook_prepare_session(
   client: &reqwest::Client,
+  acc: &MailAccount,
   specs: Vec<crate::platform::ImportedCookieSpec>,
   initial_cookie: String,
 ) -> Result<OutlookSession, String> {
+  // V1.1.15：进程内全局串行锁 —— 预留给未来多 Outlook 账号自动续期（同一时刻只允许 1 个账号在建连 / 续期）。
+  let _auth_guard = OUTLOOK_AUTH_LOCK.lock().await;
+  let personal_acct = acc.email.trim().is_empty() || is_consumer_ms_email(&acc.email);
   let mut session = OutlookSession {
-    specs,
+    specs: specs.clone(),
     extra_set_cookies: Vec::new(),
     cookie: initial_cookie,
     canary: String::new(),
     origin: OUTLOOK_WEB_ORIGIN.to_string(),
     anchor: String::new(),
+    auth_header: String::new(),
+    auth_kind: String::new(),
+    auth_expires_at_ms: 0,
+    client_id: OWA_CLIENT_ID.to_string(),
+    realm: String::new(),
+    refresh_token: String::new(),
+    auth_personal: personal_acct,
   };
   // 阶段 0：磁盘 Cookie 里已有 X-OWA-CANARY
   session.canary = cookie_value_from_header(&session.cookie, "X-OWA-CANARY");
@@ -2388,17 +3464,90 @@ async fn outlook_prepare_session(
     ),
   );
 
-  // 阶段 1：GET 邮件页预热（跟随重定向；若被踢到登录页直接明确报登录过期）
+  // ===== 路线 1（首选）：读盘 MSAL 缓存 → 个人 MSAuth1.0 / 企业 Bearer =====
+  let scan = msal_scan_profile(acc, &specs);
+  crate::observability::log_event("INFO", "mail", &format!("MSAL 读盘: {}", scan.log));
+  let mut r1_note = String::from("无可用缓存");
+  match pick_msal_auth(acc, &scan) {
+    MsalPick::Ready(a) => {
+      r1_note = format!(
+        "ok(来源={} 形态={} 到期={})",
+        a.source,
+        if a.kind == OwaAuthKind::MsaTicket { "MSA_TICKET" } else { "BEARER" },
+        a.expires_at_ms / 1000
+      );
+      session.apply_auth(&a);
+    }
+    MsalPick::NeedRefresh { refresh_token, client_id, realm, personal } => {
+      match refresh_owa_token(acc, &refresh_token, &client_id, &realm, personal).await {
+        Ok(a) => {
+          r1_note = format!(
+            "msal_refresh(ok 形态={} 到期={})",
+            if a.kind == OwaAuthKind::MsaTicket { "MSA_TICKET" } else { "BEARER" },
+            a.expires_at_ms / 1000
+          );
+          session.apply_auth(&a);
+          session.auth_personal = personal || a.kind == OwaAuthKind::MsaTicket;
+        }
+        Err(e) => {
+          r1_note = format!("msal_refresh({e})");
+        }
+      }
+    }
+    MsalPick::None => {}
+  }
+  crate::observability::log_event("INFO", "mail", &format!("路线1 MSAL缓存：{r1_note}"));
+
+  // ===== 路线 2（兜底）：磁盘 Cookie 手动逐跳静默 OAuth（授权码 + PKCE） =====
+  let r2_note: String;
+  if session.auth_header.is_empty() {
+    match oauth_silent_exchange(acc, &specs).await {
+      Ok(a) => {
+        r2_note = format!(
+          "ok(来源=oauth_silent 形态={} 到期={})",
+          if a.kind == OwaAuthKind::MsaTicket { "MSA_TICKET" } else { "BEARER" },
+          a.expires_at_ms / 1000
+        );
+        session.apply_auth(&a);
+      }
+      Err(e) => r2_note = format!("失败({e})"),
+    }
+  } else {
+    r2_note = "跳过（路线1已取得令牌）".to_string();
+  }
+  crate::observability::log_event("INFO", "mail", &format!("路线2 Cookie静默OAuth：{r2_note}"));
+
+  // 拿到 Authorization 令牌（路线 1 / 2）：直接用新版 service.svc（个人 MSAuth1.0 / 企业 Bearer），无需 canary 预热
+  if !session.auth_header.is_empty() {
+    let anchor_cookie = cookie_value_from_header(&session.cookie, "DefaultAnchorMailbox");
+    if !anchor_cookie.is_empty() {
+      session.anchor = anchor_cookie;
+    }
+    session.origin = if session.auth_personal || session.auth_kind == "MSA_TICKET" {
+      OUTLOOK_WEB_ORIGIN.to_string()
+    } else {
+      "https://outlook.office.com".to_string()
+    };
+    crate::observability::log_event(
+      "INFO",
+      "mail",
+      &format!(
+        "OWA 预热完成：源={} 鉴权={} 到期={} anchor={} 备注=[路线1 {r1_note}；路线2 {r2_note}]",
+        session.origin,
+        session.auth_kind,
+        session.auth_expires_at_ms / 1000,
+        if session.anchor.is_empty() { "无" } else { "有" }
+      ),
+    );
+    return Ok(session);
+  }
+
+  // ===== 路线 3（兼容企业 / 老 OWA）：Cookie + X-OWA-CANARY =====
+  let mut stage_notes: Vec<String> = Vec::new();
+
+  // 阶段 1：GET /mail/0/（手动逐跳吸收 Set-Cookie；若跳转登录页直接明确报会话过期）
   let entry = format!("{}/mail/0/", OUTLOOK_WEB_ORIGIN);
-  let cookie1 = session.cookie_for(&entry);
-  let req1 = web_request(client, reqwest::Method::GET, &entry, &cookie1)
-    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-    .header("Upgrade-Insecure-Requests", "1")
-    .header("Sec-Fetch-Dest", "document")
-    .header("Sec-Fetch-Mode", "navigate")
-    .header("Sec-Fetch-Site", "none");
-  let resp1 = owa_send(req1, "Outlook 邮箱首页预热").await?;
+  let resp1 = owa_get_absorb(client, &mut session, &entry, "Outlook 邮箱首页预热").await?;
   let final1_host = header_host(&resp1.url);
   crate::observability::log_event(
     "INFO",
@@ -2406,28 +3555,7 @@ async fn outlook_prepare_session(
     &format!("OWA 阶段1：GET /mail/0/ 状态={} 最终主机={}", resp1.status, final1_host),
   );
   if is_login_host(&final1_host) {
-    return Err(format!(
-      "登录态已过期，请切回网页模式重新登录（阶段「邮箱首页预热」跳转到 {final1_host}）"
-    ));
-  }
-  let canary1 = if !resp1.canary_header.is_empty() {
-    resp1.canary_header.clone()
-  } else {
-    String::new()
-  };
-  if !resp1.set_cookies.is_empty() {
-    session.extra_set_cookies.extend(resp1.set_cookies.iter().cloned());
-    session.cookie = merge_set_cookie_into_header(&session.cookie, &resp1.set_cookies);
-  }
-  if !canary1.is_empty() {
-    session.canary = canary1;
-    canary_source = "mail_get";
-  } else {
-    let from_page = find_canary_in_text(&resp1.text);
-    if !from_page.is_empty() {
-      session.canary = from_page;
-      canary_source = "mail_get";
-    }
+    return Err(format!("登录态已过期，请切回网页模式重新登录（阶段「邮箱首页预热」跳转到 {final1_host}）"));
   }
   if session.canary.is_empty() {
     let c = cookie_value_from_header(&session.cookie, "X-OWA-CANARY");
@@ -2436,25 +3564,47 @@ async fn outlook_prepare_session(
       canary_source = "set-cookie";
     }
   }
-  // 实际 OWA 源：跟随重定向（outlook.live.com → outlook.office.com / outlook.office365.com 等）
+  // 实际 OWA 源
   let origin_now = owa_origin_from_url(&url::Url::parse(&resp1.url).unwrap_or_else(|_| url::Url::parse(OUTLOOK_WEB_ENTRY).unwrap()));
   if origin_now != session.origin {
-    crate::observability::log_event(
-      "INFO",
-      "mail",
-      &format!("OWA 实际源切换：{} → {}", session.origin, origin_now),
-    );
+    crate::observability::log_event("INFO", "mail", &format!("OWA 实际源切换：{} → {}", session.origin, origin_now));
     session.origin = origin_now;
-    // 用新源重算初始 Cookie（再叠回已收到的 Set-Cookie）
     let base = cookie_header_for_urls(&session.specs, &outlook_urls_for_origin(&session.origin.clone()));
     if !base.is_empty() {
       session.cookie = merge_set_cookie_into_header(&base, &session.extra_set_cookies);
     }
   }
-  // 页面里的 AnchorMailbox / 头里的 x-anchor-mailbox 如有就带上
   let anchor1 = header_value_from_pairs(&resp1, "x-anchor-mailbox");
   if !anchor1.is_empty() {
     session.anchor = anchor1;
+  }
+
+  // 阶段 1b：老 OWA 入口 GET /owa/0/ 与 /owa/（X-OWA-CANARY 是 path=/owa/0/ 的会话 cookie，常由这一跳下发）
+  if session.canary.is_empty() {
+    for path in ["/owa/0/", "/owa/"] {
+      let u = format!("{}{}", session.origin.trim_end_matches('/'), path);
+      match owa_get_absorb(client, &mut session, &u, "Outlook OWA 入口预热").await {
+        Ok(r) => {
+          crate::observability::log_event(
+            "INFO",
+            "mail",
+            &format!(
+              "OWA 阶段1b：GET {path} 状态={} 最终主机={} 是否有canary={}",
+              r.status,
+              header_host(&r.url),
+              if session.canary.is_empty() { "否" } else { "是" }
+            ),
+          );
+          if !session.canary.is_empty() {
+            canary_source = "owa_get";
+            break;
+          }
+        }
+        Err(e) => {
+          crate::observability::log_event("WARN", "mail", &format!("OWA 阶段1b GET {path} 失败：{e}"));
+        }
+      }
+    }
   }
 
   // 阶段 2：startupdata.ashx 预热（部分账号由该接口下发 / 刷新 X-OWA-CANARY）
@@ -2470,10 +3620,10 @@ async fn outlook_prepare_session(
     &session.canary.clone(),
     &session.anchor.clone(),
     "",
+    "",
   )
   .header("Content-Type", "application/json; charset=utf-8")
   .body("{}");
-  let mut stage_notes: Vec<String> = Vec::new();
   match owa_send(req2, "Outlook startupdata 预热").await {
     Ok(resp2) => {
       let host2 = header_host(&resp2.url);
@@ -2484,9 +3634,7 @@ async fn outlook_prepare_session(
       );
       stage_notes.push(format!("阶段「startupdata」HTTP {}（{host2}）", resp2.status));
       if is_login_host(&host2) {
-        return Err(format!(
-          "登录态已过期，请切回网页模式重新登录（阶段「startupdata」跳转到 {host2}）"
-        ));
+        return Err(format!("登录态已过期，请切回网页模式重新登录（阶段「startupdata」跳转到 {host2}）"));
       }
       let had_before = !session.canary.is_empty();
       let _src2 = absorb_owa_response(&mut session, &resp2);
@@ -2497,6 +3645,46 @@ async fn outlook_prepare_session(
     Err(e) => {
       crate::observability::log_event("WARN", "mail", &format!("OWA 阶段2 startupdata 失败：{e}"));
       stage_notes.push(format!("阶段「startupdata」{e}"));
+    }
+  }
+
+  // 阶段 2b：GetOwaUserConfiguration（有些版本只在首个 service.svc 调用的 Set-Cookie 里下发 canary，失败也无妨）
+  if session.canary.is_empty() {
+    let origin_b = session.origin.clone();
+    let url_b = format!("{}/owa/0/service.svc?action=GetOwaUserConfiguration&app=Mail&n=0", origin_b.trim_end_matches('/'));
+    let cookie_b = session.cookie_for(&url_b);
+    let req_b = owa_api_request(
+      client,
+      reqwest::Method::POST,
+      &url_b,
+      &cookie_b,
+      &origin_b,
+      &session.canary.clone(),
+      &session.anchor.clone(),
+      "GetOwaUserConfiguration",
+      "",
+    )
+    .header("Content-Type", "application/json; charset=utf-8")
+    .body("{}");
+    match owa_send(req_b, "Outlook GetOwaUserConfiguration").await {
+      Ok(resp_b) => {
+        let host_b = header_host(&resp_b.url);
+        crate::observability::log_event(
+          "INFO",
+          "mail",
+          &format!("OWA 阶段2b：GetOwaUserConfiguration 状态={} 主机={}", resp_b.status, host_b),
+        );
+        stage_notes.push(format!("阶段「GetOwaUserConfiguration」HTTP {}（{host_b}）", resp_b.status));
+        let had_before = !session.canary.is_empty();
+        absorb_owa_response(&mut session, &resp_b);
+        if !had_before && !session.canary.is_empty() {
+          canary_source = "owa_config";
+        }
+      }
+      Err(e) => {
+        crate::observability::log_event("WARN", "mail", &format!("OWA 阶段2b 失败：{e}"));
+        stage_notes.push(format!("阶段「GetOwaUserConfiguration」{e}"));
+      }
     }
   }
 
@@ -2519,6 +3707,7 @@ async fn outlook_prepare_session(
       &session.canary.clone(),
       &session.anchor.clone(),
       "GetSessionData",
+      "",
     )
     .header("Content-Type", "application/json; charset=utf-8")
     .body(body.to_string());
@@ -2532,9 +3721,7 @@ async fn outlook_prepare_session(
         );
         stage_notes.push(format!("阶段「GetSessionData」HTTP {}（{host3}）", resp3.status));
         if is_login_host(&host3) {
-          return Err(format!(
-            "登录态已过期，请切回网页模式重新登录（阶段「GetSessionData」跳转到 {host3}）"
-          ));
+          return Err(format!("登录态已过期，请切回网页模式重新登录（阶段「GetSessionData」跳转到 {host3}）"));
         }
         let had_before = !session.canary.is_empty();
         absorb_owa_response(&mut session, &resp3);
@@ -2543,10 +3730,7 @@ async fn outlook_prepare_session(
         }
         if !resp3.ok && session.canary.is_empty() {
           let snippet: String = resp3.text.chars().take(120).collect();
-          return Err(format!(
-            "获取 OWA 会话令牌（X-OWA-CANARY）失败：阶段「GetSessionData」HTTP {}（最终主机 {host3}）：{snippet}",
-            resp3.status
-          ));
+          stage_notes.push(format!("阶段「GetSessionData」响应：{snippet}"));
         }
       }
       Err(e) => {
@@ -2560,7 +3744,7 @@ async fn outlook_prepare_session(
     "INFO",
     "mail",
     &format!(
-      "OWA 预热完成：源={} canary来源={} 是否有canary={} anchor={} Cookie名称=[{}] 备注=[{}]",
+      "OWA 预热完成：源={} canary来源={} 是否有canary={} anchor={} Cookie名称=[{}] 备注=[路线1 {r1_note}；路线2 {r2_note}；路线3 阶段：{}]",
       session.origin,
       if canary_source.is_empty() { "none" } else { canary_source },
       if session.canary.is_empty() { "否" } else { "是" },
@@ -2571,7 +3755,7 @@ async fn outlook_prepare_session(
   );
   if session.canary.is_empty() {
     return Err(format!(
-      "获取 OWA 会话令牌（X-OWA-CANARY）失败：未从邮件页 / startupdata / GetSessionData 响应中拿到 canary（{}）；Cookie 可能已过期或未完整加载邮箱，请切回网页模式重新登录一次 Outlook 邮箱后重试",
+      "获取 OWA 会话令牌（X-OWA-CANARY）失败：路线1 MSAL缓存 {r1_note}；路线2 Cookie静默OAuth {r2_note}；路线3 {}。请切到网页模式打开一次该 Outlook 邮箱（保持登录）后重试",
       if stage_notes.is_empty() { "无阶段响应".to_string() } else { stage_notes.join("；") }
     ));
   }
@@ -2705,7 +3889,9 @@ async fn outlook_web_fetch(
   cookie: &str,
 ) -> Result<Vec<MailSummary>, String> {
   let client = http_client(acc, 30)?;
-  let mut session = outlook_prepare_session(&client, specs.to_vec(), cookie.to_string()).await?;
+  let mut session = outlook_prepare_session(&client, acc, specs.to_vec(), cookie.to_string()).await?;
+  // V1.1.15：新版 OWA 信封（RequestServerVersion V2018_01_08 + PropertyUri + SortResults）：
+  // 列表只取 IdOnly + 轻量属性（Subject/From/DateTimeReceived/IsRead/HasAttachments/Preview），正文逐封 GetItem 补。
   let find_body = serde_json::json!({
     "__type": "FindItemJsonRequest:#Exchange",
     "Header": owa_header_json(),
@@ -2713,13 +3899,23 @@ async fn outlook_web_fetch(
       "__type": "FindItemRequest:#Exchange",
       "ItemShape": {
         "__type": "ItemResponseShapeType:#Exchange",
-        "BaseShape": "AllProperties",
-        "BodyType": "HTML"
+        "BaseShape": "IdOnly",
+        "AdditionalProperties": [
+          { "__type": "PropertyUri:#Exchange", "FieldURI": "Subject" },
+          { "__type": "PropertyUri:#Exchange", "FieldURI": "From" },
+          { "__type": "PropertyUri:#Exchange", "FieldURI": "Sender" },
+          { "__type": "PropertyUri:#Exchange", "FieldURI": "DateTimeReceived" },
+          { "__type": "PropertyUri:#Exchange", "FieldURI": "IsRead" },
+          { "__type": "PropertyUri:#Exchange", "FieldURI": "HasAttachments" },
+          { "__type": "PropertyUri:#Exchange", "FieldURI": "Preview" }
+        ]
       },
       "ParentFolderIds": [
         { "__type": "DistinguishedFolderIdType:#Exchange", "Id": "inbox" }
       ],
       "Traversal": "Shallow",
+      "ViewFilter": "All",
+      "FocusedViewFilter": -1,
       "Paging": {
         "__type": "IndexedPageViewType:#Exchange",
         "BasePoint": "Beginning",
@@ -2728,21 +3924,16 @@ async fn outlook_web_fetch(
       },
       "SortOrder": [
         {
-          "__type": "FieldOrderType:#Exchange",
+          "__type": "SortResults:#Exchange",
           "Order": "Descending",
-          "FieldURI": {
-            "__type": "PathToUnindexedFieldType:#Exchange",
-            "FieldURI": "item:DateTimeReceived"
-          }
+          "Path": { "__type": "PropertyUri:#Exchange", "FieldURI": "DateTimeReceived" }
         }
       ]
     }
   });
-  let resp = outlook_service_call(&client, &mut session, "FindItem", &find_body).await?;
-  let first = resp
-    .pointer("/Body/ResponseMessages/0")
-    .cloned()
-    .unwrap_or(serde_json::Value::Null);
+  let resp = outlook_service_call(&client, acc, &mut session, "FindItem", &find_body).await?;
+  let msgs = owa_response_messages(&resp);
+  let first = msgs.first().cloned().unwrap_or(serde_json::Value::Null);
   let class = json_text(first.get("ResponseClass"));
   if !class.is_empty() && !class.eq_ignore_ascii_case("Success") {
     let msg = json_text(first.get("MessageText"));
@@ -2755,16 +3946,12 @@ async fn outlook_web_fetch(
       }
     ));
   }
-  let items = first
-    .get("Items")
-    .and_then(|x| x.as_array())
-    .cloned()
-    .unwrap_or_default();
+  let items = owa_message_items(&first);
   let mut out: Vec<MailSummary> = items.iter().filter_map(owa_item_to_summary).collect();
-  // FindItem 少数情况下不带正文：对最新的至多 8 封缺正文邮件逐封 GetItem 补全。
+  // FindItem 不带正文（IdOnly）：对最新的至多 12 封逐封 GetItem 补正文与验证码。
   let mut fetched_bodies = 0usize;
   for idx in 0..out.len() {
-    if fetched_bodies >= 8 {
+    if fetched_bodies >= 12 {
       break;
     }
     if !out[idx].body.trim().is_empty() {
@@ -2782,19 +3969,31 @@ async fn outlook_web_fetch(
         "__type": "GetItemRequest:#Exchange",
         "ItemShape": {
           "__type": "ItemResponseShapeType:#Exchange",
-          "BaseShape": "AllProperties",
-          "BodyType": "HTML"
+          "BaseShape": "IdOnly",
+          "BodyType": "HTML",
+          "AdditionalProperties": [
+            { "__type": "PropertyUri:#Exchange", "FieldURI": "Subject" },
+            { "__type": "PropertyUri:#Exchange", "FieldURI": "From" },
+            { "__type": "PropertyUri:#Exchange", "FieldURI": "Sender" },
+            { "__type": "PropertyUri:#Exchange", "FieldURI": "DateTimeReceived" },
+            { "__type": "PropertyUri:#Exchange", "FieldURI": "IsRead" },
+            { "__type": "PropertyUri:#Exchange", "FieldURI": "Body" },
+            { "__type": "PropertyUri:#Exchange", "FieldURI": "UniqueBody" }
+          ]
         },
         "ItemIds": [ { "__type": "ItemIdType:#Exchange", "Id": iid } ]
       }
     });
-    if let Ok(g) = outlook_service_call(&client, &mut session, "GetItem", &get_body).await {
-      if let Some(item) = g.pointer("/Body/ResponseMessages/0/Items/0") {
-        if let Some(full) = owa_item_to_summary(item) {
-          let body = full.body;
-          let code = full.code;
-          out[idx].body = body;
-          out[idx].code = code;
+    if let Ok(g) = outlook_service_call(&client, acc, &mut session, "GetItem", &get_body).await {
+      let gmsgs = owa_response_messages(&g);
+      if let Some(gm) = gmsgs.first() {
+        if let Some(item) = owa_message_items(gm).into_iter().next() {
+          if let Some(full) = owa_item_to_summary(&item) {
+            let body = full.body;
+            let code = full.code;
+            out[idx].body = body;
+            out[idx].code = code;
+          }
         }
       }
     }
@@ -2966,7 +4165,9 @@ async fn send_mail_web(
   }
   let (specs, cookie, _source) = outlook_web_cookie_context(acc)?;
   let client = http_client(acc, 30)?;
-  let mut session = outlook_prepare_session(&client, specs, cookie).await?;
+  let mut session = outlook_prepare_session(&client, acc, specs, cookie).await?;
+  // V1.1.15：新版 OWA 发信改为单步 CreateItem + MessageDisposition: SendAndSaveCopy（云端点没有 SendItem），
+  // 收件人用扁平对象 {Name, EmailAddress, RoutingType}（旧嵌套 EmailAddressWrapper 在新端点解析失败）。
   let mut msg = serde_json::json!({
     "__type": "MessageType:#Exchange",
     "ItemClass": "IPM.Note",
@@ -2977,7 +4178,7 @@ async fn send_mail_web(
       "Value": html_escape(body)
     },
     "ToRecipients": [
-      { "__type": "Mailbox:#Exchange", "EmailAddress": to_addr, "Name": to_addr }
+      { "Name": to_addr, "EmailAddress": to_addr, "RoutingType": "SMTP" }
     ]
   });
   if let Some(parent) = in_reply_to.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2991,45 +4192,20 @@ async fn send_mail_web(
     "Header": owa_header_json(),
     "Body": {
       "__type": "CreateItemRequest:#Exchange",
-      "Items": [ msg ],
+      "MessageDisposition": "SendAndSaveCopy",
       "SavedItemFolderId": {
         "__type": "TargetFolderIdType:#Exchange",
         "BaseFolderId": { "__type": "DistinguishedFolderIdType:#Exchange", "Id": "sentitems" }
-      }
+      },
+      "Items": [ msg ]
     }
   });
-  let created = outlook_service_call(&client, &mut session, "CreateItem", &create_body).await?;
-  let item_id = created
-    .pointer("/Body/ResponseMessages/0/Items/0/ItemId/Id")
-    .and_then(|x| x.as_str())
-    .unwrap_or("")
-    .to_string();
-  if item_id.is_empty() {
-    let msg_text = created
-      .pointer("/Body/ResponseMessages/0/MessageText")
-      .and_then(|x| x.as_str())
-      .unwrap_or("未返回 ItemId");
-    return Err(format!("Outlook 网页发信（CreateItem）失败：{msg_text}"));
-  }
-  let send_body = serde_json::json!({
-    "__type": "SendItemJsonRequest:#Exchange",
-    "Header": owa_header_json(),
-    "Body": {
-      "__type": "SendItemRequest:#Exchange",
-      "ItemIds": [ { "__type": "ItemIdType:#Exchange", "Id": item_id } ],
-      "SaveItemToFolder": true
-    }
-  });
-  let sent = outlook_service_call(&client, &mut session, "SendItem", &send_body).await?;
-  let class = sent
-    .pointer("/Body/ResponseMessages/0/ResponseClass")
-    .and_then(|x| x.as_str())
-    .unwrap_or("");
+  let created = outlook_service_call(&client, acc, &mut session, "CreateItem", &create_body).await?;
+  let msgs = owa_response_messages(&created);
+  let first = msgs.first().cloned().unwrap_or(serde_json::Value::Null);
+  let class = first.get("ResponseClass").and_then(|x| x.as_str()).unwrap_or("");
   if class.eq_ignore_ascii_case("Error") {
-    let msg_text = sent
-      .pointer("/Body/ResponseMessages/0/MessageText")
-      .and_then(|x| x.as_str())
-      .unwrap_or("未知错误");
+    let msg_text = first.get("MessageText").and_then(|x| x.as_str()).unwrap_or("未知错误");
     return Err(format!("Outlook 网页发信失败：{msg_text}"));
   }
   Ok(())
