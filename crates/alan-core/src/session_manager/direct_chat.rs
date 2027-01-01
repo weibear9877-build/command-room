@@ -2004,6 +2004,9 @@ impl SessionManager {
         crate::extensions::verify_remote_control_sync_access(app, &sync_url).await?;
       }
     }
+    // V1.1.12（第 11 项）：连续发消息打断保护——旧任务取消句柄与被打断的上一轮锚点（在锁内收集，锁外触发）
+    let mut interrupted_cancels: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
+    let mut interrupted_prev_id: Option<String> = None;
     let (remote_target_device_id, proxy_url, timezone, external_agent, brain_targets, bound_thread_url, last_remote_event_id, context_prompt, user_msg_id, assistant_msg_id, snap) = {
       let mut locked = self.inner.lock().await;
       let (alias, proxy_url, timezone, external_agent, brain_targets, active_cue_agent, remote_target_dev) = if provider_id.is_external() {
@@ -2249,6 +2252,56 @@ impl SessionManager {
         ctx_prompt = Some(format!("{base_user}\n\n{attach_note}"));
       }
       let sync_user_msg = Self::sanitize_sync_message_for_event(&user_msg);
+      // V1.1.12（第 11 项）：先把上一轮仍在输出/排队中的回复立即固化保存（已上屏的半截正文绝不清空、不覆盖）；
+      // 空占位气泡直接移除，同时取消旧任务，避免旧轮与新轮相互覆盖或弹出「上轮回复未完成」错误。
+      {
+        let chat_key_poll = format!("{}:{}", key.provider_id.as_str(), uuid);
+        crate::session_manager::proto_poller::cancel_watcher(&chat_key_poll);
+        let msgs_prev = &mut locked.store.cue_direct_chats[pos].messages;
+        let mut in_flight_ids: Vec<String> = Vec::new();
+        let mut keep_flags: Vec<bool> = Vec::with_capacity(msgs_prev.len());
+        for m in msgs_prev.iter_mut() {
+          let in_flight = m.role == "assistant"
+            && matches!(
+              m.status,
+              GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming | GroupReplyStatus::WaitingApproval
+            );
+          if in_flight {
+            in_flight_ids.push(m.id.clone());
+            if !m.content.trim().is_empty() {
+              // 固化已实际说出的全部内容
+              m.status = GroupReplyStatus::Done;
+              m.stage_label = None;
+              m.error = None;
+              m.pending_approval = None;
+              keep_flags.push(true);
+            } else {
+              // 尚未输出任何内容：移除空占位，不留红框
+              keep_flags.push(false);
+            }
+          } else {
+            keep_flags.push(true);
+          }
+        }
+        if keep_flags.iter().any(|k| !*k) {
+          let mut idx = 0usize;
+          msgs_prev.retain(|_| {
+            let keep = keep_flags.get(idx).copied().unwrap_or(true);
+            idx += 1;
+            keep
+          });
+        }
+        if let Ok(mut map) = self.direct_inflight_cancels.lock() {
+          for mid in in_flight_ids.iter() {
+            if let Some(tx) = map.remove(&(key.provider_id.clone(), uuid.clone(), mid.clone())) {
+              interrupted_cancels.push(tx);
+            }
+          }
+        }
+        if !in_flight_ids.is_empty() {
+          interrupted_prev_id = in_flight_ids.last().cloned();
+        }
+      }
       let msgs = &mut locked.store.cue_direct_chats[pos].messages;
       msgs.push(user_msg);
       msgs.push(assistant_msg);
@@ -2296,6 +2349,23 @@ impl SessionManager {
       let snap = Self::snapshot_from_locked(&locked);
       (remote_target_dev, proxy_url, timezone, external_agent, brain_targets, bound_thread, last_remote_event_id, ctx_prompt, user_msg_id, assistant_id, snap)
     };
+    // V1.1.12（第 11 项）：锁外立即通知旧任务停止（旧消息已固化 Done，旧任务收尾不会改内容），
+    // 并在切换前补拉一次远端已落库部分（上一轮已输出但尚未回传的半截正文），按 remote_id/正文去重后有序上屏。
+    if !interrupted_cancels.is_empty() {
+      for tx in interrupted_cancels {
+        let _ = tx.send(());
+      }
+      let mgr_prev = Arc::clone(self);
+      let app_prev = app.clone();
+      let key_prev = key.clone();
+      let _ = interrupted_prev_id;
+      tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+        let _ = mgr_prev
+          .proto_pull_chat_after_interrupt(&app_prev, &key_prev)
+          .await;
+      });
+    }
     if key.provider_id.is_cue() {
       self.cancel_group_cue_watcher_for_account(&key.uuid);
     } else if key.provider_id.is_dot() {
@@ -4260,277 +4330,27 @@ impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(super) fn spawn_direct_silent_followup(
     self: &Arc<Self>,
-    app: &AppHandle,
+    _app: &AppHandle,
     key: AccountKey,
     assistant_msg_id: String,
-    proxy_url: Option<Url>,
-    cookie_header: String,
+    _proxy_url: Option<Url>,
+    _cookie_header: String,
     timezone: Option<String>,
     thread_url: Option<String>,
     dot_profile_dir: PathBuf,
     dot_meta: Option<crate::protocol_dot::DotFollowupMeta>,
   ) {
-    let mgr = Arc::clone(self);
-    let app_h = app.clone();
-    tauri::async_runtime::spawn(async move {
-      for round in 0..2u8 {
-        // 第 1 次在发送完成后约 +30s，第 2 次在约 +90s（间隔 60s）。
-        let delay_secs = if round == 0 { 30 } else { 60 };
-        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-        // 窗口隐到托盘时本轮直接跳过（不打扰、不空拉）。
-        #[cfg(desktop)]
-        if let Some(win) = app_h.get_window("main") {
-          if !win.is_visible().unwrap_or(true) {
-            continue;
-          }
-        }
-        // —— 安全检查：账号还在 & 未退出；会话还在；锚点消息还在；用户没有在它之后又新发消息 ——
-        let (anchor_ts, alias, live_thread_url) = {
-          let locked = mgr.inner.lock().await;
-          let Some(acc) = locked
-            .store
-            .accounts
-            .iter()
-            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-          else {
-            break;
-          };
-          if acc.auth_state == AuthState::LoggedOut {
-            break;
-          }
-          let Some(chat) = locked.store.cue_direct_chats.iter().find(|c| {
-            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
-              && c.account_uuid == key.uuid
-          }) else {
-            break;
-          };
-          let find_anchor_pos = |msgs: &Vec<GroupChatMessage>| msgs.iter().position(|m| m.id == assistant_msg_id);
-          let mut anchor_info: Option<(usize, u64, bool)> = None;
-          for msgs in std::iter::once(&chat.messages).chain(chat.archived_topics.iter().map(|t| &t.messages)) {
-            if let Some(pos) = find_anchor_pos(msgs) {
-              let newer_user_after = msgs[pos + 1..].iter().any(|m| m.role == "user");
-              anchor_info = Some((pos, msgs[pos].created_at_ms, newer_user_after));
-              break;
-            }
-          }
-          let Some((_pos, ts, newer_user_after)) = anchor_info else {
-            // 会话已删除 / 被清空 / 消息已被删 → 取消
-            break;
-          };
-          if newer_user_after {
-            // 用户已经又新发了消息（正在新对话）→ 不再补拉
-            break;
-          }
-          (ts, acc.alias.clone(), chat.thread_url.clone().or_else(|| thread_url.clone()))
-        };
-        let cookie_header = if cookie_header.trim().is_empty() {
-          mgr.read_protocol_cookie_header_for_key(&app_h, &key)
-            .await
-            .unwrap_or_default()
-        } else {
-          cookie_header.clone()
-        };
-        if cookie_header.trim().is_empty() && !key.provider_id.is_dot() {
-          continue;
-        }
-        let candidates = mgr
-          .silent_followup_pull(
-            &key,
-            proxy_url.as_ref(),
-            &cookie_header,
-            timezone.as_deref(),
-            live_thread_url.as_deref(),
-            &dot_profile_dir,
-            dot_meta.as_ref(),
-            anchor_ts,
-          )
-          .await;
-        if candidates.is_empty() {
-          continue;
-        }
-        // 文本/媒体清洗与缓存（会读盘 / 走网络，不持锁）。
-        let mut prepared: Vec<(Option<String>, String, Vec<GroupMediaAttachment>, u64)> = Vec::new();
-        for (remote_id, text, media, created_ms) in candidates {
-          let (clean_text, cached_media) = mgr
-            .process_reply_text_and_media(text, media, &key.provider_id, proxy_url.as_ref(), &cookie_header)
-            .await;
-          if clean_text.trim().is_empty() && cached_media.is_empty() {
-            continue;
-          }
-          prepared.push((remote_id, clean_text, cached_media, created_ms));
-        }
-        if prepared.is_empty() {
-          continue;
-        }
-        // —— 再次持锁：复核会话状态 + 去重后静默追加 ——
-        let mut to_emit: Option<ManagerSnapshot> = None;
-        {
-          let mut locked = mgr.inner.lock().await;
-          let app_data_dir = locked.app_data_dir.clone();
-          let webdav_cfg = locked.store.settings.webdav.clone();
-          let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
-            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
-              && c.account_uuid == key.uuid
-          }) else {
-            break;
-          };
-          let thread_url_for_sync = chat.thread_url.clone();
-          let live_msgs: &mut Vec<GroupChatMessage> =
-            if chat.messages.iter().any(|m| m.id == assistant_msg_id) {
-              &mut chat.messages
-            } else if let Some(topic) = chat
-              .archived_topics
-              .iter_mut()
-              .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
-            {
-              &mut topic.messages
-            } else {
-              break;
-            };
-          if let Some(pos) = live_msgs.iter().position(|m| m.id == assistant_msg_id) {
-            if live_msgs[pos + 1..].iter().any(|m| m.role == "user") {
-              break;
-            }
-          }
-          let mut appended = false;
-          let mut push_events: Vec<(String, crate::self_hosted_sync::SyncEventPayload)> = Vec::new();
-          // v40（第 2 回合）：若锚点气泡是「收到，主人」零回复兜底 → 抓到真回复时原地替换该兜底气泡（而不是另起一条），
-          // 保持气泡顺序与因果位置不变；只替换第一条，其余候选照常追加。
-          let anchor_is_fallback = live_msgs
-            .iter()
-            .find(|m| m.id == assistant_msg_id)
-            .is_some_and(|m| m.content.trim() == crate::protocol_client::DELIVERED_NO_REPLY_TEXT);
-          let mut anchor_replaced = false;
-          for (remote_id, clean_text, cached_media, created_ms) in prepared {
-            // V1.1.6（P0）：替换/追加前先做通用去重（特别是 created_ms == 0 的历史候选）——
-            // remote_id 已存在于其他消息，或正文与已有助手消息相同/互相包含，均跳过，绝不用旧回复盖掉锚点。
-            let rid_known = remote_id.as_deref().is_some_and(|rid| {
-              live_msgs.iter().any(|m| m.id != assistant_msg_id && m.remote_id.as_deref() == Some(rid))
-            });
-            let norm_cand: String = clean_text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let text_known = !norm_cand.is_empty()
-              && live_msgs.iter().any(|m| {
-                if m.role != "assistant" || m.id == assistant_msg_id {
-                  return false;
-                }
-                let norm_old: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
-                !norm_old.is_empty() && (norm_old == norm_cand || norm_old.contains(&norm_cand) || norm_cand.contains(&norm_old))
-              });
-            if rid_known || text_known {
-              continue;
-            }
-            if anchor_is_fallback && !anchor_replaced && !clean_text.trim().is_empty() {
-              if let Some(am) = live_msgs.iter_mut().find(|m| m.id == assistant_msg_id) {
-                am.content = clean_text;
-                if !cached_media.is_empty() {
-                  am.media = cached_media;
-                }
-                if remote_id.is_some() {
-                  am.remote_id = remote_id;
-                }
-                am.status = GroupReplyStatus::Done;
-                am.error = None;
-                am.stage_label = None;
-                if created_ms > am.created_at_ms {
-                  am.created_at_ms = created_ms;
-                }
-                let updated = am.clone();
-                anchor_replaced = true;
-                appended = true;
-                push_events.push((
-                  assistant_msg_id.clone(),
-                  crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert {
-                    provider_id: key.provider_id.clone(),
-                    account_uuid: key.uuid.clone(),
-                    thread_url: thread_url_for_sync.clone(),
-                    message: Self::sanitize_sync_message_for_event(&updated),
-                  },
-                ));
-              }
-              continue;
-            }
-            // 去重 1：remote_id 已存在（绝不重复插入）
-            if let Some(rid) = remote_id.as_deref() {
-              if live_msgs.iter().any(|m| m.remote_id.as_deref() == Some(rid)) {
-                continue;
-              }
-            }
-            // 去重 2：正文与已有任一助手消息相同（或互相包含）视为同一条，绝不重复插入
-            let norm_new: String = clean_text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !norm_new.is_empty()
-              && live_msgs.iter().any(|m| {
-                if m.role != "assistant" {
-                  return false;
-                }
-                let norm_old: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
-                !norm_old.is_empty() && (norm_old == norm_new || norm_old.contains(&norm_new) || norm_new.contains(&norm_old))
-              })
-            {
-              continue;
-            }
-            let msg_id = match remote_id.as_deref() {
-              Some(rid) => format!("{}-fu-{rid}", key.provider_id.as_str()),
-              None => format!("{}-fu-{}", key.provider_id.as_str(), Uuid::new_v4().hyphenated()),
-            };
-            if live_msgs.iter().any(|m| m.id == msg_id) {
-              continue;
-            }
-            // 因果保护：追加的回复时间戳必须晚于会话里最后一条消息（尤其用户提问）。
-            let last_ts = live_msgs.iter().map(|m| m.created_at_ms).max().unwrap_or(0);
-            let created_at_ms = if created_ms > 0 { created_ms.max(last_ts.saturating_add(1)) } else { last_ts.saturating_add(1).max(now_ms()) };
-            let new_msg = GroupChatMessage {
-              id: msg_id.clone(),
-              role: "assistant".to_string(),
-              sender: Some(key.clone()),
-              sender_name: alias.clone(),
-              content: clean_text,
-              created_at_ms,
-              status: GroupReplyStatus::Done,
-              targets: Vec::new(),
-              error: None,
-              stage_label: None,
-              hop_depth: 0,
-              auto_routed_channel: None,
-              media: cached_media,
-              pending_approval: None,
-              remote_id,
-              note_actions: Vec::new(),
-              reply_to_id: None,
-              task: None,
-            };
-            push_events.push((
-              msg_id,
-              crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert {
-                provider_id: key.provider_id.clone(),
-                account_uuid: key.uuid.clone(),
-                thread_url: thread_url_for_sync.clone(),
-                message: Self::sanitize_sync_message_for_event(&new_msg),
-              },
-            ));
-            live_msgs.push(new_msg);
-            appended = true;
-          }
-          if appended && locked.persist().is_ok() {
-            mgr.mark_store_dirty();
-            for (mid, payload) in push_events {
-              Self::spawn_self_hosted_event_push_with_media(
-                &app_h,
-                &webdav_cfg,
-                &mgr.self_hosted_rt,
-                Some(app_data_dir.clone()),
-                "direct_message_upsert",
-                format!("{}:{}:{}", key.provider_id.as_str(), key.uuid, mid),
-                payload,
-              );
-            }
-            to_emit = Some(Self::snapshot_from_locked(&locked));
-          }
-        }
-        if let Some(snap) = to_emit {
-          mgr.emit_snapshot(&app_h, &snap);
-        }
-      }
-    });
+    // V1.1.12（第 9/10 项合并）：统一增量拉取调度器——发后 +30s / +90s 静默补拉 + 长尾每 5 分钟静默巡检（最长 1 小时），
+    // 与「切回会话/刷新补拉」「全协议主动消息轮询」共用同一份 since_ms / remote_id / 规范化正文去重表与单会话并发锁。
+    let _ = self;
+    crate::session_manager::proto_poller::register_followup_watcher(
+      key,
+      assistant_msg_id,
+      timezone,
+      thread_url,
+      dot_profile_dir,
+      dot_meta,
+    );
   }
 
   /// v39.7.5：静默补拉的协议适配层——按平台拉取“可能的后续助手消息”候选列表 (remote_id, text, media, created_ms)。

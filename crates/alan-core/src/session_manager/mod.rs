@@ -77,6 +77,7 @@ mod cloud_sync;
 mod cf_sync;
 pub use cf_sync::{CfRoomMeta, CfSyncEstimate, CfSyncStatus};
 mod direct_chat;
+pub(crate) mod proto_poller;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
@@ -3632,6 +3633,7 @@ impl SessionManager {
     self.start_webview_auto_approve_watcher(app.clone());
     // v36：Pickle 会话保活（启动即检查 + 每 12 小时巡检；到期不足 4 天静默续 7 天）。
     self.start_pickle_session_keepalive(app.clone());
+    self.spawn_proto_poll_scheduler(app.clone());
     crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;
     // v34：「选代理即自动设为代理的时区，不允许留空」——启动时自愈：配了代理/代理池但时区为空的账号

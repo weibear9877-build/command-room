@@ -1448,18 +1448,22 @@ impl SessionManager {
         } else {
           Some(target_pid.clone())
         };
+        // V1.1.12（第 11 项）：同步到另一台设备时仍在输出中的旧占位气泡（空内容）直接丢弃，不再落红框「同步时上轮回复未完成」；
+        // 已输出半截正文的则固化为 Done，保留全部已说出内容。
+        dc.messages.retain(|m| {
+          !(matches!(
+            m.status,
+            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+          ) && m.content.trim().is_empty())
+        });
         for m in &mut dc.messages {
           if matches!(
             m.status,
             GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
           ) {
             m.stage_label = None;
-            if m.content.trim().is_empty() {
-              m.status = GroupReplyStatus::Error;
-              m.error.get_or_insert_with(|| "同步时上轮回复未完成".to_string());
-            } else {
-              m.status = GroupReplyStatus::Done;
-            }
+            m.status = GroupReplyStatus::Done;
+            m.error = None;
           }
         }
         if let Some(existing) = locked.store.cue_direct_chats.iter_mut().find(|c| {
@@ -3910,15 +3914,13 @@ impl SessionManager {
               message.status,
               GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
             ) {
-              message.stage_label = None;
+              // V1.1.12（第 11 项）：空输出的在途占位气泡不落红框也不覆盖本机已有内容——直接跳过；已有半截正文的固化为 Done。
               if message.content.trim().is_empty() {
-                message.status = GroupReplyStatus::Error;
-                message
-                  .error
-                  .get_or_insert_with(|| "同步时上轮回复未完成".to_string());
-              } else {
-                message.status = GroupReplyStatus::Done;
+                continue;
               }
+              message.stage_label = None;
+              message.status = GroupReplyStatus::Done;
+              message.error = None;
             }
             if let Some(existing_grp) = locked
               .store
@@ -3984,15 +3986,13 @@ impl SessionManager {
               GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
             ) && !(is_remote_hosted && is_recent_msg)
             {
-              message.stage_label = None;
+              // V1.1.12（第 11 项）：空输出的在途占位气泡不落红框、不插空泡——直接跳过；已有半截正文的固化为 Done。
               if message.content.trim().is_empty() {
-                message.status = GroupReplyStatus::Error;
-                message
-                  .error
-                  .get_or_insert_with(|| "同步时上轮回复未完成".to_string());
-              } else {
-                message.status = GroupReplyStatus::Done;
+                continue;
               }
+              message.stage_label = None;
+              message.status = GroupReplyStatus::Done;
+              message.error = None;
             }
             let pos = locked
               .store
