@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    // V1.1.22（第 6 项）：显式声明 build.rs 自身变更必重跑，确保每次版本号改动都会重新生成 .rc / .res 的 VERSIONINFO
+    // V1.1.23（第 6 项）：显式声明 build.rs 自身变更必重跑，确保每次版本号改动都会重新生成 .rc / .res 的 VERSIONINFO
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed=assets");
@@ -32,8 +32,8 @@ fn embed_windows_icon() {
     let rc_text = format!(
         "1 ICON \"{}\"\n\
 1 VERSIONINFO\n\
-FILEVERSION 1,1,22,0\n\
-PRODUCTVERSION 1,1,22,0\n\
+FILEVERSION 1,1,23,0\n\
+PRODUCTVERSION 1,1,23,0\n\
 FILEFLAGSMASK 0x3fL\n\
 FILEFLAGS 0x0L\n\
 FILEOS 0x40004L\n\
@@ -46,11 +46,11 @@ BEGIN\n\
     BEGIN\n\
       VALUE \"CompanyName\", \"Alan\"\n\
       VALUE \"FileDescription\", \"Alan Slint V1.1.23\"\n\
-      VALUE \"FileVersion\", \"1.1.22.0\"\n\
+      VALUE \"FileVersion\", \"1.1.23.0\"\n\
       VALUE \"InternalName\", \"AlanNative\"\n\
       VALUE \"OriginalFilename\", \"AlanNative.exe\"\n\
       VALUE \"ProductName\", \"Alan\"\n\
-      VALUE \"ProductVersion\", \"1.1.22.0\"\n\
+      VALUE \"ProductVersion\", \"1.1.23.0\"\n\
     END\n\
   END\n\
   BLOCK \"VarFileInfo\"\n\
@@ -68,7 +68,7 @@ END\n",
         println!("cargo:warning=!!!!!!!! rc.exe NOT FOUND, skip icon+VERSIONINFO embedding (Task Manager will show old/missing version) !!!!!!!!");
         return;
     };
-    // V1.1.22（第 6 项）：调用 rc.exe 前先删掉旧 alan_icon.res —— 绝不链接上次缓存里的旧版本号资源
+    // V1.1.23（第 6 项）：调用 rc.exe 前先删掉旧 alan_icon.res —— 绝不链接上次缓存里的旧版本号资源
     //（旧文件存在时 rc.exe 失败也会让 res_file.is_file() 为真，导致静默带着旧 VERSIONINFO 出包）。
     if res_file.exists() {
         let _ = std::fs::remove_file(&res_file);
