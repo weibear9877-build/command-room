@@ -38,7 +38,7 @@ const DELIVERED_NO_REPLY_ERRORS = new Set([
   "Pickle 实时流已断开",
 ]);
 import { sanitizeDocSnippet } from "../lib/attachments";
-import { IosSheet, ProviderLogo, Spinner } from "./common";
+import { IosSheet, ProviderLogo, SafeAvatarImg, Spinner } from "./common";
 import { Icon } from "./Icons";
 import {
   clampMenuPosition,
@@ -858,7 +858,15 @@ const MessageBubble = React.memo(function MessageBubble({
     const av = resolveCueAgentAvatar(cueAvatarPrefs, prof?.agentUid, senderLabel, prof?.isManus, prof);
     bubbleAvatar =
       av.kind === "img" ? (
-        <img src={av.src} alt="" className="msg-avatar-img" loading="lazy" decoding="async" />
+        <SafeAvatarImg
+          src={av.src ?? ""}
+          className="msg-avatar-img"
+          fallback={
+            <span className="msg-avatar-initial" style={{ background: "#9aa0a6" }}>
+              {Array.from(senderLabel.trim())[0]?.toUpperCase() || "A"}
+            </span>
+          }
+        />
       ) : av.kind === "emoji" ? (
         <span className="msg-avatar-emoji" style={{ background: av.bg }}>
           {av.emoji}
@@ -875,7 +883,15 @@ const MessageBubble = React.memo(function MessageBubble({
       bubbleAvatar = (
         <span className="msg-member-avatar">
           {member.avatarUrl ? (
-            <img src={member.avatarUrl} alt="" className="msg-avatar-img" loading="lazy" decoding="async" draggable={false} />
+            <SafeAvatarImg
+              src={member.avatarUrl}
+              className="msg-avatar-img"
+              fallback={
+                <span className="msg-avatar-initial" style={{ background: "var(--accent)" }}>
+                  {member.initial}
+                </span>
+              }
+            />
           ) : (
             <span className="msg-avatar-initial" style={{ background: "var(--accent)" }}>
               {member.initial}
@@ -1835,8 +1851,8 @@ export function MessageList({
   }, []);
   const deletePromptText = (count: number) =>
     count > 1
-      ? t("确定删除选中的 {0} 条消息吗？只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。", count)
-      : t("确定删除这条消息吗？只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。");
+      ? t("确定删除选中的 {0} 条消息吗？（会同步双方基准线，双方自动轮询均不会再拉回）只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。", count)
+      : t("确定删除这条消息吗？（会同步双方基准线，双方自动轮询均不会再拉回）只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。");
   const doDeleteIds = (ids: string[]) => {
     if (ids.length === 0 || deleteBusy) return;
     setDeleteBusy(true);

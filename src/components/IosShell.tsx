@@ -27,6 +27,8 @@ import { IosSettingsPane, iosSettingsSubTitle, type IosSettingsSub } from "./Ios
 import { CueAgentAvatarModal } from "./CueHeaderBar";
 import { SyncPane } from "./SyncPane";
 import { Stage } from "./Stage";
+import { IosMailAddSheet, IosMailPane } from "./IosMailPane";
+import type { MailAccount } from "../lib/ipc";
 import { t, tBackend } from "../i18n";
 
 const PINNED_KEY = "maam.desktop.pinnedIds";
@@ -311,6 +313,9 @@ function IosMessagesTab({
   onOpenKeyChange,
   query,
   onPickCueAvatar,
+  mailAccounts,
+  onOpenMail,
+  onAddMail,
 }: {
   snapshot: ManagerSnapshot;
   providerMap: Map<string, ProviderInfo>;
@@ -324,6 +329,10 @@ function IosMessagesTab({
   /** v39.7：消息页搜索关键词（按会话名 / 账号名 / 预览文字实时过滤）。 */
   query: string;
   onPickCueAvatar: (acc: AccountRecord) => void;
+  /** V1.1.23（第 5 项）：内置纯协议邮箱账号（消息页顶部「邮箱」入口）。 */
+  mailAccounts: MailAccount[];
+  onOpenMail: (id: string) => void;
+  onAddMail: () => void;
 }) {
   const unread = useStore((s) => s.unread);
   // v38（需求 14）：删除会话确认弹窗（仅从消息列表移出 / 清空当前聊天记录 / 取消）。
@@ -400,28 +409,66 @@ function IosMessagesTab({
     });
   }, [conversations, query]);
 
+  const qLower = query.trim().toLowerCase();
+  const visibleMail = !qLower
+    ? mailAccounts
+    : mailAccounts.filter((m) => `${m.alias ?? ""} ${m.email} ${m.provider}`.toLowerCase().includes(qLower));
+  const mailSection =
+    qLower && visibleMail.length === 0 ? null : (
+      <div className="ios-mail-section">
+        <div className="ios-mail-section-head">
+          <span>{t("邮箱")}</span>
+          <button type="button" className="ios-mail-add-link" onClick={onAddMail}>
+            ＋ {t("添加邮箱")}
+          </button>
+        </div>
+        {visibleMail.map((m) => (
+          <button key={m.id} type="button" className="ios-mail-entry-row" onClick={() => onOpenMail(m.id)}>
+            <span className={`ios-mail-entry-ico ${m.provider}`}>{m.provider === "gmail" ? "G" : m.provider === "outlook" ? "O" : "@"}</span>
+            <span className="ios-mail-entry-main">
+              <span className="ios-mail-entry-name">{(m.alias || "").trim() || m.email || t("邮箱账号")}</span>
+              <span className="ios-mail-entry-sub">
+                {m.provider === "gmail" ? "Gmail" : m.provider === "outlook" ? "Outlook" : t("IMAP")}
+                {m.email ? ` · ${m.email}` : ""}
+                {m.lastError ? ` · ${m.lastError.slice(0, 24)}` : m.connected ? ` · ${t("已连接")}` : ` · ${t("未连接")}`}
+              </span>
+            </span>
+            {(m.unread ?? 0) > 0 ? <span className="ios-msg-badge">{m.unread! > 99 ? "99+" : m.unread}</span> : null}
+            <span className="ios-mail-entry-arrow">›</span>
+          </button>
+        ))}
+      </div>
+    );
+
   if (conversations.length === 0) {
     return (
-      <div className="ios-msg-empty">
-        <div>{t("暂无聊天会话")}</div>
-        <div className="ios-msg-empty-sub">
-          {t("点右上角 ＋ 发起群聊；也可以到「同步」里拉取电脑端的账号与聊天记录。")}
+      <>
+        {mailSection}
+        <div className="ios-msg-empty">
+          <div>{t("暂无聊天会话")}</div>
+          <div className="ios-msg-empty-sub">
+            {t("点右上角 ＋ 发起群聊；也可以到「同步」里拉取电脑端的账号与聊天记录。")}
+          </div>
         </div>
-      </div>
+      </>
     );
   }
 
   if (visibleConversations.length === 0) {
     return (
-      <div className="ios-msg-empty">
-        <div>{t("没有匹配的会话")}</div>
-        <div className="ios-msg-empty-sub">{t("换个关键词试试，或点右上角搜索按钮收起搜索框。")}</div>
-      </div>
+      <>
+        {mailSection}
+        <div className="ios-msg-empty">
+          <div>{t("没有匹配的会话")}</div>
+          <div className="ios-msg-empty-sub">{t("换个关键词试试，或点右上角搜索按钮收起搜索框。")}</div>
+        </div>
+      </>
     );
   }
 
   return (
     <>
+    {mailSection}
     <div className="ios-msg-list">
       {visibleConversations.map((c) => {
         const pinned = pins.has(c.key);
@@ -1152,6 +1199,10 @@ export function IosShell() {
   const [cueAvatarTarget, setCueAvatarTarget] = useState<AccountRecord | null>(null);
   // v37：「延迟测速不乱转」——只在手动点右上角 ↻ 时短暂旋转（不过度依赖后端 pending 状态）。
   const [latencySpin, setLatencySpin] = useState(false);
+  // V1.1.23（第 5 项）：内置纯协议邮箱（消息页顶部入口 + 同窗邮箱会话窗口）。
+  const [mailAccounts, setMailAccounts] = useState<MailAccount[]>([]);
+  const [mailOpenId, setMailOpenId] = useState<string | null>(null);
+  const [mailAddOpen, setMailAddOpen] = useState(false);
   const spinTimerRef = useState<{ id: number | null }>(() => ({ id: null }))[0];
   const latencyInitRef = useState<{ done: boolean }>(() => ({ done: false }))[0];
 
@@ -1159,6 +1210,15 @@ export function IosShell() {
 
   // v37：延迟测速「不乱转」——仅在打开 App 第一次自动测一次；之后只有手动点右上角 ↻ 才重测。
   // 探测完成事件只读取缓存结果刷新数字，绝不再强制重测、也没有 5 分钟周期轮询 / 下拉即测。
+  // V1.1.23：进入消息页 / 关闭邮箱窗口后重读本机邮箱账号列表。
+  useEffect(() => {
+    if (!snapshot || iosTab !== "messages" || mailOpenId) return;
+    void api
+      .mailListAccounts()
+      .then((r) => setMailAccounts(r.accounts ?? []))
+      .catch(() => {});
+  }, [snapshot, iosTab, mailOpenId]);
+
   useEffect(() => {
     if (!snapshot || latencyInitRef.done) return;
     latencyInitRef.done = true;
@@ -1216,7 +1276,8 @@ export function IosShell() {
   const activeGroupId = snapshot?.activeGroupId ?? null;
   const activeAccount = snapshot?.activeAccount ?? null;
   const chatTargetExists = Boolean(activeGroupId || activeAccount || stageFocus);
-  const inChat = Boolean(snapshot) && iosChatOpen && !stageCleared && chatTargetExists;
+  const mailOpenAccount = mailOpenId ? mailAccounts.find((a) => a.id === mailOpenId) ?? null : null;
+  const inChat = Boolean(snapshot) && (Boolean(mailOpenAccount) || (iosChatOpen && !stageCleared && chatTargetExists));
 
   const togglePin = useCallback((id: string) => {
     setPins((prev) => {
@@ -1342,7 +1403,15 @@ export function IosShell() {
     <div className={`ios-shell ${contactBatch ? "batch-on" : ""}`.trim()}>
       {inChat ? (
         <div className="ios-chat-view">
-          <Stage />
+          {mailOpenAccount ? (
+            <IosMailPane
+              account={mailOpenAccount}
+              onBack={() => setMailOpenId(null)}
+              onAccountsUpdated={(list) => setMailAccounts(list)}
+            />
+          ) : (
+            <Stage />
+          )}
         </div>
       ) : (
         <>
@@ -1402,6 +1471,9 @@ export function IosShell() {
                 onOpenKeyChange={setOpenKey}
                 query={searchOpen && iosTab === "messages" ? query : ""}
                 onPickCueAvatar={setCueAvatarTarget}
+                mailAccounts={mailAccounts}
+                onOpenMail={(id) => setMailOpenId(id)}
+                onAddMail={() => setMailAddOpen(true)}
               />
             ) : null}
             {iosTab === "contacts" ? (
@@ -1444,6 +1516,12 @@ export function IosShell() {
       )}
       {cueAvatarTarget ? (
         <CueAgentAvatarModal acc={cueAvatarTarget} onClose={() => setCueAvatarTarget(null)} />
+      ) : null}
+      {mailAddOpen ? (
+        <IosMailAddSheet
+          onClose={() => setMailAddOpen(false)}
+          onAdded={(list) => setMailAccounts(list)}
+        />
       ) : null}
     </div>
   );

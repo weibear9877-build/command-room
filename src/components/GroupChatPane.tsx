@@ -8,6 +8,7 @@ import { localizeAccountAlias } from "../lib/quota";
 import { buildQuotedContent, type QuotedMessage } from "../lib/replyQuote";
 import { kickGroupMember } from "../lib/groupMembers";
 import { MessageList } from "./MessageList";
+import { IosSyncMenu } from "./IosSyncMenu";
 import { Composer } from "./Composer";
 import { AccountAvatar, GroupAvatar, IconButton, ProviderLogo, Segmented } from "./common";
 import { Icon } from "./Icons";
@@ -35,25 +36,32 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [approvalBusy, setApprovalBusy] = useState(false);
-  // v39.8：iOS 群聊页右上角「↻」——手动立即与网页端同步拉取（3 天窗口）。
+  // V1.1.23（第 1 项）：iOS 群聊页右上角「↻」—— 单点弹出苹果风圆角毛玻璃 6 项同步菜单。
   const [groupSyncBusy, setGroupSyncBusy] = useState(false);
-  const doGroupManualSync = useCallback(async () => {
-    if (groupSyncBusy) return;
-    setGroupSyncBusy(true);
-    try {
-      const res = await api.refreshGroupChatIncremental(group.id, null);
-      if (res?.message) notifyInlineError(res.message);
-    } catch (err) {
-      notifyInlineError(err);
-    } finally {
-      setGroupSyncBusy(false);
+  const [groupSyncMenuOpen, setGroupSyncMenuOpen] = useState(false);
+  const doGroupSync = useCallback(
+    async (source: "computer" | "web", windowMs: number | null, force: boolean) => {
+      if (groupSyncBusy) return;
+      setGroupSyncBusy(true);
       try {
-        acceptSnapshot(await api.getManagerState());
-      } catch {
-        /* 快照事件仍会自动推送 */
+        const res =
+          source === "web"
+            ? await api.refreshGroupChatIncremental(group.id, windowMs, force)
+            : await api.syncFromPhoneNow(windowMs, force);
+        if (res?.message) notifyInlineError(res.message);
+      } catch (err) {
+        notifyInlineError(err);
+      } finally {
+        setGroupSyncBusy(false);
+        try {
+          acceptSnapshot(await api.getManagerState());
+        } catch {
+          /* 快照事件仍会自动推送 */
+        }
       }
-    }
-  }, [groupSyncBusy, group.id]);
+    },
+    [groupSyncBusy, group.id]
+  );
   // v39.7.1：整个群聊会话窗口（含聊天区任意位置）拖入本地文件 → 交给本面板自己的 Composer 作为待发附件。
   const composerDropRef = useRef<((files: File[]) => void) | null>(null);
   const [dragFilesOver, setDragFilesOver] = useState(false);
@@ -407,6 +415,7 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   return (
     <div className={`group-pane${dragFilesOver ? " is-drag-over" : ""}`} {...paneDropProps}>
       {snapshot.platform === "ios" ? (
+        <>
         <header className="pane-header ios-chat-header">
           <button type="button" className="ios-chat-back" onClick={() => closeIosChat()} aria-label={t("返回")}>
             <Icon name="chevron-left" size={22} strokeWidth={2.4} />
@@ -421,14 +430,24 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
               type="button"
               className={`ios-chat-sync${groupSyncBusy ? " spinning" : ""}`}
               disabled={groupSyncBusy}
-              onClick={() => void doGroupManualSync()}
-              aria-label={t("与网页端同步")}
-              title={t("与网页端同步")}
+              onClick={() => setGroupSyncMenuOpen((v) => !v)}
+              aria-label={t("同步")}
+              aria-expanded={groupSyncMenuOpen}
+              title={t("同步")}
             >
               <Icon name="refresh" size={19} strokeWidth={2.1} />
             </button>
           </div>
         </header>
+        {groupSyncMenuOpen ? (
+          <IosSyncMenu
+            busy={groupSyncBusy}
+            onClose={() => setGroupSyncMenuOpen(false)}
+            onComputerSync={(windowMs, force) => void doGroupSync("computer", windowMs, force)}
+            onWebSync={(windowMs, force) => void doGroupSync("web", windowMs, force)}
+          />
+        ) : null}
+        </>
       ) : (
       <header className="pane-header">
         <div className="pane-head-left">

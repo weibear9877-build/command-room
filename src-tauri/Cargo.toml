@@ -1,6 +1,6 @@
 [package]
 name = "multi-agent-account-manager"
-version = "1.1.22"
+version = "1.1.23"
 edition = "2021"
 rust-version = "1.85"
 homepage = "https://github.com/weibear9877-build/command-room"

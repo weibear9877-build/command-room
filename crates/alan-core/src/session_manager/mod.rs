@@ -3231,6 +3231,9 @@ impl SessionManager {
       &mut group_chats,
       &mut cue_direct_chats,
     );
+    // V1.1.23（第 3 项）：仅桌面端（Slint）把快照里的 data: 头像落盘为本地路径；
+    // 移动端（iOS WKWebView）不能读本机绝对路径，保留 data: 让手机端直接渲染，不再蓝「?」。
+    #[cfg(desktop)]
     Self::scrub_snapshot_inline_avatars(
       &locked.app_data_dir,
       &locked.inline_media_memo,

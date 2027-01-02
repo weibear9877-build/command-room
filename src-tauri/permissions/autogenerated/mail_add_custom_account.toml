@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mail-add-custom-account"
+description = "Enables the mail_add_custom_account command without any pre-configured scope."
+commands.allow = ["mail_add_custom_account"]
+
+[[permission]]
+identifier = "deny-mail-add-custom-account"
+description = "Denies the mail_add_custom_account command without any pre-configured scope."
+commands.deny = ["mail_add_custom_account"]

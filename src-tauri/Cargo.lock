@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "alan-core"
-version = "40.0.0"
+version = "1.1.23"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -3205,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "multi-agent-account-manager"
-version = "1.1.22"
+version = "1.1.23"
 dependencies = [
  "alan-core",
  "arboard",

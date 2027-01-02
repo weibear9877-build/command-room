@@ -4724,8 +4724,11 @@ impl SessionManager {
             )
             .await
             {
-                for (reply, created_at_ms, remote_id) in list {
+                for (reply, created_at_ms, remote_id, role) in list {
                     // V1.1.4：必须带真实 created_at_ms 且晚于本次发送时间（since_ms）；无有效时间戳时绝不把历史旧回复填 0 重塞底部
+                    if role != "assistant" {
+                        continue;
+                    }
                     if (!reply.text.trim().is_empty() || !reply.media.is_empty())
                         && created_at_ms > 0
                         && created_at_ms.saturating_add(3_000) >= since_ms
@@ -4790,8 +4793,11 @@ impl SessionManager {
                 )
                 .await
             {
-                for (id, text, media, created_at_ms) in list {
+                for (id, role, text, media, created_at_ms) in list {
                     // V1.1.4：保留真实 created_at_ms（create_time 秒 → 毫秒），不再填 0
+                    if role != "assistant" {
+                        continue;
+                    }
                     if created_at_ms > 0 && created_at_ms.saturating_add(3_000) < since_ms {
                         continue;
                     }

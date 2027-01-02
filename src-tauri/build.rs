@@ -244,6 +244,18 @@ const APP_COMMANDS: &[&str] = &[
   "refresh_group_chat_incremental",
   "save_protocol_poll_settings",
   "set_onscreen_muse_accounts",
+  "mail_list_accounts",
+  "mail_add_account",
+  "mail_add_custom_account",
+  "mail_connect_app_password",
+  "mail_remove_account",
+  "mail_rename_account",
+  "mail_list_messages",
+  "mail_refresh",
+  "mail_mark_read",
+  "mail_mark_all_read",
+  "mail_send",
+  "mail_pull_from_computer",
   "alan_dispatch",
 ];
 

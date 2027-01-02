@@ -1076,6 +1076,25 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// V1.1.23（第 5 项）：只拉取 Cloudflare 房间快照（不合并任何聊天/账号数据），供手机端邮箱 ↻ 拉取电脑端邮箱账号与令牌。
+  pub(crate) async fn cf_pull_mail_payload(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<Option<crate::sync_bundle::SyncBundlePayload>, String> {
+    let cfg = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.cf_sync.clone()
+    };
+    let pass = cfg.passphrase.trim().to_string();
+    if cfg.url.trim().is_empty() || pass.chars().count() < 4 {
+      return Err("请先填写 Cloudflare Worker 地址与房间加密口令".to_string());
+    }
+    let base = normalize_cf_sync_base_url(&cfg.url)?;
+    let room_id = cf_sync_room_id(&pass);
+    let token = cf_sync_room_token(&pass);
+    cf_fetch_remote_payload_with_pass(app, &base, &room_id, &token, &pass).await
+  }
+
   /// V1.1.19（第 6 项）：「从手机同步」菜单专用 —— 只拉取 Cloudflare 房间快照并按 opts 合并到本机（不回推）。
   /// opts 默认严格遵守电脑端 cleared_at 水位线 / 删除墓碑 / 媒体黑名单；force=true 才忽略本地清空记录。
   pub(crate) async fn cf_pull_merge_with_options(

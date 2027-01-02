@@ -2849,15 +2849,15 @@ component MediaCard inherits Rectangle {
         GlyphIcon { d: "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z M8.5 8.5h.01 M21 15l-5-5L5 21"; tint: Theme.text-3; sz: 26px; sw: 1.6px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2 - 4px; }
         Rectangle {
             x: parent.width - self.width - 6px; y: parent.height - self.height - 6px; width: 44px; height: 22px; border-radius: 11px;
-            background: ph-dl.has-hover ? Theme.accent : Theme.bg-active;
-            Text { x: 0; y: 0; width: parent.width; height: parent.height; text: "下载"; font-size: 10.5px; font-weight: 600; color: ph-dl.has-hover ? #ffffff : Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
+            background: ph-dl.has-hover ? #000000cc : #00000080;
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; text: "下载"; font-size: 10.5px; font-weight: 600; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; }
             ph-dl := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
         }
         TouchArea { mouse-cursor: pointer; clicked => { root.download(); } }
     }
 
     // V1.1.22（第 7 项）：视频 / 音频独立纯白卡（12px 圆角 + 1px 细边）；点击整卡 / 播放图标 = 用 Windows 系统默认播放器打开；
-    // 右侧「下载」浅灰蓝字胶囊垂直居中（不再挤在右下角）
+    // V1.1.23：卡片内图标 + 文件名垂直居中；「下载」胶囊统一贴右下角（默认灰底白字，悬停黑底白字，对齐图片卡）。
     if !root.has-img && (root.kind == "video" || root.kind == "audio") : Rectangle {
         width: 100%;
         height: 56px;
@@ -2873,7 +2873,7 @@ component MediaCard inherits Rectangle {
         }
         HorizontalLayout {
             x: 10px;
-            width: parent.width - 20px;
+            width: parent.width - 64px;
             height: parent.height;
             spacing: 8px;
             alignment: stretch; cross-axis-alignment: center;
@@ -2884,23 +2884,26 @@ component MediaCard inherits Rectangle {
             }
             VerticalLayout {
                 horizontal-stretch: 1;
+                vertical-stretch: 1;
                 alignment: center;
                 spacing: 1px;
-                Text { text: root.name; font-size: 12px; font-weight: 550; color: root.own ? #ffffff : Theme.text; overflow: elide; }
-                Text { text: root.size; font-size: 10.5px; color: root.own ? #ffffffcc : Theme.text-3; overflow: elide; }
+                Text { text: root.name; font-size: 12px; font-weight: 550; color: root.own ? #ffffff : Theme.text; overflow: elide; vertical-alignment: center; }
+                Text { text: root.size; visible: root.size != ""; font-size: 10.5px; color: root.own ? #ffffffcc : Theme.text-3; overflow: elide; vertical-alignment: center; }
             }
-            Rectangle {
-                width: 44px; height: 24px; border-radius: 12px;
-                background: dl3-touch.has-hover ? (root.own ? #eaf2ff : Theme.accent) : (root.own ? #ffffff33 : Theme.seg-track);
-                Text { x: 0; y: 0; width: 100%; height: 100%; text: "下载"; font-size: 10.5px; font-weight: 600; color: dl3-touch.has-hover ? (root.own ? #0066E0 : #ffffff) : (root.own ? #ffffff : Theme.accent); horizontal-alignment: center; vertical-alignment: center; }
-                dl3-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
-            }
+        }
+        Rectangle {
+            x: parent.width - self.width - 6px;
+            y: parent.height - self.height - 5px;
+            width: 44px; height: 22px; border-radius: 11px;
+            background: dl3-touch.has-hover ? #000000cc : #00000080;
+            Text { x: 0; y: 0; width: 100%; height: 100%; text: "下载"; font-size: 10.5px; font-weight: 600; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; }
+            dl3-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
         }
     }
 
 
     // V1.1.22（第 5 项）：独立纯白文件卡（对齐微信 / Pickle）—— 纯白底 + 1px Theme.divider + 12px 圆角；
-    // 左侧浅蓝底蓝字 DOCX 图标，中间黑字文件名 / 灰字大小，右侧「下载」浅灰蓝字胶囊（垂直居中，不再压右下角）
+    // V1.1.23：左侧 DOCX 图标 + 文件名垂直居中；「下载」胶囊统一贴右下角（默认灰底白字，悬停黑底白字，对齐图片卡）。
     if !root.has-img && root.kind != "image" && root.kind != "video" && root.kind != "audio" : Rectangle {
         width: 100%;
         height: parent.height;
@@ -2908,9 +2911,10 @@ component MediaCard inherits Rectangle {
         background: root.own ? #ffffff26 : Theme.bg-elevated;
         border-width: 1px;
         border-color: root.own ? #ffffff66 : Theme.divider;
+        clip: true;
         HorizontalLayout {
             x: 10px;
-            width: parent.width - 20px;
+            width: parent.width - 64px;
             height: parent.height;
             spacing: 8px;
             alignment: stretch; cross-axis-alignment: center;
@@ -2921,18 +2925,20 @@ component MediaCard inherits Rectangle {
             }
             VerticalLayout {
                 horizontal-stretch: 1;
+                vertical-stretch: 1;
                 alignment: center;
                 spacing: 1px;
-                Text { text: root.name; font-size: 12px; font-weight: 550; color: root.own ? #ffffff : Theme.text; overflow: elide; }
-                Text { text: root.size; font-size: 10.5px; color: root.own ? #ffffffeb : Theme.text-3; overflow: elide; }
-                // V1.1.4：文件气泡只显示原始文件名卡片（+ 图标/大小/下载），不再显示任何摘录正文 / 表格 / 乱码
+                Text { text: root.name; font-size: 12px; font-weight: 550; color: root.own ? #ffffff : Theme.text; overflow: elide; vertical-alignment: center; }
+                Text { text: root.size; visible: root.size != ""; font-size: 10.5px; color: root.own ? #ffffffeb : Theme.text-3; overflow: elide; vertical-alignment: center; }
             }
-            Rectangle {
-                width: 44px; height: 24px; border-radius: 12px;
-                background: download-touch.has-hover ? (root.own ? #eaf2ff : Theme.accent) : (root.own ? #ffffff : Theme.seg-track);
-                Text { x: 0; y: 0; width: 100%; height: 100%; text: "下载"; font-size: 10.5px; font-weight: 600; color: download-touch.has-hover ? (root.own ? #0066E0 : #ffffff) : (root.own ? #0066E0 : Theme.accent); horizontal-alignment: center; vertical-alignment: center; }
-                download-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
-            }
+        }
+        Rectangle {
+            x: parent.width - self.width - 6px;
+            y: parent.height - self.height - 5px;
+            width: 44px; height: 22px; border-radius: 11px;
+            background: download-touch.has-hover ? #000000cc : #00000080;
+            Text { x: 0; y: 0; width: 100%; height: 100%; text: "下载"; font-size: 10.5px; font-weight: 600; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; }
+            download-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
         }
     }
 }
@@ -6928,6 +6934,7 @@ component ContextMenu inherits Rectangle {
     in property <length> avail-w: 800px;
     in property <length> avail-h: 600px;
     in property <bool> wide: false;   // V1.1.8：宽菜单（Cue Agent 等管理菜单）：296px + 左对齐标题 + 32px 行高
+    in property <bool> xxwide: false; // V1.1.23：超宽菜单（↻ 同步 6 项长文案不截断）：404px
     in property <bool> sortable: false;
     in property <bool> sort-mode: false;
     callback item-clicked(string);
@@ -6938,9 +6945,9 @@ component ContextMenu inherits Rectangle {
     // V1.1.8：高度随内容自适应（separator 只占 9px 细线，不再占 30px 空行）
     property <length> mh: frame-lay.preferred-height;
 
-    x: Math.max(4px, Math.min(root.menu-x, root.avail-w - (root.wide ? 304px : 248px)));
+    x: Math.max(4px, Math.min(root.menu-x, root.avail-w - (root.xxwide ? 412px : (root.wide ? 304px : 248px))));
     y: Math.max(4px, Math.min(root.menu-y, root.avail-h - root.mh - 6px));
-    width: root.wide ? 296px : 248px;
+    width: root.xxwide ? 404px : (root.wide ? 296px : 248px);
     height: root.mh;
     background: transparent;
     z: 40;
@@ -9189,7 +9196,7 @@ component SetupPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.22";
+    title: "Alan Slint V1.1.23";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -9281,7 +9288,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.22";
+    in property <string> version-label: "Alan Slint V1.1.23";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -9314,6 +9321,7 @@ export component MainWindow inherits Window {
     // 对话框
     in-out property <int> dlg-kind: 0;   // 0 无 1 确认 2 输入 3 列表(群成员/群聊) 4 头像选择器 5 新群成员选择 7 代理池编辑器 8 小豆三 Tab
     in property <bool> menu-wide: false;
+    in property <bool> menu-xxwide: false;
     // C-15 代理池编辑器字段
     in-out property <string> pool-title: "";
     in-out property <string> pool-name: "";
@@ -10812,7 +10820,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.22 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.23 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
@@ -10858,6 +10866,7 @@ export component MainWindow inherits Window {
             menu-y: root.menu-y * 1px;
             title: root.menu-title;
             wide: root.menu-wide;
+            xxwide: root.menu-xxwide;
             sortable: root.menu-sortable;
             sort-mode: root.menu-sort-mode;
             avail-w: root.width;

@@ -1579,7 +1579,24 @@ body.sb-resizing * {
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+  max-width: 100%;
+  min-width: 0;
+  flex-wrap: nowrap;
+  /* V1.1.23（第 4 项）：顶栏快捷操作条可顺滑横向滑动，不再把「+ 增加」挤出屏幕右边界 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  padding: 1px 2px 2px;
 }
+.cue-capsules::-webkit-scrollbar { display: none; width: 0; height: 0; }
+/* 下拉菜单展开时临时放开裁切，避免 Agent 下拉列表被滚动容器剪掉 */
+.cue-capsules.menu-open { overflow: visible; }
+.platform-ios .cue-bar { gap: 6px; padding: 5px 10px; }
+.platform-ios .cue-capsules { gap: 5px; }
+.platform-ios .cue-pill { padding: 0 9px; height: 27px; font-size: 11.5px; }
+.cue-pill { flex: 0 0 auto; }
 
 .cue-pill {
   height: 28px;
@@ -1631,6 +1648,7 @@ body.sb-resizing * {
 
 .cue-menu-wrap {
   position: relative;
+  flex: 0 0 auto;
 }
 
 .cue-dropdown {
@@ -9601,3 +9619,260 @@ html[data-ios-kb="1"] .platform-ios .composer.compact { padding-bottom: 6px; }
   background: rgba(255, 59, 48, 0.14);
   color: #ff3b30;
 }
+
+/* ===================== V1.1.23（第 1 项）：iOS ↻ 苹果风圆角毛玻璃同步菜单 ===================== */
+.ios-sync-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 4050;
+  background: transparent;
+}
+.ios-sync-menu {
+  position: fixed;
+  z-index: 4051;
+  top: calc(50px + env(safe-area-inset-top, 0px));
+  right: 8px;
+  width: min(368px, calc(100vw - 16px));
+  padding: 7px;
+  border-radius: 18px;
+  background: rgba(250, 250, 252, 0.80);
+  -webkit-backdrop-filter: blur(26px) saturate(1.6);
+  backdrop-filter: blur(26px) saturate(1.6);
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.22), 0 2px 8px rgba(0, 0, 0, 0.10);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+:root[data-theme="dark"] .ios-sync-menu {
+  background: rgba(44, 44, 49, 0.82);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+.ios-sync-menu-group {
+  padding: 7px 10px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+.ios-sync-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.32;
+  padding: 9px 10px;
+  border-radius: 11px;
+  white-space: normal;
+  word-break: break-word;
+}
+.ios-sync-menu-item:active { background: rgba(127, 127, 133, 0.22); }
+.ios-sync-menu-item:disabled { opacity: 0.45; }
+.ios-sync-menu-item.danger { color: #ff3b30; }
+.ios-sync-menu-sep {
+  height: 1px;
+  margin: 4px 8px;
+  background: rgba(127, 127, 133, 0.28);
+}
+
+/* ===================== V1.1.23（第 5 项）：iOS 纯协议隔离邮箱 ===================== */
+.ios-sheet-btn.primary { background: var(--accent); color: #ffffff; }
+.ios-mail-section { padding: 8px 12px 4px; display: flex; flex-direction: column; gap: 6px; }
+.ios-mail-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+.ios-mail-add-link {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 4px 2px;
+}
+.ios-mail-entry-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  border: 0;
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  padding: 9px 12px;
+  text-align: left;
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+.ios-mail-entry-row:active { background: var(--bg-hover); }
+.ios-mail-entry-ico {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  font-weight: 700;
+  color: #ffffff;
+  background: #6e6e73;
+  flex: 0 0 auto;
+}
+.ios-mail-entry-ico.gmail { background: #ea4335; }
+.ios-mail-entry-ico.outlook { background: #0078d4; }
+.ios-mail-entry-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ios-mail-entry-name { font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ios-mail-entry-sub { font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ios-mail-entry-arrow { color: var(--text-3); font-size: 18px; line-height: 1; }
+
+.ios-mail-pane { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: var(--bg-canvas); }
+.ios-mail-header { display: grid; }
+.ios-mail-write {
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ios-mail-write:active { filter: brightness(0.94); }
+.ios-mail-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 8px 12px 24px; display: flex; flex-direction: column; gap: 8px; }
+.ios-mail-banner { font-size: 12.5px; line-height: 1.45; padding: 8px 10px; border-radius: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ios-mail-banner.ok { background: rgba(52, 199, 89, 0.14); color: #1f8a3a; }
+.ios-mail-banner.error { background: rgba(255, 59, 48, 0.12); color: #d70015; }
+.ios-mail-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+}
+.ios-mail-seg-btn {
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.ios-mail-seg-btn.active { background: var(--bg-elevated); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14); }
+.ios-mail-seg-badge { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: #fff; font-size: 10px; line-height: 16px; }
+.ios-mail-list { display: flex; flex-direction: column; gap: 6px; }
+.ios-mail-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  padding: 10px 12px;
+  text-align: left;
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+.ios-mail-row:active { background: var(--bg-hover); }
+.ios-mail-unread { width: 8px; height: 8px; border-radius: 50%; background: #007aff; margin-top: 6px; flex: 0 0 auto; }
+.ios-mail-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ios-mail-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.ios-mail-from { font-size: 14px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ios-mail-time { font-size: 11.5px; color: var(--text-3); flex: 0 0 auto; }
+.ios-mail-subject { font-size: 13.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ios-mail-snippet { font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ios-mail-code-card {
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+.ios-mail-code-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.ios-mail-code-from { font-size: 12.5px; font-weight: 600; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ios-mail-code-subject { font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ios-mail-code-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ios-mail-code-big {
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  padding: 4px 12px;
+  border-radius: 12px;
+  background: var(--bg-active, rgba(0, 122, 255, 0.10));
+}
+.ios-mail-copy-btn {
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 7px 12px;
+  white-space: nowrap;
+}
+.ios-mail-copy-btn.ghost { background: var(--bg-hover); color: var(--text); }
+.ios-mail-copy-btn:active { filter: brightness(0.94); }
+
+.ios-mail-drawer-scrim { position: absolute; inset: 0; z-index: 30; background: rgba(0, 0, 0, 0.28); display: flex; align-items: flex-end; }
+.ios-mail-drawer {
+  width: 100%;
+  max-height: 78%;
+  overflow-y: auto;
+  background: var(--bg-elevated);
+  border-radius: 18px 18px 0 0;
+  padding: 14px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ios-mail-drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.ios-mail-drawer-title { font-size: 16px; font-weight: 700; line-height: 1.35; }
+.ios-mail-drawer-close { border: 0; background: var(--bg-hover); color: var(--text-2); width: 28px; height: 28px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+.ios-mail-drawer-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-3); }
+.ios-mail-drawer-code { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ios-mail-drawer-body { font-size: 14px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+.ios-mail-drawer-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.ios-mail-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.ios-mail-input, .ios-mail-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--divider);
+  border-radius: 12px;
+  background: var(--bg-canvas);
+  color: var(--text);
+  font-size: 15px;
+  padding: 10px 12px;
+  outline: none;
+}
+.ios-mail-textarea { resize: vertical; min-height: 120px; font-family: inherit; }
+.ios-mail-provider-row { display: flex; gap: 6px; }
+.ios-mail-provider-btn {
+  flex: 1;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--bg-canvas);
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+.ios-mail-provider-btn.active { background: var(--accent); border-color: var(--accent); color: #ffffff; }

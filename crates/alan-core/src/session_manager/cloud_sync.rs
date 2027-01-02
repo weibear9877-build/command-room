@@ -10,6 +10,41 @@ pub(crate) struct SyncMergeOpts {
 }
 
 impl SessionManager {
+  /// V1.1.23（第 3 项）：同步导出时把本机磁盘上的头像文件（如 cue-avatar-cache/av-*.png）重读为 data: URL，
+  /// 让另一端（iPhone）拿到真实图片字节，不再读到电脑本机路径而破图。超过 480KB 或读不到时返回 None。
+  pub(super) fn materialize_avatar_for_sync(raw: &str) -> Option<String> {
+    let p = raw.trim();
+    if p.is_empty()
+      || p.starts_with("data:")
+      || p.starts_with("http://")
+      || p.starts_with("https://")
+    {
+      return None;
+    }
+    let path = std::path::Path::new(p);
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > 480 * 1024 {
+      return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let ext = path
+      .extension()
+      .and_then(|e| e.to_str())
+      .unwrap_or("")
+      .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+      "jpg" | "jpeg" => "image/jpeg",
+      "webp" => "image/webp",
+      "gif" => "image/gif",
+      _ => "image/png",
+    };
+    use base64::Engine as _;
+    Some(format!(
+      "data:{mime};base64,{}",
+      base64::engine::general_purpose::STANDARD.encode(&bytes)
+    ))
+  }
+
   #[allow(dead_code)]
   pub(super) fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {
     let mut urls = Vec::new();
@@ -110,6 +145,24 @@ impl SessionManager {
             cloned.proxy_pool_id = None;
             cloned.proxy_pool_node_id = None;
             cloned.proxy_session_nonce = None;
+          }
+          // V1.1.23（第 3 项）：头像 / Cue Agent 头像若落在本机磁盘上，导出时转成 data: URL 随包带走
+          if let Some(av) = cloned.avatar_url.as_deref() {
+            if let Some(data) = Self::materialize_avatar_for_sync(av) {
+              cloned.avatar_url = Some(data);
+            }
+          }
+          for ag in cloned.cue_agents.iter_mut() {
+            if let Some(av) = ag.avatar_url.as_deref() {
+              if let Some(data) = Self::materialize_avatar_for_sync(av) {
+                ag.avatar_url = Some(data);
+              }
+            }
+            if let Some(ic) = ag.icon.as_deref() {
+              if let Some(data) = Self::materialize_avatar_for_sync(ic) {
+                ag.icon = Some(data);
+              }
+            }
           }
           cloned
         })
@@ -387,6 +440,22 @@ impl SessionManager {
         .collect();
       crate::protocol_pickle::export_short_tickets_for(&uuids)
     };
+    // V1.1.23（第 5 项）：内置纯协议隔离邮箱（Outlook / Gmail / 自定义 IMAP）账号与令牌随包同步到手机端。
+    let (mail_accounts, mail_secrets) = {
+      let accts = crate::mailbox::load_accounts();
+      let mut secs = std::collections::BTreeMap::new();
+      for a in &accts {
+        let sec = crate::mailbox::load_secret(&a.id);
+        if !sec.refresh_token.trim().is_empty()
+          || !sec.access_token.trim().is_empty()
+          || !sec.app_password.trim().is_empty()
+          || !sec.client_secret.trim().is_empty()
+        {
+          secs.insert(a.id.clone(), sec);
+        }
+      }
+      (accts, secs)
+    };
     let payload = crate::sync_bundle::SyncBundlePayload {
       schema_version: 1,
       exported_at_ms: now_ms(),
@@ -409,6 +478,8 @@ impl SessionManager {
       sync_media_blobs: std::collections::BTreeMap::new(),
       pickle_short_tickets,
       sync_selection: None,
+      mail_accounts,
+      mail_secrets,
     };
     Ok((payload, cookie_account_count))
   }
@@ -639,6 +710,12 @@ impl SessionManager {
       include_full_config && sel.settings
     };
     let mut added_accounts = 0usize;
+    // V1.1.23（第 5 项）：合并同步包里的纯协议邮箱账号与令牌（电脑端授权好的 OAuth / 应用专用密码）
+    if sel.accounts_and_cookies
+      && (!payload.mail_accounts.is_empty() || !payload.mail_secrets.is_empty())
+    {
+      crate::mailbox::apply_synced_accounts(&payload.mail_accounts, &payload.mail_secrets);
+    }
     let mut updated_accounts = 0usize;
     let mut merged_groups = 0usize;
     let mut merged_external_agents = 0usize;
@@ -1100,6 +1177,30 @@ impl SessionManager {
           if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
             existing.avatar_url = incoming.avatar_url.clone();
           }
+          // V1.1.23（第 3 项）：头像同步修复 —— 不再「本机有值就永不更新」。
+          // 远端头像合法（data:image/ 或 http(s) 链接）且与本机不同 / 本机为空或失效本地路径时，以远端为准更新。
+          if let Some(av) = incoming
+            .avatar_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+          {
+            let cur = existing.avatar_url.as_deref().map(str::trim).unwrap_or("");
+            let cur_is_data = cur.starts_with("data:image/");
+            let cur_is_url = cur.starts_with("http://") || cur.starts_with("https://");
+            let remote_is_data = av.starts_with("data:image/");
+            let remote_is_url = av.starts_with("http://") || av.starts_with("https://");
+            let remote_valid = remote_is_data || remote_is_url;
+            let should_update = remote_valid
+              && (cur.is_empty()
+                || !(cur_is_data || cur_is_url)
+                || (remote_is_data && !cur_is_data)
+                || (remote_is_url && cur_is_url && cur != av)
+                || (remote_is_data && cur_is_data && cur != av));
+            if should_update {
+              existing.avatar_url = Some(av.to_string());
+            }
+          }
           if existing.provider_id.is_pickle() {
             if let Some(p) = incoming
               .pickle_profile
@@ -1202,6 +1303,16 @@ impl SessionManager {
           if rec.provider_id.is_pickle() {
             rec.auth_state = AuthState::Unknown;
             rec.pickle_wait_state = None;
+          }
+          // V1.1.23（第 3 项）：新导入账号若头像仍是电脑本机磁盘路径（旧包），本机读不到就清空，避免破图
+          if rec.avatar_url.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            !t.is_empty()
+              && !t.starts_with("data:image/")
+              && !t.starts_with("http://")
+              && !t.starts_with("https://")
+          }) {
+            rec.avatar_url = None;
           }
           rec.cookie_expires_at_ms = None;
           rec.cookie_session_only = false;
@@ -2684,6 +2795,58 @@ impl SessionManager {
       }));
     }
     Err("尚未配置手机同步通道（Cloudflare 实时同步 / 谷歌云盘 / 自建同步），请先在「同步」页配置".to_string())
+  }
+
+  /// V1.1.23（第 5 项）：手机端邮箱 ↻ —— 只从已配置的同步通道（CF 实时房间 / WebDAV 云盘）拉取邮箱账号与令牌，
+  /// 不合并聊天/账号数据（纯协议零指纹浏览器，令牌只存本机加密邮箱库）。
+  pub async fn pull_mail_tokens_from_remote(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<serde_json::Value, String> {
+    let (cf_cfg, wd_cfg) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.cf_sync.clone(),
+        locked.store.settings.webdav.clone(),
+      )
+    };
+    let cf_ok = !cf_cfg.url.trim().is_empty() && cf_cfg.passphrase.trim().chars().count() >= 4;
+    let wd_req = crate::sync_bundle::CloudSyncRequestConfig::from_webdav_config(&wd_cfg);
+    let wd_ok = wd_cfg.sync_passphrase.trim().chars().count() >= 4
+      && crate::sync_bundle::validate_cloud_sync_request_config(&wd_req, true).is_ok();
+    let source: &str;
+    let payload_opt: Option<crate::sync_bundle::SyncBundlePayload> = if cf_ok {
+      source = "cloudflare";
+      self.cf_pull_mail_payload(app).await?
+    } else if wd_ok {
+      source = "cloud";
+      let encrypted = crate::sync_bundle::download_cloud_sync_bundle(app, &wd_req).await?;
+      Some(crate::sync_bundle::decrypt_sync_bundle(
+        &encrypted,
+        wd_cfg.sync_passphrase.trim(),
+      )?)
+    } else {
+      return Err("尚未配置同步通道（Cloudflare 实时同步 / 谷歌云盘 / 自建同步），请先在「同步」页配置".to_string());
+    };
+    let (acc_count, sec_count) = match payload_opt {
+      Some(p) => {
+        let a = p.mail_accounts.len();
+        let s = p.mail_secrets.len();
+        crate::mailbox::apply_synced_accounts(&p.mail_accounts, &p.mail_secrets);
+        (a, s)
+      }
+      None => (0, 0),
+    };
+    Ok(serde_json::json!({
+      "source": source,
+      "accounts": acc_count,
+      "secrets": sec_count,
+      "message": if acc_count == 0 {
+        "已连接同步通道，但电脑端同步包里还没有邮箱账号（请在电脑端刷新一次同步）".to_string()
+      } else {
+        format!("已从电脑端同步 {} 个邮箱账号 / {} 份令牌", acc_count, sec_count)
+      },
+    }))
   }
 
   pub async fn pull_cloud_sync(

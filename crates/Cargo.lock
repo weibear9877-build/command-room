@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "alan-core"
-version = "40.0.0"
+version = "1.1.23"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "alan-slint"
-version = "40.0.0"
+version = "1.1.23"
 dependencies = [
  "alan-core",
  "base64 0.22.1",

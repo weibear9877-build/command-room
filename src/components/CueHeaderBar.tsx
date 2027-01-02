@@ -20,7 +20,7 @@ import {
   type CueOpenTab,
 } from "../lib/cue";
 import { Icon } from "./Icons";
-import { appPortalTarget, Spinner } from "./common";
+import { appPortalTarget, SafeAvatarImg, Spinner } from "./common";
 import { t, tBackend } from "../i18n";
 
 export function CueAgentAvatar({
@@ -39,7 +39,21 @@ export function CueAgentAvatar({
   size?: number;
 }) {
   const av = resolveCueAgentAvatar(prefs, uid, name, isManus, official);
-  if (av.kind === "img") return <img src={av.src} alt="" className="cue-agent-avatar-img" style={{ width: size, height: size }} loading="lazy" decoding="async" draggable={false} />;
+  if (av.kind === "img") {
+    const initial = Array.from((name ?? "").trim())[0]?.toUpperCase() || "A";
+    return (
+      <SafeAvatarImg
+        src={av.src ?? ""}
+        className="cue-agent-avatar-img"
+        style={{ width: size, height: size }}
+        fallback={
+          <span className="cue-avatar-initial" style={{ background: "#9aa0a6", width: size, height: size, fontSize: size * 0.46 }}>
+            {initial}
+          </span>
+        }
+      />
+    );
+  }
   if (av.kind === "emoji")
     return (
       <span className="cue-avatar-emoji" style={{ background: av.bg, width: size, height: size, fontSize: size * 0.55 }}>
@@ -695,7 +709,7 @@ export function CueHeaderBar({ acc, snapshot }: { acc: AccountRecord; snapshot: 
           );
         })}
       </div>
-      <div className="cue-capsules">
+      <div className={`cue-capsules${menuOpen ? " menu-open" : ""}`}>
         <div className="cue-menu-wrap">
           <button
             type="button"

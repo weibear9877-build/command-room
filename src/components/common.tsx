@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AccountRecord, GroupChatRecord, ManagerSnapshot, ProviderInfo, QuotaDetail } from "../types";
 import { Icon, type IconName } from "./Icons";
@@ -212,6 +212,40 @@ export function ProviderLogo({ provider, size = 18, className = "" }: { provider
   );
 }
 
+/**
+ * V1.1.23（第 3 项）：头像 <img> 统一防破图组件 —— 加载失败（或 src 为空）自动回退到首字母圆圈 / 表情，
+ * 不再在 iPhone 上显示难看的蓝「?」破图。src 变化时自动重试。
+ */
+export function SafeAvatarImg({
+  src,
+  className,
+  style,
+  fallback,
+}: {
+  src: string;
+  className?: string;
+  style?: React.CSSProperties;
+  fallback: React.ReactNode;
+}) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+  if (failed || !src) return <>{fallback}</>;
+  return (
+    <img
+      src={src}
+      alt=""
+      className={className}
+      style={style}
+      loading="lazy"
+      decoding="async"
+      draggable={false}
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
 export function avatarText(acc: AccountRecord): string {
   if (acc.autoAlias) return "@";
   const clean = acc.alias.trim();
@@ -241,7 +275,11 @@ export function AccountAvatar({
   const inner = (
     <>
       {av ? (
-        <img src={av} alt="" className="avatar-img" loading="lazy" decoding="async" draggable={false} />
+        <SafeAvatarImg
+          src={av}
+          className="avatar-img"
+          fallback={<span className="avatar-text">{avatarText(acc)}</span>}
+        />
       ) : (
         <span className="avatar-text">{avatarText(acc)}</span>
       )}
@@ -381,7 +419,17 @@ export const GroupAvatarCells = React.memo(function GroupAvatarCells({
           }}
         >
           {c.avatarUrl ? (
-            <img src={c.avatarUrl} alt="" className="avatar-img" loading="lazy" decoding="async" draggable={false} />
+            <SafeAvatarImg
+              src={c.avatarUrl}
+              className="avatar-img"
+              fallback={
+                c.initial ? (
+                  <span className="group-avatar-initial">{c.initial}</span>
+                ) : (
+                  <ProviderLogo provider={c.provider} size={Math.max(6, Math.round(cell * 0.72))} />
+                )
+              }
+            />
           ) : c.initial ? (
             <span className="group-avatar-initial">{c.initial}</span>
           ) : (

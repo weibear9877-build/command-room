@@ -638,12 +638,37 @@ export type ChatPullSyncResult = {
   chatAlive: boolean;
   message: string;
 };
-/** v39.8：手动「↻」立即与网页端同步拉取一个协议单聊（默认 3 天窗口，与后端 Unified Poller 同一套去重 / 因果排序）。 */
-export const refreshDirectChatIncremental = (providerId: string, uuid: string, windowMs?: number | null) =>
-  call<ChatPullSyncResult>("refresh_direct_chat_incremental", { providerId, uuid, windowMs: windowMs ?? null });
+/** v39.8：手动「↻」立即与网页端同步拉取一个协议单聊（默认 3 天窗口，与后端 Unified Poller 同一套去重 / 因果排序）。
+ * V1.1.23：force=true 仅用于红字「强制覆盖同步」（唯一放行删除墓碑与 3 天硬限制）。 */
+export const refreshDirectChatIncremental = (
+  providerId: string,
+  uuid: string,
+  windowMs?: number | null,
+  force?: boolean
+) =>
+  call<ChatPullSyncResult>("refresh_direct_chat_incremental", {
+    providerId,
+    uuid,
+    windowMs: windowMs ?? null,
+    force: force ?? false,
+  });
 /** v39.8：手动「↻」立即与网页端同步拉取一个协议群聊（默认 3 天窗口）。 */
-export const refreshGroupChatIncremental = (groupId: string, windowMs?: number | null) =>
-  call<ChatPullSyncResult>("refresh_group_chat_incremental", { groupId, windowMs: windowMs ?? null });
+export const refreshGroupChatIncremental = (groupId: string, windowMs?: number | null, force?: boolean) =>
+  call<ChatPullSyncResult>("refresh_group_chat_incremental", {
+    groupId,
+    windowMs: windowMs ?? null,
+    force: force ?? false,
+  });
+/** V1.1.23（第 1 项）：「从电脑同步」——从已配置的同步通道（Cloudflare / 云盘 / 自建）拉取电脑端数据并合并。
+ * windowMs=null → 立即同步（默认 3 天上限）；force=true 仅用于红字「强制覆盖同步」。 */
+export const syncFromPhoneNow = (windowMs?: number | null, force?: boolean) =>
+  call<{
+    source?: string;
+    addedAccounts?: number;
+    updatedAccounts?: number;
+    importedCookieAccounts?: number;
+    message: string;
+  }>("sync_from_phone_now", { window_ms: windowMs ?? null, force: force ?? false });
 /** v39.8：保存全协议主动消息轮询开关 / 间隔（秒，60–900，默认 150）。 */
 export const saveProtocolPollSettings = (enabled: boolean, intervalSecs?: number | null) =>
   call<{ enabled: boolean; intervalSecs: number }>("save_protocol_poll_settings", {
@@ -653,6 +678,87 @@ export const saveProtocolPollSettings = (enabled: boolean, intervalSecs?: number
 /** v39.8：同步当前屏幕可见的 Muse 账号（在屏账号的复用隧道持续保活，切走后恢复 150s 空闲回收）。 */
 export const setOnscreenMuseAccounts = (uuids: string[]) =>
   call<{ onscreenMuseCount: number }>("set_onscreen_muse_accounts", { uuids });
+
+// ---------- V1.1.23（第 5 项）：内置纯协议隔离邮箱（Outlook / Gmail / 自定义 IMAP） ----------
+export type MailAccount = {
+  id: string;
+  provider: string;
+  email: string;
+  alias?: string;
+  proxyUrl?: string;
+  authKind?: string;
+  clientId?: string;
+  fpSeed?: number;
+  createdAt?: number;
+  lastSyncAt?: number;
+  lastError?: string;
+  lastUid?: number;
+  unread?: number;
+  connected?: boolean;
+  imapHost?: string;
+  imapPort?: number;
+  smtpHost?: string;
+  smtpPort?: number;
+};
+export type MailSummary = {
+  uid: number;
+  from: string;
+  fromAddr: string;
+  subject: string;
+  dateMs: number;
+  dateText: string;
+  body: string;
+  code: string;
+  unread?: boolean;
+  messageId?: string;
+  folder?: string;
+};
+export const mailListAccounts = () => call<{ accounts: MailAccount[] }>("mail_list_accounts");
+export const mailAddAccount = (args: {
+  provider: string;
+  email?: string;
+  alias?: string;
+  proxyUrl?: string;
+  authKind?: string;
+  clientId?: string;
+  clientSecret?: string;
+}) => call<{ account: MailAccount; accounts: MailAccount[] }>("mail_add_account", args);
+export const mailAddCustomAccount = (args: {
+  email: string;
+  alias?: string;
+  proxyUrl?: string;
+  imapHost: string;
+  imapPort?: number;
+  smtpHost: string;
+  smtpPort?: number;
+}) =>
+  call<{ account: MailAccount; accounts: MailAccount[] }>("mail_add_custom_account", args);
+export const mailConnectAppPassword = (id: string, password: string) =>
+  call<{ ok: boolean; accounts: MailAccount[] }>("mail_connect_app_password", { id, password });
+export const mailRemoveAccount = (id: string) =>
+  call<{ accounts: MailAccount[] }>("mail_remove_account", { id });
+export const mailRenameAccount = (id: string, alias: string) =>
+  call<{ account: MailAccount; accounts: MailAccount[] }>("mail_rename_account", { id, alias });
+export const mailListMessages = (id: string) =>
+  call<{ messages: MailSummary[] }>("mail_list_messages", { id });
+export const mailRefresh = (id: string, onlyNew?: boolean) =>
+  call<{ messages: MailSummary[]; newCount: number; newItems: MailSummary[]; accounts: MailAccount[] }>(
+    "mail_refresh",
+    { id, onlyNew: onlyNew ?? false }
+  );
+export const mailMarkRead = (id: string, uid: number) =>
+  call<{ messages: MailSummary[] }>("mail_mark_read", { id, uid });
+export const mailMarkAllRead = (id: string) =>
+  call<{ messages: MailSummary[] }>("mail_mark_all_read", { id });
+export const mailSend = (args: {
+  id: string;
+  to: string;
+  subject?: string;
+  body: string;
+  inReplyTo?: string;
+}) => call<{ ok: boolean }>("mail_send", args);
+export const mailPullFromComputer = () =>
+  call<{ source?: string; accounts: number; secrets: number; message: string }>("mail_pull_from_computer");
 
 // ---------- events ----------
 type EventMap = {

@@ -169,6 +169,12 @@ pub struct SyncBundlePayload {
   /// 旧版同步包没有该字段 → 视为全部勾选，行为与旧版一致）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub sync_selection: Option<SyncContentSelection>,
+  /// V1.1.23（第 5 项）：内置纯协议隔离邮箱（Outlook / Gmail / 自定义 IMAP）账号与令牌，
+  /// 随同步包从电脑端带给手机端（整包仍由同步口令 AES-256-GCM 加密，不落明文）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub mail_accounts: Vec<crate::mailbox::MailAccount>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub mail_secrets: BTreeMap<String, crate::mailbox::MailSecret>,
 }
 
 /// v35.2：随同步包内嵌的小体积本地附件（整包仍由同步口令 AES-256-GCM 加密）。
@@ -3745,6 +3751,8 @@ mod tests {
         slot_id: "default".to_string(),
         sync_passphrase: "pass1234".to_string(),
       }),
+      mail_accounts: Vec::new(),
+      mail_secrets: BTreeMap::new(),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");

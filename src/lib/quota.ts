@@ -605,7 +605,12 @@ export function formatCookieExpiry(acc: AccountRecord, state?: ManagerSnapshot |
 }
 
 export function resolveAccountAvatarUrl(acc?: { providerId?: string; avatarUrl?: string | null } | null): string | undefined {
-  if (acc?.avatarUrl) return acc.avatarUrl;
+  if (acc?.avatarUrl) {
+    const av = acc.avatarUrl.trim();
+    // V1.1.23（第 3 项）：只认 data:image/ 或 http(s) 链接；本机磁盘路径（例如另一端同步过来的本地路径）
+    // 在 iPhone WKWebView 里读不到会变成蓝「?」破图 → 直接返回空，回退成首字母圆圈。
+    if (av.startsWith("data:image/") || av.startsWith("http://") || av.startsWith("https://")) return av;
+  }
   if (acc?.providerId === "dot") return "/logos/dot.png";
   return undefined;
 }

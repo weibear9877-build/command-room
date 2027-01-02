@@ -257,6 +257,18 @@
     "allow-refresh-group-chat-incremental",
     "allow-save-protocol-poll-settings",
     "allow-set-onscreen-muse-accounts",
+    "allow-mail-list-accounts",
+    "allow-mail-add-account",
+    "allow-mail-add-custom-account",
+    "allow-mail-connect-app-password",
+    "allow-mail-remove-account",
+    "allow-mail-rename-account",
+    "allow-mail-list-messages",
+    "allow-mail-refresh",
+    "allow-mail-mark-read",
+    "allow-mail-mark-all-read",
+    "allow-mail-send",
+    "allow-mail-pull-from-computer",
     "allow-alan-dispatch"
   ]
 }

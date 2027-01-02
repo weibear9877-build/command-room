@@ -925,6 +925,9 @@ export function MediaCachePane({ hideDirectory = false }: { hideDirectory?: bool
         <div className="field-hint">
           {t("按类别一键清空缓存文件；单条明细的筛选、全选、删除与预览请展开下方「查看缓存文件明细」。")}
         </div>
+        <div className="field-hint">
+          {t("仅清理本机缓存文件，不影响聊天记录与另一台设备；清理后本机自动轮询不会重新下载（手动点协议聊天的同步按钮可恢复下载）。")}
+        </div>
       </div>
 
       {/* v38：长篇单条缓存文件明细默认折叠为一行（展开后才扫描目录并渲染列表）。 */}
@@ -998,7 +1001,7 @@ export function MediaCachePane({ hideDirectory = false }: { hideDirectory?: bool
             <div className="helm-front-title is-error">{clearLabel(pendingClear)}</div>
             <div className="helm-front-msg">
               {t(
-                "将删除「{0}」共 {1} 个缓存文件，释放 {2}。此操作不可恢复，确定继续？",
+                "将删除「{0}」共 {1} 个缓存文件，释放 {2}。此操作不可恢复，确定继续？仅清理本机缓存文件，不影响聊天记录与另一台设备；清理后本机自动轮询不会重新下载（手动点协议聊天的同步按钮可恢复下载）。",
                 categoryLabel(pendingClear),
                 pendingClear === "all" ? overview.totalFiles : overview[pendingClear].count,
                 formatFileBytes(pendingClear === "all" ? overview.totalBytes : overview[pendingClear].bytes) || "0KB"
@@ -1021,7 +1024,7 @@ export function MediaCachePane({ hideDirectory = false }: { hideDirectory?: bool
             <div className="helm-front-title is-error">{t("确认删除所选")}</div>
             <div className="helm-front-msg">
               {t(
-                "将删除所选的 {0} 个缓存文件，释放 {1}。此操作不可恢复，确定继续？",
+                "将删除所选的 {0} 个缓存文件，释放 {1}。此操作不可恢复，确定继续？仅清理本机缓存文件，不影响聊天记录与另一台设备；清理后本机自动轮询不会重新下载（手动点协议聊天的同步按钮可恢复下载）。",
                 selected.size,
                 formatFileBytes(
                   files.filter((f) => selected.has(f.filename)).reduce((sum, f) => sum + (f.sizeBytes || 0), 0)
@@ -1045,7 +1048,7 @@ export function MediaCachePane({ hideDirectory = false }: { hideDirectory?: bool
             <div className="helm-front-title">{t("确认保存上限并清理")}</div>
             <div className="helm-front-msg">
               {t(
-                "将保存新的文件数量上限（{0} 个）与总容量上限（{1} MB），并立即按新上限清理最旧的文件（保留最近 10 分钟内的文件，当前共 {2} 个文件 / {3}）。确定继续？",
+                "将保存新的文件数量上限（{0} 个）与总容量上限（{1} MB），并立即按新上限清理最旧的文件（保留最近 10 分钟内的文件，当前共 {2} 个文件 / {3}）。确定继续？仅清理本机缓存文件，不影响聊天记录与另一台设备；清理后本机自动轮询不会重新下载（手动点协议聊天的同步按钮可恢复下载）。",
                 maxFiles,
                 maxSizeMb,
                 overview.totalFiles,
@@ -1303,7 +1306,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Alan v1.1.22</div>
+          <div className="settings-nav-footer">Alan v1.1.23</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

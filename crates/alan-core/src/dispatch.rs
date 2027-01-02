@@ -69,8 +69,8 @@ fn finish<T: serde::Serialize, E: std::fmt::Display>(
   }
 }
 
-/// 命令总数（与蓝图附录 B / 旧版 `generate_handler!` 的 228 条一致）。
-pub const COMMAND_COUNT: usize = 245;
+/// 命令总数（与蓝图附录 B / 旧版 `generate_handler!` 的 228 条一致；V1.1.23 追加 12 条纯协议邮箱命令）。
+pub const COMMAND_COUNT: usize = 257;
 
 /// 228 条命令名清单（便于静态核对）。
 pub const COMMAND_NAMES: &[&str] = &[
@@ -319,6 +319,19 @@ pub const COMMAND_NAMES: &[&str] = &[
   "save_protocol_poll_settings",
   "refresh_group_chat_incremental",
   "set_onscreen_muse_accounts",
+  // V1.1.23（第 5 项）：内置纯协议隔离邮箱（双端共用）
+  "mail_list_accounts",
+  "mail_add_account",
+  "mail_add_custom_account",
+  "mail_connect_app_password",
+  "mail_remove_account",
+  "mail_rename_account",
+  "mail_list_messages",
+  "mail_refresh",
+  "mail_mark_read",
+  "mail_mark_all_read",
+  "mail_send",
+  "mail_pull_from_computer",
 ];
 
 async fn dispatch_chunk_0(
@@ -2271,7 +2284,8 @@ async fn dispatch_chunk_7(
     let provider_id: String = take::<String>(&__args, "provider_id")?;
     let uuid: String = take::<String>(&__args, "uuid")?;
     let window_ms: Option<u64> = take_opt::<u64>(&__args, "window_ms")?;
-      finish(super::refresh_direct_chat_incremental(app, mgr, webview, provider_id, uuid, window_ms).await)
+    let force: Option<bool> = take_opt::<bool>(&__args, "force")?;
+      finish(super::refresh_direct_chat_incremental(app, mgr, webview, provider_id, uuid, window_ms, force).await)
     }
     "save_protocol_poll_settings" => {
     let mgr = app_handle.state::<Arc<SessionManager>>();
@@ -2285,7 +2299,8 @@ async fn dispatch_chunk_7(
     let webview = webview.clone();
     let group_id: String = take::<String>(&__args, "group_id")?;
     let window_ms: Option<u64> = take_opt::<u64>(&__args, "window_ms")?;
-      finish(super::refresh_group_chat_incremental(app, mgr, webview, group_id, window_ms).await)
+    let force: Option<bool> = take_opt::<bool>(&__args, "force")?;
+      finish(super::refresh_group_chat_incremental(app, mgr, webview, group_id, window_ms, force).await)
     }
     "set_onscreen_muse_accounts" => {
     let app: tauri::AppHandle = app_handle.clone();
@@ -2297,7 +2312,88 @@ async fn dispatch_chunk_7(
   }
 }
 
-/// 8 个分片函数在 COMMAND_NAMES 中的真实起止索引（闭区间，顺序即分片编号）。
+/// V1.1.23（第 5 项）：内置纯协议隔离邮箱命令分片（12 条，与 COMMAND_NAMES 尾部顺序一一对应）。
+async fn dispatch_chunk_8(
+  app_handle: tauri::AppHandle,
+  webview: tauri::Webview,
+  cmd: &str,
+  __args: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+  let _ = (&webview, __args);
+  match cmd {
+    "mail_list_accounts" => {
+      finish(super::mail_list_accounts().await)
+    }
+    "mail_add_account" => {
+      let provider: String = take::<String>(&__args, "provider")?;
+      let email: Option<String> = take_opt::<String>(&__args, "email")?;
+      let alias: Option<String> = take_opt::<String>(&__args, "alias")?;
+      let proxy_url: Option<String> = take_opt::<String>(&__args, "proxy_url")?;
+      let auth_kind: Option<String> = take_opt::<String>(&__args, "auth_kind")?;
+      let client_id: Option<String> = take_opt::<String>(&__args, "client_id")?;
+      let client_secret: Option<String> = take_opt::<String>(&__args, "client_secret")?;
+      finish(super::mail_add_account(provider, email, alias, proxy_url, auth_kind, client_id, client_secret).await)
+    }
+    "mail_add_custom_account" => {
+      let email: String = take::<String>(&__args, "email")?;
+      let alias: Option<String> = take_opt::<String>(&__args, "alias")?;
+      let proxy_url: Option<String> = take_opt::<String>(&__args, "proxy_url")?;
+      let imap_host: String = take::<String>(&__args, "imap_host")?;
+      let imap_port: Option<u16> = take_opt::<u16>(&__args, "imap_port")?;
+      let smtp_host: String = take::<String>(&__args, "smtp_host")?;
+      let smtp_port: Option<u16> = take_opt::<u16>(&__args, "smtp_port")?;
+      finish(super::mail_add_custom_account(email, alias, proxy_url, imap_host, imap_port, smtp_host, smtp_port).await)
+    }
+    "mail_connect_app_password" => {
+      let id: String = take::<String>(&__args, "id")?;
+      let password: String = take::<String>(&__args, "password")?;
+      finish(super::mail_connect_app_password(id, password).await)
+    }
+    "mail_remove_account" => {
+      let id: String = take::<String>(&__args, "id")?;
+      finish(super::mail_remove_account(id).await)
+    }
+    "mail_rename_account" => {
+      let id: String = take::<String>(&__args, "id")?;
+      let alias: String = take::<String>(&__args, "alias")?;
+      finish(super::mail_rename_account(id, alias).await)
+    }
+    "mail_list_messages" => {
+      let id: String = take::<String>(&__args, "id")?;
+      finish(super::mail_list_messages(id).await)
+    }
+    "mail_refresh" => {
+      let id: String = take::<String>(&__args, "id")?;
+      let only_new: Option<bool> = take_opt::<bool>(&__args, "only_new")?;
+      finish(super::mail_refresh(id, only_new).await)
+    }
+    "mail_mark_read" => {
+      let id: String = take::<String>(&__args, "id")?;
+      let uid: u32 = take::<u32>(&__args, "uid")?;
+      finish(super::mail_mark_read(id, uid).await)
+    }
+    "mail_mark_all_read" => {
+      let id: String = take::<String>(&__args, "id")?;
+      finish(super::mail_mark_all_read(id).await)
+    }
+    "mail_send" => {
+      let id: String = take::<String>(&__args, "id")?;
+      let to: String = take::<String>(&__args, "to")?;
+      let subject: Option<String> = take_opt::<String>(&__args, "subject")?;
+      let body: String = take::<String>(&__args, "body")?;
+      let in_reply_to: Option<String> = take_opt::<String>(&__args, "in_reply_to")?;
+      finish(super::mail_send(id, to, subject, body, in_reply_to).await)
+    }
+    "mail_pull_from_computer" => {
+      let app: tauri::AppHandle = app_handle.clone();
+      let mgr = app_handle.state::<Arc<SessionManager>>();
+      finish(super::mail_pull_from_computer(app, mgr).await)
+    }
+    _ => Err(format!("未知命令: {cmd}")),
+  }
+}
+
+/// 9 个分片函数在 COMMAND_NAMES 中的真实起止索引（闭区间，顺序即分片编号）。
 /// V1.1.3 修复：此前 dispatch() 用 `i / 29` 推算分片号，而 chunk_0 实际有 41 条
 /// （1..=7 号分片各 29 / 29 / 29 / 29 / 29 / 29 / 25 条），导致 92 个命令被路由到
 /// 不含该命令的分片函数、全部报「未知命令」。这里按真实区间精确路由，并由单测锁定。
@@ -2310,6 +2406,7 @@ pub const CHUNK_RANGES: &[(usize, usize)] = &[
   (157, 186), // dispatch_chunk_5 · 30 条（含 V1.1.19 sync_from_phone_now）
   (187, 215), // dispatch_chunk_6 · 29 条
   (216, 244), // dispatch_chunk_7 · 29 条
+  (245, 256), // dispatch_chunk_8 · 12 条（V1.1.23 纯协议邮箱）
 ];
 
 /// 命令名 → 分片编号（0..=7）；不在 COMMAND_NAMES 或不在任何区间时返回 None。
@@ -2348,6 +2445,7 @@ pub async fn dispatch_with_host(
     Some(5) => dispatch_chunk_5(app_handle, webview, cmd, &owned_args).await,
     Some(6) => dispatch_chunk_6(app_handle, webview, cmd, &owned_args).await,
     Some(7) => dispatch_chunk_7(app_handle, webview, cmd, &owned_args).await,
+    Some(8) => dispatch_chunk_8(app_handle, webview, cmd, &owned_args).await,
     _ => Err(format!("未知命令: {cmd}")),
   }
 }
@@ -2383,7 +2481,7 @@ mod tests {
       hit[c] += 1;
     }
     assert!(seen.iter().all(|&x| x), "存在未覆盖的索引");
-    assert_eq!(hit, vec![41, 29, 29, 29, 29, 30, 29, 29]);
+    assert_eq!(hit, vec![41, 29, 29, 29, 29, 30, 29, 29, 12]);
     assert_eq!(hit.iter().sum::<usize>(), COMMAND_COUNT);
   }
 
@@ -2399,6 +2497,7 @@ mod tests {
       (5, "get_community_qr", "self_hosted_sync_list_devices"),
       (6, "self_hosted_sync_revoke_device", "clear_fp_browser_cache"),
       (7, "scan_old_fp_kernels", "set_onscreen_muse_accounts"),
+      (8, "mail_list_accounts", "mail_pull_from_computer"),
     ];
     for &(chunk, first, last) in expected {
       assert_eq!(chunk_of(first), Some(chunk), "首条 {first}");

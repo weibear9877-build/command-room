@@ -155,6 +155,8 @@ pub struct MenuState {
   pub msg_id: String,
   pub slot: usize,
   pub wide: bool,
+  /// V1.1.23：超宽菜单（↻ 同步 6 项长文案不截断）
+  pub xxwide: bool,
 }
 
 #[derive(Clone)]
@@ -262,6 +264,8 @@ pub enum DlgAction {
   RenameMail(String),
   /// V1.1.19（第 6 项）：强制覆盖拉取（忽略本地清空记录）
   SyncForcePull(usize),
+  /// V1.1.23（第 1 项）：强制覆盖同步（从手机同步，红字二次确认后）
+  SyncForcePhone(usize),
 }
 
 pub struct AppState {
@@ -5287,13 +5291,53 @@ pub fn trim_working_set() {}
 /// V1.1.22（第 7 项）：用 Windows 系统默认播放器打开本地视频 / 音频文件（ShellExecuteW "open"）。
 /// 零额外依赖（复用已引入的 windows crate）、零常驻内存，不塞 ffmpeg / 解码器 / WebView2。
 /// 返回 true 表示系统已接受打开请求（ShellExecuteW 返回值 > 32）。
+/// V1.1.23：修复 ShellExecuteW 返回 3（ERROR_PATH_NOT_FOUND）——呼唤前先规范化路径（去 \\?\ 长路径前缀、
+/// `/` 全转 `\`、确认 is_file() 非空）；ShellExecuteW 失败时兑底 cmd /C start（CREATE_NO_WINDOW）。
+#[cfg(windows)]
+fn normalize_shell_path(raw: &str) -> String {
+  let mut p = raw.trim().trim_matches('"').to_string();
+  // 1) 去掉 canonicalize 的 \\?\ 长路径前缀（UNC: \\?\UNC\server → \\server）
+  if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+    p = format!(r"\\{rest}");
+  } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+    p = rest.to_string();
+  }
+  // 2) 统一反斜杠（ShellExecuteW / cmd start 都只认 Windows 分隔符）
+  let p = p.replace('/', r"\");
+  p
+}
+
+/// 脱敏路径（仅保留末尾文件名与上一层目录，不暴露完整用户名路径）。
+#[cfg(windows)]
+fn sanitized_path_for_error(clean: &str) -> String {
+  let path = Path::new(clean);
+  let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+  let parent = path
+    .parent()
+    .and_then(|p| p.file_name())
+    .map(|s| s.to_string_lossy().to_string())
+    .unwrap_or_default();
+  if parent.is_empty() {
+    name
+  } else {
+    format!("…\\{parent}\\{name}")
+  }
+}
+
 #[cfg(windows)]
 fn open_with_default_player(path: &str) -> Result<(), String> {
   use windows::core::HSTRING;
   use windows::Win32::UI::Shell::ShellExecuteW;
   use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+  let clean = normalize_shell_path(path);
+  if clean.is_empty() || !Path::new(&clean).is_file() {
+    return Err(format!(
+      "文件不存在或已被清理（{}），请点右侧「下载」按钮重新保存到本机",
+      sanitized_path_for_error(&clean)
+    ));
+  }
   let op = HSTRING::from("open");
-  let file = HSTRING::from(path);
+  let file = HSTRING::from(clean.as_str());
   let h = unsafe {
     ShellExecuteW(
       None,
@@ -5306,10 +5350,29 @@ fn open_with_default_player(path: &str) -> Result<(), String> {
   };
   let code = h.0 as isize;
   if code > 32 {
-    Ok(())
-  } else {
-    Err(format!("ShellExecuteW 返回 {code}"))
+    return Ok(());
   }
+  // 兑底：cmd /C start "" "<clean>"（CREATE_NO_WINDOW 0x08000000，不弹黑框）
+  #[cfg(windows)]
+  let started = {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("cmd.exe")
+      .args(["/C", "start", "", clean.as_str()])
+      .creation_flags(0x0800_0000)
+      .spawn()
+      .is_ok()
+  };
+  if started {
+    return Ok(());
+  }
+  // 仍失败：定位到文件所在目录（explorer /select），并提示点气泡右侧「下载」按钮另存再开
+  let _ = std::process::Command::new("explorer.exe")
+    .arg(format!("/select,{}", clean))
+    .spawn();
+  Err(format!(
+    "ShellExecuteW 返回 {code}（系统未接受打开请求，可能无关联播放器）；已定位到文件所在目录，请点右侧「下载」按钮另存后再打开（{}）",
+    sanitized_path_for_error(&clean)
+  ))
 }
 
 #[cfg(not(windows))]
@@ -6873,6 +6936,7 @@ fn open_slot_menu(ctx: &Arc<AppCtx>, slot: usize, x: f32, y: f32) {
     msg_id: String::new(),
     slot: s,
     wide: false,
+    xxwide: false,
   };
   drop(st);
   refresh_now(ctx);
@@ -7864,6 +7928,7 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     let r3 = build_round3_models(&st);
     // V1.1 收尾：弹窗 / 编辑器 / 小豆 / 吉祥物 DIY / 语言
     let menu_wide = st.menu.wide;
+    let menu_xxwide = st.menu.xxwide;
     let lang_en = snap.pointer("/settings/language").and_then(Value::as_str).map(|l| l.starts_with("en")).unwrap_or(false);
     let wait_input_s = st.wait_input.clone();
     let pool_editing = !st.pool_edit_id.trim().is_empty();
@@ -8193,6 +8258,7 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     }
 
     ui.set_menu_wide(menu_wide);
+    ui.set_menu_xxwide(menu_xxwide);
     ui.set_pool_title(SharedString::from(pool_title.clone()));
     ui.set_pool_name(SharedString::from(pool_name.clone()));
     ui.set_pool_tz(SharedString::from(pool_tz.clone()));
@@ -12835,6 +12901,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         msg_id: String::new(),
         slot: s,
         wide: true,
+        xxwide: false,
       };
       drop(st);
       refresh_now(&ctx);
@@ -12936,6 +13003,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         msg_id: String::new(),
         slot: s,
         wide: false,
+        xxwide: false,
       };
       drop(st);
       refresh_now(&ctx);
@@ -13025,6 +13093,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         msg_id: String::new(),
         slot: s,
         wide: true,
+        xxwide: false,
       };
       drop(st);
       refresh_now(&ctx);
@@ -13165,7 +13234,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         kind: 1,
         title: "删除聊天消息".into(),
         text: format!(
-          "确定删除选中的 {} 条消息吗？只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。",
+          "确定删除选中的 {} 条消息吗？（会同步双方基准线，双方自动轮询均不会再拉回）只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。",
           ids.len()
         ),
         ok_text: "删除".into(),
@@ -15370,7 +15439,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_refresh_slot(move |slot| {
-      sync_slot_with_window(&ctx, slot.clamp(0, 3) as usize, None);
+      sync_slot_with_window(&ctx, slot.clamp(0, 3) as usize, None, false);
     });
   }
   {
@@ -15848,6 +15917,7 @@ fn open_row_menu(ctx: &Arc<AppCtx>, key: &str, kind: i32, x: f32, y: f32) {
     msg_id: String::new(),
     slot: st.active_slot,
     wide: false,
+    xxwide: false,
   };
 }
 
@@ -15891,12 +15961,13 @@ fn open_bubble_menu(ctx: &Arc<AppCtx>, msg_id: &str, x: f32, y: f32) {
     msg_id: msg_id.to_string(),
     slot,
     wide: false,
+    xxwide: false,
   };
 }
 
 /// V1.1.16（第 11 项）：顶栏「↻」同步（window_override = None 走默认规则：72h + 跳过已清空；
 /// Some(ms) = 用户主动从 `↻ ▾` 菜单选的「找回最近 N 天」；Some(0) = 「恢复全部」）。
-fn sync_slot_with_window(ctx: &Arc<AppCtx>, s: usize, window_override: Option<u64>) {
+fn sync_slot_with_window(ctx: &Arc<AppCtx>, s: usize, window_override: Option<u64>, force_restore_all: bool) {
   let key = {
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.slots[s].clone().unwrap_or_default()
@@ -15918,9 +15989,10 @@ fn sync_slot_with_window(ctx: &Arc<AppCtx>, s: usize, window_override: Option<u6
     }
     let pid = a.clone();
     let uuid = b.clone();
-    let args = match window_override {
-      Some(ms) => json!({ "provider_id": pid, "uuid": uuid, "window_ms": ms }),
-      None => json!({ "provider_id": pid, "uuid": uuid }),
+    let args = match (window_override, force_restore_all) {
+      (ms, true) => json!({ "provider_id": pid, "uuid": uuid, "window_ms": ms, "force": true }),
+      (Some(ms), false) => json!({ "provider_id": pid, "uuid": uuid, "window_ms": ms }),
+      (None, false) => json!({ "provider_id": pid, "uuid": uuid }),
     };
     run_cmd(
       ctx,
@@ -15979,9 +16051,10 @@ fn sync_slot_with_window(ctx: &Arc<AppCtx>, s: usize, window_override: Option<u6
     refresh_now(ctx);
     run_cmd_snapshot(ctx, "select_group_chat", json!({ "groupId": a }));
     let gid = a.clone();
-    let args = match window_override {
-      Some(ms) => json!({ "group_id": gid, "window_ms": ms }),
-      None => json!({ "group_id": gid }),
+    let args = match (window_override, force_restore_all) {
+      (ms, true) => json!({ "group_id": gid, "window_ms": ms, "force": true }),
+      (Some(ms), false) => json!({ "group_id": gid, "window_ms": ms }),
+      (None, false) => json!({ "group_id": gid }),
     };
     run_cmd(
       ctx,
@@ -16024,10 +16097,10 @@ fn sync_slot_with_window(ctx: &Arc<AppCtx>, s: usize, window_override: Option<u6
   toast(ctx, "已刷新额度与连接状态");
 }
 
-/// V1.1.19（第 6 项）：右上角 ↻ 同步菜单（大白话分两组，每一项都真实接到后端命令）：
-/// - 从当前网页拉取（手动主动取回，允许补回已清空/已删消息与图片）：立即拉取最新 / 最近 1 / 3 / 7 / 30 天 / 全部；
-/// - 从手机同步（遵守电脑端删除 / 清空，不复活旧记录）：立即同步 / 最近 3 / 7 / 30 天；
-/// - 底部小字：强制覆盖拉取（忽略本地清空记录，带二次确认）。
+/// V1.1.23（第 1 项）：↻ 同步菜单（精简为双端完全对称的 6 项）：
+/// - 分组 1：从手机同步（立即同步 / 最近 3 天 / 红字强制覆盖同步）
+/// - 分组 2：从网页同步（立即同步 / 最近 3 天 / 红字强制覆盖同步）
+/// 只有红字「强制覆盖同步」（二次确认后）才放行删除墓碑 / 清空水位线与 3 天硬限制。
 fn open_sync_window_menu(ctx: &Arc<AppCtx>, s: usize, x: f32, y: f32) {
   let mk = |label: &str, mode: &str, danger: bool| MenuItem {
     label: SharedString::from(label.to_string()),
@@ -16066,22 +16139,15 @@ fn open_sync_window_menu(ctx: &Arc<AppCtx>, s: usize, x: f32, y: f32) {
     icon: SharedString::default(),
   };
   let items = vec![
-    // V1.1.20（第 9 项）：分组标题与底部项精简（去冗余括号），弹出菜单加宽（wide: true → 296px），一个字都不省略截断
-    hd("从当前网页拉取"),
-    mk("立即拉取最新", "web:new", false),
-    mk("最近 1 天", "web:1", false),
-    mk("最近 3 天", "web:3", false),
-    mk("最近 7 天", "web:7", false),
-    mk("最近 30 天", "web:30", false),
-    mk("全部", "web:all", false),
-    sep(),
     hd("从手机同步"),
-    mk("立即同步", "phone:now", false),
-    mk("最近 3 天", "phone:3", false),
-    mk("最近 7 天", "phone:7", false),
-    mk("最近 30 天", "phone:30", false),
+    mk("立即同步（只补新增，不复活已删）", "phone:now", false),
+    mk("最近 3 天（只补新增，不复活已删）", "phone:3", false),
+    mk("强制覆盖同步（以当前时点手机记录恢复全部历史记录）", "phone:force", true),
     sep(),
-    mk("强制覆盖拉取", "force", true),
+    hd("从网页同步"),
+    mk("立即同步（只补新增，不复活已删）", "web:now", false),
+    mk("最近 3 天（只补新增，不复活已删）", "web:3", false),
+    mk("强制覆盖同步（以当前时点网页记录恢复全部历史记录）", "web:force", true),
   ];
   let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.menu = MenuState {
@@ -16094,6 +16160,7 @@ fn open_sync_window_menu(ctx: &Arc<AppCtx>, s: usize, x: f32, y: f32) {
     msg_id: String::new(),
     slot: s,
     wide: true,
+    xxwide: true,
   };
 }
 
@@ -16109,7 +16176,7 @@ fn start_phone_sync(ctx: &Arc<AppCtx>, window_ms: Option<u64>, force: bool) {
     st.phone_sync_busy = true;
   }
   refresh_now(ctx);
-  toast(ctx, if force { "正在强制覆盖拉取（忽略本地清空记录）…" } else { "正在从手机同步…" });
+  toast(ctx, if force { "正在强制覆盖同步（以当前时点手机记录恢复全部历史记录）…" } else { "正在从手机同步…" });
   let args = json!({ "window_ms": window_ms, "force": force });
   run_cmd(ctx, "sync_from_phone_now", args, move |ctx, res| {
     {
@@ -16132,17 +16199,28 @@ fn start_phone_sync(ctx: &Arc<AppCtx>, window_ms: Option<u64>, force: bool) {
 }
 
 fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
-  // V1.1.19（第 6 项）：↻ 同步菜单 —— syncw:<slot>:web:<new|1|3|7|30|all> / phone:<now|3|7|30> / force
+  // V1.1.23（第 1 项）：↻ 同步菜单 —— syncw:<slot>:phone:<now|3|force> / web:<now|3|force>
   if let Some(rest) = value.strip_prefix("syncw:") {
     let mut parts = rest.splitn(2, ':');
     let s = parts.next().and_then(|x| x.parse::<usize>().ok()).unwrap_or(0).min(3);
-    let mode = parts.next().unwrap_or("web:new");
-    if mode == "force" {
+    let mode = parts.next().unwrap_or("web:now");
+    if mode == "phone:force" {
       open_confirm(
         ctx,
-        "强制覆盖拉取",
-        "将忽略电脑端已清空 / 已删除的记录，重新从当前网页拉取全部消息，并从手机同步合并（已清理的图片也可能被重新下载）。确定继续？",
-        "强制拉取",
+        "强制覆盖同步（手机 → 本机）",
+        "将忽略电脑端已清空 / 已删除的记录，以当前时点手机端记录恢复全部历史记录（可能突破 3 天限制并重新下载已清理的图片）。确定继续？",
+        "强制覆盖同步",
+        true,
+        DlgAction::SyncForcePhone(s),
+      );
+      return;
+    }
+    if mode == "web:force" {
+      open_confirm(
+        ctx,
+        "强制覆盖同步（网页 → 本机）",
+        "将忽略电脑端已清空 / 已删除的记录，以当前时点网页端记录恢复全部历史记录（可能突破 3 天限制并重新下载已清理的图片）。确定继续？",
+        "强制覆盖同步",
         true,
         DlgAction::SyncForcePull(s),
       );
@@ -16151,23 +16229,17 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
     if let Some(phone_mode) = mode.strip_prefix("phone:") {
       let window_ms: Option<u64> = match phone_mode {
         "3" => Some(3 * 24 * 3600 * 1000),
-        "7" => Some(7 * 24 * 3600 * 1000),
-        "30" => Some(30 * 24 * 3600 * 1000),
         _ => None,
       };
       start_phone_sync(ctx, window_ms, false);
       return;
     }
-    let web_mode = mode.strip_prefix("web:").unwrap_or("new");
+    let web_mode = mode.strip_prefix("web:").unwrap_or("now");
     let window_override: Option<u64> = match web_mode {
-      "1" => Some(24u64 * 3600 * 1000),
       "3" => Some(3 * 24 * 3600 * 1000),
-      "7" => Some(7 * 24 * 3600 * 1000),
-      "30" => Some(30 * 24 * 3600 * 1000),
-      "all" => Some(0),
-      _ => Some(3 * 24 * 3600 * 1000), // 立即拉取最新：手动补拉最近 3 天（允许补回已删 / 已清空）
+      _ => None,
     };
-    sync_slot_with_window(ctx, s, window_override);
+    sync_slot_with_window(ctx, s, window_override, false);
     return;
   }
   if let Some(pid) = value.strip_prefix("dock:filter:") {
@@ -16930,7 +17002,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
       st.dlg = DialogState {
         kind: 1,
         title: "删除聊天消息".into(),
-        text: "确定删除这条消息吗？只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。".into(),
+        text: "确定删除这条消息吗？（会同步双方基准线，双方自动轮询均不会再拉回）只从本机聊天记录移除，不会撤回、也不会删除另一台设备上的记录；同步时也不会再把它们补回来。".into(),
         ok_text: "删除".into(),
         danger: true,
         ..Default::default()
@@ -17441,8 +17513,11 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
         .unwrap_or_default();
       let (kind, _, _) = split_slot_key(&key);
       if kind == 'a' || kind == 'g' || kind == 'm' {
-        sync_slot_with_window(ctx, slot, Some(0));
+        sync_slot_with_window(ctx, slot, None, true);
       }
+    }
+    DlgAction::SyncForcePhone(_slot) => {
+      close_dlg(ctx);
       start_phone_sync(ctx, None, true);
     }
     DlgAction::DirectClear(pid, uuid) => {
@@ -20041,12 +20116,13 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   // V1.1.3：刷新/列表/选目录 与 清理四类缓存 各自收纳为一排紧凑小按钮（不再 4 条通栏红字）
   r.push(srow_g("cache", 20, "cache_top_actions", "", "", "", false, false));
   r.push(srow_g("cache", 20, "cache_clear_actions", "", "", "", false, false));
+  r.push(srow_g("cache", 1, "", "", "仅清理本机缓存文件，不影响聊天记录与另一台设备；清理后本机自动轮询不会重新下载（手动点协议聊天的同步按钮可恢复下载）。", "", false, false));
   // V1.1.9：内嵌筛选+清理+真实文件列表（不再弹第 3 层「缓存文件列表」弹窗）
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.22", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.22 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.23", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.23 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
@@ -22153,7 +22229,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       open_confirm(
         ctx,
         "确认删除该缓存文件",
-        &format!("将删除本机缓存文件「{}」。仅删本机缓存，不影响账号、登录态与聊天记录，确认继续？", fname.chars().take(60).collect::<String>()),
+        &format!("将删除本机缓存文件「{}」。仅删本机缓存，不影响账号、登录态与聊天记录，确认继续？仅清理本机缓存文件，不影响聊天记录与另一台设备；清理后本机自动轮询不会重新下载（手动点协议聊天的同步按钮可恢复下载）。", fname.chars().take(60).collect::<String>()),
         "确认删除",
         true,
         DlgAction::CacheDelete(fname),
@@ -22197,7 +22273,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
       open_confirm(
         ctx,
         &format!("确认清理{label}"),
-        "将只删除本机缓存文件（图片 / 视频 / 音频 / 文档等），绝不影响账号、登录态与聊天记录。确认继续？",
+        "将只删除本机缓存文件（图片 / 视频 / 音频 / 文档等），绝不影响账号、登录态与聊天记录。确认继续？仅清理本机缓存文件，不影响聊天记录与另一台设备；清理后本机自动轮询不会重新下载（手动点协议聊天的同步按钮可恢复下载）。",
         "确认清理",
         true,
         DlgAction::CacheClear(category.to_string()),
@@ -22258,7 +22334,7 @@ fn handle_setup_action(ctx: &Arc<AppCtx>, id: &str, value: &str) {
         open_confirm(
           ctx,
           "确认删除所选缓存文件",
-          &format!("将删除本机缓存文件 {} 个（仅删本机缓存，不影响账号、登录态与聊天记录；已清理的文件不会再被轮询或同步拉回）。确认继续？", names.len()),
+          &format!("将删除本机缓存文件 {} 个（仅删本机缓存，不影响账号、登录态与聊天记录；已清理的文件不会再被轮询或同步拉回）。确认继续？仅清理本机缓存文件，不影响聊天记录与另一台设备；清理后本机自动轮询不会重新下载（手动点协议聊天的同步按钮可恢复下载）。", names.len()),
           "确认删除",
           true,
           DlgAction::CacheDeleteSelected(names),

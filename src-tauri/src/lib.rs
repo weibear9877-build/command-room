@@ -1,4 +1,4 @@
-//! Alan iOS / 移动端 Tauri 薄壳（V1.1.22 单源核心 `crates/alan-core`）。
+//! Alan iOS / 移动端 Tauri 薄壳（V1.1.23 单源核心 `crates/alan-core`）。
 //!
 //! 设计（Plan B · 真正单一源码）：
 //! - 所有业务逻辑与 245 个命令的实现全部在 `crates/alan-core`（与 Windows Slint 壳 `alan-slint`

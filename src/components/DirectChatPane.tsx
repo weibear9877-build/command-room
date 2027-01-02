@@ -33,9 +33,10 @@ import { forceResyncCurrentFp } from "../lib/fp";
 import { useIosEdgeSwipe } from "../lib/ios";
 import { buildQuotedContent, type QuotedMessage } from "../lib/replyQuote";
 import { CueAgentAvatar, CueHeaderBar } from "./CueHeaderBar";
+import { IosSyncMenu } from "./IosSyncMenu";
 import { MessageList } from "./MessageList";
 import { Composer, clearDraft } from "./Composer";
-import { IconButton, PresenceDot, ProviderLogo, Segmented, Spinner } from "./common";
+import { IconButton, PresenceDot, ProviderLogo, SafeAvatarImg, Segmented, Spinner } from "./common";
 import { Icon } from "./Icons";
 import { t, tBackend } from "../i18n";
 
@@ -155,26 +156,33 @@ export function DirectChatPane({
   const [searchQuery, setSearchQuery] = useState("");
   const [topicsOpen, setTopicsOpen] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
-  // v39.8：会话页右上角「↻」——手动立即与网页端同步拉取（3 天窗口，统一轮询器去重 / 因果排序）。
+  // V1.1.23（第 1 项）：会话页右上角「↻」—— 单点弹出苹果风圆角毛玻璃 6 项同步菜单（从电脑同步 / 从网页同步）。
   const [syncBusy, setSyncBusy] = useState(false);
+  const [syncMenuOpen, setSyncMenuOpen] = useState(false);
   const canManualSync = acc.providerId !== "pickle";
-  const doManualSync = useCallback(async () => {
-    if (syncBusy || !canManualSync) return;
-    setSyncBusy(true);
-    try {
-      const res = await api.refreshDirectChatIncremental(acc.providerId, acc.uuid, null);
-      if (res?.message) notifyInlineError(res.message);
-    } catch (err) {
-      notifyInlineError(err);
-    } finally {
-      setSyncBusy(false);
+  const doDirectSync = useCallback(
+    async (source: "computer" | "web", windowMs: number | null, force: boolean) => {
+      if (syncBusy || !canManualSync) return;
+      setSyncBusy(true);
       try {
-        acceptSnapshot(await api.getManagerState());
-      } catch {
-        /* 快照事件仍会自动推送 */
+        const res =
+          source === "web"
+            ? await api.refreshDirectChatIncremental(acc.providerId, acc.uuid, windowMs, force)
+            : await api.syncFromPhoneNow(windowMs, force);
+        if (res?.message) notifyInlineError(res.message);
+      } catch (err) {
+        notifyInlineError(err);
+      } finally {
+        setSyncBusy(false);
+        try {
+          acceptSnapshot(await api.getManagerState());
+        } catch {
+          /* 快照事件仍会自动推送 */
+        }
       }
-    }
-  }, [syncBusy, canManualSync, acc.providerId, acc.uuid]);
+    },
+    [syncBusy, canManualSync, acc.providerId, acc.uuid]
+  );
   // v35.2：按回车发送时先乐观上屏的用户气泡（id 以 optimistic- 开头），后端 acceptSnapshot
   // 返回正式消息后对齐正式 ID；发送失败则回滚移除。
   const [optimistic, setOptimistic] = useState<GroupChatMessage[]>([]);
@@ -545,8 +553,12 @@ export function DirectChatPane({
             />
           );
         })()
-      ) : acc.avatarUrl ? (
-        <img src={acc.avatarUrl} alt="" className="msg-avatar-img" loading="lazy" decoding="async" />
+      ) : acc.avatarUrl && (acc.avatarUrl.startsWith("data:image/") || acc.avatarUrl.startsWith("http://") || acc.avatarUrl.startsWith("https://")) ? (
+        <SafeAvatarImg
+          src={acc.avatarUrl}
+          className="msg-avatar-img"
+          fallback={<ProviderLogo provider={provider} size={22} />}
+        />
       ) : (
         <ProviderLogo provider={provider} size={22} />
       ),
@@ -751,6 +763,7 @@ export function DirectChatPane({
       {...paneDropProps}
     >
       {platform === "ios" ? (
+        <>
         <header className="pane-header ios-chat-header">
           <button type="button" className="ios-chat-back" onClick={() => closeIosChat()} aria-label={t("返回")}>
             <Icon name="chevron-left" size={22} strokeWidth={2.4} />
@@ -766,9 +779,10 @@ export function DirectChatPane({
                 type="button"
                 className={`ios-chat-sync${syncBusy ? " spinning" : ""}`}
                 disabled={syncBusy}
-                onClick={() => void doManualSync()}
-                aria-label={t("与网页端同步")}
-                title={t("与网页端同步")}
+                onClick={() => setSyncMenuOpen((v) => !v)}
+                aria-label={t("同步")}
+                aria-expanded={syncMenuOpen}
+                title={t("同步")}
               >
                 <Icon name="refresh" size={19} strokeWidth={2.1} />
               </button>
@@ -786,6 +800,15 @@ export function DirectChatPane({
             </button>
           </div>
         </header>
+        {syncMenuOpen ? (
+          <IosSyncMenu
+            busy={syncBusy}
+            onClose={() => setSyncMenuOpen(false)}
+            onComputerSync={(windowMs, force) => void doDirectSync("computer", windowMs, force)}
+            onWebSync={(windowMs, force) => void doDirectSync("web", windowMs, force)}
+          />
+        ) : null}
+        </>
       ) : (
       <header className="pane-header">
         <div className="pane-head-left">

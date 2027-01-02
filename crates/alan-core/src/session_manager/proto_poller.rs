@@ -41,6 +41,31 @@ fn override_floor_ms(window_override_ms: Option<u64>, now: u64) -> u64 {
     }
 }
 
+/// V1.1.23（第 1 项）：解析本次拉取是否「强制覆盖同步」。
+/// 只有「强制覆盖同步」（红字，二次确认后）才允许放行删除墓碑 / 清空水位线 / 媒体黑名单并突破 3 天硬限制；
+/// - 新调用方显式传 `force_restore_all = true`；
+/// - 兼容旧 IPC：`window_ms = Some(0)` 旧语义为「恢复全部」→ 等价强制覆盖。
+fn resolve_force_restore_all(force_restore_all: bool, window_override_ms: Option<u64>) -> bool {
+    force_restore_all || matches!(window_override_ms, Some(0))
+}
+
+/// V1.1.23（第 1 项）：非强制覆盖时把任何 window_override 收敛进 3 天硬上限（绝不突破 72h）。
+fn capped_window_override_ms(window_override_ms: Option<u64>) -> Option<u64> {
+    match window_override_ms {
+        Some(0) | None => None,
+        Some(ms) => Some(ms.min(PULL_WINDOW_CAP_MS)),
+    }
+}
+
+/// V1.1.23（第 1 项）：本轮拉取时间下界 —— 强制覆盖同步 = 0（全部历史），否则严守 3 天硬上限。
+fn effective_floor_ms(force_all: bool, window_override_ms: Option<u64>, now: u64) -> u64 {
+    if force_all {
+        0
+    } else {
+        override_floor_ms(capped_window_override_ms(window_override_ms), now)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct FollowupWatcher {
     pub key: AccountKey,
@@ -276,10 +301,13 @@ impl SessionManager {
         hint_thread_url: Option<&str>,
         hint_timezone: Option<&str>,
         window_override_ms: Option<u64>,
+        force_restore_all: bool,
     ) -> PullStats {
         if key.provider_id.is_pickle() {
             return PullStats::skip();
         }
+        // V1.1.23（第 1 项）：仅「强制覆盖同步」放行墓碑 / 清空水位线 / 黑名单 + 突破 3 天硬限制
+        let force_all = resolve_force_restore_all(force_restore_all, window_override_ms);
         let ck = chat_key_of(key);
         let lock = chat_lock(key);
         let _serial = lock.lock().await;
@@ -469,13 +497,9 @@ impl SessionManager {
         // 3) 统一远端拉取（每轮只发这一份请求）
         // 时间线硬约束：平时（自动轮询 / 默认手动同步）所有远端拉取窗口绝不超过最近 3 天（72 小时）；
         // V1.1.16（第 11 项）：只有用户主动从 `↻ ▾` 菜单选了「找回 1/3/5 天」或「恢复全部」的那一次手动同步才临时放宽。
-        let floor_ms = override_floor_ms(window_override_ms, now_ms());
-        // 清空水位线：默认（自动轮询 / 默认 ↻）跳过 created_ms <= cleared_at_ms 的旧消息；用户主动找回时临时放行。
-        let cleared_cutoff_ms = if window_override_ms.is_some() {
-            0
-        } else {
-            ctx.cleared_at_ms
-        };
+        let floor_ms = effective_floor_ms(force_all, window_override_ms, now_ms());
+        // 清空水位线：默认（自动轮询 / 立即同步 / 最近 3 天）跳过 created_ms <= cleared_at_ms 的旧消息；仅强制覆盖同步放行。
+        let cleared_cutoff_ms = if force_all { 0 } else { ctx.cleared_at_ms };
         // V1.1.14：手动点「↻ 同步」时强制从 floor_ms 全量补拉，绝不因本地刚发过消息（last_ts 跳到当前）而假报无新消息；
         // 自动后台轮询仍沿用 last_ts.max(floor_ms)，只拉新增。
         let effective_since_ms = effective_pull_since_ms(reason, ctx.last_ts, floor_ms);
@@ -535,7 +559,7 @@ impl SessionManager {
                         &key.provider_id,
                         ctx.proxy_url.as_ref(),
                         &cookie_header,
-                        window_override_ms.is_some(),
+                        force_all,
                     )
                     .await;
                 c.text = clean_text;
@@ -630,7 +654,7 @@ impl SessionManager {
             let mut appended = false;
             let mut replaced_any = false;
 
-            let floor_check_ms = override_floor_ms(window_override_ms, now_ms());
+            let floor_check_ms = effective_floor_ms(force_all, window_override_ms, now_ms());
             for cand in prepared {
                 // 窗口硬约束：客户端落库前再严格过滤一次（默认超过 3 天的历史消息一律不插入、不弹通知）
                 if cand.created_ms > 0 && cand.created_ms < floor_check_ms {
@@ -663,8 +687,8 @@ impl SessionManager {
                             .get(&ck)
                             .is_some_and(|b| b.seen_ids.iter().any(|x| x == r))
                     };
-                    // V1.1.19（第 8 项）：用户手动「从当前网页拉取」允许补回已删/已清空消息 —— 此时忽略内存里的 seen_ids 拦截
-                    let block_by_seen = in_seen && window_override_ms.is_none();
+                    // V1.1.23（第 1 项）：只有「强制覆盖同步」才忽略内存里的 seen_ids 拦截（放行已删 / 已清空消息）
+                    let block_by_seen = in_seen && !force_all;
                     if in_msgs || block_by_seen {
                         // 若本机该 remote_id 的消息正文比远端短（被打断的半截 / 兜底）→ 原地补全为远端全文
                         if !is_user && !norm_cand.is_empty() {
@@ -823,8 +847,8 @@ impl SessionManager {
                 if live_msgs.iter().any(|m| m.id == msg_id) {
                     continue;
                 }
-                // V1.1.19（第 5 项）：自动轮询 / 默认同步遵守本机删除墓碑；仅用户手动「从当前网页拉取」允许补回
-                if window_override_ms.is_none()
+                // V1.1.23（第 1 项）：自动轮询 / 立即同步 / 最近 3 天一律遵守本机删除墓碑；只有「强制覆盖同步」放行
+                if !force_all
                     && crate::session_manager::tombstone_contains(
                         &ctx.tombstones,
                         &msg_id,
@@ -933,7 +957,7 @@ impl SessionManager {
         app: &AppHandle,
         key: &AccountKey,
     ) -> PullStats {
-        self.proto_pull_chat(app, key, PullReason::Interrupted, None, None, None, None)
+        self.proto_pull_chat(app, key, PullReason::Interrupted, None, None, None, None, false)
             .await
     }
 
@@ -1020,14 +1044,18 @@ impl SessionManager {
             .await
             {
                 ProtocolOutcome::Ok(list) => {
-                    for (reply, created_at_ms, remote_id) in list {
+                    for (reply, created_at_ms, remote_id, role) in list {
                         if (!reply.text.trim().is_empty() || !reply.media.is_empty())
                             && created_at_ms > 0
                             && created_at_ms.saturating_add(3_000) >= since_ms
                         {
                             out.push(RemoteCandidate {
                                 remote_id,
-                                role: "assistant".to_string(),
+                                role: if role == "user" {
+                                    "user".to_string()
+                                } else {
+                                    "assistant".to_string()
+                                },
                                 text: reply.text,
                                 media: reply.media,
                                 created_ms: created_at_ms,
@@ -1042,7 +1070,8 @@ impl SessionManager {
                 _ => {}
             }
         } else if key.provider_id.is_hark() {
-            match crate::protocol_hark::fetch_recent_assistant_messages(
+            // V1.1.23（第 2 项）：Hark 同时透传用户消息（role = user）与助手消息（role = assistant）
+            match crate::protocol_hark::fetch_recent_messages_with_roles(
                 proxy_url,
                 cookie_header,
                 thread_url,
@@ -1051,7 +1080,7 @@ impl SessionManager {
             .await
             {
                 ProtocolOutcome::Ok(list) => {
-                    for (id, text, created_at_ms) in list {
+                    for (id, role, text, created_at_ms) in list {
                         if text.trim().is_empty() {
                             continue;
                         }
@@ -1060,7 +1089,11 @@ impl SessionManager {
                         }
                         out.push(RemoteCandidate {
                             remote_id: Some(id),
-                            role: "assistant".to_string(),
+                            role: if role == "user" {
+                                "user".to_string()
+                            } else {
+                                "assistant".to_string()
+                            },
                             text,
                             media: Vec::new(),
                             created_ms: created_at_ms,
@@ -1075,18 +1108,18 @@ impl SessionManager {
             }
         } else if key.provider_id.is_dot() {
             if let Some(meta) = dot_meta {
-                match crate::protocol_dot::poll_room_dot_messages(
+                // V1.1.23（第 2 项）：Dot 房间接口确实返回 user / assistant 两种角色，一并透传
+                match crate::protocol_dot::fetch_room_dot_messages_for_sync(
                     dot_profile_dir,
                     proxy_url,
                     cookie_header,
                     meta,
-                    false,
                 )
                 .await
                 {
-                    ProtocolOutcome::Ok(snap) => {
-                        for m in snap.messages {
-                            if m.text.trim().is_empty() {
+                    ProtocolOutcome::Ok(list) => {
+                        for m in list {
+                            if m.text.trim().is_empty() && m.media.is_empty() {
                                 continue;
                             }
                             if m.created_at_ms > 0
@@ -1096,7 +1129,11 @@ impl SessionManager {
                             }
                             out.push(RemoteCandidate {
                                 remote_id: Some(m.id),
-                                role: "assistant".to_string(),
+                                role: if m.role == "user" {
+                                    "user".to_string()
+                                } else {
+                                    "assistant".to_string()
+                                },
                                 text: m.text,
                                 media: m.media,
                                 created_ms: m.created_at_ms,
@@ -1124,7 +1161,7 @@ impl SessionManager {
             .await
             {
                 ProtocolOutcome::Ok(list) => {
-                    for (id, text, media, created_at_ms) in list {
+                    for (id, role, text, media, created_at_ms) in list {
                         if text.trim().is_empty() && media.is_empty() {
                             continue;
                         }
@@ -1133,7 +1170,11 @@ impl SessionManager {
                         }
                         out.push(RemoteCandidate {
                             remote_id: Some(id),
-                            role: "assistant".to_string(),
+                            role: if role == "user" {
+                                "user".to_string()
+                            } else {
+                                "assistant".to_string()
+                            },
                             text,
                             media,
                             created_ms: created_at_ms,
@@ -1201,6 +1242,7 @@ async fn proto_poll_scheduler_tick(mgr: &Arc<SessionManager>, app: &AppHandle) {
                 w.thread_url.as_deref(),
                 w.timezone.as_deref(),
                 None,
+                false,
             )
             .await;
         let t = now_ms();
@@ -1302,7 +1344,7 @@ async fn proto_poll_scheduler_tick(mgr: &Arc<SessionManager>, app: &AppHandle) {
             continue;
         }
         let _ = mgr
-            .proto_pull_chat(app, &key, PullReason::Proactive, None, None, None, None)
+            .proto_pull_chat(app, &key, PullReason::Proactive, None, None, None, None, false)
             .await;
         // 每拍最多主动轮询 1 个账号，自然错峰
         polled_account = true;
@@ -1330,7 +1372,7 @@ async fn proto_poll_scheduler_tick(mgr: &Arc<SessionManager>, app: &AppHandle) {
             continue;
         }
         let _ = mgr
-            .proto_pull_group(app, &gid, PullReason::Proactive, None)
+            .proto_pull_group(app, &gid, PullReason::Proactive, None, false)
             .await;
         break;
     }
@@ -1352,10 +1394,12 @@ impl SessionManager {
         group_id: &str,
         reason: PullReason,
         window_override_ms: Option<u64>,
+        force_restore_all: bool,
     ) -> PullStats {
         if group_id.trim().is_empty() {
             return PullStats::dead();
         }
+        let force_all = resolve_force_restore_all(force_restore_all, window_override_ms);
         let ck = format!("group:{group_id}");
         let lock = named_lock(&ck);
         let _serial = lock.lock().await;
@@ -1456,13 +1500,9 @@ impl SessionManager {
                 ..PullStats::default()
             };
         }
-        let floor_ms = override_floor_ms(window_override_ms, now_ms());
-        // 清空水位线：默认（自动轮询 / 默认 ↻）跳过清空前的旧消息；用户主动找回时临时放行。
-        let cleared_cutoff_ms = if window_override_ms.is_some() {
-            0
-        } else {
-            cleared_at_ms
-        };
+        let floor_ms = effective_floor_ms(force_all, window_override_ms, now_ms());
+        // 清空水位线：默认（自动轮询 / 立即同步 / 最近 3 天）跳过清空前的旧消息；仅强制覆盖同步放行。
+        let cleared_cutoff_ms = if force_all { 0 } else { cleared_at_ms };
         // V1.1.14：群聊同样 —— 手动「↻ 同步」强制 floor_ms 全量窗口，自动轮询沿用增量窗口
         let effective_since = effective_pull_since_ms(reason, last_ts, floor_ms);
         let mut collected: Vec<(AccountKey, String, RemoteCandidate)> = Vec::new();
@@ -1590,7 +1630,7 @@ impl SessionManager {
                         &member.provider_id,
                         None,
                         "",
-                        window_override_ms.is_some(),
+                        force_all,
                     )
                     .await;
                 c.text = clean_text;
@@ -1623,7 +1663,7 @@ impl SessionManager {
             else {
                 return PullStats::dead();
             };
-            let floor_check = override_floor_ms(window_override_ms, now_ms());
+            let floor_check = effective_floor_ms(force_all, window_override_ms, now_ms());
             let mut appended = false;
             for (member, alias, c) in prepared {
                 if c.created_ms > 0 && c.created_ms < floor_check {
@@ -1697,8 +1737,8 @@ impl SessionManager {
                 if g.messages.iter().any(|m| m.id == msg_id) {
                     continue;
                 }
-                // V1.1.19（第 5 项）：自动轮询 / 默认同步遵守删除墓碑；仅手动「从当前网页拉取」允许补回
-                if window_override_ms.is_none()
+                // V1.1.23（第 1 项）：自动轮询 / 立即同步 / 最近 3 天一律遵守删除墓碑；只有「强制覆盖同步」放行
+                if !force_all
                     && crate::session_manager::tombstone_contains(
                         &tombstones,
                         &msg_id,
@@ -1767,9 +1807,10 @@ pub(crate) async fn refresh_group_chat_incremental_cmd(
     app: &AppHandle,
     group_id: &str,
     window_override_ms: Option<u64>,
+    force_restore_all: bool,
 ) -> Result<serde_json::Value, String> {
     let stats = mgr
-        .proto_pull_group(app, group_id, PullReason::Manual, window_override_ms)
+        .proto_pull_group(app, group_id, PullReason::Manual, window_override_ms, force_restore_all)
         .await;
     let added = stats.added_assistant + stats.added_user;
     Ok(serde_json::json!({
@@ -1807,6 +1848,7 @@ pub(crate) async fn refresh_direct_chat_incremental_cmd(
     provider_id: &str,
     uuid: &str,
     window_override_ms: Option<u64>,
+    force_restore_all: bool,
 ) -> Result<serde_json::Value, String> {
     let pid = ProviderId::parse(provider_id).ok_or_else(|| "无效的服务标识".to_string())?;
     if pid.is_pickle() {
@@ -1826,6 +1868,7 @@ pub(crate) async fn refresh_direct_chat_incremental_cmd(
             None,
             None,
             window_override_ms,
+            force_restore_all,
         )
         .await;
     let added = stats.added_assistant + stats.added_user;
@@ -1945,5 +1988,36 @@ mod pull_window_tests {
             effective_pull_since_ms(PullReason::Proactive, floor - 5_000, floor),
             floor
         );
+    }
+
+    #[test]
+    fn normal_sync_never_exceeds_three_day_cap() {
+        let now = 1_700_000_000_000u64;
+        let floor3 = now - PULL_WINDOW_CAP_MS;
+        // 仅「立即同步」（window=None）与「最近 3 天」：严守 3 天硬上限
+        assert_eq!(effective_floor_ms(false, None, now), floor3);
+        assert_eq!(
+            effective_floor_ms(false, Some(PULL_WINDOW_CAP_MS), now),
+            floor3
+        );
+        // 即便旧调用硬塞 7 / 30 天或 0（全部），非强制路径一律收敛为 3 天，不再突破上限
+        assert_eq!(
+            effective_floor_ms(false, Some(30 * 24 * 3600 * 1000), now),
+            floor3
+        );
+        assert_eq!(effective_floor_ms(false, Some(0), now), floor3);
+    }
+
+    #[test]
+    fn force_restore_all_is_the_only_way_to_bypass_window_and_tombstones() {
+        let now = 1_700_000_000_000u64;
+        // 显式 force=true：唯一放行墓碑 / 清空水位线 / 3 天硬限制，floor=0（全部历史）
+        assert!(resolve_force_restore_all(true, None));
+        assert_eq!(effective_floor_ms(true, None, now), 0);
+        // 旧 IPC 兼容：window_ms=Some(0) 旧语义「恢复全部」等价强制覆盖
+        assert!(resolve_force_restore_all(false, Some(0)));
+        // 普通「最近 3 天」绝不放行墓碑
+        assert!(!resolve_force_restore_all(false, Some(PULL_WINDOW_CAP_MS)));
+        assert!(!resolve_force_restore_all(false, None));
     }
 }

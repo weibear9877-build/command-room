@@ -2538,14 +2538,16 @@ async fn poll_hark_reply(
   crate::protocol_client::delivered_no_reply(Some(format!("https://app.hark.com/chat/{cid}")))
 }
 
-/// v39.7.5：发消息后 +30s / +90s 静默补拉用的轻量回拉——单次 poll 主会话帧，返回当前所有非空助手消息
-/// (remote_id, text)。只读、不发送任何内容、不打扰会话；失败一律返回默认空结果由调用方静默忽略。
-pub async fn fetch_recent_assistant_messages(
+/// v39.7.5：发消息后 +30s / +90s 静默补拉用的轻量回拉——单次 poll 主会话帧，返回全部非空消息
+/// (remote_id, role, text, created_at_ms)。只读、不发送任何内容、不打扰会话；失败一律返回默认空结果由调用方静默忽略。
+/// V1.1.23（第 2 项）：同时透传用户自己发的消息（role = "user"）与助手回复（role = "assistant"），
+/// 网页/他端发出的用户气泡（如「下载的可以」）不再丢失；提问在前、回复在后由时间戳 + 首次出现顺序保证。
+pub async fn fetch_recent_messages_with_roles(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   thread_url: Option<&str>,
   timezone: Option<&str>,
-) -> ProtocolOutcome<Vec<(String, String, u64)>> {
+) -> ProtocolOutcome<Vec<(String, String, String, u64)>> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
   }
@@ -2601,22 +2603,74 @@ pub async fn fetch_recent_assistant_messages(
   }
   // V1.1.4：返回真实 created_at_ms，并按 (created_at_ms, 首次出现顺序 first_seen_order) 稳定升序排序；
   // 绝不按 id 字典序排（那是「拉取时间线错乱」的根因）。
-  let mut out: Vec<(String, String, u64, u64)> = messages
+  // V1.1.23（第 2 项）：用户消息（user / human）与助手消息一并返回，真实 role 透传。
+  let mut out: Vec<(String, String, String, u64, u64)> = messages
     .values()
-    .filter(|m| is_hark_assistant_role(&m.role))
     .filter_map(|m| {
+      let role = if is_hark_assistant_role(&m.role) {
+        "assistant"
+      } else if is_hark_user_role(&m.role) {
+        "user"
+      } else {
+        return None;
+      };
       let eff = hark_msg_effective_content(m);
       let t = eff.trim();
       if t.is_empty() {
         None
       } else {
-        Some((m.id.clone(), t.to_string(), m.created_at_ms, m.first_seen_order))
+        Some((
+          m.id.clone(),
+          role.to_string(),
+          t.to_string(),
+          m.created_at_ms,
+          m.first_seen_order,
+        ))
       }
     })
     .collect();
-  out.sort_by(|a, b| a.2.cmp(&b.2).then(a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0)));
-  let out: Vec<(String, String, u64)> = out.into_iter().map(|(id, text, ts, _)| (id, text, ts)).collect();
+  out.sort_by(|a, b| a.3.cmp(&b.3).then(a.4.cmp(&b.4)).then_with(|| a.0.cmp(&b.0)));
+  let out: Vec<(String, String, String, u64)> = out
+    .into_iter()
+    .map(|(id, role, text, ts, _)| (id, role, text, ts))
+    .collect();
   ProtocolOutcome::Ok(out)
+}
+
+/// V1.1.23（第 2 项）：Hark 用户角色识别（user / human / me）。
+fn is_hark_user_role(role: &str) -> bool {
+  let r = role.trim().to_ascii_lowercase();
+  matches!(r.as_str(), "user" | "human" | "me")
+}
+
+/// 兼容旧调用：只要助手消息。
+#[allow(dead_code)]
+pub async fn fetch_recent_assistant_messages(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  thread_url: Option<&str>,
+  timezone: Option<&str>,
+) -> ProtocolOutcome<Vec<(String, String, u64)>> {
+  match fetch_recent_messages_with_roles(proxy_url, cookie_header, thread_url, timezone).await {
+    ProtocolOutcome::Ok(list) => ProtocolOutcome::Ok(
+      list
+        .into_iter()
+        .filter(|(_, role, _, _)| role == "assistant")
+        .map(|(id, _, text, ts)| (id, text, ts))
+        .collect(),
+    ),
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url,
+      approval,
+    } => ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url,
+      approval,
+    },
+  }
 }
 
 pub async fn send_and_poll_reply(

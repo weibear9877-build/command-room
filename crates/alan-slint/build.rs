@@ -28,7 +28,7 @@ fn embed_windows_icon() {
     let res_file = out_dir.join("alan_icon.res");
     let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
     // V1.1.16（第 9 项）：同一份 .rc 里补写标准 Win32 VERSIONINFO，
-    // 让任务管理器 / 文件属性显示正确的「Alan Slint V1.1.22」（不再是旧的 Alan Slint V1.1.1）。
+    // 让任务管理器 / 文件属性显示正确的「Alan Slint V1.1.23」（不再是旧的 Alan Slint V1.1.1）。
     let rc_text = format!(
         "1 ICON \"{}\"\n\
 1 VERSIONINFO\n\
@@ -45,7 +45,7 @@ BEGIN\n\
     BLOCK \"040904b0\"\n\
     BEGIN\n\
       VALUE \"CompanyName\", \"Alan\"\n\
-      VALUE \"FileDescription\", \"Alan Slint V1.1.22\"\n\
+      VALUE \"FileDescription\", \"Alan Slint V1.1.23\"\n\
       VALUE \"FileVersion\", \"1.1.22.0\"\n\
       VALUE \"InternalName\", \"AlanNative\"\n\
       VALUE \"OriginalFilename\", \"AlanNative.exe\"\n\
@@ -82,7 +82,7 @@ END\n",
     match status {
         Ok(s) if s.success() && res_file.is_file() => {
             println!("cargo:rustc-link-arg-bins={}", res_file.display());
-            println!("cargo:warning=Alan Slint VERSIONINFO embedded (FileDescription=Alan Slint V1.1.22, FileVersion=1.1.22.0)");
+            println!("cargo:warning=Alan Slint VERSIONINFO embedded (FileDescription=Alan Slint V1.1.23, FileVersion=1.1.23.0)");
         }
         other => {
             println!("cargo:warning=!!!!!!!! rc.exe FAILED ({:?}) — AlanNative.exe VERSIONINFO/ICON 未嵌入，任务管理器会显示旧版本号；CI 校验步骤会拦截 !!!!!!!!", other);

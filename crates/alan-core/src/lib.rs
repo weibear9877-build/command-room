@@ -13,7 +13,7 @@ mod group_transport;
 mod im_channel;
 #[cfg(desktop)]
 mod mcp_bridge;
-#[cfg(feature = "compat-host")]
+/// V1.1.23（第 5 项）：内置纯协议隔离邮箱模块——双端共用（电脑端含桌面浏览器授权，手机端纯协议零浏览器）。
 pub mod mailbox;
 mod native_drag;
 mod note_agent;
@@ -4968,6 +4968,7 @@ async fn refresh_direct_chat_incremental(
   provider_id: String,
   uuid: String,
   window_ms: Option<u64>,
+  force: Option<bool>,
 ) -> Result<serde_json::Value, String> {
   let _ = &webview;
   crate::session_manager::proto_poller::refresh_direct_chat_incremental_cmd(
@@ -4976,6 +4977,7 @@ async fn refresh_direct_chat_incremental(
     &provider_id,
     &uuid,
     window_ms,
+    force.unwrap_or(false),
   )
   .await
 }
@@ -4988,6 +4990,7 @@ async fn refresh_group_chat_incremental(
   webview: tauri::Webview,
   group_id: String,
   window_ms: Option<u64>,
+  force: Option<bool>,
 ) -> Result<serde_json::Value, String> {
   let _ = &webview;
   crate::session_manager::proto_poller::refresh_group_chat_incremental_cmd(
@@ -4995,14 +4998,155 @@ async fn refresh_group_chat_incremental(
     &app,
     &group_id,
     window_ms,
+    force.unwrap_or(false),
   )
   .await
 }
 
+// ===========================================================================
+// V1.1.23（第 5 项）：内置纯协议隔离邮箱（Outlook / Gmail / 自定义 IMAP）IPC
+// 双端共用：手机端纯协议读写（零指纹浏览器），令牌可由电脑端同步包带入，或手动填写应用专用密码 / IMAP 凭据。
+// ===========================================================================
+
+/// 列出本机邮箱账号（含未读 / 连接状态 / 同步时间）。
+#[tauri::command]
+async fn mail_list_accounts() -> Result<serde_json::Value, String> {
+  Ok(serde_json::json!({ "accounts": mailbox::load_accounts() }))
+}
+
+/// 添加 Outlook / Gmail 邮箱账号（手机端用 auth_kind=password + Gmail 应用专用密码；Outlook 靠电脑同步令牌）。
+#[tauri::command]
+async fn mail_add_account(
+  provider: String,
+  email: Option<String>,
+  alias: Option<String>,
+  proxy_url: Option<String>,
+  auth_kind: Option<String>,
+  client_id: Option<String>,
+  client_secret: Option<String>,
+) -> Result<serde_json::Value, String> {
+  let acc = mailbox::add_account(
+    &provider,
+    email.as_deref().unwrap_or(""),
+    alias.as_deref().unwrap_or(""),
+    proxy_url.as_deref().unwrap_or(""),
+    auth_kind.as_deref().unwrap_or("oauth"),
+    client_id.as_deref().unwrap_or(""),
+    client_secret.as_deref().unwrap_or(""),
+  )?;
+  Ok(serde_json::json!({ "account": acc, "accounts": mailbox::load_accounts() }))
+}
+
+/// 添加自定义 IMAP / SMTP 邮箱账号（手动填写 IMAP 凭据）。
+#[tauri::command]
+async fn mail_add_custom_account(
+  email: String,
+  alias: Option<String>,
+  proxy_url: Option<String>,
+  imap_host: String,
+  imap_port: Option<u16>,
+  smtp_host: String,
+  smtp_port: Option<u16>,
+) -> Result<serde_json::Value, String> {
+  let acc = mailbox::add_custom_account(
+    &email,
+    alias.as_deref().unwrap_or(""),
+    proxy_url.as_deref().unwrap_or(""),
+    &imap_host,
+    imap_port.unwrap_or(993),
+    &smtp_host,
+    smtp_port.unwrap_or(465),
+  )?;
+  Ok(serde_json::json!({ "account": acc, "accounts": mailbox::load_accounts() }))
+}
+
+/// 用应用专用密码 / IMAP 密码连接（Gmail 16 位应用专用密码 / 自定义 IMAP），自动做一次 IMAP 连接测试。
+#[tauri::command]
+async fn mail_connect_app_password(
+  id: String,
+  password: String,
+) -> Result<serde_json::Value, String> {
+  mailbox::connect_with_app_password(&id, &password).await?;
+  Ok(serde_json::json!({ "ok": true, "accounts": mailbox::load_accounts() }))
+}
+
+/// 删除本机邮箱账号与其加密令牌。
+#[tauri::command]
+async fn mail_remove_account(id: String) -> Result<serde_json::Value, String> {
+  mailbox::remove_account(&id)?;
+  Ok(serde_json::json!({ "accounts": mailbox::load_accounts() }))
+}
+
+/// 重命名邮箱账号备注名。
+#[tauri::command]
+async fn mail_rename_account(id: String, alias: String) -> Result<serde_json::Value, String> {
+  let acc = mailbox::rename_account(&id, &alias)?;
+  Ok(serde_json::json!({ "account": acc, "accounts": mailbox::load_accounts() }))
+}
+
+/// 读取本机缓存的邮件列表（收件箱 + 发件箱，带验证码自动提取字段 code）。
+#[tauri::command]
+async fn mail_list_messages(id: String) -> Result<serde_json::Value, String> {
+  Ok(serde_json::json!({ "messages": mailbox::load_cache(&id) }))
+}
+
+/// 纯协议刷新收件箱（IMAP / OWA / Gmail 网页协议），返回完整缓存列表 + 新邮件。
+#[tauri::command]
+async fn mail_refresh(id: String, only_new: Option<bool>) -> Result<serde_json::Value, String> {
+  let outcome = mailbox::fetch_inbox_with_mode(&id, only_new.unwrap_or(false), false).await?;
+  Ok(serde_json::json!({
+    "messages": outcome.summaries,
+    "newCount": outcome.new_items.len(),
+    "newItems": outcome.new_items,
+    "accounts": mailbox::load_accounts(),
+  }))
+}
+
+/// 标记单封邮件已读。
+#[tauri::command]
+async fn mail_mark_read(id: String, uid: u32) -> Result<serde_json::Value, String> {
+  Ok(serde_json::json!({ "messages": mailbox::mark_read(&id, uid) }))
+}
+
+/// 全部标为已读。
+#[tauri::command]
+async fn mail_mark_all_read(id: String) -> Result<serde_json::Value, String> {
+  Ok(serde_json::json!({ "messages": mailbox::set_all_read(&id) }))
+}
+
+/// 纯协议发信（SMTP / OWA / Gmail 网页协议）。
+#[tauri::command]
+async fn mail_send(
+  id: String,
+  to: String,
+  subject: Option<String>,
+  body: String,
+  in_reply_to: Option<String>,
+) -> Result<serde_json::Value, String> {
+  mailbox::send_mail(
+    &id,
+    &to,
+    subject.as_deref().unwrap_or(""),
+    &body,
+    in_reply_to.as_deref(),
+    &[],
+  )
+  .await?;
+  Ok(serde_json::json!({ "ok": true }))
+}
+
+/// 手机端邮箱顶栏 ↻：从电脑端已配置的同步通道只拉取邮箱账号与令牌（不合并聊天/账号数据）。
+#[tauri::command]
+async fn mail_pull_from_computer(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+) -> Result<serde_json::Value, String> {
+  mgr.inner().pull_mail_tokens_from_remote(&app).await
+}
+
 /// V1.1.12：保存全协议主动消息轮询开关与间隔（秒）
 #[tauri::command]
-async fn save_protocol_poll_settings(
-  mgr: State<'_, Arc<SessionManager>>,
+async fn save_protocol_poll_settings(  mgr: State<'_, Arc<SessionManager>>,
   enabled: bool,
   interval_secs: Option<u64>,
 ) -> Result<serde_json::Value, String> {

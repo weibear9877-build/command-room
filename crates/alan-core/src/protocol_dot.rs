@@ -1559,6 +1559,8 @@ pub struct DotRoomMessage {
   pub text: String,
   pub created_at_ms: u64,
   pub media: Vec<GroupMediaAttachment>,
+  /// V1.1.23（第 2 项）：「user」（用户自己发的）| 「assistant」（Dot 回复）。旧调用方填 "assistant"。
+  pub role: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1805,6 +1807,7 @@ fn extract_room_dot_reply_inner(
           text: joined.clone(),
           created_at_ms,
           media: item_media,
+          role: "assistant".to_string(),
         });
         if !joined.is_empty() {
           parts.push(joined);
@@ -1839,6 +1842,7 @@ fn extract_room_dot_reply_inner(
           text: text.clone(),
           created_at_ms,
           media: item_media,
+          role: "assistant".to_string(),
         });
         if !text.is_empty() {
           parts.push(text);
@@ -2346,13 +2350,150 @@ pub async fn poll_room_dot_messages(
   })
 }
 
+/// V1.1.23（第 2 项）：同步专用的 Dot 房间历史拉取 —— 与 poll_room_dot_messages 走同一房间消息接口，
+/// 但把「用户自己发的消息（role = user）」与 Dot 回复一并返回，并透传真实 role。
+/// 仅用于统一增量拉取（proto_poller）；回复确认逻辑仍走 poll_room_dot_messages，行为不变。
+pub async fn fetch_room_dot_messages_for_sync(
+  profile_dir: &Path,
+  proxy_url: Option<&Url>,
+  cookie_header: &str,
+  meta: &DotFollowupMeta,
+) -> ProtocolOutcome<Vec<DotRoomMessage>> {
+  let session = match resolve_session_info(profile_dir, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(s) => s,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let query_path = if let Some(ref mid) = meta.sent_msg_id {
+    format!("/messaging/rooms/{}/messages?after={mid}&limit=30", meta.room_id)
+  } else {
+    format!("/messaging/rooms/{}/messages?limit=20", meta.room_id)
+  };
+  let mut items = match backend_api_json(
+    &client,
+    proxy_url,
+    &session,
+    reqwest::Method::GET,
+    &query_path,
+    None,
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(v) => v
+      .get("items")
+      .and_then(|a| a.as_array())
+      .cloned()
+      .unwrap_or_default(),
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  if items.is_empty() && meta.sent_msg_id.is_some() {
+    if let ProtocolOutcome::Ok(v) = backend_api_json(
+      &client,
+      proxy_url,
+      &session,
+      reqwest::Method::GET,
+      &format!("/messaging/rooms/{}/messages?limit=20", meta.room_id),
+      None,
+    )
+    .await
+    {
+      items = v
+        .get("items")
+        .and_then(|a| a.as_array())
+        .cloned()
+        .unwrap_or_default();
+    }
+  }
+  let is_descending = if items.len() >= 2 {
+    let first_ts = parse_dot_item_created_at_ms(&items[0]);
+    let last_ts = parse_dot_item_created_at_ms(&items[items.len() - 1]);
+    first_ts > 0 && last_ts > 0 && first_ts > last_ts
+  } else {
+    false
+  };
+  let ordered: Vec<&Value> = if is_descending {
+    items.iter().rev().collect()
+  } else {
+    items.iter().collect()
+  };
+  let empty_uids: HashSet<String> = HashSet::new();
+  let mut seen_ids: HashSet<String> = HashSet::new();
+  let mut out: Vec<DotRoomMessage> = Vec::new();
+  for (idx, item) in ordered.into_iter().enumerate() {
+    if item
+      .get("deleted_at")
+      .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+    {
+      continue;
+    }
+    let id = non_empty_str(item.get("id"));
+    if let Some(ref mid) = id {
+      if !seen_ids.insert(mid.clone()) {
+        continue;
+      }
+    }
+    let role_field = item.get("role").and_then(Value::as_str).unwrap_or("");
+    let account_user_id = item.get("account_user_id").and_then(Value::as_str);
+    let is_dot_member = account_user_id
+      .is_some_and(|uid| meta.dot_member_user_ids.contains(uid));
+    let has_aeon_sender = non_empty_str(item.get("sender_aeon_id")).is_some();
+    let is_user = !is_dot_member
+      && !has_aeon_sender
+      && (is_dot_room_user(item, &empty_uids) || role_field == "user");
+    let is_assistant = !is_user
+      && (role_field == "assistant"
+        || is_dot_member
+        || has_aeon_sender
+        || item.get("generation").is_some()
+        || item.get("raw_messages").is_some_and(Value::is_array));
+    if !is_user && !is_assistant {
+      continue;
+    }
+    let created_at_ms = parse_dot_item_created_at_ms(item);
+    let mut item_media = extract_dot_item_media(item);
+    let mut text = String::new();
+    if let Some(raw_msgs) = item.get("raw_messages").and_then(|v| v.as_array()) {
+      let segs: Vec<String> = raw_msgs
+        .iter()
+        .map(extract_raw_message_text)
+        .filter(|s| !s.is_empty())
+        .collect();
+      text = segs.join("\n\n");
+    } else {
+      text = non_empty_str(item.get("content").and_then(|c| c.get("text"))).unwrap_or_default();
+    }
+    if !text.is_empty() {
+      let mut md_seen: HashSet<String> = item_media.iter().map(|m| m.url.clone()).collect();
+      extract_markdown_media_urls(&text, &mut item_media, &mut md_seen);
+    }
+    if text.trim().is_empty() && item_media.is_empty() {
+      continue;
+    }
+    let msg_id = id.unwrap_or_else(|| format!("dot-room-{idx}"));
+    out.push(DotRoomMessage {
+      id: msg_id,
+      text,
+      created_at_ms,
+      media: item_media,
+      role: if is_user { "user".to_string() } else { "assistant".to_string() },
+    });
+  }
+  ProtocolOutcome::Ok(out)
+}
+
 fn now_ms() -> u64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map(|d| d.as_millis() as u64)
     .unwrap_or(0)
 }
-
 pub fn has_dot_auth_cookie(cookie_header: &str) -> bool {
   for part in cookie_header.split(';') {
     let trimmed = part.trim();

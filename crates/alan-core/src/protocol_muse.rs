@@ -9459,7 +9459,7 @@ pub async fn sync_session_replies_since(
   cookie_header: &str,
   session_id: Option<&str>,
   since_ms: u64,
-) -> ProtocolOutcome<Vec<(ProtocolReply, u64, Option<String>)>> {
+) -> ProtocolOutcome<Vec<(ProtocolReply, u64, Option<String>, String)>> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
@@ -9628,10 +9628,83 @@ pub async fn sync_session_replies_since(
       remote_id,
     ));
   }
-  if out.is_empty() {
+  // V1.1.23（第 2 项）：补拉「我发的消息」（role = user）——网页/他端发出的用户气泡同样透传真实 role，
+  // 提问在前、回复在后由时间戳排序 + 统一调度器因果插入保证；去重交给调度器（remote_id + 同角色正文±5 分钟）。
+  let mut user_out: Vec<(ProtocolReply, u64, Option<String>, String)> = Vec::new();
+  {
+    let all_entries = muse_history_entries_sorted(&hist_val);
+    let mut seen_user_keys: HashSet<String> = HashSet::new();
+    for e in &all_entries {
+      let payload = e.get("payload").unwrap_or(e);
+      if history_entry_role(e) != "user" || is_muse_subagent_event(e, payload) {
+        continue;
+      }
+      let Some(text) = extract_muse_entry_text(e) else {
+        continue;
+      };
+      if text.trim().is_empty() {
+        continue;
+      }
+      let created = muse_entry_created_at_ms(e);
+      if created > 0 && created.saturating_add(3_000) < since_ms {
+        continue;
+      }
+      if !seen_user_keys.insert(format!("{created}:{}", text.trim())) {
+        continue;
+      }
+      let remote_id = muse_entry_remote_id(e).or_else(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        created.hash(&mut h);
+        Some(format!("muse-uh{:016x}", h.finish()))
+      });
+      user_out.push((
+        ProtocolReply {
+          text,
+          media: Vec::new(),
+          thread_url: clean_sid.map(format_muse_session_thread_url),
+        },
+        created,
+        remote_id,
+        "user".to_string(),
+      ));
+    }
+  }
+  let mut merged: Vec<(ProtocolReply, u64, Option<String>, String)> = out
+    .into_iter()
+    .map(|(r, c, i)| (r, c, i, "assistant".to_string()))
+    .collect();
+  merged.extend(user_out);
+  merged.sort_by(|a, b| {
+    let ta = if a.1 == 0 { u64::MAX } else { a.1 };
+    let tb = if b.1 == 0 { u64::MAX } else { b.1 };
+    ta.cmp(&tb).then_with(|| {
+      let ra = if a.3 == "user" { 0 } else { 1 };
+      let rb = if b.3 == "user" { 0 } else { 1 };
+      ra.cmp(&rb)
+    })
+  });
+  if merged.is_empty() {
     return ProtocolOutcome::FallbackWebView("Muse 服务端暂未生成可同步的回复内容".to_string());
   }
-  ProtocolOutcome::Ok(out)
+  ProtocolOutcome::Ok(merged)
+}
+
+/// V1.1.23（第 2 项）：从单条 Muse 历史事件抽取正文（不限定角色，供用户消息使用）。
+fn extract_muse_entry_text(entry: &Value) -> Option<String> {
+  let payload = entry.get("payload").unwrap_or(entry);
+  let candidate = entry
+    .get("display_text")
+    .and_then(extract_muse_value_text)
+    .or_else(|| payload.get("display_text").and_then(extract_muse_value_text))
+    .or_else(|| entry.get("content").and_then(extract_muse_value_text))
+    .or_else(|| payload.get("content").and_then(extract_muse_value_text))
+    .or_else(|| entry.get("text").and_then(extract_muse_value_text))
+    .or_else(|| payload.get("text").and_then(extract_muse_value_text))?;
+  let cleaned = crate::protocol_client::strip_internal_widget_tags(candidate.trim());
+  let cleaned = cleaned.trim().to_string();
+  (!cleaned.is_empty()).then_some(cleaned)
 }
 
 pub async fn sync_session_reply_or_approval(

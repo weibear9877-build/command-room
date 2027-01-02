@@ -212,6 +212,107 @@ pub fn save_accounts(accounts: &[MailAccount]) {
   }
 }
 
+/// V1.1.23（第 5 项）：把同步包（电脑端）带来的纯协议邮箱账号与令牌合并进本机邮箱库。
+/// - 账号：按 id 合并，缺失则新增；本机已有则保留本机 profile_dir（移动端绝不指向电脑路径）；
+/// - 令牌：仅用远端非空字段覆盖（refresh_token / access_token / app_password / client_secret）；
+/// - 不删除本机已有账号。
+pub fn apply_synced_accounts(
+  incoming: &[MailAccount],
+  secrets: &std::collections::BTreeMap<String, MailSecret>,
+) {
+  if incoming.is_empty() && secrets.is_empty() {
+    return;
+  }
+  let mut list = load_accounts();
+  let mut touched = false;
+  for inc in incoming {
+    let id = inc.id.trim();
+    if id.is_empty() {
+      continue;
+    }
+    if let Some(existing) = list.iter_mut().find(|a| a.id == id) {
+      let mut changed = false;
+      if existing.email.trim().is_empty() && !inc.email.trim().is_empty() {
+        existing.email = inc.email.clone();
+        changed = true;
+      }
+      if existing.alias.trim().is_empty() && !inc.alias.trim().is_empty() {
+        existing.alias = inc.alias.clone();
+        changed = true;
+      }
+      if existing.provider.trim().is_empty() {
+        existing.provider = inc.provider.clone();
+        changed = true;
+      }
+      if existing.client_id.trim().is_empty() && !inc.client_id.trim().is_empty() {
+        existing.client_id = inc.client_id.clone();
+        changed = true;
+      }
+      if existing.proxy_url.trim().is_empty() && !inc.proxy_url.trim().is_empty() {
+        existing.proxy_url = inc.proxy_url.clone();
+        changed = true;
+      }
+      if existing.auth_kind.trim().is_empty() && !inc.auth_kind.trim().is_empty() {
+        existing.auth_kind = inc.auth_kind.clone();
+        changed = true;
+      }
+      if existing.imap_host.trim().is_empty() && !inc.imap_host.trim().is_empty() {
+        existing.imap_host = inc.imap_host.clone();
+        existing.imap_port = inc.imap_port;
+        changed = true;
+      }
+      if existing.smtp_host.trim().is_empty() && !inc.smtp_host.trim().is_empty() {
+        existing.smtp_host = inc.smtp_host.clone();
+        existing.smtp_port = inc.smtp_port;
+        changed = true;
+      }
+      if existing.fp_seed == 0 && inc.fp_seed != 0 {
+        existing.fp_seed = inc.fp_seed;
+        changed = true;
+      }
+      touched |= changed;
+    } else {
+      let mut rec = inc.clone();
+      // 不沿用电脑端 profile_dir（手机端使用自己的资料目录）
+      rec.profile_dir = profile_dir_for(&rec.id).to_string_lossy().to_string();
+      list.push(rec);
+      touched = true;
+    }
+  }
+  if touched {
+    save_accounts(&list);
+  }
+  for (id, sec) in secrets {
+    if !list.iter().any(|a| a.id == *id) {
+      continue;
+    }
+    let mut cur = load_secret(id);
+    let mut changed = false;
+    if !sec.refresh_token.trim().is_empty() && cur.refresh_token != sec.refresh_token {
+      cur.refresh_token = sec.refresh_token.clone();
+      changed = true;
+    }
+    if !sec.access_token.trim().is_empty()
+      && (cur.access_token != sec.access_token || sec.access_expires_at > cur.access_expires_at)
+    {
+      cur.access_token = sec.access_token.clone();
+      cur.access_expires_at = sec.access_expires_at;
+      changed = true;
+    }
+    if !sec.app_password.trim().is_empty() && cur.app_password != sec.app_password {
+      cur.app_password = sec.app_password.clone();
+      changed = true;
+    }
+    if !sec.client_secret.trim().is_empty() && cur.client_secret != sec.client_secret {
+      cur.client_secret = sec.client_secret.clone();
+      changed = true;
+    }
+    if changed {
+      let _ = save_secret(id, &cur);
+    }
+  }
+}
+
 pub fn find_account(id: &str) -> Option<MailAccount> {
   load_accounts().into_iter().find(|a| a.id == id)
 }
@@ -5549,6 +5650,8 @@ pub fn build_oauth_url(acc: &MailAccount, redirect_uri: &str, state: &str, chall
 }
 
 /// 打开该邮箱自己的独立 Moltskin 159 指纹大窗（独立资料目录 + 独立 FP 种子 + 独立代理）并等待 OAuth 回调。
+/// V1.1.23（第 5 项）：仅桌面端（compat-host）启用浏览器授权窗口；移动端纯协议零指纹浏览器。
+#[cfg(feature = "compat-host")]
 pub async fn oauth_login_flow(account_id: &str) -> Result<String, String> {
   let acc = find_account(account_id).ok_or_else(|| "邮箱账号不存在".to_string())?;
   if acc.client_id.trim().is_empty() {
@@ -5633,6 +5736,12 @@ pub async fn oauth_login_flow(account_id: &str) -> Result<String, String> {
   Ok("授权成功，已保存独立加密令牌并连接成功".to_string())
 }
 
+/// V1.1.23（第 5 项）：移动端不打开任何浏览器授权窗口（零指纹浏览器）。
+#[cfg(not(feature = "compat-host"))]
+pub async fn oauth_login_flow(_account_id: &str) -> Result<String, String> {
+  Err("手机端为纯协议零浏览器：不支持浏览器授权窗口，请使用应用专用密码 / IMAP 凭据，或在电脑端登录后同步令牌到手机".to_string())
+}
+
 /// V1.1.10：取代理池某节点在当前 sing-box 运行时的本地转发地址（订阅节点也能用于邮箱浏览器 / IMAP 代理）。
 pub fn pool_local_proxy_for_node(pool_id: &str, node_id: &str) -> Option<String> {
   crate::singbox_sidecar::get_pool_local_nodes(pool_id)
@@ -5649,6 +5758,13 @@ pub fn pool_local_proxy_for_node(pool_id: &str, node_id: &str) -> Option<String>
 /// 入口 URL：Outlook 直接用 https://outlook.live.com/mail/0/（不再走 login.live.com 旧 401 地址），
 /// Gmail 直接用 https://mail.google.com/mail/u/0/。Cookie 持久化在该邮箱独立资料目录。
 pub async fn open_web_login_window(account_id: &str) -> Result<bool, String> {
+  #[cfg(not(feature = "compat-host"))]
+  {
+    let _ = account_id;
+    return Err("手机端为纯协议零浏览器：不支持打开网页登录窗口，请使用应用专用密码 / IMAP 凭据，或在电脑端登录后同步令牌到手机".to_string());
+  }
+  #[cfg(feature = "compat-host")]
+  {
   let acc = find_account(account_id).ok_or_else(|| "邮箱账号不存在".to_string())?;
   let url = web_entry_url(&acc);
   let uuid_key = browser_key_for(account_id);
@@ -5689,6 +5805,7 @@ pub async fn open_web_login_window(account_id: &str) -> Result<bool, String> {
   )
   .await?;
   Ok(true)
+  }
 }
 
 /// 用授权码换取 refresh_token / access_token，并做一次 IMAP 连接测试。
@@ -5801,9 +5918,16 @@ pub async fn connect_with_app_password(account_id: &str, app_password: &str) -> 
 // 系统通知 & 通用 HTTP 小工具（Cue 自定义头像 URL 等）
 // ---------------------------------------------------------------------------
 pub fn show_system_notification(title: &str, body: &str) {
-  use tauri_plugin_notification::NotificationExt;
-  let app = tauri::AppHandle::<tauri::Wry>::new();
-  let _ = app.notification().builder().title(title).body(body).show();
+  #[cfg(feature = "compat-host")]
+  {
+    use tauri_plugin_notification::NotificationExt;
+    let app = tauri::AppHandle::<tauri::Wry>::new();
+    let _ = app.notification().builder().title(title).body(body).show();
+  }
+  #[cfg(not(feature = "compat-host"))]
+  {
+    let _ = (title, body);
+  }
 }
 
 pub async fn http_fetch_bytes(url: &str, proxy: Option<&str>) -> Result<Vec<u8>, String> {

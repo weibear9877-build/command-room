@@ -1244,14 +1244,16 @@ fn find_assistant_reply_in_recent(
   None
 }
 
-/// v39.7.5：发消息后 +30s / +90s 静默补拉——轻量拉最近会话列表，挑出该会话里 since_sec 之后的新助手消息
-/// (remote_id, text, media)。只读、不发任何消息；失败由调用方静默忽略。
+/// v39.7.5：发消息后 +30s / +90s 静默补拉——轻量拉最近会话列表，挑出该会话里 since_sec 之后的新消息
+/// (remote_id, role, text, media, created_at_ms)。只读、不发任何消息；失败由调用方静默忽略。
+/// V1.1.23（第 2 项）：接口确实同时返回用户消息（user_type == 1）与助手消息（user_type == 2），
+/// 现在一并透传真实 role（"user" / "assistant"），不再写死 assistant。
 pub async fn fetch_followup_assistant_messages(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   conv_id: &str,
   since_sec: i64,
-) -> ProtocolOutcome<Vec<(String, String, Vec<GroupMediaAttachment>, u64)>> {
+) -> ProtocolOutcome<Vec<(String, String, String, Vec<GroupMediaAttachment>, u64)>> {
   if extract_xiaodou_session(cookie_header).is_none() {
     return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
   }
@@ -1269,11 +1271,13 @@ pub async fn fetch_followup_assistant_messages(
   };
   let target = conv_id.trim();
   // V1.1.4：同时带回真实 created_at_ms（create_time 为秒级时间戳）
-  let mut out: Vec<(String, String, Vec<GroupMediaAttachment>, u64)> = Vec::new();
+  let mut out: Vec<(String, String, String, Vec<GroupMediaAttachment>, u64)> = Vec::new();
   for msg in &snap.messages {
-    if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
-      continue;
-    }
+    let role = match msg.get("user_type").and_then(|v| v.as_i64()) {
+      Some(2) => "assistant",
+      Some(1) => "user",
+      _ => continue,
+    };
     let msg_cid = msg
       .get("conversation_id")
       .and_then(|v| v.as_str())
@@ -1293,13 +1297,21 @@ pub async fn fetch_followup_assistant_messages(
       continue;
     }
     let reply_id = msg.get("reply_id").and_then(|v| v.as_str()).unwrap_or("");
+    let alt_id = msg
+      .get("message_id")
+      .or_else(|| msg.get("id"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .unwrap_or("");
     let id = if !reply_id.trim().is_empty() {
       format!("xd-{}", reply_id.trim())
+    } else if !alt_id.is_empty() {
+      format!("xd-{alt_id}")
     } else {
-      format!("xd-{create_time}")
+      format!("xd-{role}-{create_time}")
     };
     let created_at_ms = if create_time > 0 { (create_time as u64).saturating_mul(1000) } else { 0 };
-    out.push((id, txt.trim().to_string(), media, created_at_ms));
+    out.push((id, role.to_string(), txt.trim().to_string(), media, created_at_ms));
   }
   ProtocolOutcome::Ok(out)
 }

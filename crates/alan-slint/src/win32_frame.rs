@@ -548,7 +548,7 @@ pub fn acquire_single_instance() -> SingleInstanceState {
 pub fn activate_existing_window() {
   unsafe {
     let mut hwnd = HWND::default();
-    for title in ["Alan Slint V1.1.22", "Alan Slint V1.1.21", "Alan Slint V1.1.20", "Alan Slint V1.1.19", "Alan Slint V1.1.18", "Alan Slint V1.1.17", "Alan Slint V1.1.16", "Alan Slint V1.1.15", "Alan Slint V1.1.14", "Alan Slint V1.1.13", "Alan Slint V1.1.12", "Alan Slint V1.1.11", "Alan Slint V1.1.10", "Alan Slint V1.1.9", "Alan Slint V1.1.8", "Alan Slint V1.1.7", "Alan Slint V1.1.6", "Alan Slint V1.1.5", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
+    for title in ["Alan Slint V1.1.23", "Alan Slint V1.1.22", "Alan Slint V1.1.21", "Alan Slint V1.1.20", "Alan Slint V1.1.19", "Alan Slint V1.1.18", "Alan Slint V1.1.17", "Alan Slint V1.1.16", "Alan Slint V1.1.15", "Alan Slint V1.1.14", "Alan Slint V1.1.13", "Alan Slint V1.1.12", "Alan Slint V1.1.11", "Alan Slint V1.1.10", "Alan Slint V1.1.9", "Alan Slint V1.1.8", "Alan Slint V1.1.7", "Alan Slint V1.1.6", "Alan Slint V1.1.5", "Alan Slint V1.1.2", "Alan Slint V1.1.1", "Alan Slint V1.1", "Alan Slint V1"] {
       let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
       if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), windows::core::PCWSTR(wide.as_ptr())) {
         if !h.0.is_null() {
