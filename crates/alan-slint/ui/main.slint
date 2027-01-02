@@ -674,6 +674,7 @@ component HdrPill inherits Rectangle {
     in property <color> bg: Theme.bg-hover;
     in property <color> border: Theme.divider;
     height: 24px;
+    width: hp-meas.preferred-width + 20px;
     border-radius: 6px;
     background: root.bg;
     border-width: 1px;
@@ -692,6 +693,7 @@ component HdrPill inherits Rectangle {
             overflow: elide;
         }
     }
+    hp-meas := Text { visible: false; text: root.text; font-size: 11px; font-weight: 500; }
 }
 
 component IconBtn inherits Rectangle {
@@ -7814,7 +7816,7 @@ component PoolEditorPane inherits Rectangle {
             // V1.1.20（第 3 项）：测速结果只显示单行汇总，绝不换行/穿透；超长省略号截断
             Rectangle {
                 horizontal-stretch: 1; height: 24px; background: transparent; clip: true;
-                Text { x: 2px; y: 0; width: parent.width - 4px; height: parent.height; text: App.pool-test-text; font-size: 10px; color: Theme.accent; overflow: elide; wrap: no-wrap; vertical-alignment: center; }
+                Text { x: 2px; y: 0; width: parent.width - 4px; height: parent.height; text: App.pool-test-text; font-size: 10px; color: Theme.accent; overflow: elide; vertical-alignment: center; }
             }
         }
         // 节点列表子卡片（蓝圆勾选 + 右对齐协议名 vless 等）右边带独立滚动条可上下拖动
