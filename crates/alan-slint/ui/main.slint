@@ -2856,17 +2856,24 @@ component MediaCard inherits Rectangle {
         TouchArea { mouse-cursor: pointer; clicked => { root.download(); } }
     }
 
-    // 视频 / 音频条：max 280 radius 10
+    // V1.1.22（第 7 项）：视频 / 音频独立纯白卡（12px 圆角 + 1px 细边）；点击整卡 / 播放图标 = 用 Windows 系统默认播放器打开；
+    // 右侧「下载」浅灰蓝字胶囊垂直居中（不再挤在右下角）
     if !root.has-img && (root.kind == "video" || root.kind == "audio") : Rectangle {
         width: 100%;
         height: 56px;
-        border-radius: 10px;
-        background: root.own ? #ffffff26 : Theme.bg-canvas;
+        border-radius: 12px;
+        background: root.own ? #ffffff26 : (va-open.has-hover ? Theme.bg-hover : Theme.bg-elevated);
         border-width: 1px;
         border-color: root.own ? #ffffff33 : Theme.divider;
+        clip: true;
+        va-open := TouchArea {
+            x: 0; y: 0; width: 100%; height: 100%;
+            mouse-cursor: pointer;
+            clicked => { root.open(); }
+        }
         HorizontalLayout {
-            x: 8px;
-            width: parent.width - 8px;
+            x: 10px;
+            width: parent.width - 20px;
             height: parent.height;
             spacing: 8px;
             alignment: stretch; cross-axis-alignment: center;
@@ -2880,53 +2887,52 @@ component MediaCard inherits Rectangle {
                 alignment: center;
                 spacing: 1px;
                 Text { text: root.name; font-size: 12px; font-weight: 550; color: root.own ? #ffffff : Theme.text; overflow: elide; }
-                Text { text: root.size; font-size: 10.5px; color: root.own ? #ffffffcc : Theme.text-3; }
+                Text { text: root.size; font-size: 10.5px; color: root.own ? #ffffffcc : Theme.text-3; overflow: elide; }
             }
-        }
-        Rectangle {
-            x: parent.width - self.width - 6px; y: parent.height - self.height - 6px; width: 44px; height: 22px; border-radius: 11px;
-            background: dl3-touch.has-hover ? Theme.bg-active : #00000080;
-            Text { x: 0; y: 0; width: parent.width; height: parent.height; text: "下载"; font-size: 10.5px; font-weight: 600; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; }
-            dl3-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
+            Rectangle {
+                width: 44px; height: 24px; border-radius: 12px;
+                background: dl3-touch.has-hover ? (root.own ? #eaf2ff : Theme.accent) : (root.own ? #ffffff33 : Theme.seg-track);
+                Text { x: 0; y: 0; width: 100%; height: 100%; text: "下载"; font-size: 10.5px; font-weight: 600; color: dl3-touch.has-hover ? (root.own ? #0066E0 : #ffffff) : (root.own ? #ffffff : Theme.accent); horizontal-alignment: center; vertical-alignment: center; }
+                dl3-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
+            }
         }
     }
 
-    // 文档卡：bg-canvas border radius 10 padding 8 10 min 200 max 320 / ext-badge 34×34 / name 12/550 / size 10.5 / snippet 11 max-height 62
+
+    // V1.1.22（第 5 项）：独立纯白文件卡（对齐微信 / Pickle）—— 纯白底 + 1px Theme.divider + 12px 圆角；
+    // 左侧浅蓝底蓝字 DOCX 图标，中间黑字文件名 / 灰字大小，右侧「下载」浅灰蓝字胶囊（垂直居中，不再压右下角）
     if !root.has-img && root.kind != "image" && root.kind != "video" && root.kind != "audio" : Rectangle {
         width: 100%;
         height: parent.height;
-        border-radius: 10px;
-        // V1.1.21（第 8 项）：自己蓝色气泡内附件卡 —— 半透明白底 + 细白边；文件名亮白；大小改清晰柔白（高对比度）
-        background: root.own ? #ffffff26 : Theme.bg-canvas;
+        border-radius: 12px;
+        background: root.own ? #ffffff26 : Theme.bg-elevated;
         border-width: 1px;
         border-color: root.own ? #ffffff66 : Theme.divider;
         HorizontalLayout {
             x: 10px;
-            width: parent.width - 10px;
+            width: parent.width - 20px;
             height: parent.height;
             spacing: 8px;
-            // V1.1.21（第 8 项）：蓝气泡内 DOCX 小图标 = 纯白圆角底 + 深蓝 #0066E0 字
+            alignment: stretch; cross-axis-alignment: center;
             Rectangle {
                 width: 34px; height: 34px; border-radius: 8px;
                 background: root.own ? #ffffff : Theme.bg-active;
-                y: 8px;
                 Text { text: root.ext != "" ? root.ext : "FILE"; font-size: 10px; font-weight: 700; color: root.own ? #0066E0 : Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
             }
             VerticalLayout {
                 horizontal-stretch: 1;
+                alignment: center;
                 spacing: 1px;
                 Text { text: root.name; font-size: 12px; font-weight: 550; color: root.own ? #ffffff : Theme.text; overflow: elide; }
                 Text { text: root.size; font-size: 10.5px; color: root.own ? #ffffffeb : Theme.text-3; overflow: elide; }
                 // V1.1.4：文件气泡只显示原始文件名卡片（+ 图标/大小/下载），不再显示任何摘录正文 / 表格 / 乱码
-                
             }
-        }
-        Rectangle {
-            x: parent.width - self.width - 6px; y: parent.height - self.height - 6px; width: 44px; height: 22px; border-radius: 11px;
-            // V1.1.21（第 8 项）：下载钮保持白底蓝字（自己蓝气泡内）
-            background: root.own ? (download-touch.has-hover ? #eaf2ff : #ffffff) : (download-touch.has-hover ? Theme.bg-active : Theme.seg-track);
-            Text { x: 0; y: 0; width: parent.width; height: parent.height; text: "下载"; font-size: 10.5px; font-weight: 600; color: root.own ? #0066E0 : Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
-            download-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
+            Rectangle {
+                width: 44px; height: 24px; border-radius: 12px;
+                background: download-touch.has-hover ? (root.own ? #eaf2ff : Theme.accent) : (root.own ? #ffffff : Theme.seg-track);
+                Text { x: 0; y: 0; width: 100%; height: 100%; text: "下载"; font-size: 10.5px; font-weight: 600; color: download-touch.has-hover ? (root.own ? #0066E0 : #ffffff) : (root.own ? #0066E0 : Theme.accent); horizontal-alignment: center; vertical-alignment: center; }
+                download-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
+            }
         }
     }
 }
@@ -3314,59 +3320,64 @@ component MsgRow inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; background: transparent; }
 
                 VerticalLayout {
-                    spacing: 3px;
+                    spacing: 5px;
                     alignment: end;
                     max-width: root.own-max;
                     min-width: 0px;
 
-                    FluentBubble {
+                    // V1.1.22（第 5 项）：自己发出的附件卡片独立纯白卡（脱离蓝色气泡外底，对齐微信 / Pickle）：
+                    // 白底 + 1px Theme.divider 细边 + 12px 圆角；黑字文件名、灰字大小、浅蓝底蓝字 DOCX 图标、浅灰蓝字下载胶囊
+                    if root.m.media-count > 0 : MediaCard {
+                        kind: root.m.m1-kind;
+                        name: root.m.m1-name;
+                        size: root.m.m1-size;
+                        ext: root.m.m1-ext;
+                        snippet: root.m.m1-snip;
+                        img: root.m.m1-img;
+                        has-img: root.m.m1-kind == "image" && root.m.m1-img.width > 0;
+                        own: false;
+                        download => { root.media-download(root.m.m1-kind, root.m.m1-name, root.m.m1-local, root.m.m1-url); }
+                        open => { root.media-preview(root.m.m1-kind, root.m.m1-name, root.m.m1-local, root.m.m1-url); }
+                    }
+                    if root.m.media-count > 1 : MediaCard {
+                        kind: root.m.m2-kind;
+                        name: root.m.m2-name;
+                        size: root.m.m2-size;
+                        ext: root.m.m2-ext;
+                        snippet: root.m.m2-snip;
+                        img: root.m.m2-img;
+                        has-img: root.m.m2-kind == "image" && root.m.m2-img.width > 0;
+                        own: false;
+                        download => { root.media-download(root.m.m2-kind, root.m.m2-name, root.m.m2-local, root.m.m2-url); }
+                        open => { root.media-preview(root.m.m2-kind, root.m.m2-name, root.m.m2-local, root.m.m2-url); }
+                    }
+                    if root.m.media-count > 2 : MediaCard {
+                        kind: root.m.m3-kind;
+                        name: root.m.m3-name;
+                        size: root.m.m3-size;
+                        ext: root.m.m3-ext;
+                        snippet: root.m.m3-snip;
+                        img: root.m.m3-img;
+                        has-img: root.m.m3-kind == "image" && root.m.m3-img.width > 0;
+                        own: false;
+                        download => { root.media-download(root.m.m3-kind, root.m.m3-name, root.m.m3-local, root.m.m3-url); }
+                        open => { root.media-preview(root.m.m3-kind, root.m.m3-name, root.m.m3-local, root.m.m3-url); }
+                    }
+                    if root.m.media-extra != "" : Text {
+                        text: root.m.media-extra;
+                        font-size: 10.5px;
+                        color: Theme.text-3;
+                    }
+
+                    // V1.1.22（第 5 项）：只有文字 / 引用 / 代码块才套蓝色气泡 —— 纯附件消息不再有任何蓝色外底；
+                    // 白色附件卡与文字蓝色气泡之间 5px（4–6px）间距，像微信和 Pickle 一样清爽
+                    if root.m.has-body || root.m.has-quote || root.m.codes.length > 0 : FluentBubble {
                         own: true;
                         pad-l: 14px;
                         pad-r: 14px;
                         pad-t: 9px;
                         pad-b: 9px;
 
-                        if root.m.media-count > 0 : MediaCard {
-                            kind: root.m.m1-kind;
-                            name: root.m.m1-name;
-                            size: root.m.m1-size;
-                            ext: root.m.m1-ext;
-                            snippet: root.m.m1-snip;
-                            img: root.m.m1-img;
-                            has-img: root.m.m1-kind == "image" && root.m.m1-img.width > 0;
-                            own: true;
-                            download => { root.media-download(root.m.m1-kind, root.m.m1-name, root.m.m1-local, root.m.m1-url); }
-                            open => { root.media-preview(root.m.m1-kind, root.m.m1-name, root.m.m1-local, root.m.m1-url); }
-                        }
-                        if root.m.media-count > 1 : MediaCard {
-                            kind: root.m.m2-kind;
-                            name: root.m.m2-name;
-                            size: root.m.m2-size;
-                            ext: root.m.m2-ext;
-                            snippet: root.m.m2-snip;
-                            img: root.m.m2-img;
-                            has-img: root.m.m2-kind == "image" && root.m.m2-img.width > 0;
-                            own: true;
-                            download => { root.media-download(root.m.m2-kind, root.m.m2-name, root.m.m2-local, root.m.m2-url); }
-                            open => { root.media-preview(root.m.m2-kind, root.m.m2-name, root.m.m2-local, root.m.m2-url); }
-                        }
-                        if root.m.media-count > 2 : MediaCard {
-                            kind: root.m.m3-kind;
-                            name: root.m.m3-name;
-                            size: root.m.m3-size;
-                            ext: root.m.m3-ext;
-                            snippet: root.m.m3-snip;
-                            img: root.m.m3-img;
-                            has-img: root.m.m3-kind == "image" && root.m.m3-img.width > 0;
-                            own: true;
-                            download => { root.media-download(root.m.m3-kind, root.m.m3-name, root.m.m3-local, root.m.m3-url); }
-                            open => { root.media-preview(root.m.m3-kind, root.m.m3-name, root.m.m3-local, root.m.m3-url); }
-                        }
-                        if root.m.media-extra != "" : Text {
-                            text: root.m.media-extra;
-                            font-size: 10.5px;
-                            color: #ffffffcc;
-                        }
                         if root.m.has-quote : Rectangle {
                             // v39.7.5 .msg-quote-card：白 16% 底 + 左 3px 白 60% 条 + sender 11/700 + 正文 12px 三行截断
                             // 固定 300px 宽度（Slint 中不能用 parent.width，否则与气泡自适应宽度形成 binding loop）
@@ -3429,13 +3440,16 @@ component MsgRow inherits Rectangle {
                         color: root.m.status-kind == 6 ? Theme.red : Theme.text-3;
                         horizontal-alignment: right;
                     }
-                    // V1.1.21（第 9 项）：双方「已读」默认隐藏不占行，鼠标悬停到该气泡（行）上才显示
-                    if root.m.status-text == "" && root.m.read && row-hover.has-hover : Text {
+                    // V1.1.22（第 1 项）：我方「已读」固定在气泡右下角 —— 固定 15px 高度永久占位（不随悬停增删行高），
+                    // 只用 opacity 悬停显现 → 悬停/移开 0 像素晃动
+                    if root.m.status-text == "" : Text {
                         text: "已读";
+                        height: 15px;
                         font-size: 10.5px;
                         color: Theme.text-3;
-                        opacity: 0.9;
+                        opacity: (root.m.read && row-hover.has-hover) ? 0.9 : 0;
                         horizontal-alignment: right;
+                        vertical-alignment: center;
                     }
                 }
 
@@ -3674,17 +3688,16 @@ component MsgRow inherits Rectangle {
                         }
                     }
 
-                    // V1.1.21（第 9 项）：双方「已读」默认隐藏不占行，鼠标悬停到该气泡（行）上才显示
-                    if root.m.read && row-hover.has-hover : HorizontalLayout {
-                        alignment: start;
+                    // V1.1.22（第 1 项）：助手气泡「已读」同样固定 15px 占位 + opacity 悬停显现（0 晃动），
+                    // 右对齐落在气泡右下角（助手气泡占满 ai-max 宽度，右边缘即气泡右边缘）
+                    if root.m.read : Text {
+                        text: "已读";
                         height: 15px;
-                        Text {
-                            text: "已读";
-                            font-size: 10.5px;
-                            color: Theme.text-3;
-                            vertical-alignment: center;
-                            width: self.preferred-width;
-                        }
+                        font-size: 10.5px;
+                        color: Theme.text-3;
+                        opacity: row-hover.has-hover ? 0.9 : 0;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
                     }
                 }
             }
@@ -9176,7 +9189,7 @@ component SetupPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.21";
+    title: "Alan Slint V1.1.22";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -9268,7 +9281,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.21";
+    in property <string> version-label: "Alan Slint V1.1.22";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -10799,7 +10812,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.21 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.22 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
