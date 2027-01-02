@@ -211,6 +211,8 @@ export struct SlotItem {
     key: string,
     title: string,
     provider: string,
+    // V1.1.20（第 6 项）：头像右下角官方平台小角标的 provider key（hark / muse / cue / dot / gemini / pickle / outlook / gmail / group …）
+    platform: string,
     initial: string,
     avatar-glyph: string,
     avatar-color: color,
@@ -492,6 +494,8 @@ export global App {
     // V1.1.14：Cloudflare 同步页（云端占用卡片 / 同步内容 / 输入框 / 底部元数据）
     in-out property <bool> cf-connected: false;
     in-out property <bool> cf-connecting: false;
+    // V1.1.20（第 1 项）：Cloudflare Worker 实时同步折叠行（默认收起，点标题才展开下面整块内容）
+    in-out property <bool> cf-panel-open: false;
     in-out property <bool> cf-enabled: false;
     in-out property <string> cf-url: "";
     in-out property <string> cf-pass: "";
@@ -660,6 +664,34 @@ component PillWrap inherits Rectangle {
         fs: root.fs;
     }
     pill-el := Text { visible: false; text: root.text; font-size: root.fs; font-weight: 600; }
+}
+
+// V1.1.20（第 5 项 / 顶栏视觉统一）：顶栏状态胶囊 —— 除「协议 | 网页」切换胶囊保持原样外，
+// 日本 06 / 日剩·月剩 / FP #xxxx / 话题 / 详情 等全部用同一套：24px 高、6px 圆角、浅底 + 细边框、11px / 500。
+component HdrPill inherits Rectangle {
+    in property <string> text;
+    in property <color> fg: Theme.text-2;
+    in property <color> bg: Theme.bg-hover;
+    in property <color> border: Theme.divider;
+    height: 24px;
+    border-radius: 6px;
+    background: root.bg;
+    border-width: 1px;
+    border-color: root.border;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+        cross-axis-alignment: center;
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 500;
+            color: root.fg;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
 }
 
 component IconBtn inherits Rectangle {
@@ -3862,9 +3894,9 @@ component MailStage inherits Rectangle {
                             width: 100%;
                             height: card-body.preferred-height;
                             border-radius: 14px;
-                            background: m.is-sent ? (Theme.dark ? #1f2b3a : #F2F7FF) : Theme.bg-elevated;
-                            border-width: 1px;
-                            border-color: m.is-sent ? (Theme.dark ? #33465c : #dce8f8) : Theme.divider;
+                            background: m.is-sent ? (Theme.dark ? #1f2b3a : #F2F7FF) : transparent;
+                            border-width: m.is-sent ? 1px : 0px;
+                            border-color: m.is-sent ? (Theme.dark ? #33465c : #dce8f8) : transparent;
                             clip: true;
                             card-body := VerticalLayout {
                                 width: 100%;
@@ -4156,44 +4188,76 @@ component Pane inherits Rectangle {
     property <bool> pin-pending: false;
     property <int> pin-left: 0;
 
-    // ===== V1.1.14：顶栏分区预算（左区 状态点+头像+账号名+平台/模式/节点胶囊 ｜ 中间留白 ｜ 右区统一 24px 高按钮）=====
-    // 右区按钮按「实际可见项」精确求和；左区胶囊只在剩余净宽足够时逐级显示 —— 任何宽度下都不再挤压、重叠或半截裁切。
+    // ===== V1.1.20：顶栏分区预算（全软件所有顶栏统一 26×26 透明图标按钮 + 统一 24px 状态胶囊）=====
+    // 纯绑定当前槽位 / 顶栏实际 width —— 拖动窗口边框或切换 单屏 / 2分屏 / 4分屏 立刻动态显隐。
+    // 优先级：① 永远显示 头像 + 名称(省略号) + ··· + ×；② 尽量保留 协议|网页 切换、↻、🔍；
+    // 吃紧按序整块隐藏：FP → 日剩·月剩额度 → 话题/详情等附加胶囊 → 清空记录/多选(收入 ··· 菜单) → 节点 → ↓ → 协议|网页 → ↻ → 🔍。
+    property <length> hdr-btn: 26px;
     property <bool> show-index: App.layout-mode == 4 ? root.width > 260px : true;
     property <bool> show-pick-dot: root.width > 200px;
-    property <bool> show-hdr-tools: !(App.layout-mode == 4 && root.width < 600px);
-    property <bool> show-sec2: root.width > (App.layout-mode == 4 ? 640px : (App.layout-mode == 2 ? 540px : 560px));
-    property <bool> hdr-has-search: (root.s.kind == 1 || root.s.kind == 2) && (root.active || App.layout-mode > 1);
-    property <bool> hdr-has-export: (root.s.kind == 1 || root.s.kind == 2) && (root.active || App.layout-mode > 1) && root.show-hdr-tools;
-    property <bool> hdr-has-sync: (root.s.kind == 1 || root.s.kind == 2 || root.s.kind == 6) && root.s.provider != "Pickle" && (root.active || App.layout-mode > 1) && root.show-hdr-tools;
-    property <bool> hdr-sync-compact: App.layout-mode == 4 || root.width < 330px;
-    // V1.1.19（第 4 项）：全软件顶栏同步按钮统一为 28×28 纯透明图标按钮（无底无框无阴影，hover 极浅灰底），
-    // 与旁边 🔍 / ↓ / ··· / × 完全同宽高、同对齐、同间距；同步中仅图标旋转，绝不再撑宽成胶囊。
-    property <length> hdr-sync-w: 28px;
-    property <bool> hdr-has-pick: root.s.kind == 0 && root.show-pick-dot;
-    property <bool> hdr-has-newchat: (root.s.kind == 1 || root.s.kind == 2) && root.show-sec2;
-    property <bool> hdr-has-multi: (root.s.kind == 1 || root.s.kind == 2) && root.show-sec2;
-    property <bool> hdr-has-max: App.layout-mode > 1 && root.s.kind != 0;
-    property <bool> hdr-has-dots: true;
-    property <bool> hdr-has-close: root.s.kind != 0;
     property <bool> hdr-has-index: App.layout-mode > 1 && root.show-index;
-    property <bool> hdr-multi-wide: root.s.multi;
+    property <bool> hdr-has-close: root.s.kind != 0;
+    property <bool> hdr-has-max: App.layout-mode > 1 && root.s.kind != 0;
+    property <bool> hdr-has-pick: root.s.kind == 0 && root.show-pick-dot;
+    property <bool> hdr-opt-search: (root.s.kind == 1 || root.s.kind == 2) && (root.active || App.layout-mode > 1);
+    property <bool> hdr-opt-sync: (root.s.kind == 1 || root.s.kind == 2 || root.s.kind == 6) && root.s.provider != "Pickle" && (root.active || App.layout-mode > 1);
+    property <bool> hdr-opt-export: (root.s.kind == 1 || root.s.kind == 2) && (root.active || App.layout-mode > 1);
+    property <bool> hdr-opt-newchat: root.s.kind == 1 || root.s.kind == 2;
+    property <bool> hdr-opt-multi: root.s.kind == 1 || root.s.kind == 2;
+    property <bool> hdr-opt-seg: root.s.kind != 0 && root.s.supports-mode;
+    property <bool> hdr-opt-node: root.s.kind != 0 && root.s.node != "";
+    property <bool> hdr-opt-quota: root.s.kind != 0 && root.s.kind != 6 && root.s.quota != "";
+    property <bool> hdr-opt-fp: (root.s.kind == 3 || root.s.kind == 6) && root.s.fp-seed != "";
+    property <length> hdr-extra-w: root.s.kind == 2 ? 156px : ((root.s.kind == 1 && root.s.has-topic) ? 96px : 0px);
+    property <bool> hdr-opt-extra: root.hdr-extra-w > 0px;
     property <length> hdr-pad: App.layout-mode > 1 ? 8px : 10px;
     property <length> hdr-gap: App.layout-mode > 1 ? 5px : 6px;
-    property <int> hdr-right-count: (root.hdr-has-search ? 1 : 0) + (root.hdr-has-export ? 1 : 0) + (root.hdr-has-sync ? 1 : 0) + (root.hdr-has-pick ? 1 : 0) + (root.hdr-has-newchat ? 1 : 0) + (root.hdr-has-multi ? 1 : 0) + (root.hdr-has-max ? 1 : 0) + 1 + (root.hdr-has-close ? 1 : 0);
-    property <length> hdr-right-w: (root.hdr-has-search ? 28px : 0px) + (root.hdr-has-export ? 28px : 0px) + (root.hdr-has-sync ? root.hdr-sync-w : 0px) + (root.hdr-has-pick ? 62px : 0px) + (root.hdr-has-newchat ? 58px : 0px) + (root.hdr-has-multi ? (root.hdr-multi-wide ? 82px : 42px) : 0px) + (root.hdr-has-max ? 28px : 0px) + 28px + (root.hdr-has-close ? 28px : 0px);
-    // 左区可用净宽 = 面板宽 − 左右内边距 − 序号徽章 − 状态点(8) − 头像(24) − 右区按钮 − 外层次间距
-    property <length> hdr-left-w: root.width - root.hdr-pad * 2 - (root.hdr-has-index ? 16px : 0px) - 32px - root.hdr-right-w - ((root.hdr-has-index ? 1 : 0) + 2 + root.hdr-right-count) * root.hdr-gap;
-    // 逐级显示阈值（按「账号名最小宽 + 已显示胶囊累计宽 + 间距 + 余量」递增，显示即保证放得下）
-    property <bool> show-tag: root.s.kind != 0 && root.hdr-left-w > 112px;
-    property <bool> show-seg: root.s.kind != 0 && root.hdr-left-w > 198px;
-    property <bool> show-route-pill: root.s.kind != 0 && root.hdr-left-w > 276px;
-    property <bool> show-quota-pill: root.s.kind != 0 && root.s.kind != 6 && root.hdr-left-w > 344px;
-    property <bool> show-fp-pill: (root.s.kind == 3 || root.s.kind == 6) && root.hdr-left-w > (root.s.kind == 6 ? 344px : 420px);
-    property <bool> show-agent-pill: root.hdr-left-w > (root.s.kind == 2 ? 344px : 276px);
-    // V1.1.14：顶栏「同步」悬浮提示（挂在 Pane 顶层 overlay，由 TouchArea has-hover 驱动）
-    property <bool> hdr-sync-hover: false;
+    property <length> hdr-title-min: App.layout-mode == 4 ? 44px : 56px;
+    property <length> hdr-seg-w: 78px;
+    property <length> hdr-node-w: 66px;
+    property <length> hdr-quota-w: 140px;
+    property <length> hdr-fp-w: 96px;
+    // 固定左部：序号? + 状态点(8) + 头像(24) + 标题最小宽
+    property <int> hdr-fix-left-count: (root.hdr-has-index ? 1 : 0) + 3;
+    property <length> hdr-fix-left-w: (root.hdr-has-index ? 16px : 0px) + 8px + 24px + root.hdr-title-min + root.hdr-gap * (root.hdr-fix-left-count - 1);
+    // 右侧常驻：最大化? + 选号? + ··· + ×
+    property <int> hdr-right-always-count: (root.hdr-has-max ? 1 : 0) + (root.hdr-has-pick ? 1 : 0) + 1 + (root.hdr-has-close ? 1 : 0);
+    property <length> hdr-right-always-w: root.hdr-btn * root.hdr-right-always-count;
+    // 基础宽（固定左部 + 右侧常驻 + 8px 余量）
+    property <length> hdr-base-w: root.hdr-pad * 2 + root.hdr-fix-left-w + root.hdr-right-always-w + root.hdr-gap * root.hdr-right-always-count + 8px;
+    property <length> c-seg: root.hdr-opt-seg ? root.hdr-seg-w + root.hdr-gap : 0px;
+    property <length> c-sync: root.hdr-opt-sync ? root.hdr-btn + root.hdr-gap : 0px;
+    property <length> c-search: root.hdr-opt-search ? root.hdr-btn + root.hdr-gap : 0px;
+    property <length> c-export: root.hdr-opt-export ? root.hdr-btn + root.hdr-gap : 0px;
+    property <length> c-node: root.hdr-opt-node ? root.hdr-node-w + root.hdr-gap : 0px;
+    property <length> c-clear: (root.hdr-opt-newchat ? root.hdr-btn + root.hdr-gap : 0px) + (root.hdr-opt-multi ? root.hdr-btn + root.hdr-gap : 0px);
+    property <length> c-extra: root.hdr-opt-extra ? root.hdr-extra-w + root.hdr-gap : 0px;
+    property <length> c-quota: root.hdr-opt-quota ? root.hdr-quota-w + root.hdr-gap : 0px;
+    property <length> c-fp: root.hdr-opt-fp ? root.hdr-fp-w + root.hdr-gap : 0px;
+    // 显示阈值（累计高优先级项）
+    property <length> t-search: root.hdr-base-w + root.c-search;
+    property <length> t-sync: root.t-search + root.c-sync;
+    property <length> t-seg: root.t-sync + root.c-seg;
+    property <length> t-export: root.t-seg + root.c-export;
+    property <length> t-node: root.t-export + root.c-node;
+    property <length> t-clear: root.t-node + root.c-clear;
+    property <length> t-extra: root.t-clear + root.c-extra;
+    property <length> t-quota: root.t-extra + root.c-quota;
+    property <length> t-fp: root.t-quota + root.c-fp;
+    property <bool> show-search: root.hdr-opt-search && root.width >= root.t-search;
+    property <bool> show-sync: root.hdr-opt-sync && root.width >= root.t-sync;
+    property <bool> show-seg: root.hdr-opt-seg && root.width >= root.t-seg;
+    property <bool> show-export: root.hdr-opt-export && root.width >= root.t-export;
+    property <bool> show-node: root.hdr-opt-node && root.width >= root.t-node;
+    property <bool> show-newchat: root.hdr-opt-newchat && root.width >= root.t-clear;
+    property <bool> show-multi: root.hdr-opt-multi && root.width >= root.t-clear;
+    property <bool> show-extra: root.hdr-opt-extra && root.width >= root.t-extra;
+    property <bool> show-quota: root.hdr-opt-quota && root.width >= root.t-quota;
+    property <bool> show-fp: root.hdr-opt-fp && root.width >= root.t-fp;
+    // 顶栏悬浮中文提示（挂在 Pane 顶层 overlay，由各按钮 TouchArea has-hover 驱动）
+    property <int> hdr-tip-item: 0;   // 0 无 / 1 同步 / 2 清空记录 / 3 多选 / 4 选号
     property <angle> sync-spin: 0deg;
-    property <length> hdr-sync-x: 0px;
+    property <length> hdr-tip-x: 0px;
     property <length> hdr-tip-y: 0px;
 
     changed s => {
@@ -4370,6 +4434,24 @@ component Pane inherits Rectangle {
                         bg: root.s.avatar-color;
                         plain: true;
                     }
+                    // V1.1.20（第 6 项）：去掉文字平台胶囊，改为与左侧会话/通讯录一模一样的头像右下角官方平台小角标；
+                    // 左侧绿圆点（状态点）原位不动。
+                    if root.s.platform != "" && root.s.platform != "group" : Rectangle {
+                        width: 13px;
+                        height: 13px;
+                        x: parent.width - self.width + 2px;
+                        y: parent.height - self.height + 2px;
+                        border-radius: 7px;
+                        background: App.layout-mode > 1 ? Theme.bg-chrome : Theme.bg-canvas;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        PlatformLogo {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            sz: 9px;
+                            provider: root.s.platform;
+                        }
+                    }
                     if root.s.is-cue : TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.avatar-clicked(root.slot-index, ""); }
@@ -4378,7 +4460,7 @@ component Pane inherits Rectangle {
                 // V1.1.14：中段弹性区（左区标题 + 胶囊）—— 标题可收缩省略；胶囊按预算逐级显示，绝不再溢出半截裁切
                 Rectangle {
                     horizontal-stretch: 1;
-                    min-width: 0px;
+                    min-width: root.hdr-title-min;
                     height: parent.height;
                     clip: true;
                     background: transparent;
@@ -4396,11 +4478,7 @@ component Pane inherits Rectangle {
                             vertical-alignment: center;
                             overflow: elide;
                             // V1.1.14：只在真的放不下时才收缩标题，空间足够时尽量完整显示
-                            min-width: App.layout-mode > 1 ? 48px : 64px;
-                        }
-                        if root.s.kind != 0 && root.s.provider != "" && root.show-tag : PillWrap {
-                            text: root.s.provider;
-                            fs: 10px;
+                            min-width: root.hdr-title-min;
                         }
                         if root.s.kind != 0 && root.s.supports-mode && root.show-seg : Rectangle {
                             height: 24px;
@@ -4429,48 +4507,48 @@ component Pane inherits Rectangle {
                                 }
                             }
                         }
-                        // V1.1.14：代理节点 + 延迟胶囊（左区必需项；留足最小宽与间距，绝不与任何图标相撞）
-                        if root.s.kind != 0 && root.s.node != "" && root.show-route-pill : PillWrap {
+                        // V1.1.20（第 5 项）：代理节点胶囊（HdrPill 统一 24px / 6px 圆角 / 11px 500 / 浅底细边）
+                        if root.s.kind != 0 && root.s.node != "" && root.show-node : HdrPill {
                             text: root.s.node;
-                            fs: 10px;
                         }
                         // v39.7.5 .pill-pill.critical（已限额 白字红底）/ .low（#b25000 / 橙 16%）
                         // IX-33：已限额时可点 → 智能切到有余量的账号；V1.1.12：邮箱槽位（kind 6）不需要额度胶囊
-                        if root.s.kind != 0 && root.s.kind != 6 && root.s.quota != "" && root.show-quota-pill : Rectangle {
+                        if root.s.kind != 0 && root.s.kind != 6 && root.s.quota != "" && root.show-quota : Rectangle {
                             width: qp-pill.width;
                             height: qp-pill.height;
                             background: transparent;
-                            qp-pill := PillWrap {
+                            qp-pill := HdrPill {
                                 text: root.s.quota;
-                                fs: root.s.quota.starts-with("已限额") ? 11px : 10.5px;
                                 fg: root.s.quota.starts-with("已限额") ? #ffffff : (root.s.quota.starts-with("剩余") ? Theme.low-pill-text : Theme.text-2);
-                                bg: root.s.quota.starts-with("已限额") ? Theme.red : (root.s.quota.starts-with("剩余") ? Theme.low-pill-bg : Theme.bg-hover);
+                                bg: root.s.quota.starts-with("已限额") ? Theme.red : Theme.bg-hover;
+                                border: root.s.quota.starts-with("已限额") ? Theme.red : Theme.divider;
                             }
                             if root.s.quota.starts-with("已限额") : TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { root.smart-switch(); }
                             }
                         }
-                        // V1.1.14：FP# 指纹胶囊（次要信息，放最后；宽度不够时优先收起）
-                        if (root.s.kind == 3 || root.s.kind == 6) && root.s.fp-seed != "" && root.show-fp-pill : PillWrap {
+                        // V1.1.20（第 5 项）：FP# 指纹胶囊（次要信息，最吃紧时最先整块隐藏）
+                        if (root.s.kind == 3 || root.s.kind == 6) && root.s.fp-seed != "" && root.show-fp : HdrPill {
                             text: root.s.fp-seed;
-                            fs: 10px;
-                            fg: Theme.text-2;
-                            bg: Theme.bg-hover;
                         }
-                        if root.s.kind == 1 && root.s.has-topic && root.show-agent-pill : Rectangle {
+                        if root.s.kind == 1 && root.s.has-topic && root.show-extra : Rectangle {
                             height: 24px;
-                            width: topic-txt.preferred-width + 30px;
-                            border-radius: 8px;
+                            width: root.hdr-extra-w;
+                            border-radius: 6px;
                             background: Theme.bg-hover;
+                            border-width: 1px;
+                            border-color: Theme.divider;
                             HorizontalLayout {
                                 padding-left: 8px;
-                                padding-right: 8px;
+                                padding-right: 6px;
                                 spacing: 4px;
                                 alignment: center;
+                                cross-axis-alignment: center;
                                 topic-txt := Text {
                                     text: root.s.topic-title != "" ? "话题 · " + root.s.topic-title : "话题";
                                     font-size: 11px;
+                                    font-weight: 500;
                                     color: Theme.text-2;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -4482,18 +4560,25 @@ component Pane inherits Rectangle {
                                 clicked => { root.topic-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
                             }
                         }
-                        // V1.1.4：协作模式胶囊（指挥官派活 / 并行广播 …）可直接点击弹出模式切换菜单
-                        if root.s.kind == 2 && root.show-agent-pill && root.s.workflow-label != "" : Rectangle {
-                            width: wf-pill.width;
-                            height: 18px;
-                            border-radius: 9px;
-                            background: wf-touch.has-hover ? Theme.web-pill-bg.darker(0.08) : Theme.web-pill-bg;
+                        // V1.1.4：协作模式胶囊（指挥官派活 / 并行广播 …）统一成 HdrPill 样式，点击弹出模式切换菜单
+                        if root.s.kind == 2 && root.show-extra && root.s.workflow-label != "" : Rectangle {
+                            width: 68px;
+                            height: 24px;
+                            border-radius: 6px;
+                            background: wf-touch.has-hover ? Theme.bg-active : Theme.bg-hover;
+                            border-width: 1px;
+                            border-color: Theme.divider;
                             clip: true;
-                            wf-pill := PillWrap {
+                            Text {
+                                x: 8px;
+                                width: parent.width - 10px;
+                                height: parent.height;
                                 text: root.s.workflow-label;
-                                fs: 10.5px;
-                                fg: Theme.dark ? #64a8ff : #0066e0;
-                                bg: transparent;
+                                font-size: 11px;
+                                font-weight: 500;
+                                color: Theme.text-2;
+                                vertical-alignment: center;
+                                overflow: elide;
                             }
                             wf-touch := TouchArea {
                                 x: 0; y: 0; width: 100%; height: 100%; z: 1;
@@ -4501,10 +4586,13 @@ component Pane inherits Rectangle {
                                 clicked => { root.workflow-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
                             }
                         }
-                        if root.s.kind == 2 && root.show-agent-pill : Rectangle {
+                        if root.s.kind == 2 && root.show-extra : Rectangle {
                             height: 24px;
-                            border-radius: 8px;
+                            width: 78px;
+                            border-radius: 6px;
                             background: Theme.bg-hover;
+                            border-width: 1px;
+                            border-color: Theme.divider;
                             HorizontalLayout {
                                 padding-left: 8px;
                                 padding-right: 8px;
@@ -4512,8 +4600,10 @@ component Pane inherits Rectangle {
                                 Text {
                                     text: "详情 · \{root.s.members-count} 人";
                                     font-size: 11px;
+                                    font-weight: 500;
                                     color: Theme.text-2;
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
                             TouchArea {
@@ -4526,11 +4616,13 @@ component Pane inherits Rectangle {
                 // 空位时把中段留白撑开，右侧「+ 选号 / ···」贴右
                 if root.s.kind == 0 : Rectangle { horizontal-stretch: 1; background: transparent; }
 
-                // 会话内搜索按钮（对齐 v39.7.5 hdr-sec2 搜索图标）—— V1.1.14：右区按钮统一 24px 高、6px 间距
-                if root.hdr-has-search : Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 8px;
+                // V1.1.20：右侧操作区全部统一 26×26 纯透明图标按钮（无底无框无阴影，仅 hover 极浅灰圆角底），
+                // 全软件所有顶栏同一套规格与间距；仅剩 清空记录 / 多选 / 选号 另有悬停中文提示。
+                // 会话内搜索按钮
+                if root.show-search : Rectangle {
+                    width: root.hdr-btn;
+                    height: root.hdr-btn;
+                    border-radius: 7px;
                     background: App.chat-search-open ? Theme.bg-active : (sbtn.has-hover ? Theme.bg-hover : transparent);
                     GlyphIcon {
                         x: (parent.width - 13px) / 2;
@@ -4542,21 +4634,20 @@ component Pane inherits Rectangle {
                     }
                     sbtn := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { App.chat-search-toggle(); } }
                 }
-                // V1.1.5：导出为 Markdown / 刷新额度与连接状态（对齐 v39.7.5 hdr-sec1 图标）
-                if root.hdr-has-export : Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 8px;
+                // 导出为 Markdown（↓）
+                if root.show-export : Rectangle {
+                    width: root.hdr-btn;
+                    height: root.hdr-btn;
+                    border-radius: 7px;
                     background: dl-touch.has-hover ? Theme.bg-hover : transparent;
                     GlyphIcon { d: "M12 4v11 M7 11l5 5 5-5 M4.5 19.5h15"; tint: Theme.text-2; sz: 13px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     dl-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.export-md(root.slot-index); } }
                 }
-                // V1.1.19（第 4 / 6 项）：↻ 同步按钮 —— 28×28 纯透明图标按钮（与 🔍 / ↓ / ··· / × 同宽高同间距），
-                // 平时无底无框无阴影，仅 hover 显示极浅灰圆角底；同步中仅图标旋转不撑宽。点击 / 右键打开同步菜单。
-                if root.hdr-has-sync : Rectangle {
-                    width: root.hdr-sync-w;
-                    height: 28px;
-                    border-radius: 8px;
+                // ↻ 同步按钮（26×26 透明图标，同步中仅图标旋转不撑宽；点击 / 右键打开同步菜单）
+                if root.show-sync : Rectangle {
+                    width: root.hdr-btn;
+                    height: root.hdr-btn;
+                    border-radius: 7px;
                     background: rf-touch.pressed ? Theme.bg-active : (rf-touch.has-hover ? Theme.bg-hover : transparent);
                     opacity: root.s.sync-busy ? 0.95 : 1;
                     Timer {
@@ -4583,73 +4674,85 @@ component Pane inherits Rectangle {
                             }
                         }
                         changed has-hover => {
-                            root.hdr-sync-hover = self.has-hover;
                             if (self.has-hover) {
-                                root.hdr-sync-x = self.absolute-position.x - root.absolute-position.x;
+                                root.hdr-tip-item = 1;
+                                root.hdr-tip-x = self.absolute-position.x - root.absolute-position.x;
                                 root.hdr-tip-y = self.absolute-position.y - root.absolute-position.y + self.height + 5px;
+                            } else if (root.hdr-tip-item == 1) {
+                                root.hdr-tip-item = 0;
                             }
                         }
                     }
                 }
 
-                // 空位：右上 + 选号 胶囊
+                // 空位：选号 图标按钮（悬停提示「选择账号 / 群聊」）
                 if root.hdr-has-pick : Rectangle {
-                    height: 24px;
-                    width: 62px;
-                    border-radius: 8px;
-                    background: pk-touch.pressed ? Theme.bg-active : (pk-touch.has-hover ? Theme.accent.with-alpha(0.14) : Theme.bg-hover);
-                    Text {
-                        text: "+ 选号";
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: Theme.accent;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                    width: root.hdr-btn;
+                    height: root.hdr-btn;
+                    border-radius: 7px;
+                    background: pk-touch.pressed ? Theme.bg-active : (pk-touch.has-hover ? Theme.bg-hover : transparent);
+                    GlyphIcon { d: "M12 5v14 M5 12h14"; tint: Theme.text-2; sz: 13px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     pk-touch := TouchArea {
+                        x: 0; y: 0; width: 100%; height: 100%; z: 2;
                         mouse-cursor: pointer;
                         clicked => { root.split-picker-open(); }
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                root.hdr-tip-item = 4;
+                                root.hdr-tip-x = self.absolute-position.x - root.absolute-position.x;
+                                root.hdr-tip-y = self.absolute-position.y - root.absolute-position.y + self.height + 5px;
+                            } else if (root.hdr-tip-item == 4) {
+                                root.hdr-tip-item = 0;
+                            }
+                        }
                     }
                 }
 
-                // V1.1.14：单聊此按钮调用 clear_direct_chat（清空当前对话记录），文案改为「清空记录」并带二次确认；
-                // 样式与旁边「多选」按钮完全一致（同字号 / 字重 / 配色 / 圆角 8）
-                if root.hdr-has-newchat : Rectangle {
-                    height: 24px;
-                    width: 62px;
+                // 清空记录 / 新话题 —— 26×26 透明图标按钮（悬停中文提示「清空记录」/「新话题」）
+                if root.show-newchat : Rectangle {
+                    width: root.hdr-btn;
+                    height: root.hdr-btn;
                     horizontal-stretch: 0;
-                    border-radius: 8px;
-                    background: Theme.bg-hover;
-                    Text {
-                        text: root.s.kind == 2 ? "新话题" : "清空记录";
-                        font-size: 10.5px;
-                        color: Theme.text-2;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    TouchArea {
-                        x: 0; y: 0; width: 100%; height: 100%;
+                    border-radius: 7px;
+                    background: nc-touch.pressed ? Theme.bg-active : (nc-touch.has-hover ? Theme.bg-hover : transparent);
+                    GlyphIcon { d: "M4 7h16 M9.5 7V4.5h5V7 M6.5 7l1 12.5h9l1-12.5 M10 11v5.5 M14 11v5.5"; tint: Theme.text-2; sz: 13px; sw: 1.7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    nc-touch := TouchArea {
+                        x: 0; y: 0; width: 100%; height: 100%; z: 2;
                         mouse-cursor: pointer;
                         clicked => { root.new-chat(root.slot-index); }
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                root.hdr-tip-item = 2;
+                                root.hdr-tip-x = self.absolute-position.x - root.absolute-position.x;
+                                root.hdr-tip-y = self.absolute-position.y - root.absolute-position.y + self.height + 5px;
+                            } else if (root.hdr-tip-item == 2) {
+                                root.hdr-tip-item = 0;
+                            }
+                        }
                     }
                 }
 
-                if root.hdr-has-multi : Rectangle {
-                    height: 24px;
-                    width: root.hdr-multi-wide ? 82px : 42px;
+                // 多选 —— 26×26 透明图标按钮（悬停中文提示「多选」/「退出多选」/「删除所选 N 条」）
+                if root.show-multi : Rectangle {
+                    width: root.hdr-btn;
+                    height: root.hdr-btn;
                     horizontal-stretch: 0;
-                    border-radius: 8px;
-                    background: root.s.multi ? Theme.bg-active : Theme.bg-hover;
-                    Text {
-                        text: root.s.multi
-                            ? ("删除(\{root.s.multi-count})")
-                            : "多选";
-                        font-size: 10.5px;
-                        color: root.s.multi ? Theme.accent : Theme.text-2;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    border-radius: 7px;
+                    background: root.s.multi ? Theme.bg-active : (mb-touch.pressed ? Theme.bg-active : (mb-touch.has-hover ? Theme.bg-hover : transparent));
+                    if root.s.multi && root.s.multi-count > 0 : GlyphIcon {
+                        d: "M4 7h16 M9.5 7V4.5h5V7 M6.5 7l1 12.5h9l1-12.5 M10 11v5.5 M14 11v5.5";
+                        tint: Theme.red;
+                        sz: 13px; sw: 1.7px;
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
                     }
-                    TouchArea {
+                    if !(root.s.multi && root.s.multi-count > 0) : GlyphIcon {
+                        d: "m9 11 3 3L22 4 M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11";
+                        tint: root.s.multi ? Theme.accent : Theme.text-2;
+                        sz: 13px; sw: 1.7px;
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    }
+                    mb-touch := TouchArea {
+                        x: 0; y: 0; width: 100%; height: 100%; z: 2;
                         mouse-cursor: pointer;
                         clicked => {
                             if (root.s.multi && root.s.multi-count > 0) {
@@ -4658,23 +4761,32 @@ component Pane inherits Rectangle {
                                 root.multi-toggle(root.slot-index);
                             }
                         }
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                root.hdr-tip-item = 3;
+                                root.hdr-tip-x = self.absolute-position.x - root.absolute-position.x;
+                                root.hdr-tip-y = self.absolute-position.y - root.absolute-position.y + self.height + 5px;
+                            } else if (root.hdr-tip-item == 3) {
+                                root.hdr-tip-item = 0;
+                            }
+                        }
                     }
                 }
 
-                // V1.1.4：右段按钮固定宽度钉死最右边（horizontal-stretch: 0 + 显式 width = 固定约束）
+                // 最大化到单屏（分屏格）
                 if root.hdr-has-max : IconBtn {
                     glyph: "\u{E740}";
                     fs: 11px;
-                    width: 28px;
-                    height: 28px;
+                    width: root.hdr-btn;
+                    height: root.hdr-btn;
                     horizontal-stretch: 0;
                     clicked => { root.slot-maximize(root.slot-index); }
                 }
                 // 所有分屏格（单屏/2分屏/4分屏）补齐「···」更多操作
                 Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 8px;
+                    width: root.hdr-btn;
+                    height: root.hdr-btn;
+                    border-radius: 7px;
                     horizontal-stretch: 0;
                     background: sm-touch.pressed ? Theme.bg-active : (sm-touch.has-hover ? Theme.bg-hover : transparent);
                     Text {
@@ -4694,8 +4806,8 @@ component Pane inherits Rectangle {
                 if root.hdr-has-close : IconBtn {
                     glyph: "\u{E8BB}";
                     fs: 10px;
-                    width: 28px;
-                    height: 28px;
+                    width: root.hdr-btn;
+                    height: root.hdr-btn;
                     horizontal-stretch: 0;
                     clicked => { root.slot-close(root.slot-index); }
                 }
@@ -6340,11 +6452,11 @@ component Pane inherits Rectangle {
             }
         }
     }
-    // V1.1.14：顶栏「同步」悬浮提示卡片（Pane 顶层 overlay，z 高于顶栏与消息区；自动防左右溢出）
-    if root.hdr-sync-hover : Rectangle {
+    // V1.1.20：顶栏悬浮中文提示卡片（同步 / 清空记录 / 多选 / 选号；Pane 顶层 overlay，自动防左右溢出）
+    if root.hdr-tip-item != 0 : Rectangle {
         width: hdr-tip-txt.preferred-width + 20px;
         height: 26px;
-        x: Math.max(8px, Math.min(root.width - self.width - 8px, root.hdr-sync-x + root.hdr-sync-w / 2 - self.width / 2));
+        x: Math.max(8px, Math.min(root.width - self.width - 8px, root.hdr-tip-x + root.hdr-btn / 2 - self.width / 2));
         y: Math.max(8px, Math.min(root.height - self.height - 8px, root.hdr-tip-y));
         z: 80;
         border-radius: 8px;
@@ -6358,7 +6470,10 @@ component Pane inherits Rectangle {
             x: 10px;
             y: 0;
             height: parent.height;
-            text: root.s.sync-busy ? "正在同步 / 拉取消息…" : "同步 / 拉取消息（点击选择从网页拉取或从手机同步）";
+            text: root.hdr-tip-item == 1 ? (root.s.sync-busy ? "正在同步 / 拉取消息…" : "同步 / 拉取消息（点击选择从网页拉取或从手机同步）")
+                : (root.hdr-tip-item == 2 ? (root.s.kind == 2 ? "新话题" : "清空记录")
+                : (root.hdr-tip-item == 3 ? (root.s.multi ? (root.s.multi-count > 0 ? "删除所选 \{root.s.multi-count} 条" : "退出多选") : "多选")
+                : "选择账号 / 群聊"));
             font-size: 11.5px;
             color: Theme.text;
             vertical-alignment: center;
@@ -7363,6 +7478,8 @@ component CfSyncPanel inherits Rectangle {
     callback cf-action(string, string);
     callback cf-input(string, string);
     callback cf-toggle(string, bool);
+    // V1.1.20（第 1 项）：折叠卡片行被点击 → 通知 Rust 切换 hdr_cf 展开态
+    callback cf-card-toggle();
     // 同步内容折叠条默认收起（每次打开/更新都保持收起态，点标题才展开）
     property <bool> content-open: false;
     property <int> sel-count: (App.sync-on[0] ? 1 : 0) + (App.sync-on[1] ? 1 : 0) + (App.sync-on[2] ? 1 : 0) + (App.sync-on[3] ? 1 : 0) + (App.sync-on[4] ? 1 : 0) + (App.sync-on[5] ? 1 : 0) + (App.sync-on[6] ? 1 : 0) + (App.sync-on[7] ? 1 : 0) + (App.sync-on[8] ? 1 : 0) + (App.sync-on[9] ? 1 : 0);
@@ -7381,30 +7498,50 @@ component CfSyncPanel inherits Rectangle {
         padding-right: 0px;
         padding-bottom: 4px;
 
-        // ① V1.1.18（第 16 项）：顶部标题 + 连接状态 + 简短说明（1:1 对齐标尺图）
-        VerticalLayout {
-            spacing: 4px;
+        // ① V1.1.20（第 1 项）：折叠卡片行 —— 与下方「谷歌云盘同步 (Google Drive)」「加密备份文件」
+        // 一模一样的边框圆角 / 箭头 / 字体字号字重（13px 600 text-2）；最右显示圆点 + 已连接 >，点开才展开下面整块内容。
+        Rectangle {
+            height: 36px;
+            border-radius: 10px;
+            background: Theme.bg-elevated;
+            border-width: 1px;
+            border-color: Theme.divider;
             HorizontalLayout {
-                height: 22px;
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
                 spacing: 6px;
-                alignment: start; cross-axis-alignment: center;
-                Text { text: "Cloudflare Worker 实时同步"; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                Rectangle {
-                    width: 7px; height: 7px; border-radius: 3.5px; horizontal-stretch: 0;
-                    background: App.cf-connected ? Theme.green : (App.cf-connecting ? Theme.orange : Theme.input-border);
-                }
+                alignment: stretch; cross-axis-alignment: center;
+                GlyphIcon { d: App.cf-panel-open ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"; tint: Theme.text-3; sz: 11px; sw: 2.3px; }
                 Text {
-                    text: App.cf-connected ? "已连接（实时推送中）" : (App.cf-connecting ? "连接中…" : (App.cf-enabled ? "未连接" : "未开启"));
-                    font-size: 11.5px; font-weight: 600;
-                    color: App.cf-connected ? Theme.green : (App.cf-connecting ? Theme.orange : Theme.text-3);
+                    text: "Cloudflare Worker 实时同步";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.text-2;
                     vertical-alignment: center;
                     overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 7px; height: 7px; border-radius: 3.5px; horizontal-stretch: 0;
+                    background: App.cf-connected ? Theme.green : (App.cf-connecting ? Theme.orange : Theme.text-3);
+                }
+                Text {
+                    text: (App.cf-connected ? "已连接" : (App.cf-connecting ? "连接中" : "未连接")) + " >";
+                    font-size: 11px;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
                 }
             }
-            Text {
-                text: "填 Worker 地址 + 房间加密口令后开启：账号配置、代理、Cookie、内核版本号与本地协议聊天记录全部在本机 AES-256-GCM 加密后按 2MB 分段实时互通；Worker 只转发密文，看不到任何明文。Windows 与 iOS 通用，两端填同一个口令即可。";
-                font-size: 10.5px; color: Theme.text-3; wrap: word-wrap;
-            }
+            TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.cf-card-toggle(); } }
+        }
+
+        if App.cf-panel-open : VerticalLayout {
+        spacing: 10px;
+        Text {
+            text: "填 Worker 地址 + 房间加密口令后开启：账号配置、代理、Cookie、内核版本号与本地协议聊天记录全部在本机 AES-256-GCM 加密后按 2MB 分段实时互通；Worker 只转发密文，看不到任何明文。Windows 与 iOS 通用，两端填同一个口令即可。";
+            font-size: 10.5px; color: Theme.text-3; wrap: word-wrap;
         }
 
         // ② 云端占用卡片：顶行标题 + 紧凑「刷新占用 / 预估各类体积」；下排三列 云端总占用 / 分块数 / 代号 + 上次推送设备 / 时间
@@ -7589,6 +7726,7 @@ component CfSyncPanel inherits Rectangle {
             }
         }
         if root.status != "" : Text { text: root.status; font-size: 11px; color: Theme.accent; wrap: word-wrap; }
+        }
     }
 }
 
@@ -7642,6 +7780,8 @@ component PoolEditorPane inherits Rectangle {
         HorizontalLayout {
             height: 28px; spacing: 8px; alignment: start; cross-axis-alignment: center;
             TextBtn { text: "测试手动节点"; fs: 11px; height: 26px; horizontal-stretch: 0; clicked => { root.pool-action("", "test-raw"); } }
+            // V1.1.20（第 2 项）：导入文件 归位到上方「手动节点」区，与测试手动节点放一起
+            TextBtn { text: "导入文件"; fs: 11px; height: 26px; width: 78px; horizontal-stretch: 0; clicked => { root.pool-import-file(); } }
             Text { text: "多节点并发测速（并发 32、单节点 5 秒超时）"; font-size: 10.5px; color: Theme.text-3; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
         }
         // 订阅 + 右「拉取订阅」
@@ -7654,28 +7794,28 @@ component PoolEditorPane inherits Rectangle {
             }
             TextBtn { text: "拉取订阅"; fs: 11px; height: 30px; width: 84px; horizontal-stretch: 0; clicked => { root.pool-action("", "fetch"); } }
         }
-        // 节点过滤关键词 + 右「导入文件」
-        HorizontalLayout {
-            height: 32px; spacing: 8px; alignment: stretch; cross-axis-alignment: center;
-            Rectangle {
-                horizontal-stretch: 1; height: 32px; border-radius: 8px; background: Theme.input-bg; border-width: 1px; border-color: pe-filter.has-focus ? Theme.accent : Theme.input-border;
-                pe-filter := TextInput { x: 10px; width: parent.width - 20px; height: parent.height; text: App.pool-edit-query; font-size: 12px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.pool-field("nodeFilter", pe-filter.text); root.pool-edit-search(pe-filter.text); } }
-                if App.pool-edit-query == "" : Text { x: 10px; text: "节点过滤关键词（空格或 | 分隔，留空默认全选）"; font-size: 12px; color: Theme.text-3; vertical-alignment: center; overflow: elide; }
-            }
-            TextBtn { text: "导入文件"; fs: 11px; height: 30px; width: 84px; horizontal-stretch: 0; clicked => { root.pool-import-file(); } }
-        }
-        // 统计行 + 右「全选 / 全不选」，下一行「按过滤词重选 / 测试订阅节点」
+        // V1.1.20（第 2 项）：统计行 + 右「全选 / 全不选」→ 节点过滤关键词（贴着下方节点列表）→ 按过滤词重选 / 测试订阅节点
         HorizontalLayout {
             height: 26px; spacing: 6px; alignment: start; cross-axis-alignment: center;
             Text { text: App.pool-stats; font-size: 10.5px; color: Theme.text-3; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
             TextBtn { text: "全选"; fs: 10.5px; height: 24px; width: 62px; horizontal-stretch: 0; clicked => { root.pool-action("", "all"); } }
             TextBtn { text: "全不选"; fs: 10.5px; height: 24px; width: 72px; horizontal-stretch: 0; clicked => { root.pool-action("", "none"); } }
         }
+        // 节点过滤关键词（整行输入框，紧贴下方具体节点列表）
+        Rectangle {
+            height: 32px; border-radius: 8px; background: Theme.input-bg; border-width: 1px; border-color: pe-filter.has-focus ? Theme.accent : Theme.input-border;
+            pe-filter := TextInput { x: 10px; width: parent.width - 20px; height: parent.height; text: App.pool-edit-query; font-size: 12px; color: Theme.text; single-line: true; vertical-alignment: center; edited => { root.pool-field("nodeFilter", pe-filter.text); root.pool-edit-search(pe-filter.text); } }
+            if App.pool-edit-query == "" : Text { x: 10px; text: "节点过滤关键词（空格或 | 分隔，留空默认全选）"; font-size: 12px; color: Theme.text-3; vertical-alignment: center; overflow: elide; }
+        }
         HorizontalLayout {
             height: 26px; spacing: 6px; alignment: start; cross-axis-alignment: center;
             TextBtn { text: "按过滤词重选"; fs: 10.5px; height: 24px; width: 100px; horizontal-stretch: 0; clicked => { root.pool-action("", "filter"); } }
             TextBtn { text: "测试订阅节点"; fs: 10.5px; height: 24px; width: 100px; horizontal-stretch: 0; clicked => { root.pool-action("", "test-sub"); } }
-            Text { text: App.pool-test-text; font-size: 10px; color: Theme.accent; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+            // V1.1.20（第 3 项）：测速结果只显示单行汇总，绝不换行/穿透；超长省略号截断
+            Rectangle {
+                horizontal-stretch: 1; height: 24px; background: transparent; clip: true;
+                Text { x: 2px; y: 0; width: parent.width - 4px; height: parent.height; text: App.pool-test-text; font-size: 10px; color: Theme.accent; overflow: elide; wrap: no-wrap; vertical-alignment: center; }
+            }
         }
         // 节点列表子卡片（蓝圆勾选 + 右对齐协议名 vless 等）右边带独立滚动条可上下拖动
         Rectangle {
@@ -7694,7 +7834,8 @@ component PoolEditorPane inherits Rectangle {
                             PoolCheck { on: it.checked; }
                             Text { text: it.label; font-size: 11.5px; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
                             // V1.1.18（D15）：协议名 + 测速结果（绿色/橙色/红色胶囊 · 超时）实时回写在节点行右侧
-                            Rectangle { height: 20px; border-radius: 10px; horizontal-stretch: 0; background: it.color.with-alpha(0.14); border-width: 1px; border-color: it.color.with-alpha(0.30);
+                            // V1.1.20（第 4 项）：没字（it.sub == ""）时整块不画，绝不再塌成 20×20 空灰圈
+                            if it.sub != "" : Rectangle { height: 20px; border-radius: 10px; horizontal-stretch: 0; background: it.color.with-alpha(0.14); border-width: 1px; border-color: it.color.with-alpha(0.30);
                                 width: nsub-lbl.preferred-width + 16px;
                                 nsub-lbl := Text { x: 8px; y: 0; height: parent.height; text: it.sub; font-size: 10.5px; font-weight: 600; color: it.color; vertical-alignment: center; }
                             }
@@ -7950,6 +8091,7 @@ component SetupPage inherits Rectangle {
                         // V1.1.14：同步页顶部 Cloudflare 区域（云端占用 / 同步内容折叠 / 输入框 / 四按钮 / 元数据）
                         if root.sync-page : CfSyncPanel {
                             status: root.status;
+                            cf-card-toggle => { root.setup-card-toggle("hdr_cf"); }
                             cf-action(id, v) => { root.setup-action(id, v); }
                             cf-input(id, t) => { root.setup-input(id, t); }
                             cf-toggle(id, on) => { root.setup-toggle(id, on); }
@@ -8880,7 +9022,7 @@ component SetupPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.18";
+    title: "Alan Slint V1.1.20";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -8972,7 +9114,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.18";
+    in property <string> version-label: "Alan Slint V1.1.20";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -10502,7 +10644,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.19 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.20 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
