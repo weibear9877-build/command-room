@@ -351,7 +351,7 @@ impl SessionManager {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| lp.trim().to_string());
-              if want.contains(lp.trim()) || want.contains(&base) {
+              if want.contains(lp.trim()) || want.contains(base.as_str()) {
                 let u = md.url.trim();
                 if !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")) {
                   if !hits.iter().any(|x| x == u) {
