@@ -267,6 +267,9 @@ pub enum DlgAction {
 pub struct AppState {
   pub prefs: NativeUiPrefs,
   pub snapshot: Option<Value>,
+  /// V1.1.21（第 2 项）：热快照体积轻量估算（KB）+ 顶层字段字节分布（零序列化，mem-ledger 直接打印）
+  pub snapshot_est_kb: u64,
+  pub snapshot_top_keys: String,
   pub version: u64,
   pub rail: i32,
   pub search: String,
@@ -553,6 +556,8 @@ impl AppState {
     Self {
       prefs: prefs.clone(),
       snapshot: None,
+      snapshot_est_kb: 0,
+      snapshot_top_keys: String::new(),
       version: 0,
       rail: 0,
       search: String::new(),
@@ -2418,14 +2423,18 @@ fn resolve_cue_avatar_full(
         return (mascot_shape_glyph(shape).to_string(), slint::Color::from_rgb_u8(r, g, b));
       }
     }
-    if icon_type == "ICON_TYPE_URL" && (icon_raw.starts_with("http://") || icon_raw.starts_with("https://")) {
+    // V1.1.21（第 2 项）：头像 data: URL 已在快照里落盘成 cue-avatar-cache 本地路径（不再携带大块 base64）
+    let icon_is_local = !icon_raw.is_empty() && Path::new(icon_raw).is_file();
+    if icon_type == "ICON_TYPE_URL" && (icon_raw.starts_with("http://") || icon_raw.starts_with("https://") || icon_is_local) {
       if let Some(slot) = cue_img_slot_for(icon_raw) {
         return (format!("@img{slot}"), slint::Color::from_rgb_u8(96, 96, 110));
       }
     }
     let avatar_url = ag.get("avatarUrl").and_then(Value::as_str).unwrap_or("").trim();
-    if (avatar_url.starts_with("http://") || avatar_url.starts_with("https://") || avatar_url.starts_with("data:image/"))
-      && !avatar_url.starts_with("data:image/svg")
+    let avatar_is_local = !avatar_url.is_empty() && Path::new(avatar_url).is_file();
+    if avatar_is_local
+      || ((avatar_url.starts_with("http://") || avatar_url.starts_with("https://") || avatar_url.starts_with("data:image/"))
+        && !avatar_url.starts_with("data:image/svg"))
     {
       if let Some(slot) = cue_img_slot_for(avatar_url) {
         return (format!("@img{slot}"), slint::Color::from_rgb_u8(96, 96, 110));
@@ -2648,7 +2657,10 @@ fn run_cmd_snapshot(ctx: &Arc<AppCtx>, cmd: &'static str, args: Value) {
 // ---------------------------------------------------------------------------
 // 快照应用
 // ---------------------------------------------------------------------------
-pub fn apply_snapshot(ctx: &Arc<AppCtx>, snap: Value) {
+pub fn apply_snapshot(ctx: &Arc<AppCtx>, mut snap: Value) {
+  // V1.1.21（第 2 项）：接收端先再兜底瘦身（只改内存副本）—— 所有协议 + 群聊只保留最近 36 条，
+  // 内联 data: 图片 / base64 附件与头像统一落盘 slint-media-cache，不动数据库 / 导出 / 同步。
+  sanitize_snapshot_payload(&mut snap);
   let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   let version = snap.get("stateVersion").and_then(Value::as_u64).unwrap_or(0);
   if version != 0 && version < st.version {
@@ -2837,7 +2849,19 @@ pub fn apply_snapshot(ctx: &Arc<AppCtx>, snap: Value) {
       }
     }
   }
+  // V1.1.21（第 2 项）：改用零序列化轻量估算，彻底砍掉每次记账都 serde_json::to_vec(&snap) 白复印 73.6 MB；
+  // 启动后只打 1 次「顶层各字段字节分布」清单到 click.log（snap-ledger）。
+  let (est_kb, top_keys) = snapshot_size_summary(&snap);
+  st.snapshot_est_kb = est_kb;
+  st.snapshot_top_keys = top_keys.clone();
   st.snapshot = Some(snap);
+  {
+    use std::sync::atomic::{AtomicBool, Ordering as AOrd};
+    static SNAP_LEDGER_ONCE: AtomicBool = AtomicBool::new(false);
+    if !SNAP_LEDGER_ONCE.swap(true, AOrd::SeqCst) {
+      click_log("snap-ledger", &format!("snapshot_kb={est_kb} top_keys={top_keys}"));
+    }
+  }
   // V1.1.1：快照里已不在 sending/streaming/queued 的消息（落盘 Done / 报错 / 停止）立即清掉对应流式缓存
   prune_done_streams(&mut st);
   let _ = platform;
@@ -4930,7 +4954,9 @@ const MEDIA_THUMB_MAX_EDGE: u32 = 360;
 
 fn decode_scaled_image(path: &str, max_edge: u32) -> Option<image::RgbaImage> {
   // V1.1.19（第 10 项）：解码前先读图片头尺寸做保护：极端超大图（> 60MP）直接拒绝，避免一次性吃几百 MB。
-  let (w, h) = image::image_dimensions(path).ok()?;
+  // V1.1.21（第 1 项）：按文件头魔数识别真实格式（with_guessed_format）—— 不再用按后缀猜格式的
+  // image::image_dimensions（data URL 落盘的 `dxxxx.img` 后缀未知会直接判失败 → 坏图死循环）。
+  let (w, h) = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()?;
   if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 60_000_000 {
     return None;
   }
@@ -5062,12 +5088,22 @@ fn load_jpeg_thumb(path: &Path) -> Option<slint::Image> {
 
 static THUMB_QUEUE: Mutex<std::collections::VecDeque<(String, PathBuf)>> = Mutex::new(std::collections::VecDeque::new());
 static THUMB_INFLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// V1.1.21（第 1 项）：坏图黑名单（解码或写缩略图失败一次即拉黑，上限 2000 条）—— 后续绝不自动重入队。
+static THUMB_FAILED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static THUMB_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static THUMB_DONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static THUMB_REFRESH_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// V1.1.18（第 2 项）：缺缩略图时派后台线程（同时最多 2 路）解码缩放 → 写磁盘 .jpg → 完成后通知 UI 刷入。
 fn enqueue_thumb_decode(orig: String, dest: PathBuf) {
+  if THUMB_FAILED
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .as_ref()
+    .is_some_and(|s| s.contains(&orig))
+  {
+    return;
+  }
   {
     let mut g = THUMB_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
     let set = g.get_or_insert_with(HashSet::new);
@@ -5097,13 +5133,14 @@ fn pump_thumb_workers() {
           let _ = std::fs::create_dir_all(parent);
         }
         let mut out: Vec<u8> = Vec::new();
+        let mut ok_enc = false;
         {
           let rgb = image::DynamicImage::ImageRgba8(rgba).into_rgb8();
           let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
-          let _ = enc.encode_image(&rgb);
+          ok_enc = enc.encode_image(&rgb).is_ok();
           drop(rgb);
         }
-        if !out.is_empty() {
+        if ok_enc && !out.is_empty() {
           let tmp = dest.with_extension("jpg.tmp");
           if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
             ok_write = true;
@@ -5119,17 +5156,32 @@ fn pump_thumb_workers() {
         .unwrap_or_default();
       if ok_write {
         click_log("thumb-write-ok", &format!("{} <- {}", fname_log, Path::new(&orig).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
+        if let Some(set) = THUMB_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+          set.remove(&orig);
+        }
+        THUMB_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        THUMB_DONE_GEN.fetch_add(1, Ordering::SeqCst);
+        // V1.1.18（A3）：每批压缩完退回空闲工作集。
+        trim_working_set();
+        schedule_thumb_ui_refresh();
       } else {
+        // V1.1.21（第 1 项）：失败一次即进入 THUMB_FAILED 黑名单 —— 后续绝不自动重入队；
+        // 失败分支绝不 +1 THUMB_DONE_GEN、绝不 schedule_thumb_ui_refresh()（否则 refresh 看到仍缺缩略图又立刻重解 → 每秒 1 次死循环）。
+        // UI 保持占位图标 + 「下载」按钮，不再卡加载页。
         click_log("thumb-write-err", &orig);
+        if let Some(set) = THUMB_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+          set.remove(&orig);
+        }
+        {
+          let mut g = THUMB_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+          let set = g.get_or_insert_with(HashSet::new);
+          if set.len() >= 2000 {
+            set.clear();
+          }
+          set.insert(orig.clone());
+        }
+        THUMB_ACTIVE.fetch_sub(1, Ordering::SeqCst);
       }
-      THUMB_ACTIVE.fetch_sub(1, Ordering::SeqCst);
-      if let Some(set) = THUMB_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        set.remove(&orig);
-      }
-      THUMB_DONE_GEN.fetch_add(1, Ordering::SeqCst);
-      // V1.1.18（A3）：每批压缩完退回空闲工作集。
-      trim_working_set();
-      schedule_thumb_ui_refresh();
       pump_thumb_workers();
     });
   }
@@ -5183,6 +5235,15 @@ fn media_image(h: &mut UiHandles, path: &str) -> slint::Image {
       return img;
     }
   }
+  // V1.1.21（第 1 项）：已在坏图黑名单里的原图一律直接返回空占位（UI 显示占位图标 + 下载按钮），绝不再自动重解。
+  if THUMB_FAILED
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .as_ref()
+    .is_some_and(|s| s.contains(path))
+  {
+    return slint::Image::default();
+  }
   let Some(dest) = thumb_disk_path(path) else {
     // 文件不存在 / 已失效：零成本返回空占位（不再同步解码）
     return slint::Image::default();
@@ -5194,6 +5255,8 @@ fn media_image(h: &mut UiHandles, path: &str) -> slint::Image {
       lru_insert_media(h, path, img.clone());
       return img;
     }
+    // 磁盘缩略图损坏读不出来：删掉它再按原图重新生成（若原图也解不了，失败分支会拉黑，不再循环）。
+    let _ = std::fs::remove_file(&dest);
   }
   THUMB_MISS_CNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
   click_log("thumb-miss", &Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
@@ -7051,22 +7114,266 @@ fn mem_ledger(ctx: &Arc<AppCtx>, tag: &str) {
       (0, 0, 0)
     }
   });
-  let (older_keys, snapshot_kb, mode) = {
+  let (older_keys, snapshot_kb, snapshot_top, mode) = {
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-    let kb = st
-      .snapshot
-      .as_ref()
-      .map(|v| serde_json::to_vec(v).map(|b| b.len() / 1024).unwrap_or(0))
-      .unwrap_or(0);
-    (st.older.len(), kb, st.layout_mode)
+    (st.older.len(), st.snapshot_est_kb, st.snapshot_top_keys.clone(), st.layout_mode)
   };
   let ws_mb = process_working_set_mb();
   click_log(
     "mem-ledger",
     &format!(
-      "tag={tag} layout={mode} ws_mb={ws_mb} media_imgs={media_imgs} styled={styled} older_keys={older_keys} msg_rows={msg_rows} snapshot_kb={snapshot_kb}"
+      "tag={tag} layout={mode} ws_mb={ws_mb} media_imgs={media_imgs} styled={styled} older_keys={older_keys} msg_rows={msg_rows} snapshot_kb={snapshot_kb} top_keys={snapshot_top}"
     ),
   );
+}
+
+// ============================================================================
+// V1.1.21（第 2 项）：热快照接收端兜底瘦身 + 轻量内存账本（绝不再序列化整棵快照）
+// ============================================================================
+const SNAP_MSG_WINDOW: usize = 36;
+const SNAP_INLINE_MIN_BYTES: usize = 2048;
+
+fn json_est_bytes(v: &Value) -> usize {
+  match v {
+    Value::Null => 4,
+    Value::Bool(_) => 5,
+    Value::Number(n) => n.to_string().len(),
+    Value::String(s) => s.len() + 2,
+    Value::Array(a) => 2 + a.iter().map(json_est_bytes).sum::<usize>(),
+    Value::Object(m) => 2 + m.iter().map(|(k, x)| k.len() + 4 + json_est_bytes(x)).sum::<usize>(),
+  }
+}
+
+/// 顶层字段字节分布（估算，零序列化、零大内存分配）。
+fn snapshot_size_summary(snap: &Value) -> (u64, String) {
+  let mut total = 0usize;
+  let mut parts: Vec<(String, usize)> = Vec::new();
+  if let Some(m) = snap.as_object() {
+    for (k, v) in m {
+      let b = json_est_bytes(v);
+      total += k.len() + 4 + b;
+      parts.push((k.clone(), b));
+    }
+  }
+  parts.sort_by(|a, b| b.1.cmp(&a.1));
+  let top = parts
+    .iter()
+    .filter(|(_, b)| *b >= 1024)
+    .take(6)
+    .map(|(k, b)| format!("{}:{}KB", k, b / 1024))
+    .collect::<Vec<_>>()
+    .join(",");
+  ((total / 1024) as u64, top)
+}
+
+fn slint_media_cache_dir() -> PathBuf {
+  MEDIA_TMP_DIR
+    .lock()
+    .ok()
+    .and_then(|g| g.clone())
+    .unwrap_or_else(|| std::env::temp_dir().join("alan-slint-media"))
+}
+
+/// 把 data: URL 解码落盘到 slint-media-cache（按内容哈希去重），返回缓存文件绝对路径。
+fn cache_inline_data_url(url: &str) -> Option<String> {
+  use base64::Engine as _;
+  let rest = url.strip_prefix("data:")?;
+  let (meta, b64) = rest.split_once(',')?;
+  if !meta.to_ascii_lowercase().contains("base64") {
+    return None;
+  }
+  let payload: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+  let bytes = base64::engine::general_purpose::STANDARD
+    .decode(payload.as_bytes())
+    .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload.as_bytes()))
+    .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload.as_bytes()))
+    .ok()?;
+  if bytes.is_empty() {
+    return None;
+  }
+  let mime = meta.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+  let ext = if mime.contains("png") {
+    "png"
+  } else if mime.contains("jpeg") || mime.contains("jpg") {
+    "jpg"
+  } else if mime.contains("webp") {
+    "webp"
+  } else if mime.contains("gif") {
+    "gif"
+  } else if mime.contains("bmp") {
+    "bmp"
+  } else if mime.contains("svg") {
+    "svg"
+  } else {
+    "img"
+  };
+  let mut hasher = std::collections::hash_map::DefaultHasher::new();
+  std::hash::Hash::hash(&bytes, &mut hasher);
+  let dir = slint_media_cache_dir();
+  let _ = std::fs::create_dir_all(&dir);
+  let path = dir.join(format!("s{:016x}.{}", std::hash::Hasher::finish(&hasher), ext));
+  if !path.is_file() && std::fs::write(&path, &bytes).is_err() {
+    return None;
+  }
+  Some(path.to_string_lossy().to_string())
+}
+
+/// 正文里内嵌的巨型 data:...;base64,... 落盘并替换为缓存文件路径（小块不动）。
+fn scrub_text_inline_data_urls(text: &str) -> String {
+  if !text.contains("data:") || text.len() <= SNAP_INLINE_MIN_BYTES {
+    return text.to_string();
+  }
+  let mut out = String::with_capacity(text.len().min(256 * 1024) + 64);
+  let mut cursor = 0usize;
+  while let Some(rel) = text[cursor..].find("data:") {
+    let start = cursor + rel;
+    out.push_str(&text[cursor..start]);
+    let rest = &text[start..];
+    let mut end = rest.len();
+    for (j, ch) in rest.char_indices() {
+      if j == 0 {
+        continue;
+      }
+      if matches!(ch, ')' | '"' | '\'' | '>' | '<' | ' ' | '\n' | '\r' | '\t' | ']' | '[') {
+        end = j;
+        break;
+      }
+    }
+    if end == 0 {
+      end = rest.len();
+    }
+    let candidate = &rest[..end];
+    let head_lc: String = candidate.chars().take(96).collect::<String>().to_ascii_lowercase();
+    if head_lc.contains(";base64,") && candidate.len() > SNAP_INLINE_MIN_BYTES {
+      match cache_inline_data_url(candidate) {
+        Some(p) => out.push_str(&p),
+        None => out.push_str("[图片]"),
+      }
+    } else {
+      out.push_str(candidate);
+    }
+    cursor = start + end;
+  }
+  out.push_str(&text[cursor..]);
+  out
+}
+
+fn trim_snap_messages(obj: &mut Value, limit: usize) -> usize {
+  let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
+    return 0;
+  };
+  if msgs.len() <= limit {
+    return 0;
+  }
+  let dropped = msgs.len() - limit;
+  msgs.drain(..dropped);
+  dropped
+}
+
+fn bump_history_start(hs: &mut serde_json::Map<String, Value>, owner: &str, dropped: usize) {
+  let base = hs.get(owner).and_then(Value::as_u64).unwrap_or(0) as usize;
+  hs.insert(owner.to_string(), Value::from(base.saturating_add(dropped) as u64));
+}
+
+fn scrub_avatar_field(obj: &mut Value, key: &str) {
+  let val = obj.get(key).and_then(Value::as_str).map(|s| s.to_string());
+  if let Some(s) = val {
+    if s.starts_with("data:") && s.len() > SNAP_INLINE_MIN_BYTES {
+      let repl = cache_inline_data_url(&s).unwrap_or_default();
+      if let Some(o) = obj.as_object_mut() {
+        o.insert(key.to_string(), Value::String(repl));
+      }
+    }
+  }
+}
+
+fn scrub_snap_messages(msgs: &mut [Value]) {
+  for m in msgs.iter_mut() {
+    if let Some(media) = m.get_mut("media").and_then(Value::as_array_mut) {
+      for md in media.iter_mut() {
+        let url = md.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+        if url.starts_with("data:") && url.len() > SNAP_INLINE_MIN_BYTES {
+          let cached = cache_inline_data_url(&url);
+          if let Some(o) = md.as_object_mut() {
+            o.insert("url".to_string(), Value::String(String::new()));
+            if let Some(p) = cached {
+              o.insert("localPath".to_string(), Value::String(p));
+            }
+          }
+        }
+      }
+    }
+    let content = m.get("content").and_then(Value::as_str).map(|s| s.to_string());
+    if let Some(c) = content {
+      if c.contains("data:") && c.len() > SNAP_INLINE_MIN_BYTES {
+        let cleaned = scrub_text_inline_data_urls(&c);
+        if let Some(o) = m.as_object_mut() {
+          o.insert("content".to_string(), Value::String(cleaned));
+        }
+      }
+    }
+  }
+}
+
+/// V1.1.21（第 2 项）：alan-slint 接收热快照后的兜底瘦身（只改内存里的快照副本，不动数据库 / 导出 / 同步）：
+/// 1) 所有群聊 + 所有协议直聊只保留最近 36 条消息，并同步抬高 historyStarts 保持「加载更早消息」游标正确；
+/// 2) 所有消息内联 data: 图片 / base64 附件落盘到 slint-media-cache，本地缓存路径写回 localPath / 正文；
+/// 3) 账号与 Cue Agent 头像的 data: URL 同样落盘为本地路径。
+fn sanitize_snapshot_payload(snap: &mut Value) {
+  let mut hs = snap
+    .get("historyStarts")
+    .and_then(Value::as_object)
+    .cloned()
+    .unwrap_or_default();
+  if let Some(groups) = snap.get_mut("groupChats").and_then(Value::as_array_mut) {
+    for g in groups.iter_mut() {
+      let owner = format!("group:{}", jstr(g, "id"));
+      let dropped = trim_snap_messages(g, SNAP_MSG_WINDOW);
+      if dropped > 0 {
+        bump_history_start(&mut hs, &owner, dropped);
+      }
+      if let Some(msgs) = g.get_mut("messages").and_then(Value::as_array_mut) {
+        scrub_snap_messages(msgs);
+      }
+    }
+  }
+  if let Some(chats) = snap.get_mut("cueDirectChats").and_then(Value::as_array_mut) {
+    for c in chats.iter_mut() {
+      let raw_pid = jstr(c, "providerId");
+      let pid = if raw_pid.is_empty() { "cue" } else { raw_pid };
+      let uuid = jstr(c, "accountUuid").to_string();
+      let topic = jstr(c, "activeTopicId").to_string();
+      let owner = format!("direct:{pid}:{uuid}:{topic}");
+      let dropped = trim_snap_messages(c, SNAP_MSG_WINDOW);
+      if dropped > 0 {
+        bump_history_start(&mut hs, &owner, dropped);
+      }
+      if let Some(msgs) = c.get_mut("messages").and_then(Value::as_array_mut) {
+        scrub_snap_messages(msgs);
+      }
+      if let Some(topics) = c.get_mut("archivedTopics").and_then(Value::as_array_mut) {
+        for t in topics.iter_mut() {
+          if let Some(m) = t.get_mut("messages").and_then(Value::as_array_mut) {
+            m.clear();
+          }
+        }
+      }
+    }
+  }
+  if let Some(obj) = snap.as_object_mut() {
+    obj.insert("historyStarts".to_string(), Value::Object(hs));
+  }
+  if let Some(accs) = snap.get_mut("accounts").and_then(Value::as_array_mut) {
+    for a in accs.iter_mut() {
+      scrub_avatar_field(a, "avatarUrl");
+      if let Some(agents) = a.get_mut("cueAgents").and_then(Value::as_array_mut) {
+        for ag in agents.iter_mut() {
+          scrub_avatar_field(ag, "avatarUrl");
+          scrub_avatar_field(ag, "icon");
+        }
+      }
+    }
+  }
 }
 
 fn refresh_now_inner(ctx: &Arc<AppCtx>) {
@@ -13661,12 +13968,12 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_mail_open(move |idx| {
       let i = idx.max(0) as usize;
-      let (acc_id, uid) = {
+      let (acc_id, uid, was_unread) = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let view = mail_filtered(&st);
         let Some(si) = view.get(i).copied() else { return };
         let Some(m) = st.mail_summaries.get(si) else { return };
-        (st.mail_active.clone(), m.uid)
+        (st.mail_active.clone(), m.uid, m.unread && m.folder != "sent")
       };
       if acc_id.is_empty() {
         return;
@@ -13674,10 +13981,18 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mail_selected = uid;
+        // V1.1.21（第 3 项）：展开查看即彻底标记已读 —— 本地缓存 + 本地已读 UID（防同步覆盖回未读）+ 账号未读数。
         st.mail_summaries = mailbox::mark_read(&acc_id, uid);
         st.mail_accounts = mailbox::load_accounts();
       }
       refresh_now(&ctx);
+      // 尽量把已读状态同步到服务端（后台执行，失败只记日志，绝不阻断 UI）。
+      if was_unread {
+        let acc_id_bg = acc_id.clone();
+        ctx.rt.spawn(async move {
+          mailbox::mark_read_remote(&acc_id_bg, uid).await;
+        });
+      }
     });
   }
   {
@@ -19618,8 +19933,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.20", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.20 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.21", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.21 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
