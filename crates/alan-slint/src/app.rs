@@ -4947,14 +4947,15 @@ fn decode_scaled_image(path: &str, max_edge: u32) -> Option<image::RgbaImage> {
 fn spawn_preview_image_load(path: String) {
   let gen = PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
   std::thread::spawn(move || {
-    let img = match decode_scaled_image(&path, 1600) {
-      Some(rgba) => {
-        let im = rgba_to_slint(&rgba);
-        drop(rgba);
-        im
+    // V1.1.19（第 9 项）：slint::Image 不是 Send —— 后台线程只产出 (宽, 高, RGBA 字节)，到 UI 线程再包成 Image。
+    let raw: Option<(u32, u32, Vec<u8>)> = decode_scaled_image(&path, 1600).and_then(|rgba| {
+      let (w, h) = (rgba.width(), rgba.height());
+      if w == 0 || h == 0 {
+        None
+      } else {
+        Some((w, h, rgba.into_raw()))
       }
-      None => slint::Image::default(),
-    };
+    });
     drop(path);
     if PREVIEW_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
       return;
@@ -4963,6 +4964,17 @@ fn spawn_preview_image_load(path: String) {
       if PREVIEW_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
         return;
       }
+      let img = match raw {
+        Some((w, h, bytes)) => {
+          let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+          let dst = buf.make_mut_bytes();
+          if dst.len() == bytes.len() {
+            dst.copy_from_slice(&bytes);
+          }
+          slint::Image::from_rgba8(buf)
+        }
+        None => slint::Image::default(),
+      };
       UI.with(|c| {
         if let Some(h) = c.borrow().as_ref() {
           if let Some(ui) = h.ui.upgrade() {
@@ -11562,17 +11574,29 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         app.set_lightbox_open(true);
         let path_bg = path.clone();
         std::thread::spawn(move || {
-          let decoded = decode_scaled_image(&path_bg, 1920);
+          // V1.1.19（第 9 项）：slint::Image 不是 Send —— 后台只解码出 RGBA 字节，UI 线程再包成 Image。
+          let decoded = decode_scaled_image(&path_bg, 1920).and_then(|rgba| {
+            let (w, h) = (rgba.width(), rgba.height());
+            if w == 0 || h == 0 {
+              None
+            } else {
+              Some((w, h, rgba.into_raw()))
+            }
+          });
           if LIGHTBOX_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return;
           }
-          if let Some(rgba) = decoded {
-            let img = rgba_to_slint(&rgba);
-            drop(rgba);
+          if let Some((w, h, bytes)) = decoded {
             let _ = slint::invoke_from_event_loop(move || {
               if LIGHTBOX_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
                 return;
               }
+              let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+              let dst = buf.make_mut_bytes();
+              if dst.len() == bytes.len() {
+                dst.copy_from_slice(&bytes);
+              }
+              let img = slint::Image::from_rgba8(buf);
               UI.with(|c| {
                 if let Some(h) = c.borrow().as_ref() {
                   if let Some(ui) = h.ui.upgrade() {
