@@ -843,6 +843,9 @@ struct UiHandles {
   group_members_sig: String,
   mail_accounts_sig: String,
   mail_mails_sig: String,
+  // V1.1.20（第 10d 项）：每槽位消息源签名 —— 严格对比，数据没变直接跳过重建（消除空闲 30s 空刷 slot-render）
+  msg_src_sig: [u64; 4],
+  msg_src_ok: [bool; 4],
 }
 
 /// V1.1.16（第 8 项）：全局轻量签名表（用于不在 refresh_now_inner 作用域内的列表：代理池 / 节点 / 管理行）。
@@ -1023,6 +1026,8 @@ pub fn boot(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       group_members_sig: String::new(),
       mail_accounts_sig: String::new(),
       mail_mails_sig: String::new(),
+      msg_src_sig: [0; 4],
+      msg_src_ok: [false; 4],
     });
   });
   let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2871,6 +2876,8 @@ fn slot_item_default(slot: i32) -> SlotItem {
     key: SharedString::default(),
     title: SharedString::default(),
     provider: SharedString::default(),
+    // V1.1.20（第 6 项）：头像右下角平台角标 provider key
+    platform: SharedString::default(),
     initial: SharedString::default(),
     avatar_glyph: SharedString::default(),
     avatar_color: slint::Color::from_rgb_u8(142, 142, 147),
@@ -3241,6 +3248,7 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
       item.kind = 2;
       item.title = SharedString::from(if name.is_empty() { "群聊".to_string() } else { name.clone() });
       item.provider = SharedString::from("群聊");
+      item.platform = SharedString::from("group");
       item.initial = SharedString::from(initial_of(&name));
       item.avatar_color = group_color(&gid);
       item.presence_tone = 1;
@@ -3291,6 +3299,7 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
       }
       item.title = SharedString::from(alias_of(acc));
       item.provider = SharedString::from(provider_short(g.snap, &pid));
+      item.platform = SharedString::from(pid.clone());
       item.initial = SharedString::from(initial_of(&alias_of(acc)));
       item.avatar_color = avatar_color(&pid);
       if pid == "dot" {
@@ -3402,6 +3411,7 @@ fn build_slot_item(g: &BuildCtx, i: usize) -> SlotItem {
       item.kind = 6;
       item.title = SharedString::from(label.clone());
       item.provider = SharedString::from(mail_provider_label(&acc.provider));
+      item.platform = SharedString::from(mail_kind_key);
       item.initial = SharedString::from(initial_of(&label));
       item.avatar_color = avatar_color(mail_kind_key);
       // V1.1.11：顶栏头像改官方 Outlook / Gmail 商标图标（不再灰底字母 O）
@@ -4706,8 +4716,8 @@ fn styled_markdown(content: &str) -> slint::StyledText {
   slint::StyledText::from_plain_text(&plain)
 }
 
-/// TL-07 Markdown 渲染映射与缓存：keyPrefix "md:"，LRU 最多 120 条；
-/// 正文 > 16384 UTF-16 字符不缓存（每次直接解析，避免占内存）
+/// TL-07 Markdown 渲染映射与缓存：keyPrefix "md:"，容量封顶 80 条（V1.1.20（第 10c 项）：80 条封顶，只保留当前可见气泡，
+/// refresh 时还会按可见消息 id 精准淘汰非可见条目）；正文 > 16384 UTF-16 字符不缓存（每次直接解析，避免占内存）
 fn styled_for(h: &mut UiHandles, id: &str, content: &str) -> slint::StyledText {
   let key = format!("md:{id}");
   let cacheable = content.encode_utf16().count() <= 16384;
@@ -4722,9 +4732,10 @@ fn styled_for(h: &mut UiHandles, id: &str, content: &str) -> slint::StyledText {
   let parsed = styled_markdown(content);
   if cacheable {
     h.styled.insert(key.clone(), (content.to_string(), parsed.clone()));
-    // LRU / 容量上限 120：超过时淘汰最旧的一批
-    if h.styled.len() > 120 {
-      let keys: Vec<String> = h.styled.keys().filter(|k| k.starts_with("md:")).take(20).cloned().collect();
+    // V1.1.20（第 10c 项）：封顶 80 条 —— 超出时淘汰最旧的一批，杜绝无上限增长
+    if h.styled.len() > 80 {
+      let excess = h.styled.len() - 80;
+      let keys: Vec<String> = h.styled.keys().take(excess).cloned().collect();
       for k in keys {
         h.styled.remove(&k);
       }
@@ -5053,7 +5064,7 @@ static THUMB_QUEUE: Mutex<std::collections::VecDeque<(String, PathBuf)>> = Mutex
 static THUMB_INFLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static THUMB_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static THUMB_DONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static THUMB_REFRESH_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static THUMB_REFRESH_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// V1.1.18（第 2 项）：缺缩略图时派后台线程（同时最多 2 路）解码缩放 → 写磁盘 .jpg → 完成后通知 UI 刷入。
 fn enqueue_thumb_decode(orig: String, dest: PathBuf) {
@@ -5124,26 +5135,22 @@ fn pump_thumb_workers() {
   }
 }
 
+/// V1.1.20（空转清理）：彻底删掉常驻 260ms 轮询线程 —— 缩略图解码完成时直接从工作线程投递到 UI 事件循环通知刷新
+/// （AtomicBool 合并去重，多张同时完成只投递一次），零空醒、零常驻线程。
 fn schedule_thumb_ui_refresh() {
   use std::sync::atomic::Ordering;
-  if THUMB_REFRESH_RUNNING.swap(true, Ordering::SeqCst) {
+  if THUMB_REFRESH_PENDING.swap(true, Ordering::SeqCst) {
     return;
   }
-  std::thread::spawn(|| {
-    let mut last = THUMB_DONE_GEN.load(Ordering::SeqCst);
-    loop {
-      std::thread::sleep(Duration::from_millis(260));
-      let now = THUMB_DONE_GEN.load(Ordering::SeqCst);
-      if now == last {
-        break;
-      }
-      last = now;
-    }
-    THUMB_REFRESH_RUNNING.store(false, Ordering::SeqCst);
-    // V1.1.18（A3）：后台轮询完 → 退回空闲工作集再刷 UI。
+  let posted = slint::invoke_from_event_loop(|| {
+    THUMB_REFRESH_PENDING.store(false, Ordering::SeqCst);
+    // V1.1.18（A3）：解码完后先退回空闲工作集，再刷 UI。
     trim_working_set();
     refresh_from_any_thread();
   });
+  if posted.is_err() {
+    THUMB_REFRESH_PENDING.store(false, Ordering::SeqCst);
+  }
 }
 
 fn lru_insert_media(h: &mut UiHandles, key: &str, img: slint::Image) {
@@ -5294,9 +5301,12 @@ pub fn release_media_image_cache() {
       if let Some(h) = borrow.as_mut() {
         h.media_imgs.clear();
         h.media_order.clear();
+        h.styled.clear();
         h.msg_models = std::array::from_fn(|_| None);
         h.msg_ids = std::array::from_fn(|_| Vec::new());
         h.msg_ticks = std::array::from_fn(|_| Vec::new());
+        h.msg_src_ok = [false; 4];
+        h.msg_src_sig = [0; 4];
         if let Some(ui) = h.ui.upgrade() {
           let app = ui.global::<App>();
           app.set_messages_0(ModelRc::new(VecModel::from(Vec::<MsgItem>::new())));
@@ -6702,9 +6712,9 @@ fn slot_maximize_to_single(ctx: &Arc<AppCtx>, s: usize) {
 /// 分屏下底部再追加「最大化到单屏」「关闭该格」；空格子才显示新建/选号菜单。
 fn open_slot_menu(ctx: &Arc<AppCtx>, slot: usize, x: f32, y: f32) {
   let s = slot.min(3);
-  let (key_opt, layout_mode) = {
+  let (key_opt, layout_mode, multi_on) = {
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-    (st.slots[s].clone(), st.layout_mode)
+    (st.slots[s].clone(), st.layout_mode, st.multi_mode[s])
   };
   let mut items: Vec<MenuItem> = Vec::new();
   let mut title = format!("第 {} 格 · 更多操作", s + 1);
@@ -6722,6 +6732,21 @@ fn open_slot_menu(ctx: &Arc<AppCtx>, slot: usize, x: f32, y: f32) {
       title = t;
     }
     items.append(&mut row_items);
+    // V1.1.20（第 5 项）：清空记录 / 新话题 与 多选 收入 ··· 菜单 —— 顶栏变窄整块隐藏后仍可在此完成同样操作
+    if kind == 1 || kind == 2 {
+      items.push(menu_item(
+        if kind == 2 { "新话题" } else { "清空记录" },
+        &format!("slotm:new:{s}"),
+        "\u{E74D}",
+        false,
+      ));
+      items.push(menu_item(
+        if multi_on { "退出多选" } else { "多选" },
+        &format!("slotm:multi:{s}"),
+        "\u{E8FD}",
+        false,
+      ));
+    }
     if layout_mode > 1 {
       items.push(menu_item("最大化到单屏", &format!("slotm:max:{s}"), "\u{E740}", false));
     }
@@ -6845,6 +6870,205 @@ fn sync_onscreen_muse_accounts(ctx: &Arc<AppCtx>) {
   run_cmd(ctx, "set_onscreen_muse_accounts", json!({ "uuids": uuids }), |_, _| {});
 }
 
+// ============================================================================
+// V1.1.20（第 10 项）：全面内存优化辅助
+// ============================================================================
+fn fnv_u8(h: &mut u64, b: u8) {
+  *h ^= b as u64;
+  *h = h.wrapping_mul(0x100000001b3);
+}
+fn fnv_str(h: &mut u64, s: &str) {
+  for &b in s.as_bytes() {
+    fnv_u8(h, b);
+  }
+  fnv_u8(h, 0xff);
+}
+fn fnv_i64(h: &mut u64, v: i64) {
+  fnv_str(h, &v.to_string());
+}
+fn fnv_json(h: &mut u64, v: &Value) {
+  match v {
+    Value::Null => fnv_u8(h, 0),
+    Value::Bool(b) => fnv_u8(h, if *b { 1 } else { 2 }),
+    Value::Number(n) => fnv_str(h, &n.to_string()),
+    Value::String(s) => fnv_str(h, s),
+    Value::Array(a) => {
+      fnv_u8(h, b'[');
+      for x in a {
+        fnv_json(h, x);
+      }
+      fnv_u8(h, b']');
+    }
+    Value::Object(m) => {
+      fnv_u8(h, b'{');
+      for (k, x) in m {
+        fnv_str(h, k);
+        fnv_json(h, x);
+      }
+      fnv_u8(h, b'}');
+    }
+  }
+}
+
+/// V1.1.20（第 10d 项）：消息模型源数据签名（FNV-1a 64）—— 包含所有会影响 MsgItem 的输入：
+/// 会话 key / older_limit / older / 多选态 / 搜索词 / 活跃槽位 / 快照消息 / 流式覆盖 / 乐观气泡 / 已读集合 / 缩略图完成代号。
+fn slot_msg_src_sig(g: &BuildCtx, i: usize, key: &str) -> u64 {
+  let mut h: u64 = 0xcbf29ce484222325;
+  fnv_str(&mut h, key);
+  fnv_i64(&mut h, g.state.older_limit.get(key).copied().unwrap_or(20) as i64);
+  fnv_u8(&mut h, if g.state.multi_mode[i] { 1 } else { 0 });
+  for k in g.state.multi_checked[i].iter() {
+    fnv_str(&mut h, k);
+  }
+  fnv_str(&mut h, &g.state.chat_search);
+  fnv_i64(&mut h, g.state.active_slot as i64);
+  fnv_i64(&mut h, THUMB_DONE_GEN.load(std::sync::atomic::Ordering::SeqCst) as i64);
+  fnv_u8(&mut h, if g.state.older_done.contains(key) { 1 } else { 0 });
+  fnv_i64(&mut h, g.state.older_cursor.get(key).copied().unwrap_or(0) as i64);
+  let (kind, a, b) = split_slot_key(key);
+  let owner = match kind {
+    'g' => {
+      if let Some(grp) = snap_group(g.snap, &a) {
+        fnv_json(&mut h, grp);
+      }
+      format!("group:{a}")
+    }
+    'a' => {
+      let chat_opt = snap_direct_chat(g.snap, &a, &b);
+      if let Some(chat) = chat_opt {
+        fnv_json(&mut h, chat);
+      }
+      if let Some(acc) = snap_account(g.snap, &a, &b) {
+        if let Some(ca) = acc.get("cueAgents") {
+          fnv_json(&mut h, ca);
+        }
+        if let Some(au) = acc.get("activeCueAgentUid") {
+          fnv_json(&mut h, au);
+        }
+      }
+      if a == "cue" {
+        fnv_str(&mut h, &format!("{:?}", g.state.prefs.cue_avatars));
+      }
+      let topic_id = chat_opt.map(|c| jstr(c, "activeTopicId").to_string()).unwrap_or_default();
+      format!("direct:{a}:{b}:{topic_id}")
+    }
+    _ => return h,
+  };
+  let history_start = g
+    .snap
+    .get("historyStarts")
+    .and_then(|hs| hs.get(&owner))
+    .and_then(Value::as_u64)
+    .unwrap_or(0);
+  fnv_i64(&mut h, history_start as i64);
+  if let Some(old) = g.state.older.get(key) {
+    fnv_i64(&mut h, old.len() as i64);
+    for m in old {
+      fnv_json(&mut h, m);
+    }
+  }
+  if !g.state.stream.is_empty() {
+    let mut sk: Vec<&String> = g.state.stream.keys().collect();
+    sk.sort();
+    for k in sk {
+      fnv_str(&mut h, k);
+      if let Some(v) = g.state.stream.get(k) {
+        fnv_str(&mut h, v);
+      }
+    }
+  }
+  if let Some(opt) = g.state.optimistic.get(key) {
+    for o in opt {
+      fnv_str(&mut h, &o.id);
+      fnv_str(&mut h, &o.content);
+      fnv_i64(&mut h, o.created as i64);
+    }
+  }
+  let prefix = format!("{owner}|");
+  let mut rk: Vec<&String> = g.state.read_msgs.iter().filter(|x| x.starts_with(prefix.as_str())).collect();
+  rk.sort();
+  for k in rk {
+    fnv_str(&mut h, k);
+  }
+  h
+}
+
+#[cfg(windows)]
+fn process_working_set_mb() -> u64 {
+  #[repr(C)]
+  struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+  }
+  #[link(name = "kernel32")]
+  extern "system" {
+    fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+  }
+  let mut pmc = ProcessMemoryCounters {
+    cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+    page_fault_count: 0,
+    peak_working_set_size: 0,
+    working_set_size: 0,
+    quota_peak_paged_pool_usage: 0,
+    quota_paged_pool_usage: 0,
+    quota_peak_non_paged_pool_usage: 0,
+    quota_non_paged_pool_usage: 0,
+    pagefile_usage: 0,
+    peak_pagefile_usage: 0,
+  };
+  let cb = pmc.cb;
+  unsafe {
+    K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, cb);
+  }
+  (pmc.working_set_size as u64) / (1024 * 1024)
+}
+
+#[cfg(not(windows))]
+fn process_working_set_mb() -> u64 {
+  0
+}
+
+/// V1.1.20（第 10f 项）：click.log 一行轻量分桶内存账本（切会话 / × / 切屏时打），方便真机一测定音 AppState.snapshot 占比。
+fn mem_ledger(ctx: &Arc<AppCtx>, tag: &str) {
+  let (media_imgs, styled, msg_rows) = UI.with(|c| {
+    if let Ok(b) = c.try_borrow() {
+      if let Some(h) = b.as_ref() {
+        let rows: usize = h.msg_models.iter().filter_map(|m| m.as_ref()).map(|m| m.row_count()).sum();
+        (h.media_imgs.len(), h.styled.len(), rows)
+      } else {
+        (0, 0, 0)
+      }
+    } else {
+      (0, 0, 0)
+    }
+  });
+  let (older_keys, snapshot_kb, mode) = {
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let kb = st
+      .snapshot
+      .as_ref()
+      .map(|v| serde_json::to_vec(v).map(|b| b.len() / 1024).unwrap_or(0))
+      .unwrap_or(0);
+    (st.older.len(), kb, st.layout_mode)
+  };
+  let ws_mb = process_working_set_mb();
+  click_log(
+    "mem-ledger",
+    &format!(
+      "tag={tag} layout={mode} ws_mb={ws_mb} media_imgs={media_imgs} styled={styled} older_keys={older_keys} msg_rows={msg_rows} snapshot_kb={snapshot_kb}"
+    ),
+  );
+}
+
 fn refresh_now_inner(ctx: &Arc<AppCtx>) {
   sync_onscreen_muse_accounts(ctx);
   UI.with(|cell| {
@@ -6854,6 +7078,12 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     {
       let mut st0 = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
       prune_optimistic(&mut st0);
+      // V1.1.20（第 10b 项）：只保留当前可见槽位（1屏=slot 0 / 2屏=0..1 / 4屏=0..3）的内存状态 ——
+      // 切会话 / 关槽位 / 4→2→1 屏切换时，非可见槽位的 older / older_limit 立即清空。
+      let vis0: usize = if st0.layout_mode == 4 { 4 } else if st0.layout_mode == 2 { 2 } else { 1 };
+      let keep_keys: HashSet<String> = (0..vis0).filter_map(|i| st0.slots[i].clone()).collect();
+      st0.older.retain(|k, _| keep_keys.contains(k));
+      st0.older_limit.retain(|k, _| keep_keys.contains(k));
     }
     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     // V1.1.6：同步 / 设置弹窗或任意模态对话框打开时，通知 win32_frame 把标题栏交还 Slint（弹窗按钮不被 HTCAPTION 吞）
@@ -6929,15 +7159,106 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     let proto_family = proto_font_family_slint(&st);
     let proto_size = proto_font_size_clamped(&st) as f32;
 
-    // V1.1.9：消息按槽位拆成 4 份独立模型（每格只实例化本格真实消息，彻底消除白板占位）
+    // V1.1.20（第 10b / 10c / 10d 项）：只重建可见槽位；非可见槽位 msg_models 立即释放；
+    // 消息源签名严格对比，数据没变直接跳过重建（消除空闲 30s 空刷 slot-render）；
+    // styled / media_imgs 仅保留当前可见槽位气泡引用，淘汰后立刻 trim_working_set()。
     let mut slot_msgs: [Vec<MsgItem>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for i in 0..4 {
+    let mut slot_rebuilt: [bool; 4] = [false, false, false, false];
+    let mut dropped_ui_mem = false;
+    for i in visible_slots..4 {
+      let had_model = h.msg_models[i].take().is_some();
+      let had_ids = !h.msg_ids[i].is_empty();
+      if had_model || had_ids {
+        dropped_ui_mem = true;
+        h.msg_ids[i].clear();
+        h.msg_ticks[i].clear();
+        let empty: ModelRc<MsgItem> = ModelRc::new(VecModel::from(Vec::<MsgItem>::new()));
+        match i {
+          0 => ui.global::<App>().set_messages_0(empty),
+          1 => ui.global::<App>().set_messages_1(empty),
+          2 => ui.global::<App>().set_messages_2(empty),
+          _ => ui.global::<App>().set_messages_3(empty),
+        }
+      } else {
+        h.msg_ticks[i].clear();
+      }
+      h.msg_src_ok[i] = false;
+      h.msg_src_sig[i] = 0;
+    }
+    for i in 0..visible_slots {
       if let Some(key) = st.slots[i].clone() {
         if slots[i].kind == 1 || slots[i].kind == 2 {
-          let checked = st.multi_checked[i].clone();
-          slot_msgs[i] = build_slot_messages(&g, h, i, &key, st.multi_mode[i], &checked);
+          let sig = slot_msg_src_sig(&g, i, &key);
+          if !(h.msg_src_ok[i] && h.msg_src_sig[i] == sig) {
+            let checked = st.multi_checked[i].clone();
+            slot_msgs[i] = build_slot_messages(&g, h, i, &key, st.multi_mode[i], &checked);
+            h.msg_src_sig[i] = sig;
+            h.msg_src_ok[i] = true;
+            slot_rebuilt[i] = true;
+          }
+          continue;
         }
       }
+      if h.msg_src_ok[i] || h.msg_models[i].is_some() {
+        h.msg_src_ok[i] = false;
+        h.msg_src_sig[i] = 0;
+        slot_rebuilt[i] = true;
+      }
+    }
+    // 只保留可见槽位气泡的富文本缓存条目 / 缩略图引用
+    {
+      let mut allowed_styled: HashSet<String> = HashSet::new();
+      let mut allowed_media: HashSet<String> = HashSet::new();
+      for i in 0..visible_slots {
+        if slot_rebuilt[i] {
+          for m in &slot_msgs[i] {
+            if !m.id.is_empty() {
+              allowed_styled.insert(format!("md:{}", m.id));
+            }
+            if !m.m1_local.is_empty() {
+              allowed_media.insert(m.m1_local.to_string());
+            }
+            if !m.m2_local.is_empty() {
+              allowed_media.insert(m.m2_local.to_string());
+            }
+            if !m.m3_local.is_empty() {
+              allowed_media.insert(m.m3_local.to_string());
+            }
+          }
+        } else {
+          for id in &h.msg_ids[i] {
+            if !id.is_empty() {
+              allowed_styled.insert(format!("md:{id}"));
+            }
+          }
+          if let Some(model) = h.msg_models[i].as_ref() {
+            for idx in 0..model.row_count() {
+              if let Some(m) = model.row_data(idx) {
+                if !m.m1_local.is_empty() {
+                  allowed_media.insert(m.m1_local.to_string());
+                }
+                if !m.m2_local.is_empty() {
+                  allowed_media.insert(m.m2_local.to_string());
+                }
+                if !m.m3_local.is_empty() {
+                  allowed_media.insert(m.m3_local.to_string());
+                }
+              }
+            }
+          }
+        }
+      }
+      let before_styled = h.styled.len();
+      h.styled.retain(|k, _| allowed_styled.contains(k));
+      let before_media = h.media_imgs.len();
+      h.media_imgs.retain(|k, _| allowed_media.contains(k));
+      h.media_order.retain(|k| allowed_media.contains(k));
+      if h.styled.len() < before_styled || h.media_imgs.len() < before_media {
+        dropped_ui_mem = true;
+      }
+    }
+    if dropped_ui_mem {
+      trim_working_set();
     }
     // 附件
     let active_search_count = if st.chat_search.trim().is_empty() {
@@ -7198,6 +7519,8 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
     let pool_title = if pool_editing { st.dlg.title.clone() } else { String::new() };
     let pool_nodes_items: Vec<DlgItem> = if pool_editing { st.dlg.items.clone() } else { Vec::new() };
     let pool_test_text = st.pool_test_text.clone();
+    // V1.1.20（第 1 项）：同步页 Cloudflare 折叠行展开态（复用 setup_expanded: "hdr_cf"，默认收起）
+    let cf_panel_open = st.setup_expanded.contains("hdr_cf");
     let pf = |k: &str| st.pool_edit_fields.get(k).cloned().unwrap_or_default();
     let (pool_name, pool_tz, pool_sub, pool_manual, pool_bind) = (pf("name"), pf("timezone"), pf("subUrl"), pf("manual"), pf("bind"));
     let pt = |k: &str, d: bool| st.pool_edit_toggles.get(k).copied().unwrap_or(d);
@@ -7482,6 +7805,9 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
 
     // V1.1.9：4 份消息模型各自增量 diff（同一槽位 id 序列一致 → 只更新 tick 变化的行）
     for si in 0..4usize {
+      if !slot_rebuilt[si] {
+        continue;
+      }
       let msgs = std::mem::take(&mut slot_msgs[si]);
       let new_ids: Vec<String> = msgs.iter().map(|m| m.id.to_string()).collect();
       let new_ticks: Vec<i32> = msgs.iter().map(|m| m.tick).collect();
@@ -7539,6 +7865,7 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       app_g0.set_pool_rotate(pool_rotate);
       app_g0.set_pool_ipv6(pool_ipv6);
       app_g0.set_pool_test_text(SharedString::from(pool_test_text.clone()));
+      app_g0.set_cf_panel_open(cf_panel_open);
     }
     ui.set_pool_bypass_tun(pool_bypass);
     ui.set_pool_rotate(pool_rotate);
@@ -9344,6 +9671,7 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
   ctx.state.lock().unwrap_or_else(|e| e.into_inner()).older_limit.remove(key);
   set_slot_key(ctx, slot, Some(key.to_string()));
   refresh_now(ctx);
+  mem_ledger(ctx, "switch-chat");
   match kind {
     'g' => {
       run_cmd_snapshot(ctx, "select_group_chat", json!({ "groupId": pid }));
@@ -10117,7 +10445,7 @@ fn format_pool_test_results(arr: &[Value]) -> (Vec<String>, String, HashMap<Stri
     };
     lines.push(format!("{name} — {detail}"));
   }
-  let mut summary = format!("测速完成：成功 {ok_n}/{total_n}");
+  let mut summary = format!("测速完成：可用 {ok_n} / {total_n} 个，超时 {} 个", total_n.saturating_sub(ok_n));
   if !regions.is_empty() {
     summary.push_str(&format!(" · 出口地区：{}", regions.join("、")));
   }
@@ -10214,13 +10542,9 @@ fn start_pool_test_run(
                 }
               }
             }
-            let mut text = String::new();
-            text.push_str(&summary);
-            for l in &lines {
-              text.push('\n');
-              text.push_str(l);
-            }
-            st.pool_test_text = text;
+            // V1.1.20（第 3 项）：只保留单行汇总（每个节点的延迟/超时已在节点行右侧胶囊显示），绝不把 56 行明细塞进顶栏小 Text
+            let _ = &lines;
+            st.pool_test_text = summary.clone();
             if st.pool_testing_id == pool_id.trim() {
               st.pool_testing_id.clear();
             }
@@ -10933,7 +11257,11 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           st.stage_cleared = true;
         }
       }
+      // V1.1.20（第 10a 项）：× 关槽位之前漏调 —— 立即释放缩略图/消息模型缓存 + 归还空闲工作集 + 内存账本
+      release_media_image_cache();
+      trim_working_set();
       refresh_now(&ctx);
+      mem_ledger(&ctx, "slot-close");
     });
   }
   {
@@ -10953,6 +11281,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         st.prefs_dirty = true;
       }
       refresh_now(&ctx);
+      mem_ledger(&ctx, "slot-maximize");
     });
   }
   {
@@ -11037,6 +11366,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         }
       }
       refresh_now(&ctx);
+      // V1.1.20（第 10b / 10e 项）：切屏（4→2→1 / 1→2 / 2→4）后归还空闲工作集 + 记账
+      trim_working_set();
+      mem_ledger(&ctx, "layout-switch");
     });
   }
   {
@@ -14025,6 +14357,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         st.prefs_dirty = true;
       }
       refresh_now(&ctx);
+      // V1.1.20（第 10b 项）：4→2 / 4→1 / 2→1 转入后归还工作集 + 记账
+      trim_working_set();
+      mem_ledger(&ctx, "split-confirm");
     });
   }
   {
@@ -15304,7 +15639,8 @@ fn open_sync_window_menu(ctx: &Arc<AppCtx>, s: usize, x: f32, y: f32) {
     icon: SharedString::default(),
   };
   let items = vec![
-    hd("从当前网页拉取（手动取回 · 可补回已删）"),
+    // V1.1.20（第 9 项）：分组标题与底部项精简（去冗余括号），弹出菜单加宽（wide: true → 296px），一个字都不省略截断
+    hd("从当前网页拉取"),
     mk("立即拉取最新", "web:new", false),
     mk("最近 1 天", "web:1", false),
     mk("最近 3 天", "web:3", false),
@@ -15312,13 +15648,13 @@ fn open_sync_window_menu(ctx: &Arc<AppCtx>, s: usize, x: f32, y: f32) {
     mk("最近 30 天", "web:30", false),
     mk("全部", "web:all", false),
     sep(),
-    hd("从手机同步（遵守电脑端删除 / 清空）"),
+    hd("从手机同步"),
     mk("立即同步", "phone:now", false),
     mk("最近 3 天", "phone:3", false),
     mk("最近 7 天", "phone:7", false),
     mk("最近 30 天", "phone:30", false),
     sep(),
-    mk("强制覆盖拉取（忽略本地清空记录）", "force", true),
+    mk("强制覆盖拉取", "force", true),
   ];
   let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.menu = MenuState {
@@ -15330,7 +15666,7 @@ fn open_sync_window_menu(ctx: &Arc<AppCtx>, s: usize, x: f32, y: f32) {
     target_key: String::new(),
     msg_id: String::new(),
     slot: s,
-    wide: false,
+    wide: true,
   };
 }
 
@@ -18699,6 +19035,11 @@ pub fn on_fp_running(ctx: &Arc<AppCtx>, payload: &Value) {
   refresh_now(ctx);
 }
 
+/// V1.1.20：窗口最小化空闲时的极轻节拍 —— 只保留邮件后台轮询检查（不触发任何 UI 刷新 / 几何上报 / 遍历）。
+pub fn minimized_idle_tick(ctx: &Arc<AppCtx>) {
+  mail_poll_tick(ctx);
+}
+
 pub fn tick_ui(ctx: &Arc<AppCtx>) {
   // 250ms 节拍：清理过期 toast、持久化 dirty 偏好
   let mut changed = false;
@@ -19277,8 +19618,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.18", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.18 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.20", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.20 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));

@@ -275,7 +275,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ui = MainWindow::new()?;
   startup_mark("main_window_created");
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1.1.19"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1.20"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]
@@ -463,6 +463,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let boot_fallback_done_t = Arc::clone(&boot_fallback_done);
   timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
     let Some(ui) = ui_timer.upgrade() else { return };
+    // V1.1.20（内存/空转清理）：窗口最小化且无 toast / 无弹窗 / 无待落盘偏好 / 无流式刷新时，
+    // 不跑几何上报、焦点轮询、tick_ui 遍历，只保留轻量邮件轮询节拍。
+    #[cfg(windows)]
+    {
+      if win32_frame::is_minimized_now() && timer_started_at.elapsed() >= Duration::from_secs(20) {
+        let busy = {
+          let st = ctx_timer.state.lock().unwrap_or_else(|e| e.into_inner());
+          st.toast.is_some()
+            || st.app_toast.is_some()
+            || st.switching.is_some()
+            || st.stream_dirty
+            || st.prefs_dirty
+            || st.dlg.kind != 0
+            || st.boot_loading
+            || st.setup_status_at.map(|t| t.elapsed() < Duration::from_millis(2500)).unwrap_or(false)
+        };
+        if !busy {
+          app::minimized_idle_tick(&ctx_timer);
+          return;
+        }
+      }
+    }
     if !first_tick_marked_t.swap(true, Ordering::SeqCst) {
       startup_mark("first_ui_tick");
     }
