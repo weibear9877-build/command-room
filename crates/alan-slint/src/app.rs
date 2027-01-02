@@ -260,6 +260,8 @@ pub enum DlgAction {
   CacheDeleteSelected(Vec<String>),
   /// V1.1.11：重命名邮箱账号（只改本机备注名）
   RenameMail(String),
+  /// V1.1.19（第 6 项）：强制覆盖拉取（忽略本地清空记录）
+  SyncForcePull(usize),
 }
 
 pub struct AppState {
@@ -287,6 +289,8 @@ pub struct AppState {
   pub latency_loading: bool,
   /// V1.1.12：顶栏「同步」按钮拉取中状态（4 个分屏槽位）
   pub pull_busy: [bool; 4],
+  /// V1.1.19（第 6 项）：「从手机同步」进行中标记（防连点）
+  pub phone_sync_busy: bool,
   pub fp_running: HashSet<String>,
   pub fp_states: HashMap<String, Value>,
   pub slot_hint: [Option<(bool, String)>; 4],
@@ -294,6 +298,8 @@ pub struct AppState {
   pub older: HashMap<String, Vec<Value>>,
   pub older_cursor: HashMap<String, usize>,
   pub older_done: HashSet<String>,
+  /// V1.1.19（第 14 项）：每个会话当前渲染的消息条数上限（默认 20，每次「加载更早消息」+20，切会话重置）。
+  pub older_limit: HashMap<String, usize>,
   pub read_msgs: HashSet<String>,
   pub last_seen: HashMap<String, u64>,
   pub unread: HashMap<String, i32>,
@@ -568,6 +574,7 @@ impl AppState {
       latencies: HashMap::new(),
       latency_loading: false,
       pull_busy: [false; 4],
+      phone_sync_busy: false,
       fp_running: HashSet::new(),
       fp_states: HashMap::new(),
       slot_hint: Default::default(),
@@ -575,6 +582,7 @@ impl AppState {
       older: HashMap::new(),
       older_cursor: HashMap::new(),
       older_done: HashSet::new(),
+      older_limit: HashMap::new(),
       read_msgs,
       last_seen,
       unread: prefs_unread,
@@ -910,6 +918,12 @@ fn media_fetch_tried_insert(url: &str) -> bool {
 }
 static MEDIA_TMP_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 static CTX_FOR_MEDIA: Mutex<Option<std::sync::Weak<AppCtx>>> = Mutex::new(None);
+/// V1.1.19（第 9 项）：大图预览 / 预览弹窗后台解码代际号（关闭或切换后旧结果直接丢弃）。
+static LIGHTBOX_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREVIEW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// V1.1.19（第 12 项）：气泡缩略图命中 / 未命中计数（切会话汇总写 click.log，方便真机一测定音）。
+static THUMB_HIT_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static THUMB_MISS_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 async fn fetch_and_store_media(url: String, name: String, pid: String, uuid: String, tmp_dir: std::path::PathBuf) {
   // V1.1.16（第 12 项）：后台自动缓存命中「协议缓存清理黑名单」一律跳过，绝不偷偷重新下载回来
@@ -4904,22 +4918,61 @@ const MEDIA_IMG_CACHE_MAX: usize = 18;
 const MEDIA_THUMB_MAX_EDGE: u32 = 360;
 
 fn decode_scaled_image(path: &str, max_edge: u32) -> Option<image::RgbaImage> {
-  let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-  let img = reader.decode().ok()?;
-  let (w, h) = (img.width(), img.height());
-  if w == 0 || h == 0 {
+  // V1.1.19（第 10 项）：解码前先读图片头尺寸做保护：极端超大图（> 60MP）直接拒绝，避免一次性吃几百 MB。
+  let (w, h) = image::image_dimensions(path).ok()?;
+  if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 60_000_000 {
     return None;
   }
+  let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+  let img = reader.decode().ok()?;
   let longest = w.max(h);
-  let resized = if longest > max_edge {
+  // V1.1.19（第 10 项）：缩放完立即 drop 原图，再 into_rgba8()（不再同时持有 img + resized + rgb 多份拷贝）。
+  let rgba = if longest > max_edge {
     let scale = max_edge as f32 / longest as f32;
     let nw = ((w as f32) * scale).round().max(1.0) as u32;
     let nh = ((h as f32) * scale).round().max(1.0) as u32;
-    img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+    let resized = img.resize_exact(nw, nh, image::imageops::FilterType::Triangle);
+    drop(img);
+    resized.into_rgba8()
   } else {
-    img
+    img.into_rgba8()
   };
-  Some(resized.to_rgba8())
+  if rgba.width() == 0 || rgba.height() == 0 {
+    return None;
+  }
+  Some(rgba)
+}
+
+/// V1.1.19（第 9 项）：协议缓存预览图后台解码，最长边封顶 1600px，绝不在 UI 线程解原图。
+fn spawn_preview_image_load(path: String) {
+  let gen = PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+  std::thread::spawn(move || {
+    let img = match decode_scaled_image(&path, 1600) {
+      Some(rgba) => {
+        let im = rgba_to_slint(&rgba);
+        drop(rgba);
+        im
+      }
+      None => slint::Image::default(),
+    };
+    drop(path);
+    if PREVIEW_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+      return;
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+      if PREVIEW_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return;
+      }
+      UI.with(|c| {
+        if let Some(h) = c.borrow().as_ref() {
+          if let Some(ui) = h.ui.upgrade() {
+            ui.global::<App>().set_cache_preview_img(img);
+          }
+        }
+      });
+    });
+    trim_working_set();
+  });
 }
 
 fn rgba_to_slint(rgba: &image::RgbaImage) -> slint::Image {
@@ -5013,19 +5066,38 @@ fn pump_thumb_workers() {
     let Some((orig, dest)) = next else { break };
     THUMB_ACTIVE.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
-      // 解码 → 等比缩到最长边 360px → 转 RGB8 后编码 JPEG（quality 80）→ 写盘；临时 RGBA 缓冲立刻释放
+      // 解码 → 等比缩到最长边 360px → 转 RGB8 后编码 JPEG（quality 80）→ 原子写盘；临时缓冲立刻 drop
+      // V1.1.19（第 10 项）：每张缩略图生成完毕立刻释放全部中间缓冲，并写 click.log 一行极轻统计。
+      let mut ok_write = false;
       if let Some(rgba) = decode_scaled_image(&orig, MEDIA_THUMB_MAX_EDGE) {
         if let Some(parent) = dest.parent() {
           let _ = std::fs::create_dir_all(parent);
         }
         let mut out: Vec<u8> = Vec::new();
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
-        // V1.1.18（A3）：JpegEncoder 不支持 RGBA8（旧代码 encode_image(ImageRgba8) 必报错 → .jpg 静默写盘失败）。
-        // 必须先转 RGB8 再编码，确保缩略图真的落盘到 media_cache/thumbs/。
-        let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
-        if enc.encode_image(&rgb).is_ok() && !out.is_empty() {
-          let _ = std::fs::write(&dest, &out);
+        {
+          let rgb = image::DynamicImage::ImageRgba8(rgba).into_rgb8();
+          let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
+          let _ = enc.encode_image(&rgb);
+          drop(rgb);
         }
+        if !out.is_empty() {
+          let tmp = dest.with_extension("jpg.tmp");
+          if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
+            ok_write = true;
+          } else {
+            let _ = std::fs::remove_file(&tmp);
+          }
+        }
+        drop(out);
+      }
+      let fname_log = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+      if ok_write {
+        click_log("thumb-write-ok", &format!("{} <- {}", fname_log, Path::new(&orig).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
+      } else {
+        click_log("thumb-write-err", &orig);
       }
       THUMB_ACTIVE.fetch_sub(1, Ordering::SeqCst);
       if let Some(set) = THUMB_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -5083,6 +5155,7 @@ fn media_image(h: &mut UiHandles, path: &str) -> slint::Image {
   }
   if let Some(img) = h.media_imgs.get(path).cloned() {
     if img.size().width > 0 {
+      THUMB_HIT_CNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
       if let Some(pos) = h.media_order.iter().position(|k| k == path) {
         if let Some(k) = h.media_order.remove(pos) {
           h.media_order.push_back(k);
@@ -5097,10 +5170,14 @@ fn media_image(h: &mut UiHandles, path: &str) -> slint::Image {
   };
   if dest.is_file() {
     if let Some(img) = load_jpeg_thumb(&dest) {
+      THUMB_HIT_CNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      click_log("thumb-hit", &dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
       lru_insert_media(h, path, img.clone());
       return img;
     }
   }
+  THUMB_MISS_CNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  click_log("thumb-miss", &Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
   enqueue_thumb_decode(path.to_string(), dest);
   slint::Image::default()
 }
@@ -5121,8 +5198,57 @@ pub fn trim_working_set() {
 #[cfg(not(windows))]
 pub fn trim_working_set() {}
 
-/// V1.1.16（第 5 项）：用户气泡里的内联文本附件（inline-doc:<base64>）解码到临时文件，供点开大图 / 预览读取。
+static INLINE_DOC_FILES: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+
+/// V1.1.19（第 12 项）：内联文本附件只落一次临时文件并记住路径 —— 每次 refresh / 切会话不再把整份 Word/文本正文
+/// 反复 base64 编码塞进 MsgItem（旧逻辑切到带 Word 文档的会话会瞬时飙升几百 MB）。
+fn inline_doc_file_for_body(body: &str) -> Option<String> {
+  use std::hash::Hasher as _;
+  let mut hasher = std::collections::hash_map::DefaultHasher::new();
+  std::hash::Hash::hash(body, &mut hasher);
+  let key = hasher.finish();
+  if let Ok(g) = INLINE_DOC_FILES.lock() {
+    if let Some(m) = g.as_ref() {
+      if let Some(p) = m.get(&key) {
+        if Path::new(p).is_file() {
+          return Some(p.clone());
+        }
+      }
+    }
+  }
+  let tmp_dir = MEDIA_TMP_DIR
+    .lock()
+    .ok()
+    .and_then(|g| g.clone())
+    .unwrap_or_else(|| std::env::temp_dir().join("alan-slint-media"));
+  let _ = std::fs::create_dir_all(&tmp_dir);
+  let path = tmp_dir.join(format!("id{key:x}.txt"));
+  if !path.is_file() {
+    if std::fs::write(&path, body.as_bytes()).is_err() {
+      return None;
+    }
+    click_log("inline-doc-file", &format!("{} bytes={}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), body.len()));
+  }
+  let pstr = path.to_string_lossy().to_string();
+  if let Ok(mut g) = INLINE_DOC_FILES.lock() {
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 600 {
+      m.clear();
+    }
+    m.insert(key, pstr.clone());
+  }
+  Some(pstr)
+}
+
+/// V1.1.16（第 5 项）：用户气泡里的内联文本附件（inline-doc:<base64> 或 inline-doc-file:<path>）解析到本地文件。
 fn inline_doc_to_file(url: &str) -> Option<String> {
+  if let Some(p) = url.strip_prefix("inline-doc-file:") {
+    let p = p.trim();
+    if !p.is_empty() && Path::new(p).is_file() {
+      return Some(p.to_string());
+    }
+    return None;
+  }
   use base64::Engine as _;
   let b64 = url.strip_prefix("inline-doc:")?.trim();
   let payload: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
@@ -5224,17 +5350,6 @@ fn build_slot_messages(
     .and_then(Value::as_u64)
     .unwrap_or(0) as usize;
   let older = g.state.older.get(key).cloned().unwrap_or_default();
-  let has_older_more = history_start > 0 || !g.state.older_done.contains(key);
-  if has_older_more && (history_start > 0 || g.state.older_cursor.get(key).copied().unwrap_or(0) > 0) {
-    out.push(MsgItem {
-      id: SharedString::from("load-older"),
-      slot: slot_i as i32,
-      kind: 3,
-      hint: SharedString::from("加载更早消息"),
-      tick: 1,
-      ..msg_default(slot_i as i32)
-    });
-  }
   let mut all: Vec<Value> = Vec::new();
   all.extend(older);
   all.extend(msgs.iter().cloned());
@@ -5275,8 +5390,36 @@ fn build_slot_messages(
     }
     let mut order: Vec<usize> = (0..all.len()).collect();
     order.sort_by(|&a, &b| key_ts[a].cmp(&key_ts[b]).then(a.cmp(&b)));
-    let sorted: Vec<Value> = order.into_iter().map(|i| all[i].clone()).collect();
+    // V1.1.19（第 14 项）：零拷贝重排（Option::take 移动，不再整批 clone）
+    let mut slots_tmp: Vec<Option<Value>> = all.into_iter().map(Some).collect();
+    let mut sorted: Vec<Value> = Vec::with_capacity(order.len());
+    for i in order {
+      if let Some(v) = slots_tmp[i].take() {
+        sorted.push(v);
+      }
+    }
     all = sorted;
+  }
+  // V1.1.19（第 14 项）：切会话默认只渲染最新 20 条；顶部「加载更早消息」每点一次再往前展开 20 条。
+  let total_sorted = all.len();
+  let view_limit = g.state.older_limit.get(key).copied().unwrap_or(20).max(20);
+  let truncated_in_memory = total_sorted > view_limit;
+  if truncated_in_memory {
+    all = all.split_off(total_sorted - view_limit);
+  }
+  let has_older_more = history_start > 0
+    || !g.state.older_done.contains(key)
+    || g.state.older_cursor.get(key).copied().unwrap_or(0) > 0
+    || truncated_in_memory;
+  if has_older_more && (truncated_in_memory || history_start > 0 || g.state.older_cursor.get(key).copied().unwrap_or(0) > 0) {
+    out.push(MsgItem {
+      id: SharedString::from("load-older"),
+      slot: slot_i as i32,
+      kind: 3,
+      hint: SharedString::from("加载更早消息"),
+      tick: 1,
+      ..msg_default(slot_i as i32)
+    });
   }
   let mut last_divider_ts: u64 = 0;
   let mut prev_ts: u64 = 0;
@@ -5476,15 +5619,14 @@ fn build_slot_messages(
           // 找到空的 media 槽位（最多 3 个）
           let mut placed = false;
           if let Some(idx_pl) = media_fields.iter().position(|x| x.0.is_empty()) {
-            use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(ibody.as_bytes());
+            let file_ref = inline_doc_file_for_body(&ibody).unwrap_or_default();
             media_fields[idx_pl] = (
               "file".to_string(),
               nm.clone(),
               format_bytes(ibody.len() as u64),
               String::new(),
               "inline".to_string(),
-              format!("inline-doc:{b64}\u{1}"),
+              format!("inline-doc-file:{file_ref}\u{1}"),
             );
             media_ext[idx_pl] = {
               let e = nm.rsplit('.').next().unwrap_or("").to_uppercase();
@@ -5599,11 +5741,16 @@ fn build_slot_messages(
     } else {
       String::new()
     };
+    // V1.1.19（第 10 项）：缩略图就绪状态纳入 tick —— 后台生成完毕刷新时能真正把行更新为带图状态（不再卡灰框）。
+    let img_ready_bits: i32 = (0..3)
+      .map(|mi| if media_img_list.get(mi).map(|im| im.size().width > 0).unwrap_or(false) { 1 << mi } else { 0 })
+      .sum();
     let tick: i32 = (content.len() as i32).wrapping_mul(31)
       + (status_raw.len() as i32)
       + if read { 7 } else { 0 }
       + if checked.contains(&id) { 13 } else { 0 }
-      + if multi { 17 } else { 0 };
+      + if multi { 17 } else { 0 }
+      + img_ready_bits * 131;
     out.push(MsgItem {
       id: SharedString::from(id.clone()),
       slot: slot_i as i32,
@@ -5735,6 +5882,23 @@ fn build_slot_messages(
   let cq = g.state.chat_search.trim().to_lowercase();
   if !cq.is_empty() && slot_i == g.state.active_slot {
     out.retain(|m| (m.kind == 0 || m.kind == 1) && (m.raw.to_lowercase().contains(&cq) || m.sender.to_lowercase().contains(&cq)));
+  }
+  // V1.1.19（第 12 项）：切会话 / 刷新时极轻一行统计（仅当前激活槽位），方便真机 click.log 一测定音。
+  if !out.is_empty() && slot_i == g.state.active_slot as usize {
+    let total_chars: usize = out.iter().map(|m| m.raw.as_str().len() + m.m1_url.as_str().len() + m.m2_url.as_str().len() + m.m3_url.as_str().len()).sum();
+    click_log(
+      "slot-render",
+      &format!(
+        "slot={} key={} shown={} total={} chars={} thumbs_hit={} thumbs_miss={}",
+        slot_i,
+        key,
+        out.len(),
+        total_sorted,
+        total_chars,
+        THUMB_HIT_CNT.load(std::sync::atomic::Ordering::SeqCst),
+        THUMB_MISS_CNT.load(std::sync::atomic::Ordering::SeqCst),
+      ),
+    );
   }
   out
 }
@@ -7263,13 +7427,12 @@ fn refresh_now_inner(ctx: &Arc<AppCtx>) {
       .map(|p| p.to_string_lossy().to_string())
       .unwrap_or_default();
     if app.get_cache_preview_src().as_str() != cp_src.as_str() {
-      app.set_cache_preview_src(SharedString::from(cp_src));
-      let loaded = cache_preview_img_path
-        .as_ref()
-        .filter(|p| p.exists())
-        .and_then(|p| slint::Image::load_from_path(p).ok())
-        .unwrap_or_default();
-      app.set_cache_preview_img(loaded);
+      app.set_cache_preview_src(SharedString::from(cp_src.clone()));
+      // V1.1.19（第 9 项）：预览图不再在主线程整张解码原图 —— 后台解码封顶 1600px。
+      app.set_cache_preview_img(slint::Image::default());
+      if !cp_src.is_empty() && Path::new(&cp_src).is_file() {
+        spawn_preview_image_load(cp_src);
+      }
     }
     app.set_wait_input(SharedString::from(wait_input_s));
     app.set_lang(SharedString::from(if lang_en { "en" } else { "zh" }));
@@ -9165,6 +9328,8 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
   }
   // V1.1.16（第 6 项）：切走会话立刻释放上一会话的气泡缩略图缓存（最多 24 张 × 480px ≈ 数 MB，不再是 200MB）
   release_media_image_cache();
+  // V1.1.19（第 14 项）：切会话回到默认只渲染最新 20 条。
+  ctx.state.lock().unwrap_or_else(|e| e.into_inner()).older_limit.remove(key);
   set_slot_key(ctx, slot, Some(key.to_string()));
   refresh_now(ctx);
   match kind {
@@ -10275,6 +10440,8 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if let Some(ui) = w.upgrade() {
         ui.window().set_minimized(true);
       }
+      // V1.1.19（第 10 项）：标题栏最小化立刻释放缩略图与原图内存缓存（磁盘 thumbs 保留，恢复后瞬间读回）。
+      release_media_image_cache();
     });
   }
   {
@@ -10727,6 +10894,11 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     ui.on_slot_activated(move |slot| {
       let s = slot.clamp(0, 3) as usize;
       let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+      if st.active_slot != s {
+        if let Some(k) = st.slots[s].clone() {
+          st.older_limit.remove(&k);
+        }
+      }
       st.active_slot = s;
       st.stage_cleared = false;
       drop(st);
@@ -11370,7 +11542,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           }
         }
       }
-      if path.is_empty() && real_url.starts_with("inline-doc:") {
+      if path.is_empty() && (real_url.starts_with("inline-doc:") || real_url.starts_with("inline-doc-file:")) {
         if let Some(p) = inline_doc_to_file(&real_url) {
           path = p;
         }
@@ -11378,12 +11550,44 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       let Some(ui) = UI.with(|c| c.borrow().as_ref().and_then(|h| h.ui.upgrade())) else { return };
       let app = ui.global::<App>();
       if !path.is_empty() && Path::new(&path).is_file() {
-        if let Ok(img) = slint::Image::load_from_path(Path::new(&path)) {
-          app.set_lightbox_img(img);
-          app.set_lightbox_name(name);
-          app.set_lightbox_open(true);
-          return;
-        }
+        // V1.1.19（第 9 项）：修复「点图片大窗打不开 + 瞬飙 1.5G」——
+        // ① 先用已有 360px 缩略图零等待立刻弹出大窗；
+        // ② 后台线程异步 decode_scaled_image 最长边封顶 1920px，完成后替换大图；
+        // ③ 绝不再在 UI 线程 slint::Image::load_from_path 整张原图（旧逻辑瞬间吃 1.5GB 且解码失败就不弹窗）。
+        let gen = LIGHTBOX_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        click_log("lightbox-open", &format!("{} edge=1920", Path::new(&path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
+        let thumb = UI.with(|c| c.borrow_mut().as_mut().map(|h| media_image(h, &path))).unwrap_or_default();
+        app.set_lightbox_img(thumb);
+        app.set_lightbox_name(name.clone());
+        app.set_lightbox_open(true);
+        let path_bg = path.clone();
+        std::thread::spawn(move || {
+          let decoded = decode_scaled_image(&path_bg, 1920);
+          if LIGHTBOX_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return;
+          }
+          if let Some(rgba) = decoded {
+            let img = rgba_to_slint(&rgba);
+            drop(rgba);
+            let _ = slint::invoke_from_event_loop(move || {
+              if LIGHTBOX_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return;
+              }
+              UI.with(|c| {
+                if let Some(h) = c.borrow().as_ref() {
+                  if let Some(ui) = h.ui.upgrade() {
+                    let app = ui.global::<App>();
+                    if app.get_lightbox_open() {
+                      app.set_lightbox_img(img);
+                    }
+                  }
+                }
+              });
+            });
+          }
+          trim_working_set();
+        });
+        return;
       }
       // V1.1.14：未缓存时不再只弹死路 toast —— 直接触发下载到本机下载目录，下载完成后即可查看
       if real_url.starts_with("http://") || real_url.starts_with("https://") {
@@ -11426,6 +11630,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
       if let Some(h) = c.borrow().as_ref() {
         if let Some(ui) = h.ui.upgrade() {
           let app = ui.global::<App>();
+          LIGHTBOX_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
           app.set_lightbox_open(false);
           // V1.1.16（第 6 项）：关大图那一刻立刻释放高清原图，不再让原图常驻内存
           app.set_lightbox_img(slint::Image::default());
@@ -11433,6 +11638,8 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         }
       }
     });
+    // V1.1.19（第 9 项）：关闭大窗后立刻归还空闲工作集
+    trim_working_set();
   });
   // ===== V1.1.1 UI-32：协议缓存预览弹窗「保存 / 分享」 =====
   {
@@ -12397,11 +12604,15 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         cached = data_url_image_to_file(&real_url).filter(|p| Path::new(p).is_file());
       }
       let inline_doc_b64: Option<String> = real_url.strip_prefix("inline-doc:").map(|v| v.trim().to_string());
+      let inline_doc_file: Option<String> = real_url
+        .strip_prefix("inline-doc-file:")
+        .map(|v| v.trim().to_string())
+        .filter(|p| Path::new(p).is_file());
       let is_data_url = real_url.starts_with("data:");
       let is_http = real_url.starts_with("http://") || real_url.starts_with("https://");
 
       // 先确认有可下载来源（本地文件 / 内联文档 / data: / http(s)），没有就直接提示，不弹「另存为」
-      if cached.is_none() && inline_doc_b64.is_none() && !is_data_url && !is_http {
+      if cached.is_none() && inline_doc_b64.is_none() && inline_doc_file.is_none() && !is_data_url && !is_http {
         toast_on_ui(&ctx, "该附件暂无可下载的内容");
         refresh_now(&ctx);
         return;
@@ -12423,7 +12634,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         std::fs::write(&target_std, bytes).map_err(|e| e.to_string())
       };
 
-      if let Some(p) = cached.as_deref() {
+      if let Some(p) = cached.as_deref().or(inline_doc_file.as_deref()) {
         match std::fs::copy(p, &target_std) {
           Ok(_) => toast_on_ui(&ctx, &format!("已保存到：{target}")),
           Err(e) => toast_on_ui(&ctx, &format!("保存失败：{e}")),
@@ -12514,31 +12725,55 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
     let ctx = Arc::clone(ctx);
     ui.on_load_older(move |slot| {
       let s_idx = slot.clamp(0, 3) as usize;
-      let (key, owner, cursor) = {
+      let (key, owner, cursor, in_mem_avail, cur_limit): (String, String, usize, usize, usize) = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(key) = st.slots[s_idx].clone() else { return };
         let snap_opt = st.snapshot.clone();
         let Some(snap) = snap_opt else { return };
         let (kind, a, b) = split_slot_key(&key);
-        let owner = match kind {
-          'g' => format!("group:{a}"),
+        let (owner, snap_len) = match kind {
+          'g' => (
+            format!("group:{a}"),
+            snap_group(&snap, &a).and_then(|gr| gr.get("messages")).and_then(Value::as_array).map(|v| v.len()).unwrap_or(0),
+          ),
           'a' => {
-            let topic = snap_direct_chat(&snap, &a, &b).map(|c| jstr(c, "activeTopicId").to_string()).unwrap_or_default();
-            format!("direct:{a}:{b}:{topic}")
+            let c = snap_direct_chat(&snap, &a, &b);
+            let topic = c.map(|c| jstr(c, "activeTopicId").to_string()).unwrap_or_default();
+            (
+              format!("direct:{a}:{b}:{topic}"),
+              c.and_then(|c| c.get("messages")).and_then(Value::as_array).map(|v| v.len()).unwrap_or(0),
+            )
           }
           _ => return,
         };
+        let in_mem_avail = st.older.get(&key).map(|v| v.len()).unwrap_or(0) + snap_len;
+        let cur_limit = st.older_limit.get(&key).copied().unwrap_or(20).max(20);
         let before = st
           .older_cursor
           .get(&key)
           .copied()
           .or_else(|| snap.get("historyStarts").and_then(|h| h.get(&owner)).and_then(Value::as_u64).map(|x| x as usize))
           .unwrap_or(0);
-        if before == 0 || st.older_done.contains(&key) {
+        (key, owner, before, in_mem_avail, cur_limit)
+      };
+      // V1.1.19（第 14 项）：内存里已有更早消息时直接再展开 20 条，不必回后端。
+      if in_mem_avail > cur_limit {
+        let next_limit = (cur_limit + 20).min(in_mem_avail);
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.older_limit.insert(key, next_limit);
+        drop(st);
+        refresh_now(&ctx);
+        return;
+      }
+      if cursor == 0 {
+        return;
+      }
+      {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.older_done.contains(&key) {
           return;
         }
-        (key, owner, before)
-      };
+      }
       let key2 = key.clone();
       run_cmd(&ctx, "load_chat_history", json!({ "owner": owner, "before": cursor }), move |ctx, res| {
         match res {
@@ -12549,6 +12784,9 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
             let mut merged = page.clone();
             merged.append(entry);
             *entry = merged;
+            // 新拉到的一页同样只多展开 20 条
+            let cur = st.older_limit.get(&key2).copied().unwrap_or(20).max(20);
+            st.older_limit.insert(key2.clone(), cur + 20);
             if page.len() < 30 {
               st.older_done.insert(key2.clone());
             }
@@ -15000,33 +15238,70 @@ fn sync_slot_with_window(ctx: &Arc<AppCtx>, s: usize, window_override: Option<u6
   toast(ctx, "已刷新额度与连接状态");
 }
 
-/// V1.1.16（第 11 项）：`↻ ▾` 5 档找回菜单（极简 Apple 风，复用统一 ContextMenu）。
+/// V1.1.19（第 6 项）：右上角 ↻ 同步菜单（大白话分两组，每一项都真实接到后端命令）：
+/// - 从当前网页拉取（手动主动取回，允许补回已清空/已删消息与图片）：立即拉取最新 / 最近 1 / 3 / 7 / 30 天 / 全部；
+/// - 从手机同步（遵守电脑端删除 / 清空，不复活旧记录）：立即同步 / 最近 3 / 7 / 30 天；
+/// - 底部小字：强制覆盖拉取（忽略本地清空记录，带二次确认）。
 fn open_sync_window_menu(ctx: &Arc<AppCtx>, s: usize, x: f32, y: f32) {
-  let mk = |label: &str, mode: &str, sub: &str, checked: bool| MenuItem {
+  let mk = |label: &str, mode: &str, danger: bool| MenuItem {
     label: SharedString::from(label.to_string()),
     value: SharedString::from(format!("syncw:{s}:{mode}")),
     glyph: SharedString::default(),
-    danger: false,
+    danger,
     disabled: false,
-    checked,
+    checked: false,
     color: slint::Color::default(),
-    sub: SharedString::from(sub.to_string()),
+    sub: SharedString::default(),
     separator: false,
     icon: SharedString::default(),
   };
+  let hd = |label: &str| MenuItem {
+    label: SharedString::from(label.to_string()),
+    value: SharedString::default(),
+    glyph: SharedString::default(),
+    danger: false,
+    disabled: true,
+    checked: false,
+    color: slint::Color::default(),
+    sub: SharedString::from("§"),
+    separator: false,
+    icon: SharedString::default(),
+  };
+  let sep = || MenuItem {
+    label: SharedString::default(),
+    value: SharedString::default(),
+    glyph: SharedString::default(),
+    danger: false,
+    disabled: false,
+    checked: false,
+    color: slint::Color::default(),
+    sub: SharedString::default(),
+    separator: true,
+    icon: SharedString::default(),
+  };
   let items = vec![
-    mk("同步新消息（默认）", "new", "跳过已清空 · 72h 内", true),
-    mk("找回最近 1 天", "1", "", false),
-    mk("找回最近 3 天", "3", "", false),
-    mk("找回最近 5 天", "5", "", false),
-    mk("恢复全部（突破 72 小时 · 以远端返回为准）", "all", "", false),
+    hd("从当前网页拉取（手动取回 · 可补回已删）"),
+    mk("立即拉取最新", "web:new", false),
+    mk("最近 1 天", "web:1", false),
+    mk("最近 3 天", "web:3", false),
+    mk("最近 7 天", "web:7", false),
+    mk("最近 30 天", "web:30", false),
+    mk("全部", "web:all", false),
+    sep(),
+    hd("从手机同步（遵守电脑端删除 / 清空）"),
+    mk("立即同步", "phone:now", false),
+    mk("最近 3 天", "phone:3", false),
+    mk("最近 7 天", "phone:7", false),
+    mk("最近 30 天", "phone:30", false),
+    sep(),
+    mk("强制覆盖拉取（忽略本地清空记录）", "force", true),
   ];
   let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   st.menu = MenuState {
     kind: 2,
     x,
     y,
-    title: "同步窗口".to_string(),
+    title: "同步 / 拉取".to_string(),
     items,
     target_key: String::new(),
     msg_id: String::new(),
@@ -15035,18 +15310,75 @@ fn open_sync_window_menu(ctx: &Arc<AppCtx>, s: usize, x: f32, y: f32) {
   };
 }
 
+/// V1.1.19（第 6 项）：「从手机同步」真实后端调用（sync_from_phone_now）。
+fn start_phone_sync(ctx: &Arc<AppCtx>, window_ms: Option<u64>, force: bool) {
+  {
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.phone_sync_busy {
+      drop(st);
+      toast(ctx, "正在从手机同步，请稍候…");
+      return;
+    }
+    st.phone_sync_busy = true;
+  }
+  refresh_now(ctx);
+  toast(ctx, if force { "正在强制覆盖拉取（忽略本地清空记录）…" } else { "正在从手机同步…" });
+  let args = json!({ "window_ms": window_ms, "force": force });
+  run_cmd(ctx, "sync_from_phone_now", args, move |ctx, res| {
+    {
+      ctx.state.lock().unwrap_or_else(|e| e.into_inner()).phone_sync_busy = false;
+    }
+    let text = match res {
+      Ok(v) => v
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("已从手机同步")
+        .chars()
+        .take(160)
+        .collect::<String>(),
+      Err(e) => format!("从手机同步失败：{}", e.chars().take(140).collect::<String>()),
+    };
+    toast(ctx, &text);
+    run_cmd_snapshot(ctx, "get_manager_state", json!({}));
+    refresh_now(ctx);
+  });
+}
+
 fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
-  // V1.1.16（第 11 项）：↻ ▾ 找回菜单 —— syncw:<slot>:<new|1|3|5|all>
+  // V1.1.19（第 6 项）：↻ 同步菜单 —— syncw:<slot>:web:<new|1|3|7|30|all> / phone:<now|3|7|30> / force
   if let Some(rest) = value.strip_prefix("syncw:") {
     let mut parts = rest.splitn(2, ':');
     let s = parts.next().and_then(|x| x.parse::<usize>().ok()).unwrap_or(0).min(3);
-    let mode = parts.next().unwrap_or("new");
-    let window_override: Option<u64> = match mode {
+    let mode = parts.next().unwrap_or("web:new");
+    if mode == "force" {
+      open_confirm(
+        ctx,
+        "强制覆盖拉取",
+        "将忽略电脑端已清空 / 已删除的记录，重新从当前网页拉取全部消息，并从手机同步合并（已清理的图片也可能被重新下载）。确定继续？",
+        "强制拉取",
+        true,
+        DlgAction::SyncForcePull(s),
+      );
+      return;
+    }
+    if let Some(phone_mode) = mode.strip_prefix("phone:") {
+      let window_ms: Option<u64> = match phone_mode {
+        "3" => Some(3 * 24 * 3600 * 1000),
+        "7" => Some(7 * 24 * 3600 * 1000),
+        "30" => Some(30 * 24 * 3600 * 1000),
+        _ => None,
+      };
+      start_phone_sync(ctx, window_ms, false);
+      return;
+    }
+    let web_mode = mode.strip_prefix("web:").unwrap_or("new");
+    let window_override: Option<u64> = match web_mode {
       "1" => Some(24u64 * 3600 * 1000),
       "3" => Some(3 * 24 * 3600 * 1000),
-      "5" => Some(5 * 24 * 3600 * 1000),
+      "7" => Some(7 * 24 * 3600 * 1000),
+      "30" => Some(30 * 24 * 3600 * 1000),
       "all" => Some(0),
-      _ => None,
+      _ => Some(3 * 24 * 3600 * 1000), // 立即拉取最新：手动补拉最近 3 天（允许补回已删 / 已清空）
     };
     sync_slot_with_window(ctx, s, window_override);
     return;
@@ -16309,6 +16641,23 @@ fn handle_dlg_ok(ctx: &Arc<AppCtx>, input: &str) {
       close_dlg(ctx);
       run_cmd_snapshot(ctx, "clear_group_messages", json!({ "group_id": gid }));
     }
+    DlgAction::SyncForcePull(slot) => {
+      close_dlg(ctx);
+      let key = ctx
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .slots
+        .get(slot)
+        .cloned()
+        .flatten()
+        .unwrap_or_default();
+      let (kind, _, _) = split_slot_key(&key);
+      if kind == 'a' || kind == 'g' || kind == 'm' {
+        sync_slot_with_window(ctx, slot, Some(0));
+      }
+      start_phone_sync(ctx, None, true);
+    }
     DlgAction::DirectClear(pid, uuid) => {
       close_dlg(ctx);
       if pid == "cue" {
@@ -16823,6 +17172,7 @@ fn open_media_cache_preview(ctx: &Arc<AppCtx>, filename: &str) {
 
 /// V1.1.16（第 6 项）：关闭「协议缓存管理」/ 预览弹窗时，立刻释放列表缩略图与原图预览所占内存。
 fn release_cache_modal_caches(ctx: &Arc<AppCtx>) {
+  PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
   {
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.cache_files.clear();
@@ -16854,6 +17204,7 @@ fn close_dlg(ctx: &Arc<AppCtx>) {
   let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
   let release_cache = st.dlg.kind == 9 || st.dlg.kind == 14;
   if st.dlg.kind == 9 {
+    PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // 关闭预览弹窗时释放内存里的预览文本 / 图片
     st.cache_preview_text.clear();
     st.cache_preview_img_path = None;
