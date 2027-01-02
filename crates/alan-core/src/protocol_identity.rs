@@ -248,8 +248,12 @@ fn cached_or_derive(kind: &str, account_uuid: &str, fp_seed: u32) -> String {
     persist_id_entry(&key, fp_seed, &id);
   }
   if let Ok(mut guard) = cache.lock() {
-    if guard.len() > 4096 {
-      guard.clear();
+    // V1.1.22（第 3 项）：内存缓存封顶 ≤ 1000 条，超限先淘汰一半旧项（长期运行不缓慢上涨）
+    if guard.len() >= 1000 && !guard.contains_key(&cache_key) {
+      let victims: Vec<String> = guard.keys().take(500).cloned().collect();
+      for k in victims {
+        guard.remove(&k);
+      }
     }
     guard.insert(cache_key, id.clone());
   }

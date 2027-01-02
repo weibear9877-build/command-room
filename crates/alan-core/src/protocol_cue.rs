@@ -2196,6 +2196,63 @@ pub async fn rename_cue_agent_group(
   }
 }
 
+/// V1.1.22（第 8 项）：按 sessionUid 生成标准 Cue 会话 thread_url。
+pub fn thread_url_for_session_uid(session_uid: &str) -> String {
+  format!("{CUE_WEB_ORIGIN}/chat/{}", session_uid.trim())
+}
+
+/// V1.1.22（第 8 项）：从绑定的 thread_url 严格提取 sessionUid —— 只认明确绑定，绝不猜。
+pub fn strict_session_uid_from_thread(bound_thread_url: Option<&str>) -> Option<String> {
+  bound_thread_url
+    .and_then(extract_session_uid_from_url)
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
+/// V1.1.22（第 8 项）：严格解析会话 —— 只认绑定 thread_url 中明确给出的 sessionUid，没有就失败；
+/// 绝不回退 ListAgentsV2 去猜一个「首选 Agent 会话」（那会把群聊成员的发/拉都落到账号主 1v1 会话上，导致 Cue 单聊 ↔ 群聊串台）。
+async fn resolve_session_uid_strict(bound_thread_url: Option<&str>) -> ProtocolOutcome<(String, String)> {
+  if let Some(uid) = strict_session_uid_from_thread(bound_thread_url) {
+    return ProtocolOutcome::Ok((uid.clone(), thread_url_for_session_uid(&uid)));
+  }
+  ProtocolOutcome::FallbackWebView(
+    "Cue 会话未绑定（缺少明确的 sessionUid 绑定，已拒绝兜底猜会话，防单聊/群聊串台）".to_string(),
+  )
+}
+
+/// V1.1.22（第 8 项）：检查一帧 Socket.IO 载荷里是否带了「别的会话」的 session 标识（顶层 sessionId 之外的嵌套字段兜底）。
+/// 返回 Some(foreign_sid) 表示该帧属于其他会话，必须整帧丢弃。
+fn foreign_session_id_in_payload(payload: &Value, target_session_uid: &str) -> Option<String> {
+  const KEYS: [&str; 6] = ["sessionId", "sessionUid", "session_uid", "session_id", "conversationId", "conversation_id"];
+  let check_obj = |obj: &serde_json::Map<String, Value>| -> Option<String> {
+    for k in KEYS {
+      if let Some(v) = obj.get(k).and_then(|x| x.as_str()) {
+        let sid = v.trim();
+        if !sid.is_empty() && sid != target_session_uid {
+          return Some(sid.to_string());
+        }
+      }
+    }
+    None
+  };
+  if let Some(obj) = payload.as_object() {
+    if let Some(hit) = check_obj(obj) {
+      return Some(hit);
+    }
+    if let Some(ev) = obj.get("event").and_then(|v| v.as_object()) {
+      if let Some(hit) = check_obj(ev) {
+        return Some(hit);
+      }
+      if let Some(msg) = ev.get("message").and_then(|v| v.as_object()) {
+        if let Some(hit) = check_obj(msg) {
+          return Some(hit);
+        }
+      }
+    }
+  }
+  None
+}
+
 async fn resolve_session_uid(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
@@ -4649,13 +4706,13 @@ pub async fn fetch_session_messages(
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let (session_uid, thread_url) =
-    match resolve_session_uid(&client, proxy_url, cookie_header, token.as_deref(), bound_thread_url).await {
-      ProtocolOutcome::Ok(pair) => pair,
-      ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
-      ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
-      ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
-    };
+  // V1.1.22（第 8 项）：拉取会话消息一律严格按明确绑定的 sessionUid（绝不兜底猜主 1v1 会话）
+  let (session_uid, thread_url) = match resolve_session_uid_strict(bound_thread_url).await {
+    ProtocolOutcome::Ok(pair) => pair,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
 
   let mut last_err = None;
   let mut empty_ok: Option<(String, String, Vec<CueRemoteMessage>, Option<String>)> = None;
@@ -4855,13 +4912,16 @@ pub async fn run_cue_session_listener(
     Err(e) => return CueListenerOutcome::Disconnected(e),
   };
 
-  let (session_uid, thread_url) =
-    match resolve_session_uid(&client, proxy_url, cookie_header, token.as_deref(), bound_thread_url).await {
-      ProtocolOutcome::Ok(pair) => pair,
-      ProtocolOutcome::NeedsAuth(m) => return CueListenerOutcome::NeedsAuth(m),
-      ProtocolOutcome::FallbackWebView(m) => return CueListenerOutcome::Disconnected(m),
-      ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
-    };
+  // V1.1.22（第 8 项）：实时监听只订阅明确绑定的 sessionUid（绝不兜底猜会话）
+  let (session_uid, thread_url) = match resolve_session_uid_strict(bound_thread_url).await {
+    ProtocolOutcome::Ok(pair) => pair,
+    ProtocolOutcome::NeedsAuth(m) => return CueListenerOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => {
+      crate::observability::log_event("WARN", "cue", &format!("Cue 实时监听拒绝启动：{m}"));
+      return CueListenerOutcome::Stopped;
+    }
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
 
   let mut ws = match open_cue_socketio_ws(
     proxy_url,
@@ -4922,6 +4982,15 @@ pub async fn run_cue_session_listener(
                 if !sid.is_empty() && sid != session_uid {
                   continue;
                 }
+              }
+              // V1.1.22（第 8 项）：顶层 sessionId 之外再查嵌套 session 字段；只要出现非本会话的 session 标识整帧丢弃
+              if let Some(other) = foreign_session_id_in_payload(&payload, &session_uid) {
+                crate::observability::log_event(
+                  "WARN",
+                  "cue",
+                  &format!("Cue 实时推送：丢弃其他会话的帧（目标={session_uid} 帧内={other}）"),
+                );
+                continue;
               }
               if let Some(ev) = payload.get("event").and_then(|v| v.as_object()) {
                 if ev.get("type").and_then(|v| v.as_str()) == Some("chatDelta") {

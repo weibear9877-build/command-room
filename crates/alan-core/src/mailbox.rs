@@ -3980,11 +3980,98 @@ fn owa_api_request(
   req
 }
 
+/// V1.1.22（第 2 项）：把连接层错误的底层原因链完整打出来 —— 区分 timeout / TLS / connect / reset / closed / DNS / proxy，
+/// 绝不再只留一句笼统的 `error sending request for url (...)`。
+fn describe_net_error(e: &reqwest::Error) -> String {
+  use std::error::Error as _;
+  let mut causes: Vec<String> = Vec::new();
+  let mut cur = e.source();
+  while let Some(src) = cur {
+    let s = src.to_string();
+    if !s.is_empty() && s != e.to_string() && causes.last().map(|p| p != &s).unwrap_or(true) {
+      causes.push(s);
+    }
+    cur = src.source();
+  }
+  let chain = causes.join(" <- ");
+  let dbg: String = format!("{e:?}").chars().take(480).collect();
+  let low = format!("{e} {chain} {dbg}").to_ascii_lowercase();
+  let mut kinds: Vec<&str> = Vec::new();
+  if e.is_timeout() || low.contains("timed out") || low.contains("timeout") {
+    kinds.push("timeout");
+  }
+  if low.contains("tls") || low.contains("ssl") || low.contains("certificate") || low.contains("handshake") {
+    kinds.push("tls");
+  }
+  if low.contains("dns") || low.contains("lookup") || low.contains("resolve") {
+    kinds.push("dns");
+  }
+  if low.contains("reset by peer")
+    || low.contains("forcibly closed")
+    || low.contains("os error 10054")
+    || low.contains("unexpected eof")
+    || low.contains("os error 104")
+  {
+    kinds.push("reset");
+  }
+  if low.contains("connection closed") || low.contains("channel closed") || low.contains("incomplete message") {
+    kinds.push("closed");
+  }
+  if e.is_connect() || low.contains("connection refused") || low.contains("os error 10061") || low.contains("os error 111") {
+    kinds.push("connect");
+  }
+  if low.contains("proxy") || low.contains("socks") {
+    kinds.push("proxy");
+  }
+  if kinds.is_empty() {
+    kinds.push(if e.is_connect() {
+      "connect"
+    } else if e.is_timeout() {
+      "timeout"
+    } else {
+      "network"
+    });
+  }
+  let kind = kinds.join("+");
+  if chain.is_empty() {
+    format!("{kind}: {e} [{dbg}]")
+  } else {
+    format!("{kind}: {e} <- {chain} [{dbg}]")
+  }
+}
+
+/// V1.1.22（第 2 项）：是否为网络 / 连接层错误（owa_send 统一带「网络请求失败」标记；HTTP 401/403 等登录态错误不走这里）。
+fn is_network_layer_error(err: &str) -> bool {
+  err.contains("网络请求失败")
+}
+
+/// V1.1.22（第 2 项）：是否「登录态真过期 / 被拒」类错误（跳转登录页、HTTP 401/403/440、要求重新登录、Cookie 失效/未登录）——
+/// 这类错误即使后台轮询也要写 last_error 显示红条提醒用户重新登录。
+pub fn is_login_expired_error(err: &str) -> bool {
+  let e = err.to_ascii_lowercase();
+  err.contains("登录态已过期")
+    || err.contains("登录态可能已失效")
+    || err.contains("重新登录")
+    || err.contains("登录页")
+    || err.contains("尚未在指纹浏览器中登录")
+    || err.contains("缺少 Cookie")
+    || err.contains("缺少有效 X-OWA-CANARY")
+    || err.contains("登录已失效")
+    || e.contains("http 401")
+    || e.contains("http 403")
+    || e.contains("http 440")
+    || e.contains("unauthorized")
+    || e.contains("invalid_grant")
+    || e.contains("interaction_required")
+    || e.contains("aadsts")
+}
+
 async fn owa_send(
   req: reqwest::RequestBuilder,
   stage: &str,
 ) -> Result<OwaResponse, String> {
   // V1.1.17（第 14 项）：临时网络抖动（连接中断 / 超时 / error sending request for url）自动静默重试 1 次
+  // V1.1.22（第 2 项）：错误文本带底层原因链 + 分类（timeout / TLS / connect / reset / closed / DNS / proxy）
   let retry_req = req.try_clone();
   let resp = match req.send().await {
     Ok(r) => r,
@@ -3993,14 +4080,14 @@ async fn owa_send(
       let transient = e.is_connect() || e.is_timeout() || msg.contains("error sending request for url") || msg.contains("connection closed") || msg.contains("reset by peer");
       if transient {
         if let Some(r2) = retry_req {
-          crate::observability::log_event("INFO", "mail", &format!("{stage} 网络抖动，静默重试 1 次"));
+          crate::observability::log_event("INFO", "mail", &format!("{stage} 网络抖动，静默重试 1 次（{}）", describe_net_error(&e)));
           tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-          r2.send().await.map_err(|e2| format!("{stage} 请求失败：{e2}"))?
+          r2.send().await.map_err(|e2| format!("{stage} 网络请求失败：{}", describe_net_error(&e2)))?
         } else {
-          return Err(format!("{stage} 请求失败：{e}"));
+          return Err(format!("{stage} 网络请求失败：{}", describe_net_error(&e)));
         }
       } else {
-        return Err(format!("{stage} 请求失败：{e}"));
+        return Err(format!("{stage} 网络请求失败：{}", describe_net_error(&e)));
       }
     }
   };
@@ -4154,14 +4241,36 @@ async fn owa_get_absorb(
   let mut last: Option<OwaResponse> = None;
   for _hop in 0..8 {
     let cookie = session.cookie_for(&current);
-    let req = web_request(client, reqwest::Method::GET, &current, &cookie)
-      .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-      .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-      .header("Upgrade-Insecure-Requests", "1")
-      .header("Sec-Fetch-Dest", "document")
-      .header("Sec-Fetch-Mode", "navigate")
-      .header("Sec-Fetch-Site", "none");
-    let resp = owa_send(req, stage).await?;
+    // V1.1.22（第 2 项）：GET /mail/0/ 等 OWA 预热入口遇到网络 / 连接层错误（非 HTTP 401/403）时，
+    // 自动退避 400ms 后换一份全新请求重试 1 次
+    let mut resp_opt: Option<OwaResponse> = None;
+    for attempt in 0..2u8 {
+      let req = web_request(client, reqwest::Method::GET, &current, &cookie)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("Upgrade-Insecure-Requests", "1")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", "none");
+      match owa_send(req, stage).await {
+        Ok(r) => {
+          resp_opt = Some(r);
+          break;
+        }
+        Err(e) if attempt == 0 && is_network_layer_error(&e) => {
+          crate::observability::log_event(
+            "WARN",
+            "mail",
+            &format!("{stage} 连接层失败，退避 400ms 后换新请求重试 1 次：{e}"),
+          );
+          tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        Err(e) => return Err(e),
+      }
+    }
+    let Some(resp) = resp_opt else {
+      return Err(format!("{stage} 网络请求失败：重试后仍无响应"));
+    };
     let _src = absorb_owa_response(session, &resp);
     // 页面里的 canary 也尽量找（只有没有响应头/ cookie canary 时才用）
     if session.canary.is_empty() {
@@ -5196,19 +5305,40 @@ pub fn is_transient_startup_error(err: &str) -> bool {
     || (e.contains("sing-box") && (e.contains("端口") || e.contains("port") || e.contains("proxy")))
 }
 
-/// 刷新收件箱：拉取最新邮件并更新本地缓存；返回 summaries（最新在前）与本次新增的邮件。
+/// 刷新收件箱（兼容旧调用）：`only_new=true` 视作后台轮询。
 pub async fn fetch_inbox(id: &str, only_new: bool) -> Result<FetchOutcome, String> {
+  fetch_inbox_with_mode(id, only_new, only_new).await
+}
+
+/// V1.1.22（第 2 项）：刷新收件箱（带刷新模式）。
+/// `background=true` 表示后台自动轮询 / 页面预热：在该邮箱本地已有已加载邮件摘要时，
+/// 瞬断（非登录态过期）只记日志、不写 last_error（绝不把已有邮件列表盖成大红异常条）；
+/// 手动点刷新（background=false）真失败，或登录态真过期（跳转登录页 / HTTP 401/403/440 / 需重新登录）才写红条。
+pub async fn fetch_inbox_with_mode(id: &str, only_new: bool, background: bool) -> Result<FetchOutcome, String> {
   let acc = find_account(id).ok_or_else(|| "邮箱账号不存在".to_string())?;
   let before: std::collections::HashSet<u32> = load_cache(id).iter().map(|m| m.uid).collect();
   let list = match fetch_summaries(&acc, only_new && !before.is_empty()).await {
     Ok(l) => l,
     Err(err) => {
       // V1.1.17（第 14 项）：启动期 sing-box / 代理端口尚未就绪属于临时状态，不写入账号报错（不弹红条）
-      if !is_transient_startup_error(&err) {
+      // V1.1.22（第 2 项）：已有本地邮件摘要时，后台自动轮询 / 预热瞬断只记日志不盖红条；登录态真过期照常红条
+      let login_expired = is_login_expired_error(&err);
+      let transient_startup = is_transient_startup_error(&err);
+      let suppress_red_bar = transient_startup || (!login_expired && background && !before.is_empty());
+      if !suppress_red_bar {
         update_account(id, |a| {
           a.last_error = err.clone();
         });
       }
+      crate::observability::log_event(
+        if suppress_red_bar { "WARN" } else { "ERROR" },
+        "mail",
+        &format!(
+          "刷新收件箱失败（{id}，background={background}，本地已有摘要={}，登录态过期={login_expired}，{}）：{err}",
+          !before.is_empty(),
+          if suppress_red_bar { "不盖红条只记日志" } else { "写入 last_error 显示红条" }
+        ),
+      );
       return Err(err);
     }
   };

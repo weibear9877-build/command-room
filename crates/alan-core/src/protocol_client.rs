@@ -417,8 +417,14 @@ pub fn build_protocol_http_client(
 
   let built = build_fresh_protocol_http_client(Some(upstream), timeout_secs)?;
   if let Ok(mut guard) = cache.lock() {
-    if guard.len() > 32 {
-      guard.clear();
+    // V1.1.22（第 3 项）：同一出站代理（同一账号出口）只保留最新一份连接池，插入新 (key,new_hash) 时淘汰旧的 (key,old_hash)
+    guard.retain(|(k, _), _| k != &cache_key.0);
+    // 整体封顶 ≤ 64 条：超限先淘汰一半旧项，绝不无限增长
+    if guard.len() >= 64 {
+      let victims: Vec<(String, u64)> = guard.keys().take(32).cloned().collect();
+      for key in victims {
+        guard.remove(&key);
+      }
     }
     guard.insert(cache_key, built.clone());
   }
