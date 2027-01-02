@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   windows-slint:
-    name: Windows x64 · Alan Slint V1.1.19 (NSIS installer)
+    name: Windows x64 · Alan Slint V1.1.20 (NSIS installer)
     runs-on: windows-2025
     timeout-minutes: 70
     steps:
@@ -73,7 +73,7 @@ jobs:
           fi
           ls -la out
 
-      - name: Package NSIS installer (Alan_Slint_V1.1.19_x64-setup.exe)
+      - name: Package NSIS installer (Alan_Slint_V1.1.20_x64-setup.exe)
         shell: bash
         run: |
           set -euo pipefail
@@ -140,18 +140,18 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: windows-x64-slint
-          path: out/Alan_Slint_V1.1.19_x64-setup.exe
+          path: out/Alan_Slint_V1.1.20_x64-setup.exe
           if-no-files-found: error
           retention-days: 14
 
-      # V1.1.19：安装包 >30MB 的浏览器下载上限 —— 把同一个安装包按字节切成 3 段（各约 12MB）分别做 artifact，
-      # 下载后按顺序拼接即与 out/Alan_Slint_V1.1.19_x64-setup.exe 逐字节相同（sha256 可校验）。
+      # V1.1.20：安装包 >30MB 的浏览器下载上限 —— 把同一个安装包按字节切成 3 段（各约 12MB）分别做 artifact，
+      # 下载后按顺序拼接即与 out/Alan_Slint_V1.1.20_x64-setup.exe 逐字节相同（sha256 可校验）。
       - name: Split installer into delivery parts (3 x ~12MB)
         shell: bash
         run: |
           python - <<'PY'
           import os
-          p = "out/Alan_Slint_V1.1.19_x64-setup.exe"
+          p = "out/Alan_Slint_V1.1.20_x64-setup.exe"
           data = open(p, "rb").read()
           n = 3
           size = (len(data) + n - 1) // n
@@ -166,7 +166,7 @@ jobs:
       - name: Upload installer part 1
         uses: actions/upload-artifact@v7
         with:
-          name: slint-v1119-part1
+          name: slint-v1120-part1
           path: out/parts/part1.bin
           if-no-files-found: error
           retention-days: 14
@@ -174,7 +174,7 @@ jobs:
       - name: Upload installer part 2
         uses: actions/upload-artifact@v7
         with:
-          name: slint-v1119-part2
+          name: slint-v1120-part2
           path: out/parts/part2.bin
           if-no-files-found: error
           retention-days: 14
@@ -182,7 +182,7 @@ jobs:
       - name: Upload installer part 3
         uses: actions/upload-artifact@v7
         with:
-          name: slint-v1119-part3
+          name: slint-v1120-part3
           path: out/parts/part3.bin
           if-no-files-found: error
           retention-days: 14
@@ -195,7 +195,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "slint-v1114-delivery" "out/Alan_Slint_V1.1.19_x64-setup.exe" \
+          gh release create "slint-v1114-delivery" "out/Alan_Slint_V1.1.20_x64-setup.exe" \
             --draft \
-            --title "Alan Slint V1.1.19 delivery (temporary)" \
+            --title "Alan Slint V1.1.20 delivery (temporary)" \
             --notes "临时交付草稿：仅用于下载校验与云盘归档，完成后删除。"
