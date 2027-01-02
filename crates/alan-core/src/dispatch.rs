@@ -70,7 +70,7 @@ fn finish<T: serde::Serialize, E: std::fmt::Display>(
 }
 
 /// 命令总数（与蓝图附录 B / 旧版 `generate_handler!` 的 228 条一致）。
-pub const COMMAND_COUNT: usize = 244;
+pub const COMMAND_COUNT: usize = 245;
 
 /// 228 条命令名清单（便于静态核对）。
 pub const COMMAND_NAMES: &[&str] = &[
@@ -254,6 +254,7 @@ pub const COMMAND_NAMES: &[&str] = &[
   "cf_sync_start",
   "cf_sync_stop",
   "cf_sync_sync_now",
+  "sync_from_phone_now",
   "cf_sync_clear_room",
   "cf_sync_set_content",
   "cf_sync_room_meta",
@@ -1811,6 +1812,14 @@ async fn dispatch_chunk_5(cmd: &str, __args: &serde_json::Value) -> Result<serde
     let webview = tauri::Webview::new("manager");
       finish(super::cf_sync_sync_now(app, mgr, webview).await)
     }
+    "sync_from_phone_now" => {
+    let app: tauri::AppHandle = app_handle.clone();
+    let mgr = app_handle.state::<Arc<SessionManager>>();
+    let webview = tauri::Webview::new("manager");
+    let window_ms: Option<u64> = take_opt::<u64>(&__args, "window_ms")?;
+    let force: Option<bool> = take_opt::<bool>(&__args, "force")?;
+      finish(super::sync_from_phone_now(app, mgr, webview, window_ms, force).await)
+    }
     "cf_sync_clear_room" => {
     let app: tauri::AppHandle = app_handle.clone();
     let mgr = app_handle.state::<Arc<SessionManager>>();
@@ -2258,9 +2267,9 @@ pub const CHUNK_RANGES: &[(usize, usize)] = &[
   (70, 98),   // dispatch_chunk_2 · 29 条
   (99, 127),  // dispatch_chunk_3 · 29 条
   (128, 156), // dispatch_chunk_4 · 29 条
-  (157, 185), // dispatch_chunk_5 · 29 条
-  (186, 214), // dispatch_chunk_6 · 29 条
-  (215, 243), // dispatch_chunk_7 · 29 条
+  (157, 186), // dispatch_chunk_5 · 30 条（含 V1.1.19 sync_from_phone_now）
+  (187, 215), // dispatch_chunk_6 · 29 条
+  (216, 244), // dispatch_chunk_7 · 29 条
 ];
 
 /// 命令名 → 分片编号（0..=7）；不在 COMMAND_NAMES 或不在任何区间时返回 None。
@@ -2320,7 +2329,7 @@ mod tests {
       hit[c] += 1;
     }
     assert!(seen.iter().all(|&x| x), "存在未覆盖的索引");
-    assert_eq!(hit, vec![41, 29, 29, 29, 29, 29, 29, 29]);
+    assert_eq!(hit, vec![41, 29, 29, 29, 29, 30, 29, 29]);
     assert_eq!(hit.iter().sum::<usize>(), COMMAND_COUNT);
   }
 

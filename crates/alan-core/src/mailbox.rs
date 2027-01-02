@@ -1621,116 +1621,252 @@ fn mojibake_char_to_byte(c: char) -> Option<u8> {
   })
 }
 
-/// V1.1.18（C9）：当前字节串是否仍是某个合法 UTF-8 串的前缀（末尾可以是未完成的多字节字符）。
-fn utf8_prefix_ok(buf: &[u8]) -> bool {
-  match std::str::from_utf8(buf) {
-    Ok(_) => true,
-    Err(e) => e.error_len().is_none(),
+/// V1.1.19（第 1 项）：常用汉字频次表（前 ~700 高频字，按频次降序）。
+/// 仅用于「乱码片段里被规范成空格的 UTF-8 续字节」在多个合法候选之间做最优选择。
+const MOJIBAKE_COMMON: &str = "的一是了我不人在他有这个上们来到时大地为子中你说生国年着就那和要她出也得里后自以会家可下而过天去能对小多然于心学么之都好看起发当没成只如事把还用第样道想作种开美总从无情己面最女但现前些所同日手又行意动方期它头经长儿回位分爱老因很给名法间斯知世什两次使身者被高已亲其进此话常与活正感见明问力理尔点文几定本公特做外孩相西果走将月十实向声车全信重三机工物气每并别真打太新比才便夫再书部水像眼等体却加电主界门利海受听表德少克代员许先口由死安写性马光白或住难望教命花结乐色更拉东神记处让母父应直字场平报友关放至张认接告入笑内英军候民岁往何度山觉路带万男边风解叫任金快原吃妈变通师立象数四失满战远格士音轻目条呢病始达深完今提求清王化空业思切怎非找片罗钱吗语元喜曾离飞科言干流欢约各即指合反题必该论交终林请医晚制球决传画保读运及则房早院量苦火布品近坐产答星精视五连司巴奇管类未朋且婚台夜青北队久乎越观落尽形影红爸百令周吧识步希亚术留市半热送兴造谈容极随演收首根讲整式取照办强石古华拿计您装似足双妻尼转诉米称丽客南领节衣站黑刻统断福城故历惊脸选包紧争另建维绝树系伤示愿持千史谁准联妇纪基买志静阿诗独复痛消社算义竟确酒需单治卡幸兰念举仅钟怕共毛句息功官待究跟穿室易游程号居考突皮哪费倒价图具刚脑永歌响商礼细黄块脚味灵改据般破引食仍存众注笔甚某按宽露呀";
+/// V1.1.19（第 1 项）：常见双字词（用于局部乱码片段的最优候选打分，弱先验，不影响纯英文与正常中文）。
+const MOJIBAKE_WORDS: &str = "发自 自我 我的 你好 您好 谢谢 感谢 收到 回复 邮件 验证码 登录 账号 密码 截图 图片 文件 下载 上传 发送 消息 明天 今天 昨天 时间 可以 没有 什么 怎么 为什么 这个 那个 我们 你们 他们 自己 已经 还是 但是 因为 所以 如果 现在 可能 需要 问题 工作 项目 公司 客户 合同 协议 付款 转账 金额 发票 订单 快递 地址 电话 联系 确认 完成 好的 稍等 马上 正在 处理 一会 辛苦 麻烦 一个 一下 这样 那样 时候 知道 觉得 主题 发件人 收件箱 发件箱 来自 是的 不是 就是 还有 以及 关于 应该 必须 进行 通过 使用 发现 出现 开始 结束 继续 支持 版本 更新";
+
+fn mojibake_char_score(c: char) -> f32 {
+  let cp = c as u32;
+  if cp < 0x80 {
+    return if c == ' ' { 0.4 } else { 0.3 };
+  }
+  if let Some(rank) = MOJIBAKE_COMMON.chars().position(|x| x == c) {
+    return 10.0 - (rank as f32) / 80.0;
+  }
+  if (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp) {
+    return 1.0;
+  }
+  if (0x80..=0x9F).contains(&cp) {
+    return -30.0;
+  }
+  if cp == 0xA0 {
+    return -5.0;
+  }
+  if (0x3000..=0x303F).contains(&cp) || (0xFF00..=0xFFEF).contains(&cp) {
+    return 2.5;
+  }
+  if (0x2000..=0x206F).contains(&cp) {
+    return 1.5;
+  }
+  0.5
+}
+
+fn mojibake_word_bonus(prev: char, cur: char) -> f32 {
+  if prev == '\0' || prev == ' ' || cur == ' ' || cur == '\0' {
+    return 0.0;
+  }
+  let mut buf = [0u8; 8];
+  let mut n = 0usize;
+  for ch in [prev, cur] {
+    let mut tmp = [0u8; 4];
+    let enc = ch.encode_utf8(&mut tmp).as_bytes();
+    if n + enc.len() > buf.len() {
+      return 0.0;
+    }
+    buf[n..n + enc.len()].copy_from_slice(enc);
+    n += enc.len();
+  }
+  let Ok(pair) = std::str::from_utf8(&buf[..n]) else {
+    return 0.0;
+  };
+  if MOJIBAKE_WORDS.contains(pair) {
+    4.0
+  } else {
+    0.0
   }
 }
 
-/// V1.1.18（C9）：NBSP / 空格替代修复 —— UTF-8 多字节里的 0xA0 常被邮箱/网页规范成普通空格 (0x20)，
-/// 在 UTF-8 等待续字节的位置上把空格尝试还原为 0xA0 或删除（小范围 DFS，优先较早到达合法结果）。
-fn repair_space_loss(units: &[(u8, bool)]) -> Option<String> {
-  fn rec(units: &[(u8, bool)], i: usize, buf: &mut Vec<u8>, out: &mut Option<String>) {
-    if out.is_some() {
-      return;
-    }
-    if i == units.len() {
-      if let Ok(t) = std::str::from_utf8(buf) {
-        if !t.is_ascii() && t.chars().any(|c| (c as u32) >= 0x800) {
-          *out = Some(t.to_string());
-        }
-      }
-      return;
-    }
-    let (b, is_space) = units[i];
-    if is_space {
-      for cand in [0xA0u8, 0x20u8] {
-        buf.push(cand);
-        if utf8_prefix_ok(buf) {
-          rec(units, i + 1, buf, out);
-        }
-        buf.pop();
-        if out.is_some() {
-          return;
-        }
-      }
-      // 删除这个空格（有些渠道直接把不可映射字节丢掉）
-      if utf8_prefix_ok(buf) {
-        rec(units, i + 1, buf, out);
-      }
+/// V1.1.19（第 1 项）：局部连续乱码片段（span）修复 —— 只切出含可疑字节（U+0080..U+00FF / CP1252 特殊映射字符）
+/// 及其间/尾部空格的小段逐段还原；正常 ASCII 英文单词之间的空格原样保留，绝不再对整封邮件做 repair_space_loss。
+/// 片段内部：空格既可能是真实空格（片段尾部），也可能是被邮箱/网页规范成空格的 UTF-8 续字节（0x80..0x9F 或 0xA0），
+/// 用逐拍动态规划在全部合法 UTF-8 组合里按常用字/常见词打分选最优（候选数量有上限，绝不爆内存）。
+fn decode_mojibake_span(span: &str) -> Option<String> {
+  // 先试直接按字节拼回（latin-1 / C1 / CP1252 已还原、或 NBSP=0xA0 完整的情况）
+  let mut direct: Vec<u8> = Vec::with_capacity(span.len());
+  let mut ok_direct = true;
+  for c in span.chars() {
+    if c == ' ' {
+      direct.push(0x20);
+    } else if let Some(b) = mojibake_char_to_byte(c) {
+      direct.push(b);
     } else {
-      buf.push(b);
-      if utf8_prefix_ok(buf) {
-        rec(units, i + 1, buf, out);
-      }
-      buf.pop();
+      ok_direct = false;
+      break;
     }
   }
-  let space_count = units.iter().filter(|(_, s)| *s).count();
-  if space_count > 12 {
-    // 空格太多时不做组合搜索，只试「全部→NBSP」与「全部删除」两种
-    for mode in [1u8, 2u8] {
-      let mut buf: Vec<u8> = Vec::with_capacity(units.len());
-      for &(b, is_space) in units {
-        if is_space {
-          if mode == 1 {
-            buf.push(0xA0);
-          }
-        } else {
-          buf.push(b);
-        }
-      }
-      if let Ok(t) = std::str::from_utf8(&buf) {
-        if !t.is_ascii() && t.chars().any(|c| (c as u32) >= 0x800) {
-          return Some(t.to_string());
-        }
+  if ok_direct {
+    if let Ok(t) = std::str::from_utf8(&direct) {
+      if t != span && t.chars().any(|c| (c as u32) >= 0x80) {
+        return Some(t.to_string());
       }
     }
+  }
+  let units: Vec<(u8, bool)> = span
+    .chars()
+    .map(|c| {
+      if c == ' ' {
+        (0x20u8, true)
+      } else {
+        (mojibake_char_to_byte(c).unwrap_or(0x20), false)
+      }
+    })
+    .collect();
+  if units.len() > 96 || units.iter().filter(|(_, sp)| *sp).count() > 40 {
     return None;
   }
-  let mut out: Option<String> = None;
-  let mut buf: Vec<u8> = Vec::with_capacity(units.len());
-  rec(units, 0, &mut buf, &mut out);
-  out
+
+  // 状态：Ready(prev) / Mid(need, len, pend, prev) → (score, text)
+  #[derive(Clone, PartialEq, Eq, Hash)]
+  enum Mk {
+    Ready(char),
+    Mid(u8, u8, u32, char),
+  }
+  let mut states: std::collections::HashMap<Mk, (f32, String)> = std::collections::HashMap::new();
+  states.insert(Mk::Ready('\0'), (0.0, String::new()));
+  for &(b, sp) in &units {
+    let mut next: std::collections::HashMap<Mk, (f32, String)> = std::collections::HashMap::new();
+    let upd = |k: Mk, sc: f32, st: String, next: &mut std::collections::HashMap<Mk, (f32, String)>| {
+      match next.get(&k) {
+        Some((old_sc, _)) if *old_sc >= sc => {}
+        _ => {
+          next.insert(k, (sc, st));
+        }
+      }
+    };
+    for (key, (sc, text)) in states.iter() {
+      match key {
+        Mk::Mid(need, len, pend, prev) => {
+          let push_mid = |need: u8, len: u8, pend: u32, prev: char, sc: f32, text: &str, next: &mut std::collections::HashMap<Mk, (f32, String)>| {
+            if need == 0 {
+              let tot = len as usize;
+              let mut buf = [0u8; 4];
+              for i in 0..tot {
+                buf[i] = ((pend >> (8 * (tot - 1 - i))) & 0xFF) as u8;
+              }
+              if let Ok(s) = std::str::from_utf8(&buf[..tot]) {
+                let mut it = s.chars();
+                if let Some(ch) = it.next() {
+                  if it.next().is_none() {
+                    let nsc = sc + mojibake_char_score(ch) + mojibake_word_bonus(prev, ch);
+                    let mut nt = text.to_string();
+                    nt.push(ch);
+                    upd(Mk::Ready(ch), nsc, nt, next);
+                  }
+                }
+              }
+            } else {
+              upd(Mk::Mid(need, len, pend, prev), sc, text.to_string(), next);
+            }
+          };
+          if sp {
+            // 续字节候选：NBSP(0xA0) 优先，其次 0x80..0x9F（曾被规范成空格的控制字节）
+            let mut cands = [0u8; 33];
+            cands[0] = 0xA0;
+            for i in 0..32u8 {
+              cands[1 + i as usize] = 0x80 + i;
+            }
+            for &cb in cands.iter() {
+              let nlen = len.saturating_add(1);
+              let np = (*pend << 8) | cb as u32;
+              push_mid(need.saturating_sub(1), nlen, np, *prev, *sc, text, &mut next);
+            }
+            // 该空格可能是被删掉的字节：跳过它
+            upd(Mk::Mid(*need, *len, *pend, *prev), *sc, text.clone(), &mut next);
+          } else if b >= 0x80 && b <= 0xBF {
+            let nlen = len.saturating_add(1);
+            let np = (*pend << 8) | b as u32;
+            push_mid(need.saturating_sub(1), nlen, np, *prev, *sc, text, &mut next);
+          }
+        }
+        Mk::Ready(prev) => {
+          if sp {
+            let mut nt = text.clone();
+            nt.push(' ');
+            upd(Mk::Ready(' '), *sc + mojibake_word_bonus(*prev, ' '), nt, &mut next);
+            upd(Mk::Ready(*prev), *sc, text.clone(), &mut next);
+          } else if b < 0x80 {
+            let ch = b as char;
+            let nsc = *sc + mojibake_char_score(ch) + mojibake_word_bonus(*prev, ch);
+            let mut nt = text.clone();
+            nt.push(ch);
+            upd(Mk::Ready(ch), nsc, nt, &mut next);
+          } else if b >= 0xC2 && b <= 0xDF {
+            upd(Mk::Mid(1, 1, b as u32, *prev), *sc, text.clone(), &mut next);
+          } else if b >= 0xE0 && b <= 0xEF {
+            upd(Mk::Mid(2, 1, b as u32, *prev), *sc, text.clone(), &mut next);
+          } else if b >= 0xF0 && b <= 0xF4 {
+            upd(Mk::Mid(3, 1, b as u32, *prev), *sc, text.clone(), &mut next);
+          }
+        }
+      }
+    }
+    // 剪枝：只保留得分最高的一小撮状态，防止长片段状态爆炸
+    if next.len() > 64 {
+      let mut v: Vec<(Mk, f32, String)> = next.into_iter().map(|(k, (s, t))| (k, s, t)).collect();
+      v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+      v.truncate(64);
+      next = v.into_iter().map(|(k, s, t)| (k, (s, t))).collect();
+    }
+    states = next;
+    if states.is_empty() {
+      return None;
+    }
+  }
+  let mut best: Option<(f32, String)> = None;
+  for (key, (sc, text)) in states.into_iter() {
+    if let Mk::Ready(_) = key {
+      if text.is_empty() || text.chars().all(|c| c == ' ') {
+        continue;
+      }
+      if text.chars().any(|c| matches!(c as u32, 0x80..=0x9F)) {
+        continue;
+      }
+      if best.as_ref().map(|(bs, _)| sc > *bs).unwrap_or(true) {
+        best = Some((sc, text));
+      }
+    }
+  }
+  let (score, text) = best?;
+  if score <= 0.0 || text == span {
+    return None;
+  }
+  Some(text)
 }
 
 pub fn fix_mojibake(s: &str) -> String {
   if s.is_ascii() {
     return s.to_string();
   }
-  let mut units: Vec<(u8, bool)> = Vec::with_capacity(s.len());
-  let mut suspicious = 0usize;
-  for c in s.chars() {
-    if c == '\u{FFFD}' {
-      return s.to_string();
-    }
-    let Some(b) = mojibake_char_to_byte(c) else {
-      return s.to_string();
-    };
-    if b >= 0x80 {
-      suspicious += 1;
-    }
-    units.push((b, b == 0x20));
-  }
-  if suspicious < 2 {
-    return s.to_string();
-  }
-  // 1) 直接按字节拼回（latin-1 / C1 / CP1252 均已还原）
-  let bytes: Vec<u8> = units.iter().map(|(b, _)| *b).collect();
-  if let Ok(fixed) = std::str::from_utf8(&bytes) {
-    if fixed != s && !fixed.chars().any(|c| c == '\u{FFFD}') {
-      return fixed.to_string();
-    }
-  }
-  // 2) NBSP (0xC2 0xA0 / \u{a0}) 或普通空格替代后的 UTF-8 字节也完整还原
-  if let Some(fixed) = repair_space_loss(&units) {
-    if fixed != s {
-      return fixed;
+  let is_suspicious = |c: char| mojibake_char_to_byte(c).map(|b| b >= 0x80).unwrap_or(false);
+  let chars: Vec<char> = s.chars().collect();
+  let mut out = String::with_capacity(s.len());
+  let mut i = 0usize;
+  while i < chars.len() {
+    if is_suspicious(chars[i]) {
+      let mut j = i;
+      while j < chars.len() && (is_suspicious(chars[j]) || chars[j] == ' ') {
+        j += 1;
+      }
+      let span: String = chars[i..j].iter().collect();
+      // 片段里至少要有 2 个可疑高位字符才尝试还原（单个重音字母如 café 原样保留）
+      let high_cnt = chars[i..j].iter().filter(|c| is_suspicious(**c)).count();
+      if high_cnt >= 2 {
+        if let Some(fixed) = decode_mojibake_span(&span) {
+          out.push_str(&fixed);
+          i = j;
+          continue;
+        }
+      }
+      out.extend(chars[i..j].iter());
+      i = j;
+    } else {
+      out.push(chars[i]);
+      i += 1;
     }
   }
-  s.to_string()
+  out
 }
 
 /// V1.1.17（第 8 项）：按原始字节解码 HTTP 响应体 —— 永远先按严格 UTF-8 解（JSON/OWA 就是 UTF-8），
@@ -5412,21 +5548,30 @@ mod tests {
   }
 
   #[test]
-  fn v1118_fix_mojibake_nbsp_space_and_cp1252() {
-    // V1.1.18（C9）：NBSP（\u{a0}）/ 普通空格替代后的 UTF-8 字节也完整还原
+  fn v1119_fix_mojibake_span_repair_preserves_english_spaces() {
+    // V1.1.19（第 1 项）：局部 span 修复，保留正常英文空格
     assert_eq!(fix_mojibake("1\u{e4}\u{bd}\u{a0}\u{e5}\u{a5}\u{bd}"), "1你好");
     assert_eq!(fix_mojibake("1\u{e4}\u{bd} \u{e5}\u{a5}\u{bd}"), "1你好");
-    // 真实乱码样本（e5 8f 91 e8 87 aa 被当成 latin-1 / cp1252 解读；C1 控制字符在屏幕上显示为空白）
     assert_eq!(
       fix_mojibake("Good job\u{e5}\u{8f}\u{91}\u{e8}\u{87}\u{aa} iPhone"),
       "Good job发自 iPhone"
     );
-    // Windows-1252 特殊字符（‘ ‡ 等）混入的样本同样还原
-    assert_eq!(fix_mojibake("1\u{e4}\u{bd}\u{a0}\u{e5}\u{a5}\u{bd}"), "1你好");
-    // 用户口头抄写的丢字节样本（空格不代表可恢复字节）不 panic、不破坏原文
-    let lossy = fix_mojibake("Good jobå è ª æ ç iPhone");
-    assert!(lossy.contains("Good job") && lossy.contains("iPhone"));
-    // 正常文字不变
+    // 用户 2027-01-02 真机截图样本（0x80..0x9F 控制字节被规范成空格）
+    let sig = "\u{e5}  \u{e8} \u{aa}\u{e6}  \u{e7}   iPhone";
+    assert_eq!(fix_mojibake(sig), "发自我的 iPhone");
+    let body = "Good job\u{e5}  \u{e8} \u{aa}\u{e6}  \u{e7}   iPhone----------------- Original -----------------From: Polar Bear <polarbear0013@outlook.com>Date: Fri,Jan 1,2027 10:38 PMTo: 515110730@qq.com<515110730@qq.com>Subject: Re: 1\u{e4}\u{bd} \u{e5}\u{a5}\u{bd}";
+    let fixed = fix_mojibake(body);
+    assert_eq!(
+      fixed,
+      "Good job发自我的 iPhone----------------- Original -----------------From: Polar Bear <polarbear0013@outlook.com>Date: Fri,Jan 1,2027 10:38 PMTo: 515110730@qq.com<515110730@qq.com>Subject: Re: 1你好"
+    );
+    assert!(fixed.contains("Good job") && fixed.contains("Polar Bear") && fixed.contains("Subject: Re: 1你好"));
+    // Windows-1252 特殊字符（‘ ‡ 等）混入同样还原
+    assert_eq!(
+      fix_mojibake("Good job\u{e5}\u{8f}\u{91}\u{e8}\u{87}\u{aa} iPhone"),
+      "Good job发自 iPhone"
+    );
+    // 正常文字 / 重音拉丁文不变
     assert_eq!(fix_mojibake("正常中文"), "正常中文");
     assert_eq!(fix_mojibake("hello"), "hello");
     assert_eq!(fix_mojibake("café résumé"), "café résumé");

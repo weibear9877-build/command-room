@@ -167,6 +167,11 @@ fn save_watermarks(app_data_dir: &Path, map: &BTreeMap<String, u64>) {
   }
 }
 
+/// V1.1.19（第 5 项）：读取全部会话清空水位线（键同 `set_cleared_at_ms`：`direct:<provider>:<uuid>` / `group:<gid>`）。
+pub fn all_cleared_at(app_data_dir: &Path) -> BTreeMap<String, u64> {
+  load_watermarks(app_data_dir)
+}
+
 /// 单聊清空水位线的键：`direct:<provider>:<uuid>`。
 pub fn direct_watermark_key(provider_id: &str, uuid: &str) -> String {
   format!("direct:{}:{}", provider_id.trim(), uuid.trim())

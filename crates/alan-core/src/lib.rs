@@ -3276,6 +3276,20 @@ async fn cf_sync_stop(
 }
 
 #[tauri::command]
+async fn sync_from_phone_now(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  window_ms: Option<u64>,
+  force: Option<bool>,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以从手机同步".to_string());
+  }
+  mgr.sync_from_phone_now(&app, window_ms, force.unwrap_or(false)).await
+}
+
+#[tauri::command]
 async fn cf_sync_sync_now(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
