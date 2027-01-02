@@ -3856,61 +3856,55 @@ component MailStage inherits Rectangle {
                             }
                         }
                         for m in root.mails : Rectangle {
-                            // V1.1.18（C8）：原生 VerticalLayout 自适应撑高（彻底删掉手算高度）——
-                            // 收件箱 / 发件箱统一宽度居中铺满（外层左右各留 14px），底排留足内边距，绝不再裁半。
-                            property <bool> expanded-here: root.selected-open && m.expanded;
+                            // V1.1.19（第 2 / 3 项）：单层卡片 + 带 padding 的 VerticalLayout 自适应撑高 ——
+                            // 高度完全由内容（含展开正文与底部按钮行）决定，底部留足 14px，绝不裁切「收起 / 回复此邮件」。
                             property <bool> narrow: (root.width - 56px) < 300px;
                             width: 100%;
-                            height: card-body.preferred-height + 22px;
-                            background: transparent;
-                            Rectangle {
-                                width: parent.width;
-                                height: parent.height;
-                                border-radius: 14px;
-                                // V1.1.18（C8）：发件箱去掉刺眼大蓝底 → 清爽苹果极简浅蓝细边圆角卡片
-                                background: m.is-sent ? (Theme.dark ? #1f2b3a : #F2F7FF) : Theme.bg-elevated;
-                                border-width: 1px;
-                                border-color: m.is-sent ? (Theme.dark ? #33465c : #dce8f8) : Theme.divider;
-                                clip: true;
-                                card-body := VerticalLayout {
-                                    x: 14px; y: 11px;
-                                    width: parent.width - 28px;
-                                    spacing: 5px;
-                                    HorizontalLayout {
-                                        height: 18px; spacing: 6px;
-                                        alignment: stretch; cross-axis-alignment: center;
-                                        if m.unread && !m.is-sent : Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent; horizontal-stretch: 0; }
-                                        Text { text: m.is-sent ? "我 → " + m.from : m.from; font-size: narrow ? 11.5px : 12.5px; font-weight: 650; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                        Text { text: m.time; font-size: 10px; color: Theme.text-3; vertical-alignment: center; horizontal-stretch: 0; }
-                                    }
-                                    Text { text: m.subject; font-size: narrow ? 11.5px : 12.5px; font-weight: m.unread ? 700 : 600; color: Theme.text; wrap: word-wrap; }
-                                    // V1.1.18（C8）：展开后隐藏重复的摘要行
-                                    if !(m.expanded && root.selected-open) : Text { text: m.preview; font-size: narrow ? 10.5px : 11.5px; color: Theme.text-2; wrap: word-wrap; }
-                                    // 展开正文（点击卡片后）—— 只显示邮件正文，不含 UID / UUID 等内部调试文字
-                                    if (m.expanded && root.selected-open) : VerticalLayout {
-                                        spacing: 6px;
-                                        Rectangle { height: 1px; width: 100%; background: m.is-sent ? (Theme.dark ? #2f4054 : #dce8f8) : Theme.divider; }
-                                        Text { text: root.body-text; font-size: narrow ? 11.5px : 12.5px; color: Theme.text; wrap: word-wrap; }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        height: 24px;
-                                        alignment: start; cross-axis-alignment: center;
-                                        if m.code != "" && !m.is-sent : Rectangle {
-                                            height: 22px; horizontal-stretch: 0;
-                                            width: mcode-label.preferred-width + 16px; border-radius: 6px; background: Theme.proto-bg;
-                                            mcode-label := Text { x: 8px; y: 0; height: parent.height; text: "验证码 " + m.code; font-size: 10.5px; font-weight: 700; color: Theme.proto-text; vertical-alignment: center; }
-                                        }
-                                        if m.code != "" && !m.is-sent : TextBtn { text: narrow ? "复制" : "复制验证码"; fs: 10px; height: 22px; primary: true; horizontal-stretch: 0; clicked => { root.copy-code(m.code); } }
-                                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                                        if (m.expanded && root.selected-open) : TextBtn { text: "收起"; fs: 10px; height: 22px; horizontal-stretch: 0; clicked => { root.body-close(); } }
-                                        if (m.expanded && root.selected-open) && !m.is-sent : TextBtn { text: narrow ? "回复" : "回复此邮件"; fs: 10px; height: 22px; horizontal-stretch: 0; clicked => { root.compose-open-reply(); } }
-                                    }
+                            height: card-body.preferred-height;
+                            border-radius: 14px;
+                            background: m.is-sent ? (Theme.dark ? #1f2b3a : #F2F7FF) : Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: m.is-sent ? (Theme.dark ? #33465c : #dce8f8) : Theme.divider;
+                            clip: true;
+                            card-body := VerticalLayout {
+                                width: 100%;
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 11px;
+                                padding-bottom: 14px;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    height: 18px; spacing: 6px;
+                                    alignment: stretch; cross-axis-alignment: center;
+                                    if m.unread && !m.is-sent : Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent; horizontal-stretch: 0; }
+                                    Text { text: m.is-sent ? "我 → " + m.from : m.from; font-size: narrow ? 11.5px : 12.5px; font-weight: 650; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    Text { text: m.time; font-size: 10px; color: Theme.text-3; vertical-alignment: center; horizontal-stretch: 0; }
                                 }
-                                if !(m.expanded && root.selected-open) : TouchArea {
-                                    x: 0; y: 0; width: 100%; height: 100%; z: 5; mouse-cursor: pointer;
-                                    clicked => { root.mail-open(m.idx); }
+                                Text { text: m.subject; font-size: narrow ? 11.5px : 12.5px; font-weight: m.unread ? 700 : 600; color: Theme.text; wrap: word-wrap; }
+                                if !(m.expanded && root.selected-open) : Text { text: m.preview; font-size: narrow ? 10.5px : 11.5px; color: Theme.text-2; wrap: word-wrap; }
+                                if (m.expanded && root.selected-open) : VerticalLayout {
+                                    spacing: 6px;
+                                    Rectangle { height: 1px; width: 100%; background: m.is-sent ? (Theme.dark ? #2f4054 : #dce8f8) : Theme.divider; }
+                                    Text { text: root.body-text; font-size: narrow ? 11.5px : 12.5px; color: Theme.text; wrap: word-wrap; }
                                 }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    height: 26px;
+                                    alignment: start; cross-axis-alignment: center;
+                                    if m.code != "" && !m.is-sent : Rectangle {
+                                        height: 22px; horizontal-stretch: 0;
+                                        width: mcode-label.preferred-width + 16px; border-radius: 6px; background: Theme.proto-bg;
+                                        mcode-label := Text { x: 8px; y: 0; height: parent.height; text: "验证码 " + m.code; font-size: 10.5px; font-weight: 700; color: Theme.proto-text; vertical-alignment: center; }
+                                    }
+                                    if m.code != "" && !m.is-sent : TextBtn { text: narrow ? "复制" : "复制验证码"; fs: 10px; height: 24px; primary: true; horizontal-stretch: 0; clicked => { root.copy-code(m.code); } }
+                                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                                    if (m.expanded && root.selected-open) : TextBtn { text: "收起"; fs: 10px; height: 24px; horizontal-stretch: 0; clicked => { root.body-close(); } }
+                                    if (m.expanded && root.selected-open) && !m.is-sent : TextBtn { text: narrow ? "回复" : "回复此邮件"; fs: 10px; height: 24px; horizontal-stretch: 0; clicked => { root.compose-open-reply(); } }
+                                }
+                            }
+                            if !(m.expanded && root.selected-open) : TouchArea {
+                                x: 0; y: 0; width: 100%; height: 100%; z: 5; mouse-cursor: pointer;
+                                clicked => { root.mail-open(m.idx); }
                             }
                         }
                     }
@@ -4172,9 +4166,9 @@ component Pane inherits Rectangle {
     property <bool> hdr-has-export: (root.s.kind == 1 || root.s.kind == 2) && (root.active || App.layout-mode > 1) && root.show-hdr-tools;
     property <bool> hdr-has-sync: (root.s.kind == 1 || root.s.kind == 2 || root.s.kind == 6) && root.s.provider != "Pickle" && (root.active || App.layout-mode > 1) && root.show-hdr-tools;
     property <bool> hdr-sync-compact: App.layout-mode == 4 || root.width < 330px;
-    // V1.1.14：顶栏同步按钮统一改为纯图标 ↻（24×24，无「同步」文字），悬浮提示保留在 Pane 顶层 overlay
-    // V1.1.16（第 11 项）：↻ 按钮右侧紧挨一个超小 ▾（24px ↻ + 12px ▾）
-    property <length> hdr-sync-w: 36px;
+    // V1.1.19（第 4 项）：全软件顶栏同步按钮统一为 28×28 纯透明图标按钮（无底无框无阴影，hover 极浅灰底），
+    // 与旁边 🔍 / ↓ / ··· / × 完全同宽高、同对齐、同间距；同步中仅图标旋转，绝不再撑宽成胶囊。
+    property <length> hdr-sync-w: 28px;
     property <bool> hdr-has-pick: root.s.kind == 0 && root.show-pick-dot;
     property <bool> hdr-has-newchat: (root.s.kind == 1 || root.s.kind == 2) && root.show-sec2;
     property <bool> hdr-has-multi: (root.s.kind == 1 || root.s.kind == 2) && root.show-sec2;
@@ -4186,7 +4180,7 @@ component Pane inherits Rectangle {
     property <length> hdr-pad: App.layout-mode > 1 ? 8px : 10px;
     property <length> hdr-gap: App.layout-mode > 1 ? 5px : 6px;
     property <int> hdr-right-count: (root.hdr-has-search ? 1 : 0) + (root.hdr-has-export ? 1 : 0) + (root.hdr-has-sync ? 1 : 0) + (root.hdr-has-pick ? 1 : 0) + (root.hdr-has-newchat ? 1 : 0) + (root.hdr-has-multi ? 1 : 0) + (root.hdr-has-max ? 1 : 0) + 1 + (root.hdr-has-close ? 1 : 0);
-    property <length> hdr-right-w: (root.hdr-has-search ? 24px : 0px) + (root.hdr-has-export ? 24px : 0px) + (root.hdr-has-sync ? root.hdr-sync-w : 0px) + (root.hdr-has-pick ? 62px : 0px) + (root.hdr-has-newchat ? 58px : 0px) + (root.hdr-has-multi ? (root.hdr-multi-wide ? 82px : 42px) : 0px) + (root.hdr-has-max ? 26px : 0px) + 26px + (root.hdr-has-close ? 26px : 0px);
+    property <length> hdr-right-w: (root.hdr-has-search ? 28px : 0px) + (root.hdr-has-export ? 28px : 0px) + (root.hdr-has-sync ? root.hdr-sync-w : 0px) + (root.hdr-has-pick ? 62px : 0px) + (root.hdr-has-newchat ? 58px : 0px) + (root.hdr-has-multi ? (root.hdr-multi-wide ? 82px : 42px) : 0px) + (root.hdr-has-max ? 28px : 0px) + 28px + (root.hdr-has-close ? 28px : 0px);
     // 左区可用净宽 = 面板宽 − 左右内边距 − 序号徽章 − 状态点(8) − 头像(24) − 右区按钮 − 外层次间距
     property <length> hdr-left-w: root.width - root.hdr-pad * 2 - (root.hdr-has-index ? 16px : 0px) - 32px - root.hdr-right-w - ((root.hdr-has-index ? 1 : 0) + 2 + root.hdr-right-count) * root.hdr-gap;
     // 逐级显示阈值（按「账号名最小宽 + 已显示胶囊累计宽 + 间距 + 余量」递增，显示即保证放得下）
@@ -4198,6 +4192,7 @@ component Pane inherits Rectangle {
     property <bool> show-agent-pill: root.hdr-left-w > (root.s.kind == 2 ? 344px : 276px);
     // V1.1.14：顶栏「同步」悬浮提示（挂在 Pane 顶层 overlay，由 TouchArea has-hover 驱动）
     property <bool> hdr-sync-hover: false;
+    property <angle> sync-spin: 0deg;
     property <length> hdr-sync-x: 0px;
     property <length> hdr-tip-y: 0px;
 
@@ -4533,9 +4528,9 @@ component Pane inherits Rectangle {
 
                 // 会话内搜索按钮（对齐 v39.7.5 hdr-sec2 搜索图标）—— V1.1.14：右区按钮统一 24px 高、6px 间距
                 if root.hdr-has-search : Rectangle {
-                    width: 24px;
-                    height: 24px;
-                    border-radius: 7px;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 8px;
                     background: App.chat-search-open ? Theme.bg-active : (sbtn.has-hover ? Theme.bg-hover : transparent);
                     GlyphIcon {
                         x: (parent.width - 13px) / 2;
@@ -4549,48 +4544,39 @@ component Pane inherits Rectangle {
                 }
                 // V1.1.5：导出为 Markdown / 刷新额度与连接状态（对齐 v39.7.5 hdr-sec1 图标）
                 if root.hdr-has-export : Rectangle {
-                    width: 24px;
-                    height: 24px;
-                    border-radius: 7px;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 8px;
                     background: dl-touch.has-hover ? Theme.bg-hover : transparent;
                     GlyphIcon { d: "M12 4v11 M7 11l5 5 5-5 M4.5 19.5h15"; tint: Theme.text-2; sz: 13px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                     dl-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 1; mouse-cursor: pointer; clicked => { root.export-md(root.slot-index); } }
                 }
-                // V1.1.12：「立刻与网页消息同步拉取」按钮 —— 单聊 / 群聊 / 邮箱统一位置，苹果极简风，与「新对话 / 多选」同高同圆角成一套
-                // V1.1.14：固定 58×24（4 分屏窄格 24×24 纯图标）；悬浮提示改挂 Pane 顶层 overlay，绝不再被顶栏裁切
+                // V1.1.19（第 4 / 6 项）：↻ 同步按钮 —— 28×28 纯透明图标按钮（与 🔍 / ↓ / ··· / × 同宽高同间距），
+                // 平时无底无框无阴影，仅 hover 显示极浅灰圆角底；同步中仅图标旋转不撑宽。点击 / 右键打开同步菜单。
                 if root.hdr-has-sync : Rectangle {
                     width: root.hdr-sync-w;
-                    height: 24px;
-                    horizontal-stretch: 0;
-                    sync-btn := Rectangle {
-                        width: parent.width;
-                        height: 24px;
-                        border-radius: 7px;
-                        background: root.s.sync-busy ? #007aff1f : (rf-touch.has-hover ? Theme.bg-hover.darker(0.05) : Theme.seg-track);
-                        opacity: root.s.sync-busy ? 0.92 : 1;
-                        GlyphIcon {
-                            d: "M4 12a8 8 0 0 1 13.66-5.66L20 8 M20 4v4h-4 M20 12a8 8 0 0 1-13.66 5.66L4 16 M4 20v-4h4";
-                            tint: root.s.sync-busy ? #007aff : Theme.text-2;
-                            sz: 13px; sw: 1.8px;
-                            x: (24px - self.width) / 2; y: (parent.height - self.height) / 2;
-                        }
-                        // V1.1.16（第 11 项）：紧挨 ↻ 的超小 ▾ —— 5 档找回菜单（右键 ↻ 也能打开）
-                        Text {
-                            x: 24px;
-                            width: parent.width - 24px;
-                            height: parent.height;
-                            text: "▾";
-                            font-size: 8.5px;
-                            color: Theme.text-2;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
+                    height: 28px;
+                    border-radius: 8px;
+                    background: rf-touch.pressed ? Theme.bg-active : (rf-touch.has-hover ? Theme.bg-hover : transparent);
+                    opacity: root.s.sync-busy ? 0.95 : 1;
+                    Timer {
+                        interval: 400ms;
+                        running: root.s.sync-busy;
+                        triggered => { root.sync-spin = root.sync-spin + 90deg; }
+                    }
+                    GlyphIcon {
+                        d: "M4 12a8 8 0 0 1 13.66-5.66L20 8 M20 4v4h-4 M20 12a8 8 0 0 1-13.66 5.66L4 16 M4 20v-4h4";
+                        tint: root.s.sync-busy ? Theme.accent : Theme.text-2;
+                        sz: 13px; sw: 1.8px;
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                        transform-rotation: root.s.sync-busy ? root.sync-spin : 0deg;
+                        animate transform-rotation { duration: 400ms; easing: linear; }
                     }
                     rf-touch := TouchArea {
-                        x: 0; y: 0; width: 24px; height: 100%; z: 2;
+                        x: 0; y: 0; width: 100%; height: 100%; z: 2;
                         mouse-cursor: root.s.sync-busy ? default : pointer;
                         enabled: !root.s.sync-busy;
-                        clicked => { root.refresh-slot(root.slot-index); }
+                        clicked => { root.sync-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
                         pointer-event(e) => {
                             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
                                 root.sync-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height);
@@ -4603,11 +4589,6 @@ component Pane inherits Rectangle {
                                 root.hdr-tip-y = self.absolute-position.y - root.absolute-position.y + self.height + 5px;
                             }
                         }
-                    }
-                    dm-touch := TouchArea {
-                        x: 24px; y: 0; width: parent.width - 24px; height: 100%; z: 3;
-                        mouse-cursor: pointer;
-                        clicked => { root.sync-menu(root.slot-index, self.absolute-position.x, self.absolute-position.y + self.height); }
                     }
                 }
 
@@ -4684,14 +4665,16 @@ component Pane inherits Rectangle {
                 if root.hdr-has-max : IconBtn {
                     glyph: "\u{E740}";
                     fs: 11px;
+                    width: 28px;
+                    height: 28px;
                     horizontal-stretch: 0;
                     clicked => { root.slot-maximize(root.slot-index); }
                 }
                 // 所有分屏格（单屏/2分屏/4分屏）补齐「···」更多操作
                 Rectangle {
-                    width: 26px;
-                    height: 24px;
-                    border-radius: 7px;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 8px;
                     horizontal-stretch: 0;
                     background: sm-touch.pressed ? Theme.bg-active : (sm-touch.has-hover ? Theme.bg-hover : transparent);
                     Text {
@@ -4711,6 +4694,8 @@ component Pane inherits Rectangle {
                 if root.hdr-has-close : IconBtn {
                     glyph: "\u{E8BB}";
                     fs: 10px;
+                    width: 28px;
+                    height: 28px;
                     horizontal-stretch: 0;
                     clicked => { root.slot-close(root.slot-index); }
                 }
@@ -5532,7 +5517,7 @@ component Pane inherits Rectangle {
                     Rectangle { x: 0; y: parent.height - 1px; width: 100%; height: 1px; background: Theme.divider; }
                     HorizontalLayout {
                         x: 8px;
-                        width: parent.width - 16px;
+                        width: parent.width - 24px;
                         height: parent.height;
                         spacing: 4px;
                         alignment: stretch; cross-axis-alignment: center;
@@ -6373,7 +6358,7 @@ component Pane inherits Rectangle {
             x: 10px;
             y: 0;
             height: parent.height;
-            text: root.s.sync-busy ? "正在同步网页消息…" : "同步新消息（跳过已清空 · 72h 内）· 点 ▾ 或右键可选找回 1/3/5 天或全部";
+            text: root.s.sync-busy ? "正在同步 / 拉取消息…" : "同步 / 拉取消息（点击选择从网页拉取或从手机同步）";
             font-size: 11.5px;
             color: Theme.text;
             vertical-alignment: center;
@@ -6716,7 +6701,8 @@ component ContextMenu inherits Rectangle {
                 }
             }
             for it in root.items : Rectangle {
-                height: it.separator ? 9px : (root.wide ? 32px : 30px);
+                property <bool> is-hd: it.disabled && it.sub == "§";
+                height: it.separator ? 9px : (root.wide ? 32px : (is-hd ? 24px : 30px));
                 background: transparent;
                 if it.separator : Rectangle {
                     x: 6px;
@@ -6732,7 +6718,7 @@ component ContextMenu inherits Rectangle {
                     height: parent.height;
                     border-radius: root.wide ? 8px : 7px;
                     background: it.checked ? Theme.bg-active : (mi-touch.has-hover && !it.disabled ? (it.danger ? #ff3b301f : Theme.bg-active) : transparent);
-                    opacity: it.disabled ? 0.4 : 1;
+                    opacity: (it.disabled && it.sub != "§") ? 0.4 : 1;
                     // V1.1.6：内容层与点击层改为兄弟——HorizontalLayout 不再嵌套在 TouchArea 里，
                     // 置顶 TouchArea 占满 100% 保证点击必达且不依赖子元素命中测试
                     HorizontalLayout {
@@ -6743,7 +6729,7 @@ component ContextMenu inherits Rectangle {
                         alignment: stretch; cross-axis-alignment: center;
                         // V1.1.18（E16）：图标固定槽宽 18px、文字左对齐紧贴图标，整张菜单紧凑工整
                         Rectangle {
-                            width: 18px; height: 18px; horizontal-stretch: 0; background: transparent;
+                            width: it.sub == "§" ? 0px : 18px; height: 18px; horizontal-stretch: 0; background: transparent;
                             if it.icon != "" : PlatformLogo { provider: it.icon; sz: 16px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                             if it.icon == "" && it.glyph != "" : Text {
                                 text: it.glyph;
@@ -6764,16 +6750,16 @@ component ContextMenu inherits Rectangle {
                         }
                         Text {
                             text: it.label;
-                            font-size: 12.5px;
-                            font-weight: mi-touch.has-hover && !it.disabled ? 600 : 500;
-                            color: it.danger ? Theme.red : (it.disabled ? Theme.text-3 : (mi-touch.has-hover ? Theme.accent : Theme.text));
+                            font-size: it.sub == "§" ? 11px : 12.5px;
+                            font-weight: it.sub == "§" ? 650 : (mi-touch.has-hover && !it.disabled ? 600 : 500);
+                            color: it.sub == "§" ? Theme.text-3 : (it.danger ? Theme.red : (it.disabled ? Theme.text-3 : (mi-touch.has-hover ? Theme.accent : Theme.text)));
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                             horizontal-alignment: left;
                             overflow: elide;
                         }
                         Text {
-                            visible: it.sub != "";
+                            visible: it.sub != "" && it.sub != "§";
                             text: it.sub;
                             font-size: 10.5px;
                             color: Theme.text-3;
@@ -7382,15 +7368,17 @@ component CfSyncPanel inherits Rectangle {
     property <int> sel-count: (App.sync-on[0] ? 1 : 0) + (App.sync-on[1] ? 1 : 0) + (App.sync-on[2] ? 1 : 0) + (App.sync-on[3] ? 1 : 0) + (App.sync-on[4] ? 1 : 0) + (App.sync-on[5] ? 1 : 0) + (App.sync-on[6] ? 1 : 0) + (App.sync-on[7] ? 1 : 0) + (App.sync-on[8] ? 1 : 0) + (App.sync-on[9] ? 1 : 0);
     background: transparent;
     height: cf-col.preferred-height;
-    property <length> panel-w: Math.min(root.width, 560px);
+    // V1.1.19（第 13 项）：去掉居中 560px 限宽 —— 与下方「谷歌云盘同步 / 加密备份」等一级折叠行完全同宽、
+    // 左右边缘严格对齐（同一条 left:16 / right:20 的滚动内容边线）。
+    property <length> panel-w: root.width;
     property <bool> narrow: root.panel-w < 460px;
 
     cf-col := VerticalLayout {
-        x: (root.width - root.panel-w) / 2; y: 0;
-        width: root.panel-w;
+        x: 0; y: 0;
+        width: root.width;
         spacing: 10px;
-        padding-left: 2px;
-        padding-right: 2px;
+        padding-left: 0px;
+        padding-right: 0px;
         padding-bottom: 4px;
 
         // ① V1.1.18（第 16 项）：顶部标题 + 连接状态 + 简短说明（1:1 对齐标尺图）
@@ -7420,13 +7408,17 @@ component CfSyncPanel inherits Rectangle {
         }
 
         // ② 云端占用卡片：顶行标题 + 紧凑「刷新占用 / 预估各类体积」；下排三列 云端总占用 / 分块数 / 代号 + 上次推送设备 / 时间
+        // V1.1.19（第 13 项）：单层卡片 + 带 padding 的 VerticalLayout 自适应高度（底行不再被卡片底边裁半截）。
         Rectangle {
-            height: cf1.preferred-height + 22px;
+            height: cf1.preferred-height;
             border-radius: 12px;
             background: Theme.bg-hover;
             cf1 := VerticalLayout {
-                x: 12px; y: 11px;
-                width: parent.width - 24px;
+                width: 100%;
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 11px;
+                padding-bottom: 13px;
                 spacing: 8px;
                 HorizontalLayout {
                     height: 26px; spacing: 6px;
@@ -7447,12 +7439,15 @@ component CfSyncPanel inherits Rectangle {
 
         // ③ 同步内容（已选 X/10 项）折叠条：默认收起；展开后 10 个勾选胶囊 + 说明
         Rectangle {
-            height: cf2.preferred-height + 6px;
+            height: cf2.preferred-height;
             border-radius: 12px;
             background: Theme.bg-hover;
             cf2 := VerticalLayout {
-                x: 4px; y: 3px;
-                width: parent.width - 8px;
+                width: 100%;
+                padding-left: 4px;
+                padding-right: 4px;
+                padding-top: 3px;
+                padding-bottom: 3px;
                 spacing: 0;
                 Rectangle {
                     height: 34px; background: transparent;
@@ -10507,7 +10502,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.18 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.19 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
