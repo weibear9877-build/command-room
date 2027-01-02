@@ -5580,8 +5580,12 @@ impl SessionManager {
                 .ok_or_else(|| "未找到对应的单聊会话记录".to_string())?;
             let bound_thread = if key.provider_id.is_cue() {
                 // V1.1.22（第 8 项）：继续授权同样严格绑定当前激活 Cue Agent 自己的会话
-                Self::strict_cue_direct_thread_locked(&locked, &uuid)
-                    .ok_or_else(|| "当前 Cue Agent 会话尚未就绪（缺少明确 session 绑定），请点「同步 Agent」后重试".to_string())?
+                Some(
+                    Self::strict_cue_direct_thread_locked(&locked, &uuid).ok_or_else(|| {
+                        "当前 Cue Agent 会话尚未就绪（缺少明确 session 绑定），请点「同步 Agent」后重试"
+                            .to_string()
+                    })?,
+                )
             } else {
                 locked.store.cue_direct_chats[pos].thread_url.clone()
             };
