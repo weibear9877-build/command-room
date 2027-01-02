@@ -2896,33 +2896,36 @@ component MediaCard inherits Rectangle {
         width: 100%;
         height: parent.height;
         border-radius: 10px;
+        // V1.1.21（第 8 项）：自己蓝色气泡内附件卡 —— 半透明白底 + 细白边；文件名亮白；大小改清晰柔白（高对比度）
         background: root.own ? #ffffff26 : Theme.bg-canvas;
         border-width: 1px;
-        border-color: root.own ? #ffffff33 : Theme.divider;
+        border-color: root.own ? #ffffff66 : Theme.divider;
         HorizontalLayout {
             x: 10px;
             width: parent.width - 10px;
             height: parent.height;
             spacing: 8px;
+            // V1.1.21（第 8 项）：蓝气泡内 DOCX 小图标 = 纯白圆角底 + 深蓝 #0066E0 字
             Rectangle {
                 width: 34px; height: 34px; border-radius: 8px;
-                background: root.own ? #ffffff2e : Theme.bg-active;
+                background: root.own ? #ffffff : Theme.bg-active;
                 y: 8px;
-                Text { text: root.ext != "" ? root.ext : "FILE"; font-size: 10px; font-weight: 700; color: Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: root.ext != "" ? root.ext : "FILE"; font-size: 10px; font-weight: 700; color: root.own ? #0066E0 : Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
             }
             VerticalLayout {
                 horizontal-stretch: 1;
                 spacing: 1px;
                 Text { text: root.name; font-size: 12px; font-weight: 550; color: root.own ? #ffffff : Theme.text; overflow: elide; }
-                Text { text: root.size; font-size: 10.5px; color: root.own ? #ffffffcc : Theme.text-3; overflow: elide; }
+                Text { text: root.size; font-size: 10.5px; color: root.own ? #ffffffeb : Theme.text-3; overflow: elide; }
                 // V1.1.4：文件气泡只显示原始文件名卡片（+ 图标/大小/下载），不再显示任何摘录正文 / 表格 / 乱码
                 
             }
         }
         Rectangle {
             x: parent.width - self.width - 6px; y: parent.height - self.height - 6px; width: 44px; height: 22px; border-radius: 11px;
-            background: download-touch.has-hover ? Theme.bg-active : Theme.seg-track;
-            Text { x: 0; y: 0; width: parent.width; height: parent.height; text: "下载"; font-size: 10.5px; font-weight: 600; color: Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
+            // V1.1.21（第 8 项）：下载钮保持白底蓝字（自己蓝气泡内）
+            background: root.own ? (download-touch.has-hover ? #eaf2ff : #ffffff) : (download-touch.has-hover ? Theme.bg-active : Theme.seg-track);
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; text: "下载"; font-size: 10.5px; font-weight: 600; color: root.own ? #0066E0 : Theme.accent; horizontal-alignment: center; vertical-alignment: center; }
             download-touch := TouchArea { x: 0; y: 0; width: 100%; height: 100%; z: 2; mouse-cursor: pointer; clicked => { root.download(); } }
         }
     }
@@ -3172,6 +3175,10 @@ component StyledText2 inherits StyledText {
 component MsgRow inherits Rectangle {
     in property <MsgItem> m;
     in property <int> slot-index: 0;
+    // V1.1.21（第 7 项）：消息区可视窗口上下边界（绝对坐标）—— Win32 气泡右键兜底只在可视窗口内生效，
+    // 绝不命中被滚动裁到顶栏后面的行（否则点击 ↻ 会串出上一条消息的 复制/引用/重发/多选/删除 菜单）。
+    in property <length> view-top: 0px;
+    in property <length> view-bottom: 100000px;
     // V1.1.4：气泡动态最大宽度（按容器宽度计算，窄槽位不会压成 4 字竖条，也不撑破右边界）
     property <length> own-max: Math.max(96px, Math.min(Math.max(root.width - 96px, 96px), Math.max(root.width * 0.74, 180px)));
     property <length> ai-max: Math.max(96px, Math.min(Math.max(root.width - 76px, 96px), Math.max(root.width * 0.78, 200px)));
@@ -3195,7 +3202,8 @@ component MsgRow inherits Rectangle {
     // V1.1.2：Win32 WM_RBUTTONUP → App.rclick-tick，命中本行即弹出气泡右键菜单（StyledText 会吞右键）
     property <int> rclick-tick: App.rclick-tick;
     changed rclick-tick => {
-        if (!root.m.multi && root.m.id != "" && App.rclick-x >= root.absolute-position.x && App.rclick-x < root.absolute-position.x + root.width && App.rclick-y >= root.absolute-position.y && App.rclick-y < root.absolute-position.y + root.height) {
+        // V1.1.21（第 7 项）：只在实际可见的消息窗口内命中（被顶栏/输入框遮住的裁剪行不再触发气泡菜单，顶栏 ↻ 右键归同步菜单）。
+        if (!root.m.multi && root.m.id != "" && App.rclick-y >= root.view-top && App.rclick-y < root.view-bottom && App.rclick-x >= root.absolute-position.x && App.rclick-x < root.absolute-position.x + root.width && App.rclick-y >= root.absolute-position.y && App.rclick-y < root.absolute-position.y + root.height) {
             root.bubble-menu(root.m.id, App.rclick-x, App.rclick-y);
         }
     }
@@ -3421,7 +3429,8 @@ component MsgRow inherits Rectangle {
                         color: root.m.status-kind == 6 ? Theme.red : Theme.text-3;
                         horizontal-alignment: right;
                     }
-                    if root.m.status-text == "" && root.m.read : Text {
+                    // V1.1.21（第 9 项）：双方「已读」默认隐藏不占行，鼠标悬停到该气泡（行）上才显示
+                    if root.m.status-text == "" && root.m.read && row-hover.has-hover : Text {
                         text: "已读";
                         font-size: 10.5px;
                         color: Theme.text-3;
@@ -3665,7 +3674,8 @@ component MsgRow inherits Rectangle {
                         }
                     }
 
-                    if root.m.read : HorizontalLayout {
+                    // V1.1.21（第 9 项）：双方「已读」默认隐藏不占行，鼠标悬停到该气泡（行）上才显示
+                    if root.m.read && row-hover.has-hover : HorizontalLayout {
                         alignment: start;
                         height: 15px;
                         Text {
@@ -3777,6 +3787,10 @@ component MailStage inherits Rectangle {
     in property <bool> compose-busy: false;
     in property <[AttItem]> compose-atts;
 
+    // V1.1.21（第 6 项）：三栏分类（验证码 / 收件箱 / 发件箱）当前分类搜索 —— 搜索框展开态本地维护
+    in property <string> search-text: "";
+    property <bool> search-open: false;
+    callback search-edited(string);
     callback filter-set(string);
     callback refresh();
     callback mail-open(int);
@@ -3843,6 +3857,7 @@ component MailStage inherits Rectangle {
             }
             // V1.1.18（第 10 项）：三个标签 = 第 1 个「验证码」/ 第 2 个「收件箱」/ 第 3 个「发件箱」；
             // 删掉与右上角 ↻ 重复的「刷新」胶囊，保持清爽。
+            // V1.1.21（第 6 项）：三栏分类行最右侧放 26×26 透明 🔍 图标（与顶栏同款），点开原地/紧贴展开当前分类搜索框。
             Rectangle {
                 height: 38px;
                 background: Theme.bg-canvas;
@@ -3856,93 +3871,222 @@ component MailStage inherits Rectangle {
                     MailFilterChip { label: "收件箱"; active: root.filter == "inbox" || root.filter == "all"; clicked => { root.filter-set("inbox"); } }
                     MailFilterChip { label: "发件箱"; active: root.filter == "sent"; clicked => { root.filter-set("sent"); } }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 7px;
+                        horizontal-stretch: 0;
+                        background: msearch-touch.pressed ? Theme.bg-active : (msearch-touch.has-hover ? Theme.bg-hover : (root.search-open ? Theme.bg-active : transparent));
+                        GlyphIcon {
+                            d: "M11 4a7 7 0 100 14 7 7 0 000-14zM16 16l4.5 4.5";
+                            tint: root.search-open ? Theme.accent : Theme.text-2;
+                            sz: 13px;
+                            sw: 1.9px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        msearch-touch := TouchArea {
+                            x: 0; y: 0; width: 100%; height: 100%; z: 1;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if (root.search-open) {
+                                    root.search-open = false;
+                                    if (root.search-text != "") { root.search-edited(""); }
+                                } else {
+                                    root.search-open = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.divider; }
+            }
+            // V1.1.21（第 6 项）：紧贴分类行展开的搜索框（带 × 一键清空收起），实时按主题/发件人/正文过滤当前所在分类
+            if root.search-open : Rectangle {
+                height: 42px;
+                background: Theme.bg-canvas;
+                Rectangle {
+                    x: 14px;
+                    y: 8px;
+                    width: parent.width - 28px;
+                    height: 30px;
+                    border-radius: 15px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: Theme.input-border;
+                    TextInput {
+                        x: 12px;
+                        width: parent.width - 44px;
+                        height: parent.height;
+                        text: root.search-text;
+                        font-size: 12px;
+                        color: Theme.text;
+                        single-line: true;
+                        vertical-alignment: center;
+                        edited => { root.search-edited(self.text); }
+                    }
+                    if root.search-text == "" : Text {
+                        x: 12px;
+                        y: 0;
+                        width: parent.width - 44px;
+                        height: parent.height;
+                        text: "搜索当前分类：主题 / 发件人 / 正文…";
+                        font-size: 12px;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        x: parent.width - 28px;
+                        y: 3px;
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: sx-touch.has-hover ? Theme.bg-hover : transparent;
+                        GlyphIcon { d: "M6 6l12 12 M18 6L6 18"; tint: Theme.text-2; sz: 10px; sw: 1.9px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                        sx-touch := TouchArea {
+                            x: 0; y: 0; width: 100%; height: 100%; z: 1;
+                            mouse-cursor: pointer;
+                            clicked => { root.search-edited(""); root.search-open = false; }
+                        }
+                    }
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Theme.divider; }
             }
 
             // ===== 消息流：收件 = 左侧卡片；已发 = 右侧蓝气泡；点卡片展开全文（不再与空提示互相叠压） =====
-            Rectangle {
-                vertical-stretch: 1;
-                background: Theme.bg-canvas;
-                clip: true;
-                ScrollView {
-                    width: 100%;
-                    height: 100%;
-                    content-width: self.width;
-                    VerticalLayout {
+            // V1.1.21（第 5 项）：改成与协议聊天同款的 Flickable + 右侧可拖动悬浮滚动条（验证码 / 收件箱 / 发件箱共用）。
+            // V1.1.21（第 4 项）：三栏卡片统一样式 —— 全部无底色（transparent）+ 1px Theme.divider 细边框 + 14px 圆角。
+            mail-box := Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.bg-canvas;
+                    clip: true;
+                    property <length> mail-max-y: Math.max(0px, mail-flick.content-height - mail-flick.height);
+                    property <length> mail-thumb-h: Math.max(36px, (self.height - 8px) * mail-flick.height / Math.max(1px, mail-flick.content-height));
+
+                    mail-flick := Flickable {
+                        x: 0;
+                        y: 0;
                         width: parent.width;
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        padding-top: 12px;
-                        padding-bottom: 14px;
-                        spacing: 10px;
-                        if root.mails.length == 0 : Rectangle {
-                            height: 118px;
-                            border-radius: 14px;
-                            background: Theme.bg-elevated;
-                            border-width: 1px;
-                            border-color: Theme.divider;
-                            VerticalLayout {
-                                alignment: center;
-                                spacing: 6px;
-                                Text { text: "暂无邮件"; font-size: 13px; font-weight: 600; color: Theme.text-2; horizontal-alignment: center; }
-                                Text { text: "点右上角刷新收件箱，或先添加邮箱"; font-size: 11px; color: Theme.text-3; horizontal-alignment: center; }
+                        height: parent.height;
+                        interactive: true;
+                        mouse-drag-pan-enabled: false;
+                        VerticalLayout {
+                            width: mail-flick.width;
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-top: 12px;
+                            padding-bottom: 14px;
+                            spacing: 10px;
+                            if root.mails.length == 0 : Rectangle {
+                                height: 118px;
+                                border-radius: 14px;
+                                background: Theme.bg-elevated;
+                                border-width: 1px;
+                                border-color: Theme.divider;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 6px;
+                                    Text { text: "暂无邮件"; font-size: 13px; font-weight: 600; color: Theme.text-2; horizontal-alignment: center; }
+                                    Text { text: "点右上角刷新收件箱，或先添加邮箱"; font-size: 11px; color: Theme.text-3; horizontal-alignment: center; }
+                                }
                             }
-                        }
-                        for m in root.mails : Rectangle {
-                            // V1.1.19（第 2 / 3 项）：单层卡片 + 带 padding 的 VerticalLayout 自适应撑高 ——
-                            // 高度完全由内容（含展开正文与底部按钮行）决定，底部留足 14px，绝不裁切「收起 / 回复此邮件」。
-                            property <bool> narrow: (root.width - 56px) < 300px;
-                            width: 100%;
-                            height: card-body.preferred-height;
-                            border-radius: 14px;
-                            background: m.is-sent ? (Theme.dark ? #1f2b3a : #F2F7FF) : transparent;
-                            border-width: m.is-sent ? 1px : 0px;
-                            border-color: m.is-sent ? (Theme.dark ? #33465c : #dce8f8) : transparent;
-                            clip: true;
-                            card-body := VerticalLayout {
+                            for m in root.mails : Rectangle {
+                                // V1.1.19（第 2 / 3 项）：单层卡片 + 带 padding 的 VerticalLayout 自适应撑高 ——
+                                // 高度完全由内容（含展开正文与底部按钮行）决定，底部留足 14px，绝不裁切「收起 / 回复此邮件」。
+                                property <bool> narrow: (root.width - 56px) < 300px;
                                 width: 100%;
-                                padding-left: 14px;
-                                padding-right: 14px;
-                                padding-top: 11px;
-                                padding-bottom: 14px;
-                                spacing: 5px;
-                                HorizontalLayout {
-                                    height: 18px; spacing: 6px;
-                                    alignment: stretch; cross-axis-alignment: center;
-                                    if m.unread && !m.is-sent : Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent; horizontal-stretch: 0; }
-                                    Text { text: m.is-sent ? "我 → " + m.from : m.from; font-size: narrow ? 11.5px : 12.5px; font-weight: 650; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                    Text { text: m.time; font-size: 10px; color: Theme.text-3; vertical-alignment: center; horizontal-stretch: 0; }
-                                }
-                                Text { text: m.subject; font-size: narrow ? 11.5px : 12.5px; font-weight: m.unread ? 700 : 600; color: Theme.text; wrap: word-wrap; }
-                                if !(m.expanded && root.selected-open) : Text { text: m.preview; font-size: narrow ? 10.5px : 11.5px; color: Theme.text-2; wrap: word-wrap; }
-                                if (m.expanded && root.selected-open) : VerticalLayout {
-                                    spacing: 6px;
-                                    Rectangle { height: 1px; width: 100%; background: m.is-sent ? (Theme.dark ? #2f4054 : #dce8f8) : Theme.divider; }
-                                    Text { text: root.body-text; font-size: narrow ? 11.5px : 12.5px; color: Theme.text; wrap: word-wrap; }
-                                }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    height: 26px;
-                                    alignment: start; cross-axis-alignment: center;
-                                    if m.code != "" && !m.is-sent : Rectangle {
-                                        height: 22px; horizontal-stretch: 0;
-                                        width: mcode-label.preferred-width + 16px; border-radius: 6px; background: Theme.proto-bg;
-                                        mcode-label := Text { x: 8px; y: 0; height: parent.height; text: "验证码 " + m.code; font-size: 10.5px; font-weight: 700; color: Theme.proto-text; vertical-alignment: center; }
+                                height: card-body.preferred-height;
+                                border-radius: 14px;
+                                // V1.1.21（第 4 项）：统一无底色 + 1px 边框（发件箱 / 收件箱 / 验证码卡片一模一样）
+                                background: transparent;
+                                border-width: 1px;
+                                border-color: Theme.divider;
+                                clip: true;
+                                card-body := VerticalLayout {
+                                    width: 100%;
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 11px;
+                                    padding-bottom: 14px;
+                                    spacing: 5px;
+                                    HorizontalLayout {
+                                        height: 18px; spacing: 6px;
+                                        alignment: stretch; cross-axis-alignment: center;
+                                        if m.unread && !m.is-sent : Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent; horizontal-stretch: 0; }
+                                        Text { text: m.is-sent ? "我 → " + m.from : m.from; font-size: narrow ? 11.5px : 12.5px; font-weight: 650; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                        Text { text: m.time; font-size: 10px; color: Theme.text-3; vertical-alignment: center; horizontal-stretch: 0; }
                                     }
-                                    if m.code != "" && !m.is-sent : TextBtn { text: narrow ? "复制" : "复制验证码"; fs: 10px; height: 24px; primary: true; horizontal-stretch: 0; clicked => { root.copy-code(m.code); } }
-                                    Rectangle { horizontal-stretch: 1; background: transparent; }
-                                    if (m.expanded && root.selected-open) : TextBtn { text: "收起"; fs: 10px; height: 24px; horizontal-stretch: 0; clicked => { root.body-close(); } }
-                                    if (m.expanded && root.selected-open) && !m.is-sent : TextBtn { text: narrow ? "回复" : "回复此邮件"; fs: 10px; height: 24px; horizontal-stretch: 0; clicked => { root.compose-open-reply(); } }
+                                    Text { text: m.subject; font-size: narrow ? 11.5px : 12.5px; font-weight: m.unread ? 700 : 600; color: Theme.text; wrap: word-wrap; }
+                                    if !(m.expanded && root.selected-open) : Text { text: m.preview; font-size: narrow ? 10.5px : 11.5px; color: Theme.text-2; wrap: word-wrap; }
+                                    if (m.expanded && root.selected-open) : VerticalLayout {
+                                        spacing: 6px;
+                                        Rectangle { height: 1px; width: 100%; background: Theme.divider; }
+                                        Text { text: root.body-text; font-size: narrow ? 11.5px : 12.5px; color: Theme.text; wrap: word-wrap; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        height: 26px;
+                                        alignment: start; cross-axis-alignment: center;
+                                        if m.code != "" && !m.is-sent : Rectangle {
+                                            height: 22px; horizontal-stretch: 0;
+                                            width: mcode-label.preferred-width + 16px; border-radius: 6px; background: Theme.proto-bg;
+                                            mcode-label := Text { x: 8px; y: 0; height: parent.height; text: "验证码 " + m.code; font-size: 10.5px; font-weight: 700; color: Theme.proto-text; vertical-alignment: center; }
+                                        }
+                                        if m.code != "" && !m.is-sent : TextBtn { text: narrow ? "复制" : "复制验证码"; fs: 10px; height: 24px; primary: true; horizontal-stretch: 0; clicked => { root.copy-code(m.code); } }
+                                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                                        if (m.expanded && root.selected-open) : TextBtn { text: "收起"; fs: 10px; height: 24px; horizontal-stretch: 0; clicked => { root.body-close(); } }
+                                        if (m.expanded && root.selected-open) && !m.is-sent : TextBtn { text: narrow ? "回复" : "回复此邮件"; fs: 10px; height: 24px; horizontal-stretch: 0; clicked => { root.compose-open-reply(); } }
+                                    }
                                 }
-                            }
-                            if !(m.expanded && root.selected-open) : TouchArea {
-                                x: 0; y: 0; width: 100%; height: 100%; z: 5; mouse-cursor: pointer;
-                                clicked => { root.mail-open(m.idx); }
+                                if !(m.expanded && root.selected-open) : TouchArea {
+                                    x: 0; y: 0; width: 100%; height: 100%; z: 5; mouse-cursor: pointer;
+                                    clicked => { root.mail-open(m.idx); }
+                                }
                             }
                         }
                     }
-                }
+
+                    // V1.1.21（第 5 项）：右侧可拖动滑动滚轮（与协议聊天同款：默认隐藏，鼠标移到右边缘/滑块上浮现，可按住上下拖）
+                    if mail-box.mail-max-y > 1px && parent.height > 60px : Rectangle {
+                        x: parent.width - 14px;
+                        y: 4px;
+                        width: 14px;
+                        height: parent.height - 8px;
+                        background: transparent;
+                        z: 12;
+                        Rectangle {
+                            x: (14px - self.width) / 2;
+                            y: (parent.height - self.height) * Math.max(0, Math.min(1, -mail-flick.content-y / mail-box.mail-max-y));
+                            width: (mail-sb-touch.has-hover || mail-sb-touch.pressed) ? 6px : 4px;
+                            height: mail-box.mail-thumb-h;
+                            border-radius: 99px;
+                            background: Theme.scroll-thumb-hover;
+                            opacity: (mail-sb-touch.has-hover || mail-sb-touch.pressed) ? 0.9 : 0;
+                            animate opacity { duration: 160ms; }
+                            animate width { duration: 140ms; }
+                        }
+                        mail-sb-touch := TouchArea {
+                            x: 0;
+                            y: 0;
+                            width: 100%;
+                            height: 100%;
+                            z: 1;
+                            property <length> grab-y: 0px;
+                            property <length> grab-val: 0px;
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down) {
+                                    self.grab-y = mail-sb-touch.mouse-y;
+                                    self.grab-val = mail-flick.content-y;
+                                }
+                            }
+                            moved => {
+                                if (mail-sb-touch.pressed && parent.height - mail-box.mail-thumb-h > 1px) {
+                                    mail-flick.content-y = Math.max(-mail-box.mail-max-y, Math.min(0px, mail-sb-touch.grab-val - (mail-sb-touch.mouse-y - mail-sb-touch.grab-y) * mail-box.mail-max-y / (parent.height - mail-box.mail-thumb-h)));
+                                }
+                            }
+                        }
+                    }
             }
 
             // ===== 底部快速发信栏（与协议聊天输入框视觉统一） =====
@@ -4157,6 +4301,7 @@ component Pane inherits Rectangle {
     // V1.1.10：邮箱槽位回调（转发到 MainWindow 既有 mail-* 回调 → Rust）
     callback mail-filter-set(string);
     callback mail-refresh();
+    callback mail-search-edited(string);
     callback mail-open(int);
     callback mail-copy-code(string);
     callback mail-copy-error(string);
@@ -4438,11 +4583,12 @@ component Pane inherits Rectangle {
                     }
                     // V1.1.20（第 6 项）：去掉文字平台胶囊，改为与左侧会话/通讯录一模一样的头像右下角官方平台小角标；
                     // 左侧绿圆点（状态点）原位不动。
+                    // V1.1.21（第 8 项）：Hark 小角标往外角再挪 2px（+2px → +4px），不压到头像中间的字母 W
                     if root.s.platform != "" && root.s.platform != "group" : Rectangle {
                         width: 13px;
                         height: 13px;
-                        x: parent.width - self.width + 2px;
-                        y: parent.height - self.height + 2px;
+                        x: parent.width - self.width + 4px;
+                        y: parent.height - self.height + 4px;
                         border-radius: 7px;
                         background: App.layout-mode > 1 ? Theme.bg-chrome : Theme.bg-canvas;
                         border-width: 1px;
@@ -4881,6 +5027,8 @@ component Pane inherits Rectangle {
             vertical-stretch: 1;
             mails: App.mail-mails;
             filter: App.mail-filter;
+            search-text: App.mail-search;
+            search-edited(t) => { root.mail-search-edited(t); }
             status-text: App.mail-status;
             busy: App.mail-busy;
             selected-open: App.mail-selected-open;
@@ -5928,6 +6076,8 @@ component Pane inherits Rectangle {
                             for m in root.my-messages : MsgRow {
                                 m: m;
                                 slot-index: root.slot-index;
+                                view-top: flick.absolute-position.y;
+                                view-bottom: flick.absolute-position.y + flick.height;
                                 bubble-menu(id, x, y) => { root.bubble-menu(id, x, y); }
                                 toggle-check(id) => { root.toggle-check(id); }
                                 retry(id) => { root.retry(id); }
@@ -6567,6 +6717,7 @@ component Workspace inherits Rectangle {
     callback grid-ratio-changed(float);
     callback mail-filter-set(string);
     callback mail-refresh();
+    callback mail-search-edited(string);
     callback mail-open(int);
     callback mail-copy-code(string);
     callback mail-copy-error(string);
@@ -6688,6 +6839,7 @@ component Workspace inherits Rectangle {
         sync-menu(sl, sx, sy) => { root.sync-menu(sl, sx, sy); }
         mail-filter-set(v) => { root.mail-filter-set(v); }
         mail-refresh => { root.mail-refresh(); }
+        mail-search-edited(t) => { root.mail-search-edited(t); }
         mail-open(i) => { root.mail-open(i); }
         mail-copy-code(c) => { root.mail-copy-code(c); }
         mail-copy-error(t) => { root.mail-copy-error(t); }
@@ -9024,7 +9176,7 @@ component SetupPage inherits Rectangle {
 // 主窗口
 // ---------------------------------------------------------------------------
 export component MainWindow inherits Window {
-    title: "Alan Slint V1.1.20";
+    title: "Alan Slint V1.1.21";
     icon: @image-url("../assets/logos/app-logo.png");
     no-frame: true;
     background: Theme.bg-chrome;
@@ -9116,7 +9268,7 @@ export component MainWindow inherits Window {
 
     in property <bool> is-maximized: false;
     in property <string> process-name: "AlanNative.exe";
-    in property <string> version-label: "Alan Slint V1.1.20";
+    in property <string> version-label: "Alan Slint V1.1.21";
     in-out property <[NavItem]> setup-sections;
     in property <string> setup-title: "";
     in property <bool> show-split-confirm: false;
@@ -9501,6 +9653,7 @@ export component MainWindow inherits Window {
                 sync-menu(sl, sx, sy) => { root.sync-menu(sl, sx, sy); }
                 mail-filter-set(v) => { root.mail-filter-set(v); }
                 mail-refresh => { root.mail-refresh(); }
+                mail-search-edited(t) => { root.mail-search-edited(t); }
                 mail-open(i) => { root.mail-open(i); }
                 mail-copy-code(c) => { root.mail-copy-code(c); }
                 mail-copy-error(t) => { root.mail-copy-error(t); }
@@ -10646,7 +10799,7 @@ export component MainWindow inherits Window {
                 alignment: center;
                 AboutSlint { }
                 Text {
-                    text: "Alan Slint V1.1.20 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
+                    text: "Alan Slint V1.1.21 使用 Slint 1.19.1（Royalty-free 授权）渲染界面";
                     font-size: 11px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
