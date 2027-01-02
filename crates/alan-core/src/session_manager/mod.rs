@@ -2828,16 +2828,20 @@ impl SessionManager {
     .map_err(|e| format!("应用全局快捷键中断: {e}"))?
   }
 
-  /// v31.13：清理快照副本里「已落盘缓存」媒体的内联 base64 data URL（不修改内存 store）。
-  /// 只有 media_cache 文件确实存在时才剥离；文件缺失时保留原 data URL 兜底，确保旧图片照常显示。
-  /// v38（H2）：`is_file()` 结果按 local_path 缓存在 InnerState 里（清理/迁移/裁剪缓存时清空），
-  /// 不再每次快照对每张图片都做一次同步磁盘 stat。
+  /// v31.13 / V1.1.21（第 2 项）：热快照副本瘦身 —— 清理内联大负载（绝不修改内存 store 与数据库/磁盘持久化）：
+  /// 1) 已落盘 media_cache 的 data: URL 直接剥离；
+  /// 2) 未落盘的 data: URL（所有协议 + 群聊消息里的内联 base64 图片/附件）这里解码落盘到协议缓存目录
+  ///    （内容寻址去重命名），写回 `local_path` 并把 `url` 清空 —— 快照里绝不再携带几十 MB base64；
+  /// 3) 消息正文（Markdown 内嵌 `data:...;base64,...`）同样落盘并把 data URL 替换为缓存文件名；
+  /// 4) 解码/写盘失败的超大 data URL 直接清空，防止 73MB 级快照继续撑爆内存。
   fn strip_cached_inline_media_from_chats(
     cache_dir: &Path,
     exists_cache: &std::sync::Mutex<HashMap<String, bool>>,
+    memo: &std::sync::Mutex<HashMap<String, String>>,
     groups: &mut [GroupChatRecord],
     chats: &mut [CueDirectChatRecord],
   ) {
+    const INLINE_MIN_BYTES: usize = 2048;
     fn cached_file_exists(
       cache_dir: &Path,
       exists_cache: &std::sync::Mutex<HashMap<String, bool>>,
@@ -2854,51 +2858,282 @@ impl SessionManager {
       }
       exists
     }
-    fn strip(
+    fn memo_get(memo: &std::sync::Mutex<HashMap<String, String>>, key: &str) -> Option<String> {
+      memo.lock().ok().and_then(|m| m.get(key).cloned())
+    }
+    fn memo_put(memo: &std::sync::Mutex<HashMap<String, String>>, key: String, val: String) {
+      if let Ok(mut m) = memo.lock() {
+        if m.len() > 4000 {
+          m.clear();
+        }
+        m.insert(key, val);
+      }
+    }
+    fn write_blob(cache_dir: &Path, bytes: &[u8], ext: &str) -> Option<String> {
+      use sha2::{Digest, Sha256};
+      if std::fs::create_dir_all(cache_dir).is_err() {
+        return None;
+      }
+      let digest = Sha256::digest(bytes);
+      let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+      let short = hex.get(..32).unwrap_or(hex.as_str());
+      let ext = ext.trim();
+      let ext = if ext.is_empty() { "bin" } else { ext };
+      let name = format!("snap-{}.{}", short, ext);
+      let path = cache_dir.join(&name);
+      if path.is_file() {
+        if let Ok(md) = std::fs::metadata(&path) {
+          if md.len() as usize == bytes.len() {
+            return Some(name);
+          }
+        }
+      }
+      if std::fs::write(&path, bytes).is_ok() {
+        Some(name)
+      } else {
+        None
+      }
+    }
+    // 扫描正文中的 data:...;base64,... 落盘并替换为缓存文件名；失败则替换为 [图片]（绝不把巨型 base64 留在快照里）
+    fn scrub_text(
+      text: &str,
+      cache_dir: &Path,
+      memo: &std::sync::Mutex<HashMap<String, String>>,
+      memo_prefix: &str,
+    ) -> String {
+      if !text.contains("data:") {
+        return text.to_string();
+      }
+      let mut out = String::with_capacity(text.len().min(256 * 1024) + 64);
+      let mut cursor = 0usize;
+      let mut seq = 0usize;
+      while let Some(rel) = text[cursor..].find("data:") {
+        let start = cursor + rel;
+        out.push_str(&text[cursor..start]);
+        let rest = &text[start..];
+        let mut end = rest.len();
+        for (j, ch) in rest.char_indices() {
+          if j == 0 {
+            continue;
+          }
+          if matches!(ch, ')' | '"' | '\'' | '>' | '<' | ' ' | '\n' | '\r' | '\t' | ']' | '[') {
+            end = j;
+            break;
+          }
+        }
+        if end == 0 {
+          end = rest.len();
+        }
+        let candidate = &rest[..end];
+        let head_lc: String = candidate.chars().take(96).collect::<String>().to_ascii_lowercase();
+        if head_lc.contains(";base64,") && candidate.len() > INLINE_MIN_BYTES {
+          seq += 1;
+          let key = format!("{}#t{}", memo_prefix, seq);
+          let mut name = String::new();
+          if let Some(cached) = memo_get(memo, &key) {
+            if cached.is_empty() {
+              name = String::new();
+            } else if cache_dir.join(&cached).is_file() {
+              name = cached;
+            } else {
+              name = String::new();
+            }
+            if name.is_empty() && !cached.is_empty() {
+              // 缓存文件被清掉了：重新物化一次
+              if let Some((mime, bytes)) = SessionManager::decode_data_url_bytes(candidate) {
+                let ext = SessionManager::safe_media_cache_ext(Some(&mime), None, "");
+                if let Some(n) = write_blob(cache_dir, &bytes, ext) {
+                  memo_put(memo, key.clone(), n.clone());
+                  name = n;
+                }
+              }
+            }
+          } else {
+            let computed = match SessionManager::decode_data_url_bytes(candidate) {
+              Some((mime, bytes)) => {
+                let ext = SessionManager::safe_media_cache_ext(Some(&mime), None, "");
+                write_blob(cache_dir, &bytes, ext).unwrap_or_default()
+              }
+              None => String::new(),
+            };
+            memo_put(memo, key, computed.clone());
+            name = computed;
+          }
+          if name.is_empty() {
+            out.push_str("[图片]");
+          } else {
+            out.push_str(&name);
+          }
+        } else {
+          out.push_str(candidate);
+        }
+        cursor = start + end;
+      }
+      out.push_str(&text[cursor..]);
+      out
+    }
+    fn scrub_messages(
       cache_dir: &Path,
       exists_cache: &std::sync::Mutex<HashMap<String, bool>>,
+      memo: &std::sync::Mutex<HashMap<String, String>>,
       messages: &mut [GroupChatMessage],
     ) {
       for msg in messages.iter_mut() {
-        for media in msg.media.iter_mut() {
+        let msg_id = msg.id.clone();
+        for (mi, media) in msg.media.iter_mut().enumerate() {
           if !media.url.starts_with("data:") {
             continue;
           }
-          let Some(local) = media
+          // 旧逻辑：已落盘缓存且本地文件确实存在 → 直接剥离 data URL 兜底。
+          let local_ok = media
             .local_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-          else {
-            continue;
-          };
-          if cached_file_exists(cache_dir, exists_cache, local) {
+            .is_some_and(|s| cached_file_exists(cache_dir, exists_cache, s));
+          if local_ok {
             media.url.clear();
+            continue;
+          }
+          let memo_key = format!("m:{}:{}:{}", msg_id, mi, media.url.len());
+          if let Some(cached) = memo_get(memo, &memo_key) {
+            if !cached.is_empty() && cache_dir.join(&cached).is_file() {
+              media.local_path = Some(cached);
+              media.url.clear();
+              continue;
+            }
+            if cached.is_empty() {
+              if media.url.len() > 4096 {
+                media.url.clear();
+              }
+              continue;
+            }
+          }
+          let decoded = SessionManager::decode_data_url_bytes(&media.url);
+          let computed = match decoded {
+            Some((mime, bytes)) => {
+              let ext = SessionManager::safe_media_cache_ext(Some(&mime), media.name.as_deref(), "");
+              match write_blob(cache_dir, &bytes, ext) {
+                Some(name) => {
+                  if media.size_bytes.is_none() {
+                    media.size_bytes = Some(bytes.len() as u64);
+                  }
+                  if media.mime_type.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    media.mime_type = Some(mime);
+                  }
+                  Some(name)
+                }
+                None => None,
+              }
+            }
+            None => None,
+          };
+          match computed {
+            Some(name) => {
+              if let Ok(mut map) = exists_cache.lock() {
+                map.insert(name.clone(), true);
+              }
+              memo_put(memo, memo_key, name.clone());
+              media.local_path = Some(name);
+              media.url.clear();
+            }
+            None => {
+              memo_put(memo, memo_key, String::new());
+              if media.url.len() > 4096 {
+                media.url.clear();
+              }
+            }
+          }
+        }
+        if msg.content.contains("data:") && msg.content.len() > INLINE_MIN_BYTES {
+          let cleaned = scrub_text(&msg.content, cache_dir, memo, &format!("c:{}", msg_id));
+          if cleaned != msg.content {
+            msg.content = cleaned;
           }
         }
       }
     }
     for group in groups.iter_mut() {
-      strip(cache_dir, exists_cache, &mut group.messages);
+      scrub_messages(cache_dir, exists_cache, memo, &mut group.messages);
     }
     for chat in chats.iter_mut() {
-      strip(cache_dir, exists_cache, &mut chat.messages);
+      scrub_messages(cache_dir, exists_cache, memo, &mut chat.messages);
       for topic in chat.archived_topics.iter_mut() {
-        strip(cache_dir, exists_cache, &mut topic.messages);
+        scrub_messages(cache_dir, exists_cache, memo, &mut topic.messages);
       }
     }
   }
 
-  /// v39.7.4：快照瘦身——每个会话（群聊 / 直聊当前话题）在 IPC 快照里只携带最近 60 条消息；
-  /// 被裁掉的前段消息 100% 仍完整保存在 SQLite（accounts.db）里，前端向上滚动时通过
-  /// load_chat_history(owner, before) 按 cursor 从数据库回读；为保持分页游标正确，
+  /// V1.1.21（第 2 项）：快照副本里的账号 / Cue Agent 头像 data: URL 落盘到 cue-avatar-cache（内容寻址命名），
+  /// 写回本地绝对路径；绝不把大块头像 base64 留在热快照里（不改 store / 数据库）。
+  fn scrub_snapshot_inline_avatars(
+    app_data_dir: &Path,
+    memo: &std::sync::Mutex<HashMap<String, String>>,
+    accounts: &mut [crate::storage::AccountRecord],
+  ) {
+    let avatar_dir = app_data_dir.join("cue-avatar-cache");
+    fn one(avatar_dir: &Path, memo: &std::sync::Mutex<HashMap<String, String>>, field: &mut Option<String>) {
+      let val = match field.as_deref() {
+        Some(v) => v.to_string(),
+        None => return,
+      };
+      if !val.starts_with("data:") || val.len() <= 2048 {
+        return;
+      }
+      let key = format!("a:{}:{}", val.len(), val.get(..32).unwrap_or(""));
+      if let Some(cached) = memo.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        if !cached.is_empty() && Path::new(&cached).is_file() {
+          *field = Some(cached);
+          return;
+        }
+      }
+      let computed = match SessionManager::decode_data_url_bytes(&val) {
+        Some((mime, bytes)) => {
+          use sha2::{Digest, Sha256};
+          let digest = Sha256::digest(&bytes);
+          let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+          let short = hex.get(..32).unwrap_or(hex.as_str());
+          let ext = SessionManager::safe_media_cache_ext(Some(&mime), None, "");
+          let _ = std::fs::create_dir_all(avatar_dir);
+          let path = avatar_dir.join(format!("av-{}.{}", short, ext));
+          if path.is_file() || std::fs::write(&path, &bytes).is_ok() {
+            Some(path.to_string_lossy().to_string())
+          } else {
+            None
+          }
+        }
+        None => None,
+      }
+      .unwrap_or_default();
+      if let Ok(mut m) = memo.lock() {
+        if m.len() > 4000 {
+          m.clear();
+        }
+        m.insert(key, computed.clone());
+      }
+      if !computed.is_empty() {
+        *field = Some(computed);
+      }
+    }
+    for acc in accounts.iter_mut() {
+      one(&avatar_dir, memo, &mut acc.avatar_url);
+      for ag in acc.cue_agents.iter_mut() {
+        one(&avatar_dir, memo, &mut ag.avatar_url);
+        one(&avatar_dir, memo, &mut ag.icon);
+      }
+    }
+  }
+
+  /// v39.7.4 / V1.1.21：快照瘦身——每个会话（群聊 / 直聊当前话题，覆盖所有协议账号 + 所有群聊）在热快照里
+  /// 只携带最近 36 条消息（默认显示 20 条 + 少量缓冲）；被裁掉的前段消息 100% 仍完整保存在 SQLite（accounts.db）里，
+  /// 前端向上滚动时通过 load_chat_history(owner, before) 按 cursor 从数据库回读；为保持分页游标正确，
   /// 同步把 historyStarts[owner] 抬高「真实已落库起点 + 本次快照裁掉条数」。
   fn slim_snapshot_conversations(
     groups: &mut [GroupChatRecord],
     chats: &mut [CueDirectChatRecord],
     history_starts: &mut HashMap<String, usize>,
   ) {
-    const SNAPSHOT_TAIL_MESSAGE_LIMIT: usize = 60;
+    const SNAPSHOT_TAIL_MESSAGE_LIMIT: usize = 36;
     fn trim_tail(
       owner: String,
       messages: &mut Vec<GroupChatMessage>,
@@ -2984,23 +3219,30 @@ impl SessionManager {
       std::sync::atomic::AtomicU64::new(1);
 
     // v38（H2）：直接用 InnerState 里缓存的协议缓存目录 + 文件存在性缓存，避免快照路径同步读盘 / 逐张 stat。
-    // v39.7.4：先做快照瘦身（归档话题正文置空 + 当前会话只带最近 60 条），再做内联媒体剥离。
+    // v39.7.4 / V1.1.21（第 2 项）：先做快照瘦身（归档话题正文置空 + 当前会话只带最近 36 条），再做内联媒体剥离（data: URL 落盘缓存、URL 清空）。
     let mut history_starts = locked.storage.history_starts();
+    let mut accounts = locked.store.accounts.clone();
     let mut group_chats = locked.store.group_chats.clone();
     let mut cue_direct_chats = locked.store.cue_direct_chats.clone();
     Self::slim_snapshot_conversations(&mut group_chats, &mut cue_direct_chats, &mut history_starts);
     Self::strip_cached_inline_media_from_chats(
       &locked.media_cache_dir_cache,
       &locked.media_cache_exists_cache,
+      &locked.inline_media_memo,
       &mut group_chats,
       &mut cue_direct_chats,
+    );
+    Self::scrub_snapshot_inline_avatars(
+      &locked.app_data_dir,
+      &locked.inline_media_memo,
+      &mut accounts,
     );
 
     ManagerSnapshot {
       state_version: SNAPSHOT_STATE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
       platform: current_platform_name(),
       providers,
-      accounts: locked.store.accounts.clone(),
+      accounts,
       selected_provider_id: locked.selected_provider_id.clone(),
       active_account,
       switching_account,
