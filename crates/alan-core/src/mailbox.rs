@@ -1359,6 +1359,169 @@ fn decode_quoted_printable(input: &str) -> Vec<u8> {
   out
 }
 
+/// V1.1.20（第 7 项 · 真凶 1）：完整 HTML 实体解码（数字十进制 / 十六进制 + 常见命名实体）——
+/// Outlook HTML 正文里中文乱码常以 `&auml;&frac12;&nbsp;&aring;&yen;&frac12;` 形式出现，
+/// 旧 strip_html 只解 5 个实体，`&nbsp;` 与命名实体把乱码劈成两截，fix_mojibake 就失灵了。
+fn decode_html_entities(s: &str) -> String {
+  let mut out = String::with_capacity(s.len());
+  let bytes = s.as_bytes();
+  let mut i = 0usize;
+  while i < bytes.len() {
+    if bytes[i] == b'&' {
+      // 向后最多找 12 个字节内的 ';'
+      let max_end = (i + 13).min(bytes.len());
+      let mut semi: Option<usize> = None;
+      let mut k = i + 1;
+      while k < max_end {
+        if bytes[k] == b';' {
+          semi = Some(k);
+          break;
+        }
+        if !bytes[k].is_ascii_alphanumeric() && bytes[k] != b'#' {
+          break;
+        }
+        k += 1;
+      }
+      if let Some(end) = semi {
+        let ent = &s[i + 1..end];
+        let decoded: Option<char> = if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+          u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        } else if let Some(dec) = ent.strip_prefix('#') {
+          dec.parse::<u32>().ok().and_then(char::from_u32)
+        } else {
+          match ent {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            "ensp" => Some('\u{2002}'),
+            "emsp" => Some('\u{2003}'),
+            "thinsp" => Some('\u{2009}'),
+            "ndash" => Some('\u{2013}'),
+            "mdash" => Some('\u{2014}'),
+            "lsquo" => Some('\u{2018}'),
+            "rsquo" => Some('\u{2019}'),
+            "ldquo" => Some('\u{201C}'),
+            "rdquo" => Some('\u{201D}'),
+            "bull" => Some('\u{2022}'),
+            "hellip" => Some('\u{2026}'),
+            "trade" => Some('\u{2122}'),
+            "euro" => Some('\u{20AC}'),
+            "iexcl" => Some('\u{A1}'),
+            "cent" => Some('\u{A2}'),
+            "pound" => Some('\u{A3}'),
+            "curren" => Some('\u{A4}'),
+            "yen" => Some('\u{A5}'),
+            "brvbar" => Some('\u{A6}'),
+            "sect" => Some('\u{A7}'),
+            "uml" => Some('\u{A8}'),
+            "copy" => Some('\u{A9}'),
+            "ordf" => Some('\u{AA}'),
+            "laquo" => Some('\u{AB}'),
+            "not" => Some('\u{AC}'),
+            "shy" => Some('\u{AD}'),
+            "reg" => Some('\u{AE}'),
+            "macr" => Some('\u{AF}'),
+            "deg" => Some('\u{B0}'),
+            "plusmn" => Some('\u{B1}'),
+            "sup2" => Some('\u{B2}'),
+            "sup3" => Some('\u{B3}'),
+            "acute" => Some('\u{B4}'),
+            "micro" => Some('\u{B5}'),
+            "para" => Some('\u{B6}'),
+            "middot" => Some('\u{B7}'),
+            "cedil" => Some('\u{B8}'),
+            "sup1" => Some('\u{B9}'),
+            "ordm" => Some('\u{BA}'),
+            "raquo" => Some('\u{BB}'),
+            "frac14" => Some('\u{BC}'),
+            "frac12" => Some('\u{BD}'),
+            "frac34" => Some('\u{BE}'),
+            "iquest" => Some('\u{BF}'),
+            "Agrave" => Some('\u{C0}'),
+            "Aacute" => Some('\u{C1}'),
+            "Acirc" => Some('\u{C2}'),
+            "Atilde" => Some('\u{C3}'),
+            "Auml" => Some('\u{C4}'),
+            "Aring" => Some('\u{C5}'),
+            "AElig" => Some('\u{C6}'),
+            "Ccedil" => Some('\u{C7}'),
+            "Egrave" => Some('\u{C8}'),
+            "Eacute" => Some('\u{C9}'),
+            "Ecirc" => Some('\u{CA}'),
+            "Euml" => Some('\u{CB}'),
+            "Igrave" => Some('\u{CC}'),
+            "Iacute" => Some('\u{CD}'),
+            "Icirc" => Some('\u{CE}'),
+            "Iuml" => Some('\u{CF}'),
+            "ETH" => Some('\u{D0}'),
+            "Ntilde" => Some('\u{D1}'),
+            "Ograve" => Some('\u{D2}'),
+            "Oacute" => Some('\u{D3}'),
+            "Ocirc" => Some('\u{D4}'),
+            "Otilde" => Some('\u{D5}'),
+            "Ouml" => Some('\u{D6}'),
+            "times" => Some('\u{D7}'),
+            "Oslash" => Some('\u{D8}'),
+            "Ugrave" => Some('\u{D9}'),
+            "Uacute" => Some('\u{DA}'),
+            "Ucirc" => Some('\u{DB}'),
+            "Uuml" => Some('\u{DC}'),
+            "Yacute" => Some('\u{DD}'),
+            "THORN" => Some('\u{DE}'),
+            "szlig" => Some('\u{DF}'),
+            "agrave" => Some('\u{E0}'),
+            "aacute" => Some('\u{E1}'),
+            "acirc" => Some('\u{E2}'),
+            "atilde" => Some('\u{E3}'),
+            "auml" => Some('\u{E4}'),
+            "aring" => Some('\u{E5}'),
+            "aelig" => Some('\u{E6}'),
+            "ccedil" => Some('\u{E7}'),
+            "egrave" => Some('\u{E8}'),
+            "eacute" => Some('\u{E9}'),
+            "ecirc" => Some('\u{EA}'),
+            "euml" => Some('\u{EB}'),
+            "igrave" => Some('\u{EC}'),
+            "iacute" => Some('\u{ED}'),
+            "icirc" => Some('\u{EE}'),
+            "iuml" => Some('\u{EF}'),
+            "eth" => Some('\u{F0}'),
+            "ntilde" => Some('\u{F1}'),
+            "ograve" => Some('\u{F2}'),
+            "oacute" => Some('\u{F3}'),
+            "ocirc" => Some('\u{F4}'),
+            "otilde" => Some('\u{F5}'),
+            "ouml" => Some('\u{F6}'),
+            "divide" => Some('\u{F7}'),
+            "oslash" => Some('\u{F8}'),
+            "ugrave" => Some('\u{F9}'),
+            "uacute" => Some('\u{FA}'),
+            "ucirc" => Some('\u{FB}'),
+            "uuml" => Some('\u{FC}'),
+            "yacute" => Some('\u{FD}'),
+            "thorn" => Some('\u{FE}'),
+            "yuml" => Some('\u{FF}'),
+            _ => None,
+          }
+        };
+        if let Some(c) = decoded {
+          out.push(c);
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+    // 非实体：按 UTF-8 字符推进
+    let ch = s[i..].chars().next().unwrap_or('\u{FFFD}');
+    out.push(ch);
+    i += ch.len_utf8();
+  }
+  out
+}
+
 fn strip_html(html: &str) -> String {
   let mut out = String::new();
   let mut in_tag = false;
@@ -1394,13 +1557,7 @@ fn strip_html(html: &str) -> String {
     out.push(c);
     i += 1;
   }
-  out
-    .replace("&nbsp;", " ")
-    .replace("&amp;", "&")
-    .replace("&lt;", "<")
-    .replace("&gt;", ">")
-    .replace("&quot;", "\"")
-    .replace("&#39;", "'")
+  decode_html_entities(&out)
 }
 
 fn ct_param(content_type: &str, key: &str) -> Option<String> {
@@ -1557,7 +1714,7 @@ fn parse_message(uid: u32, raw: &[u8], unread: bool) -> MailSummary {
   let mut html: Vec<String> = Vec::new();
   collect_text_parts(raw, 0, &mut plain, &mut html);
   let mut body = if !plain.is_empty() { plain.join("\n\n") } else { html.join("\n\n") };
-  body = tidy_text(&body);
+  body = tidy_text(&fix_mojibake(&body));
   if body.chars().count() > 20_000 {
     body = body.chars().take(20_000).collect::<String>();
   }
@@ -1713,126 +1870,153 @@ fn decode_mojibake_span(span: &str) -> Option<String> {
       }
     })
     .collect();
-  if units.len() > 96 || units.iter().filter(|(_, sp)| *sp).count() > 40 {
+  let n = units.len();
+  if n > 192 || units.iter().filter(|(_, sp)| *sp).count() > 80 {
     return None;
   }
-
-  // 状态：Ready(prev) / Mid(need, len, pend, prev) → (score, text)
-  #[derive(Clone, PartialEq, Eq, Hash)]
-  enum Mk {
-    Ready(char),
-    Mid(u8, u8, u32, char),
-  }
-  let mut states: std::collections::HashMap<Mk, (f32, String)> = std::collections::HashMap::new();
-  states.insert(Mk::Ready('\0'), (0.0, String::new()));
-  for &(b, sp) in &units {
-    let mut next: std::collections::HashMap<Mk, (f32, String)> = std::collections::HashMap::new();
-    let upd = |k: Mk, sc: f32, st: String, next: &mut std::collections::HashMap<Mk, (f32, String)>| {
-      match next.get(&k) {
-        Some((old_sc, _)) if *old_sc >= sc => {}
-        _ => {
-          next.insert(k, (sc, st));
-        }
-      }
-    };
-    for (key, (sc, text)) in states.iter() {
-      match key {
-        Mk::Mid(need, len, pend, prev) => {
-          let push_mid = |need: u8, len: u8, pend: u32, prev: char, sc: f32, text: &str, next: &mut std::collections::HashMap<Mk, (f32, String)>| {
-            if need == 0 {
-              let tot = len as usize;
-              let mut buf = [0u8; 4];
-              for i in 0..tot {
-                buf[i] = ((pend >> (8 * (tot - 1 - i))) & 0xFF) as u8;
+  // V1.1.20（第 7 项 · 真凶 2）：字符级束搜索（BEAM=32）—— 不再用「全部中间状态按分数剪到 64 条」，
+  // 修复 V1.1.19 里「和 / 后」等高频字候选把「发」分支整条剪掉 → 长片段（å  è ªæ  ç）直接还原失败的问题。
+  const BEAM: usize = 32;
+  let mut dp: Vec<Vec<(f32, String, char)>> = vec![Vec::new(); n + 1];
+  dp[0].push((0.0, String::new(), '\0'));
+  for i in 0..n {
+    if dp[i].is_empty() {
+      continue;
+    }
+    let base: Vec<(f32, String, char)> = dp[i].clone();
+    let (b, sp) = units[i];
+    let mut toks: Vec<(usize, char)> = Vec::new();
+    if sp {
+      toks.push((1, ' '));
+    } else if b < 0x80 {
+      toks.push((1, b as char));
+    } else {
+      let need: usize = if (0xC2..=0xDF).contains(&b) {
+        1
+      } else if (0xE0..=0xEF).contains(&b) {
+        2
+      } else if (0xF0..=0xF4).contains(&b) {
+        3
+      } else {
+        0
+      };
+      if need > 0 && i + need < n {
+        let mut combos: Vec<u32> = vec![b as u32];
+        let mut good = true;
+        for k in 0..need {
+          let (ub, usp) = units[i + 1 + k];
+          let mut nxt: Vec<u32> = Vec::new();
+          if usp {
+            if combos.len() * 33 > 1200 {
+              good = false;
+              break;
+            }
+            for &p in &combos {
+              nxt.push((p << 8) | 0xA0);
+              for x in 0..32u8 {
+                nxt.push((p << 8) | (0x80 + x) as u32);
               }
-              if let Ok(s) = std::str::from_utf8(&buf[..tot]) {
-                let mut it = s.chars();
-                if let Some(ch) = it.next() {
-                  if it.next().is_none() {
-                    let nsc = sc + mojibake_char_score(ch) + mojibake_word_bonus(prev, ch);
-                    let mut nt = text.to_string();
-                    nt.push(ch);
-                    upd(Mk::Ready(ch), nsc, nt, next);
-                  }
+            }
+          } else if (0x80..=0xBF).contains(&ub) {
+            for &p in &combos {
+              nxt.push((p << 8) | ub as u32);
+            }
+          } else {
+            good = false;
+            break;
+          }
+          combos = nxt;
+        }
+        if good {
+          let tot = 1 + need;
+          for p in combos {
+            let mut buf = [0u8; 4];
+            let mut v = p;
+            for j in (0..tot).rev() {
+              buf[j] = (v & 0xFF) as u8;
+              v >>= 8;
+            }
+            if let Ok(s) = std::str::from_utf8(&buf[..tot]) {
+              let mut it = s.chars();
+              if let Some(ch) = it.next() {
+                if it.next().is_none() && !(0x80..=0x9F).contains(&(ch as u32)) {
+                  toks.push((tot, ch));
                 }
               }
-            } else {
-              upd(Mk::Mid(need, len, pend, prev), sc, text.to_string(), next);
             }
-          };
-          if sp {
-            // 续字节候选：NBSP(0xA0) 优先，其次 0x80..0x9F（曾被规范成空格的控制字节）
-            let mut cands = [0u8; 33];
-            cands[0] = 0xA0;
-            for i in 0..32u8 {
-              cands[1 + i as usize] = 0x80 + i;
-            }
-            for &cb in cands.iter() {
-              let nlen = len.saturating_add(1);
-              let np = (*pend << 8) | cb as u32;
-              push_mid(need.saturating_sub(1), nlen, np, *prev, *sc, text, &mut next);
-            }
-            // 该空格可能是被删掉的字节：跳过它
-            upd(Mk::Mid(*need, *len, *pend, *prev), *sc, text.clone(), &mut next);
-          } else if b >= 0x80 && b <= 0xBF {
-            let nlen = len.saturating_add(1);
-            let np = (*pend << 8) | b as u32;
-            push_mid(need.saturating_sub(1), nlen, np, *prev, *sc, text, &mut next);
-          }
-        }
-        Mk::Ready(prev) => {
-          if sp {
-            let mut nt = text.clone();
-            nt.push(' ');
-            upd(Mk::Ready(' '), *sc + mojibake_word_bonus(*prev, ' '), nt, &mut next);
-            upd(Mk::Ready(*prev), *sc, text.clone(), &mut next);
-          } else if b < 0x80 {
-            let ch = b as char;
-            let nsc = *sc + mojibake_char_score(ch) + mojibake_word_bonus(*prev, ch);
-            let mut nt = text.clone();
-            nt.push(ch);
-            upd(Mk::Ready(ch), nsc, nt, &mut next);
-          } else if b >= 0xC2 && b <= 0xDF {
-            upd(Mk::Mid(1, 1, b as u32, *prev), *sc, text.clone(), &mut next);
-          } else if b >= 0xE0 && b <= 0xEF {
-            upd(Mk::Mid(2, 1, b as u32, *prev), *sc, text.clone(), &mut next);
-          } else if b >= 0xF0 && b <= 0xF4 {
-            upd(Mk::Mid(3, 1, b as u32, *prev), *sc, text.clone(), &mut next);
           }
         }
       }
     }
-    // 剪枝：只保留得分最高的一小撮状态，防止长片段状态爆炸
-    if next.len() > 64 {
-      let mut v: Vec<(Mk, f32, String)> = next.into_iter().map(|(k, (s, t))| (k, s, t)).collect();
-      v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-      v.truncate(64);
-      next = v.into_iter().map(|(k, s, t)| (k, (s, t))).collect();
+    // 多字节候选最多保留得分最高的 24 个（ASCII / 空格字面量始终保留）
+    if toks.len() > 24 {
+      let mut keep: Vec<(usize, char)> = Vec::new();
+      let mut rest: Vec<(usize, char)> = Vec::new();
+      for t in toks {
+        if (t.1 as u32) < 0x80 {
+          keep.push(t);
+        } else {
+          rest.push(t);
+        }
+      }
+      rest.sort_by(|a, b| {
+        mojibake_char_score(b.1)
+          .partial_cmp(&mojibake_char_score(a.1))
+          .unwrap_or(std::cmp::Ordering::Equal)
+      });
+      rest.truncate(24);
+      keep.extend(rest);
+      toks = keep;
     }
-    states = next;
-    if states.is_empty() {
-      return None;
+    for &(consumed, ch) in &toks {
+      let j = i + consumed;
+      if j > n {
+        continue;
+      }
+      let add = mojibake_char_score(ch);
+      for (sc, text, prev) in base.iter() {
+        let nsc = sc + add + mojibake_word_bonus(*prev, ch);
+        let mut nt = text.clone();
+        nt.push(ch);
+        dp[j].push((nsc, nt, ch));
+      }
+    }
+    let lim = n.min(i + 4);
+    for j in i + 1..=lim {
+      if dp[j].len() > BEAM * 2 {
+        let v = &mut dp[j];
+        v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        v.truncate(BEAM);
+      }
     }
   }
   let mut best: Option<(f32, String)> = None;
-  for (key, (sc, text)) in states.into_iter() {
-    if let Mk::Ready(_) = key {
-      if text.is_empty() || text.chars().all(|c| c == ' ') {
-        continue;
-      }
-      if text.chars().any(|c| matches!(c as u32, 0x80..=0x9F)) {
-        continue;
-      }
-      if best.as_ref().map(|(bs, _)| sc > *bs).unwrap_or(true) {
-        best = Some((sc, text));
-      }
+  for (sc, text, _prev) in dp[n].iter() {
+    if text.is_empty() || text.chars().all(|c| c == ' ') {
+      continue;
+    }
+    if text.chars().any(|c| matches!(c as u32, 0x80..=0x9F)) {
+      continue;
+    }
+    if best.as_ref().map(|(bs, _)| *sc > *bs).unwrap_or(true) {
+      best = Some((*sc, text.clone()));
     }
   }
   let (score, text) = best?;
-  if score <= 0.0 || text == span {
+  if text == span {
     return None;
   }
-  Some(text)
+  // V1.1.20（第 7 项）：「不要因 score <= 0.0 放过明确中文 UTF-8→Latin1 序列」—— 只要还原结果含中文/全角标点就接受。
+  let has_cjk = text.chars().any(|c| {
+    (0x3400..=0x9FFF).contains(&(c as u32))
+      || (0x3000..=0x303F).contains(&(c as u32))
+      || (0xFF00..=0xFFEF).contains(&(c as u32))
+  });
+  if score > 0.0 || has_cjk {
+    Some(text)
+  } else {
+    None
+  }
 }
 
 pub fn fix_mojibake(s: &str) -> String {
@@ -4334,7 +4518,12 @@ fn owa_item_to_summary(v: &serde_json::Value, folder: &str) -> Option<MailSummar
       b
     }
   };
-  let body = tidy_text(&strip_html(&fix_mojibake(&body_html)));
+  // V1.1.20（第 7 项 · 真凶 1）：顺序修正 —— 先 strip_html 解实体（含完整命名/数字实体）—— 再 tidy_text —— 最后 fix_mojibake：
+  // 否则 `ä½&nbsp;å¥½` / 标签会把乱码劈成两截，fix_mojibake 看不到完整 UTF-8 序列就失灵。
+  // 注意 strip_html 的字节遍历会把 UTF-8 中文变成 Latin-1 形态，先修一次可避免 tidy_text 把末尾 0xA0（你 的末字节）当空白裁掉。
+  let stripped = strip_html(&body_html);
+  let once = fix_mojibake(&stripped);
+  let body = fix_mojibake(&tidy_text(&once));
   let code = extract_code(&format!("{subject}\n{body}")).unwrap_or_default();
   let unread = !v.get("IsRead").and_then(|x| x.as_bool()).unwrap_or(true);
   Some(MailSummary {
@@ -4644,11 +4833,21 @@ async fn fetch_summaries_web(acc: &MailAccount, _only_new: bool) -> Result<Vec<M
   Ok(list)
 }
 
+/// V1.1.20（第 7 项）：HTML 正文转义 —— 除 & < > 与换行外，把非 ASCII 字符写成数字实体（&#x4F60;），
+/// 避免 Outlook 服务端把直接塞进去的 UTF-8 中文按 Latin-1 存成 `ä½ å¥½` 乱码。
 fn html_escape(s: &str) -> String {
-  s.replace('&', "&amp;")
-    .replace('<', "&lt;")
-    .replace('>', "&gt;")
-    .replace('\n', "<br>")
+  let mut out = String::with_capacity(s.len() + 16);
+  for c in s.chars() {
+    match c {
+      '&' => out.push_str("&amp;"),
+      '<' => out.push_str("&lt;"),
+      '>' => out.push_str("&gt;"),
+      '\n' => out.push_str("<br>"),
+      _ if (c as u32) >= 0x80 => out.push_str(&format!("&#x{:X};", c as u32)),
+      _ => out.push(c),
+    }
+  }
+  out
 }
 
 /// V1.1.18（C10）：写信附件（本地选中的文件已读成 base64），随 OWA CreateItem 的 Attachments 发出。
@@ -5588,5 +5787,42 @@ mod tests {
     assert_eq!(decode_text_bytes(format!("1{broken}").as_bytes(), "text/plain"), "1你好");
     // 真正的 windows-1252 文本不丢字
     assert_eq!(decode_text_bytes(&[b'c', b'a', b'f', 0xE9], "text/plain; charset=iso-8859-1"), "café");
+  }
+
+  #[test]
+  fn v1120_mojibake_beam_search_and_html_order() {
+    // V1.1.20（第 7 项）：发件箱回退样本（ä½ å¥½a / ä½ å¥½）与真实截图样本
+    assert_eq!(fix_mojibake("ä½ å¥½a"), "你好a");
+    assert_eq!(fix_mojibake("ä½ å¥½"), "你好");
+    assert_eq!(fix_mojibake("1ä½ å¥½"), "1你好");
+    let sig = "Good job\u{e5}  \u{e8} \u{aa}\u{e6}  \u{e7}   iPhone";
+    assert_eq!(fix_mojibake(sig), "Good job发自我的 iPhone");
+    let body = "Good job\u{e5}  \u{e8} \u{aa}\u{e6}  \u{e7}   iPhone...Subject: Re: 1\u{e4}\u{bd} \u{e5}\u{a5}\u{bd}";
+    assert_eq!(
+      fix_mojibake(body),
+      "Good job发自我的 iPhone...Subject: Re: 1你好"
+    );
+    // HTML 实体解码（Outlook 正文里的命名实体）→ 再 fix_mojibake 还原成中文
+    assert_eq!(decode_html_entities("&auml;&frac12;&nbsp;&aring;&yen;&frac12;"), "ä½ å¥½");
+    assert_eq!(fix_mojibake(&decode_html_entities("&auml;&frac12;&nbsp;&aring;&yen;&frac12;")), "你好");
+    assert_eq!(decode_html_entities("&#20320;&#x597D;a&nbsp;&amp;"), "你好 a &");
+    // 真凶 1：必须先 strip_html 解实体 → 再 tidy_text → 再 fix_mojibake（旧顺序 fix 在前会被 &nbsp; / 标签劈成两截）
+    let html = "<div>Good job&aring;&nbsp;&nbsp;&egrave;&nbsp;&ordf;&aelig;&nbsp;&nbsp;&ccedil;&nbsp;&nbsp;&nbsp;iPhone</div><div>Subject: 1&auml;&frac12;&nbsp;&aring;&yen;&frac12;a</div>";
+    let once = fix_mojibake(&strip_html(html));
+    let out = fix_mojibake(&tidy_text(&once));
+    assert!(out.contains("Good job发自我的 iPhone"), "out={out}");
+    assert!(out.contains("1你好a"), "out={out}");
+    // 真机原始 HTML（UTF-8 中文被字节遍历成 Latin-1 形态，含 &nbsp;）同样还原
+    let html2 = "<div>你好a</div>";
+    let out2 = fix_mojibake(&tidy_text(&fix_mojibake(&strip_html(html2))));
+    assert_eq!(out2, "你好a");
+    // 发信 HTML 转义：非 ASCII 写成数字实体，避免 Outlook 存成乱码；再解回原文
+    let esc = html_escape("你好a\n<hi>&");
+    assert_eq!(esc, "&#x4F60;&#x597D;a<br>&lt;hi&gt;&amp;");
+    assert_eq!(strip_html(&esc), "你好a<hi>&");
+    // 正常文字 / 重音拉丁文不受影响
+    assert_eq!(fix_mojibake("正常中文"), "正常中文");
+    assert_eq!(fix_mojibake("café résumé"), "café résumé");
+    assert_eq!(fix_mojibake("“hello” world"), "“hello” world");
   }
 }
