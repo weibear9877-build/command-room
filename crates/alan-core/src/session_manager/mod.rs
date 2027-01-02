@@ -846,6 +846,9 @@ pub(crate) struct InnerState {
   /// v38（H2）：快照剥离内联 data URL 时，「本地缓存文件是否存在」的结果缓存（按 local_path）；
   /// 清理 / 迁移 / 裁剪缓存文件时清空。
   pub(crate) media_cache_exists_cache: std::sync::Mutex<HashMap<String, bool>>,
+  /// V1.1.21（第 2 项）：「消息内联 data: URL → 缓存文件名」物化备忘录（按消息 id + 媒体下标 / 正文序号），
+  /// 避免每次构建快照都重复解码几十 MB base64（内容寻址文件名稳定，命中即复用）。
+  pub(crate) inline_media_memo: std::sync::Mutex<HashMap<String, String>>,
   /// v38（H2）：最近一次全量快照的缓存（仅纯读命令在 store 未变化时复用，见 `get_snapshot`）。
   snapshot_cache: std::sync::Mutex<Option<SnapshotCacheEntry>>,
 }
@@ -1862,6 +1865,7 @@ impl SessionManager {
         cue_stream_typing: HashMap::new(),
         media_cache_dir_cache: initial_media_cache_dir,
         media_cache_exists_cache: std::sync::Mutex::new(HashMap::new()),
+        inline_media_memo: std::sync::Mutex::new(HashMap::new()),
         snapshot_cache: std::sync::Mutex::new(None),
       }),
     }
@@ -2931,16 +2935,11 @@ impl SessionManager {
           let key = format!("{}#t{}", memo_prefix, seq);
           let mut name = String::new();
           if let Some(cached) = memo_get(memo, &key) {
-            if cached.is_empty() {
-              name = String::new();
-            } else if cache_dir.join(&cached).is_file() {
-              name = cached;
-            } else {
-              name = String::new();
-            }
-            if name.is_empty() && !cached.is_empty() {
-              // 缓存文件被清掉了：重新物化一次
-              if let Some((mime, bytes)) = SessionManager::decode_data_url_bytes(candidate) {
+            if !cached.is_empty() {
+              if cache_dir.join(&cached).is_file() {
+                name = cached;
+              } else if let Some((mime, bytes)) = SessionManager::decode_data_url_bytes(candidate) {
+                // 缓存文件被清掉了：重新物化一次
                 let ext = SessionManager::safe_media_cache_ext(Some(&mime), None, "");
                 if let Some(n) = write_blob(cache_dir, &bytes, ext) {
                   memo_put(memo, key.clone(), n.clone());
