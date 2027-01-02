@@ -6309,12 +6309,15 @@ impl SessionManager {
           .short_name
       };
       // V1.1.18（B5）：清空记录时一并收集该会话引用的媒体文件 / URL，稍后删掉本机缓存并拉黑。
+      // V1.1.19（第 5 项）：清空时同时把被清空消息的 id / remote_id 写入删除墓碑（local_deleted_items.json）。
       let mut cleared_media_plan: Option<(Vec<String>, Vec<String>, Option<String>)> = None;
+      let mut cleared_tombstones: Vec<String> = Vec::new();
       if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
           && c.account_uuid == uuid
       }) {
         let (ref_files, ref_urls) = Self::collect_media_refs(&chat.messages);
+        cleared_tombstones = crate::session_manager::tombstone_entries_from_msgs(chat.messages.iter());
         let had_messages = !chat.messages.is_empty();
         Self::archive_current_direct_topic(chat);
         let archived_tid = if had_messages {
@@ -6335,6 +6338,9 @@ impl SessionManager {
           now_ms(),
         );
         cleared_media_plan = Some((ref_files, ref_urls, archived_tid));
+      }
+      if !cleared_tombstones.is_empty() {
+        let _ = Self::save_local_deleted_items(&mut locked, &cleared_tombstones, &[]);
       }
       // V1.1.18（B5）：刚归档的那批消息不算「其他引用」——只要文件未被其他会话 / 其他归档话题引用，
       // 立即删除 media_cache/ 原文件 + thumbs 缩略图，并写入 media_cache_deleted.json 黑名单。
@@ -6387,17 +6393,22 @@ impl SessionManager {
     }
     let snap = {
       let mut locked = self.inner.lock().await;
-      let removed: Vec<String> = {
+      let (removed, tombstones): (Vec<String>, Vec<String>) = {
         let Some(chat) = locked.store.cue_direct_chats.iter().find(|c| {
           c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id && c.account_uuid == uuid
         }) else {
           return Err("未找到对应的单聊记录".to_string());
         };
-        chat.messages
+        let removed: Vec<String> = chat
+          .messages
           .iter()
           .filter(|m| ids.contains(&m.id))
           .map(|m| m.id.clone())
-          .collect()
+          .collect();
+        let tombstones = crate::session_manager::tombstone_entries_from_msgs(
+          chat.messages.iter().filter(|m| ids.contains(&m.id)),
+        );
+        (removed, tombstones)
       };
       if removed.is_empty() {
         Self::snapshot_from_locked(&locked)
@@ -6415,7 +6426,7 @@ impl SessionManager {
         };
         let prev_msg_ledger = locked.local_deleted_message_ids.clone();
         let prev_acc_ledger = locked.local_deleted_account_keys.clone();
-        if let Err(err) = Self::save_local_deleted_items(&mut locked, &removed, &[]) {
+        if let Err(err) = Self::save_local_deleted_items(&mut locked, &tombstones, &[]) {
           if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
             c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id && c.account_uuid == uuid
           }) {

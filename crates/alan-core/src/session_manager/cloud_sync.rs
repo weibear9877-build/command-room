@@ -1,5 +1,14 @@
 use super::*;
 
+/// V1.1.19（第 5 / 6 项）：远端同步包合并时的电脑端保护选项。
+/// - `min_created_ms`：只合并该时间戳之后创建的远端消息（「从手机同步 · 最近 3/7/30 天」）；
+/// - `force`：强制覆盖拉取（忽略本地 cleared_at 水位线、删除墓碑与媒体清理黑名单）。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SyncMergeOpts {
+  pub min_created_ms: Option<u64>,
+  pub force: bool,
+}
+
 impl SessionManager {
   #[allow(dead_code)]
   pub(super) fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {
@@ -557,10 +566,34 @@ impl SessionManager {
   pub(super) async fn apply_sync_bundle_with_selection(
     self: &Arc<Self>,
     app: &AppHandle,
+    payload: crate::sync_bundle::SyncBundlePayload,
+    include_proxy: bool,
+    include_full_config: bool,
+    selection: Option<crate::storage::SyncContentSelection>,
+  ) -> Result<ImportSyncBundleResponse, String> {
+    self
+      .apply_sync_bundle_with_options(
+        app,
+        payload,
+        include_proxy,
+        include_full_config,
+        selection,
+        SyncMergeOpts::default(),
+      )
+      .await
+  }
+
+  /// V1.1.19（第 5 / 6 项）：「从手机同步」菜单可指定时间窗（最近 3/7/30 天）或强制覆盖；
+  /// 默认（force=false）严格遵守电脑端 cleared_at 水位线、删除墓碑与媒体清理黑名单，绝不复活已删/已清空的内容。
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn apply_sync_bundle_with_options(
+    self: &Arc<Self>,
+    app: &AppHandle,
     mut payload: crate::sync_bundle::SyncBundlePayload,
     include_proxy: bool,
     include_full_config: bool,
     selection: Option<crate::storage::SyncContentSelection>,
+    opts: SyncMergeOpts,
   ) -> Result<ImportSyncBundleResponse, String> {
     let include_proxy = include_proxy || include_full_config;
     let sender_sel = payload
@@ -651,7 +684,7 @@ impl SessionManager {
       crate::sync_bundle::filter_payload_media_by_kinds(&mut payload, &media_kinds);
     }
     // v35.2：随同步包内嵌的小体积本地附件（正文见 sync_media_blobs），导入后写入本机媒体缓存目录。
-    let embedded_media_blobs = if sel.chat_media {
+    let mut embedded_media_blobs = if sel.chat_media {
       payload.sync_media_blobs.clone()
     } else {
       std::collections::BTreeMap::new()
@@ -683,20 +716,77 @@ impl SessionManager {
           !deleted_account_keys.contains(&format!("{}:{}", acc.provider_id.as_str(), norm_uuid))
         });
       }
-      if !locked.local_deleted_message_ids.is_empty() {
+      if !locked.local_deleted_message_ids.is_empty() && !opts.force {
         let deleted_message_ids: HashSet<String> = locked
           .local_deleted_message_ids
           .iter()
           .cloned()
           .collect();
         for grp in &mut payload.group_chats {
-          grp.messages.retain(|m| !deleted_message_ids.contains(&m.id));
+          grp.messages.retain(|m| !super::tombstone_contains(&deleted_message_ids, &m.id, m.remote_id.as_deref()));
         }
         for dc in &mut payload.direct_chats {
-          dc.messages.retain(|m| !deleted_message_ids.contains(&m.id));
+          dc.messages.retain(|m| !super::tombstone_contains(&deleted_message_ids, &m.id, m.remote_id.as_deref()));
           for topic in &mut dc.archived_topics {
-            topic.messages.retain(|m| !deleted_message_ids.contains(&m.id));
+            topic.messages.retain(|m| !super::tombstone_contains(&deleted_message_ids, &m.id, m.remote_id.as_deref()));
           }
+        }
+      }
+      // V1.1.19（第 5 / 6 / 8 项）：cleared_at 水位线 + 时间窗 + 媒体清理黑名单——只对「从手机/云端同步」生效；
+      // 手动网页拉取走 proto_poller（另有放行），这里 force=true 才忽略本地清空记录。
+      if !opts.force || opts.min_created_ms.is_some() {
+        let app_dir_now = locked.app_data_dir.clone();
+        let cleared_marks = if opts.force {
+          std::collections::BTreeMap::new()
+        } else {
+          crate::cache_guard::all_cleared_at(&app_dir_now)
+        };
+        let (bl_files, bl_urls) = if opts.force {
+          (Vec::new(), Vec::new())
+        } else {
+          crate::cache_guard::load_media_blacklist(&app_dir_now)
+        };
+        let bl_file_set: HashSet<String> = bl_files.into_iter().collect();
+        let bl_url_set: HashSet<String> = bl_urls.into_iter().collect();
+        let filter_incoming = |msgs: &mut Vec<GroupChatMessage>, chat_key: &str| {
+          if let Some(min_ms) = opts.min_created_ms {
+            msgs.retain(|m| m.created_at_ms == 0 || m.created_at_ms >= min_ms);
+          }
+          if !opts.force {
+            let cutoff = cleared_marks.get(chat_key).copied().unwrap_or(0);
+            if cutoff > 0 {
+              msgs.retain(|m| m.created_at_ms == 0 || m.created_at_ms > cutoff);
+            }
+            for msg in msgs.iter_mut() {
+              msg.media.retain(|md| {
+                let lp = md.local_path.as_deref().unwrap_or("").trim();
+                let base = std::path::Path::new(lp)
+                  .file_name()
+                  .map(|s| s.to_string_lossy().to_string())
+                  .unwrap_or_default();
+                let file_hit = !bl_file_set.is_empty() && !base.is_empty() && bl_file_set.contains(&base);
+                let url = md.url.trim();
+                let url_hit = !bl_url_set.is_empty() && !url.is_empty() && bl_url_set.contains(url);
+                !(file_hit || url_hit)
+              });
+            }
+          }
+        };
+        for grp in payload.group_chats.iter_mut() {
+          let key = crate::cache_guard::group_watermark_key(&grp.id);
+          filter_incoming(&mut grp.messages, &key);
+        }
+        for dc in payload.direct_chats.iter_mut() {
+          let pid = dc.provider_id.clone().unwrap_or_else(ProviderId::cue);
+          let nu = normalize_uuid(&dc.account_uuid).unwrap_or_else(|| dc.account_uuid.clone());
+          let key = crate::cache_guard::direct_watermark_key(pid.as_str(), &nu);
+          filter_incoming(&mut dc.messages, &key);
+          for topic in dc.archived_topics.iter_mut() {
+            filter_incoming(&mut topic.messages, &key);
+          }
+        }
+        if !opts.force && !bl_file_set.is_empty() {
+          embedded_media_blobs.retain(|fname, _| !bl_file_set.contains(fname));
         }
       }
 
@@ -2515,6 +2605,87 @@ impl SessionManager {
     })
   }
 
+  /// V1.1.19（第 6 项）：右上角 ↻ 菜单「从手机同步」—— 按当前已配置的手机同步通道（Cloudflare 实时同步优先，
+  /// 其次云盘/自建同步）拉取合并到电脑端；window_ms=None 立即同步，Some(3/7/30 天) 只合并该时间之后的消息；
+  /// force=false 时严格遵守本地 cleared_at / 删除墓碑 / 媒体黑名单，绝不复活电脑端已删或已清空的内容。
+  pub async fn sync_from_phone_now(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    window_ms: Option<u64>,
+    force: bool,
+  ) -> Result<serde_json::Value, String> {
+    let min_created_ms = match window_ms {
+      Some(0) | None => None,
+      Some(ms) => Some(now_ms().saturating_sub(ms)),
+    };
+    let opts = SyncMergeOpts {
+      min_created_ms,
+      force,
+    };
+    let (cf_cfg, wd_cfg) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.cf_sync.clone(),
+        locked.store.settings.webdav.clone(),
+      )
+    };
+    let cf_ok = !cf_cfg.url.trim().is_empty() && cf_cfg.passphrase.trim().chars().count() >= 4;
+    let wd_req = crate::sync_bundle::CloudSyncRequestConfig::from_webdav_config(&wd_cfg);
+    let wd_ok = wd_cfg.sync_passphrase.trim().chars().count() >= 4
+      && crate::sync_bundle::validate_cloud_sync_request_config(&wd_req, true).is_ok();
+    if cf_ok {
+      let (added, updated, cookies) = self.cf_pull_merge_with_options(app, opts).await?;
+      return Ok(serde_json::json!({
+        "source": "cloudflare",
+        "addedAccounts": added,
+        "updatedAccounts": updated,
+        "importedCookieAccounts": cookies,
+        "message": format!("已从手机同步（Cloudflare）：新增 {} / 更新 {} 账号 / 同步 {} 登录态", added, updated, cookies),
+      }));
+    }
+    if wd_ok {
+      let _guard = self.webdav_sync_lock.lock().await;
+      let encrypted = crate::sync_bundle::download_cloud_sync_bundle(app, &wd_req).await?;
+      let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, wd_cfg.sync_passphrase.trim())?;
+      let exported_at = payload.exported_at_ms;
+      let res = self
+        .apply_sync_bundle_with_options(
+          app,
+          payload,
+          wd_cfg.auto_include_proxy,
+          wd_cfg.auto_include_full_config,
+          None,
+          opts,
+        )
+        .await?;
+      drop(_guard);
+      let _ = self
+        .update_webdav_sync_meta(
+          app,
+          Some(now_ms()),
+          Some(exported_at),
+          format!(
+            "从手机同步：新增 {} / 更新 {} 账号 / 同步 {} 登录态",
+            res.summary.added_accounts,
+            res.summary.updated_accounts,
+            res.summary.imported_cookie_accounts
+          ),
+          None,
+        )
+        .await;
+      let snap = self.get_snapshot().await;
+      self.emit_snapshot(app, &snap);
+      return Ok(serde_json::json!({
+        "source": "cloud",
+        "addedAccounts": res.summary.added_accounts,
+        "updatedAccounts": res.summary.updated_accounts,
+        "importedCookieAccounts": res.summary.imported_cookie_accounts,
+        "message": format!("已从手机同步：新增 {} / 更新 {} 账号 / 同步 {} 登录态", res.summary.added_accounts, res.summary.updated_accounts, res.summary.imported_cookie_accounts),
+      }));
+    }
+    Err("尚未配置手机同步通道（Cloudflare 实时同步 / 谷歌云盘 / 自建同步），请先在「同步」页配置".to_string())
+  }
+
   pub async fn pull_cloud_sync(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -3851,6 +4022,27 @@ impl SessionManager {
         .iter()
         .cloned()
         .collect();
+      // V1.1.19（第 5 / 8 项）：自建同步实时事件同样严格遵守 cleared_at 水位线 + 删除墓碑 + 媒体清理黑名单。
+      let cleared_marks = crate::cache_guard::all_cleared_at(&locked.app_data_dir);
+      let (bl_files_ev, bl_urls_ev) = crate::cache_guard::load_media_blacklist(&locked.app_data_dir);
+      let bl_files_ev: HashSet<String> = bl_files_ev.into_iter().collect();
+      let bl_urls_ev: HashSet<String> = bl_urls_ev.into_iter().collect();
+      let filter_ev_media = |msg: &mut GroupChatMessage| {
+        if bl_files_ev.is_empty() && bl_urls_ev.is_empty() {
+          return;
+        }
+        msg.media.retain(|md| {
+          let lp = md.local_path.as_deref().unwrap_or("").trim();
+          let base = std::path::Path::new(lp)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+          let file_hit = !bl_files_ev.is_empty() && !base.is_empty() && bl_files_ev.contains(&base);
+          let url = md.url.trim();
+          let url_hit = !bl_urls_ev.is_empty() && !url.is_empty() && bl_urls_ev.contains(url);
+          !(file_hit || url_hit)
+        });
+      };
 
       for event in decoded {
         match event {
@@ -3858,8 +4050,14 @@ impl SessionManager {
             if group.id.trim().is_empty() || group.name.trim().is_empty() {
               continue;
             }
-            if !deleted_message_ids.is_empty() {
-              group.messages.retain(|m| !deleted_message_ids.contains(&m.id));
+            let gkey = crate::cache_guard::group_watermark_key(&group.id);
+            let gcut = cleared_marks.get(&gkey).copied().unwrap_or(0);
+            group.messages.retain(|m| {
+              !super::tombstone_contains(&deleted_message_ids, &m.id, m.remote_id.as_deref())
+                && (gcut == 0 || m.created_at_ms == 0 || m.created_at_ms > gcut)
+            });
+            for m in group.messages.iter_mut() {
+              filter_ev_media(m);
             }
             if let Some(existing) = locked
               .store
@@ -3907,9 +4105,16 @@ impl SessionManager {
             }
           }
           crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert { group_id, mut message } => {
-            if deleted_message_ids.contains(&message.id) {
+            if super::tombstone_contains(&deleted_message_ids, &message.id, message.remote_id.as_deref()) {
               continue;
             }
+            let gkey = crate::cache_guard::group_watermark_key(&group_id);
+            if let Some(&cut) = cleared_marks.get(&gkey) {
+              if cut > 0 && message.created_at_ms > 0 && message.created_at_ms <= cut {
+                continue;
+              }
+            }
+            filter_ev_media(&mut message);
             if matches!(
               message.status,
               GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
@@ -3968,12 +4173,19 @@ impl SessionManager {
             thread_url,
             mut message,
           } => {
-            if deleted_message_ids.contains(&message.id) {
+            if super::tombstone_contains(&deleted_message_ids, &message.id, message.remote_id.as_deref()) {
               continue;
             }
             let Some(norm_uuid) = normalize_uuid(&account_uuid) else {
               continue;
             };
+            let dkey = crate::cache_guard::direct_watermark_key(provider_id.as_str(), &norm_uuid);
+            if let Some(&cut) = cleared_marks.get(&dkey) {
+              if cut > 0 && message.created_at_ms > 0 && message.created_at_ms <= cut {
+                continue;
+              }
+            }
+            filter_ev_media(&mut message);
             let is_remote_hosted = provider_id.is_external()
               && locked.store.external_agents.iter().any(|e| {
                 e.account_key().provider_id == provider_id

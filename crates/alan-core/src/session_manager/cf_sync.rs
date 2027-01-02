@@ -1076,6 +1076,55 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// V1.1.19（第 6 项）：「从手机同步」菜单专用 —— 只拉取 Cloudflare 房间快照并按 opts 合并到本机（不回推）。
+  /// opts 默认严格遵守电脑端 cleared_at 水位线 / 删除墓碑 / 媒体黑名单；force=true 才忽略本地清空记录。
+  pub(crate) async fn cf_pull_merge_with_options(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    opts: super::cloud_sync::SyncMergeOpts,
+  ) -> Result<(usize, usize, usize), String> {
+    let cfg = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.cf_sync.clone()
+    };
+    let pass = cfg.passphrase.trim().to_string();
+    if cfg.url.trim().is_empty() || pass.chars().count() < 4 {
+      return Err("请先填写 Cloudflare Worker 地址与房间加密口令".to_string());
+    }
+    let base = normalize_cf_sync_base_url(&cfg.url)?;
+    let room_id = cf_sync_room_id(&pass);
+    let token = cf_sync_room_token(&pass);
+    let remote = cf_fetch_remote_payload_with_pass(app, &base, &room_id, &token, &pass).await?;
+    let Some(payload) = remote else {
+      return Ok((0, 0, 0));
+    };
+    let remote_at = payload.exported_at_ms;
+    let selection = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.cf_sync.content.clone()
+    };
+    let res = self
+      .apply_sync_bundle_with_options(app, payload, true, true, Some(selection), opts)
+      .await?;
+    if remote_at > self.cf_sync_rt.last_applied_remote_at_ms.load(Ordering::SeqCst) {
+      self.cf_sync_rt.last_applied_remote_at_ms.store(remote_at, Ordering::SeqCst);
+      CfSyncRuntime::persist_last_applied_remote(self, remote_at).await;
+    }
+    let gen = self.cf_sync_rt.generation.load(Ordering::SeqCst);
+    self.cf_sync_rt.update_status(gen, |st| {
+      st.last_sync_at_ms = now_ms();
+      st.last_remote_exported_at_ms = remote_at;
+      st.last_error = None;
+    });
+    let snap = self.get_snapshot().await;
+    self.emit_snapshot(app, &snap);
+    Ok((
+      res.summary.added_accounts,
+      res.summary.updated_accounts,
+      res.summary.imported_cookie_accounts,
+    ))
+  }
+
   /// v35：立即手动同步一次：先 HTTP 拉取远端（比本机新则合并），否则把本机最新状态推送上去。
   pub async fn cf_sync_sync_now(self: &Arc<Self>, app: &AppHandle) -> Result<ManagerSnapshot, String> {
     let cfg = {

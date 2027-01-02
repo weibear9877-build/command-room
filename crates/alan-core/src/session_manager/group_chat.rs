@@ -1408,6 +1408,10 @@ impl SessionManager {
       return Ok(Self::snapshot_from_locked(&locked));
     }
     let removed_set: HashSet<String> = removed.iter().cloned().collect();
+    // V1.1.19（第 5 项）：删除墓碑同时记录消息 id 与 remote_id（防网页/云端同步复活）。
+    let tombstones = crate::session_manager::tombstone_entries_from_msgs(
+      locked.store.group_chats[idx].messages.iter().filter(|m| ids.contains(&m.id)),
+    );
     let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
     let kept: Vec<GroupChatMessage> = prev
       .iter()
@@ -1417,7 +1421,7 @@ impl SessionManager {
     locked.store.group_chats[idx].messages = kept;
     let prev_msg_ledger = locked.local_deleted_message_ids.clone();
     let prev_acc_ledger = locked.local_deleted_account_keys.clone();
-    if let Err(err) = Self::save_local_deleted_items(&mut locked, &removed, &[]) {
+    if let Err(err) = Self::save_local_deleted_items(&mut locked, &tombstones, &[]) {
       locked.store.group_chats[idx].messages = prev;
       return Err(err);
     }
@@ -1453,10 +1457,15 @@ impl SessionManager {
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
+    let cleared_tombstones = crate::session_manager::tombstone_entries_from_msgs(prev.iter());
     if let Err(err) = locked.persist_metadata() {
       locked.store.group_chats[idx].messages = prev;
       return Err(err);
-    }    if let Ok(mut map) = self.group_webview_interactions.lock() {
+    }
+    if !cleared_tombstones.is_empty() {
+      let _ = Self::save_local_deleted_items(&mut locked, &cleared_tombstones, &[]);
+    }
+    if let Ok(mut map) = self.group_webview_interactions.lock() {
       for m in &prev {
         map.remove(&m.id);
       }

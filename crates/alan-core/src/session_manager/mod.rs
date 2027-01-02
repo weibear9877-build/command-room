@@ -695,6 +695,48 @@ fn load_local_deleted_items(app_data_dir: &Path) -> (Vec<String>, Vec<String>) {
   )
 }
 
+/// V1.1.19（第 5 项）：删除墓碑匹配 —— 命中消息 id、或 `rid:<remote_id>` 形式的远端 ID 墓碑即视为已删。
+pub(crate) fn tombstone_contains(
+  ids: &HashSet<String>,
+  msg_id: &str,
+  remote_id: Option<&str>,
+) -> bool {
+  if ids.is_empty() {
+    return false;
+  }
+  if ids.contains(msg_id) {
+    return true;
+  }
+  if let Some(rid) = remote_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let key = format!("rid:{rid}");
+    if ids.contains(&key) {
+      return true;
+    }
+  }
+  false
+}
+
+/// V1.1.19（第 5 项）：把一批消息的 id 与 remote_id 转成墓碑条目（id 原样 + `rid:<remote_id>`）。
+pub(crate) fn tombstone_entries_from_msgs<'a, I>(msgs: I) -> Vec<String>
+where
+  I: Iterator<Item = &'a crate::storage::GroupChatMessage>,
+{
+  let mut out: Vec<String> = Vec::new();
+  for m in msgs {
+    let id = m.id.trim();
+    if !id.is_empty() && !out.iter().any(|x| x == id) {
+      out.push(id.to_string());
+    }
+    if let Some(rid) = m.remote_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      let key = format!("rid:{rid}");
+      if !out.iter().any(|x| x == &key) {
+        out.push(key);
+      }
+    }
+  }
+  out
+}
+
 fn write_local_deleted_items(
   app_data_dir: &Path,
   message_ids: &[String],

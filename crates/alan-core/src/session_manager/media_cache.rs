@@ -347,7 +347,11 @@ impl SessionManager {
         for m in msgs {
           for md in &m.media {
             if let Some(lp) = md.local_path.as_deref() {
-              if want.contains(lp.trim()) {
+              let base = std::path::Path::new(lp.trim())
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| lp.trim().to_string());
+              if want.contains(lp.trim()) || want.contains(&base) {
                 let u = md.url.trim();
                 if !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")) {
                   if !hits.iter().any(|x| x == u) {
@@ -485,17 +489,17 @@ impl SessionManager {
         continue;
       }
       let path = dir.join(f);
-      let mut touched = false;
+      // V1.1.19（第 9 项）：必须先按原文件 metadata 算出缩略图路径，再删原文件，最后删缩略图！
+      // （旧代码先 remove_file 再调 thumb_path_for_media_file → metadata 必然 Err → thumbs/t*.jpg 一张都没删过）
+      let tp = Self::thumb_path_for_media_file(&dir, &thumbs, f);
       if path.is_file() {
         let _ = std::fs::remove_file(&path);
-        touched = true;
-        if let Some(tp) = Self::thumb_path_for_media_file(&dir, &thumbs, f) {
-          if tp.is_file() {
-            let _ = std::fs::remove_file(&tp);
-          }
+      }
+      if let Some(tp) = tp {
+        if tp.is_file() {
+          let _ = std::fs::remove_file(&tp);
         }
       }
-      let _ = touched;
       deleted_files.push(f.clone());
     }
     for u in urls {
@@ -542,11 +546,19 @@ impl SessionManager {
     let app_data_dir = self.app_data_dir().await;
     let dir = Self::resolve_media_cache_dir(&app_data_dir);
     let mut deleted: Vec<String> = Vec::new();
+    let thumbs = app_data_dir.join("media_cache").join("thumbs");
     for raw in &filenames {
       let safe = Self::validate_media_cache_filename(raw)?;
       let path = dir.join(safe);
+      // V1.1.19（第 9 项）：先算缩略图路径再删原文件，随后一并删掉 thumbs/t*.jpg。
+      let tp = Self::thumb_path_for_media_file(&dir, &thumbs, safe);
       if path.is_file() {
         let _ = std::fs::remove_file(&path);
+      }
+      if let Some(tp) = tp {
+        if tp.is_file() {
+          let _ = std::fs::remove_file(&tp);
+        }
       }
       deleted.push(safe.to_string());
     }
@@ -580,7 +592,14 @@ impl SessionManager {
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
         let cat = media_cache_category_for_ext(&ext);
         if want == "all" || want == cat {
+          let thumbs = app_data_dir.join("media_cache").join("thumbs");
+          let tp = Self::thumb_path_for_media_file(&dir, &thumbs, &name);
           let _ = std::fs::remove_file(ent.path());
+          if let Some(tp) = tp {
+            if tp.is_file() {
+              let _ = std::fs::remove_file(&tp);
+            }
+          }
           deleted.push(name);
         }
       }
@@ -1159,10 +1178,25 @@ impl SessionManager {
   pub(super) async fn process_reply_text_and_media(
     &self,
     raw_text: String,
+    remote_media: Vec<GroupMediaAttachment>,
+    provider_id: &ProviderId,
+    proxy_url: Option<&reqwest::Url>,
+    cookie_header: &str,
+  ) -> (String, Vec<GroupMediaAttachment>) {
+    self
+      .process_reply_text_and_media_ex(raw_text, remote_media, provider_id, proxy_url, cookie_header, false)
+      .await
+  }
+
+  /// V1.1.19（第 8 项）：`ignore_blacklist = true` 仅用于用户手动点「从当前网页拉取」时允许重新取回被清理的图片。
+  pub(super) async fn process_reply_text_and_media_ex(
+    &self,
+    raw_text: String,
     mut remote_media: Vec<GroupMediaAttachment>,
     provider_id: &ProviderId,
     proxy_url: Option<&reqwest::Url>,
     cookie_header: &str,
+    ignore_blacklist: bool,
   ) -> (String, Vec<GroupMediaAttachment>) {
     // v31.12：先剥离内部 UI 占位标签（如 [[hatch_widget:...]]），避免原始标签泄露进聊天气泡。
     let raw_text = crate::protocol_client::strip_internal_widget_tags(&raw_text);
@@ -1182,12 +1216,13 @@ impl SessionManager {
       }
     }
     if !remote_media.is_empty() {
-      let cached_remote = Self::cache_group_media_attachments(
+      let cached_remote = Self::cache_group_media_attachments_ex(
         &app_data_dir,
         provider_id,
         proxy_url,
         cookie_header,
         remote_media,
+        ignore_blacklist,
       )
       .await;
       all_media.extend(cached_remote);
@@ -1352,6 +1387,19 @@ impl SessionManager {
     cookie_header: &str,
     items: Vec<GroupMediaAttachment>,
   ) -> Vec<GroupMediaAttachment> {
+    Self::cache_group_media_attachments_ex(app_data_dir, provider_id, proxy_url, cookie_header, items, false).await
+  }
+
+  /// V1.1.19（第 8 项）：媒体清理黑名单命中时（非手动网页拉取）直接丢弃该媒体项，绝不重新下载、也不写回消息媒体列表；
+  /// 同时在内容寻址文件名（img-<sha256>.ext）落盘前再次校验黑名单，防换签名 URL 绕过。
+  pub(super) async fn cache_group_media_attachments_ex(
+    app_data_dir: &Path,
+    provider_id: &ProviderId,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    items: Vec<GroupMediaAttachment>,
+    ignore_blacklist: bool,
+  ) -> Vec<GroupMediaAttachment> {
     if items.is_empty() {
       return items;
     }
@@ -1367,9 +1415,11 @@ impl SessionManager {
       }
       let trimmed_url = item.url.trim().to_string();
       // V1.1.16（第 12 项）：已被用户从「协议缓存」清理掉的媒体（黑名单命中）——后台自动缓存 / 轮询 / 同步一律跳过，
-      // 绝不偷偷重新下载回来；只有用户主动点「下载」或「打开大图」才允许重新拉取。
-      if crate::cache_guard::media_blacklist_contains(app_data_dir, item.name.as_deref(), Some(&trimmed_url)) {
-        out.push(item);
+      // 绝不偷偷重新下载回来；只有用户主动点「下载」或「打开大图」或手动「从当前网页拉取」才允许重新拉取。
+      // V1.1.19（第 8 项）：命中黑名单时直接丢弃该媒体项（不再保留远端 url 写回消息媒体列表）。
+      if !ignore_blacklist
+        && crate::cache_guard::media_blacklist_contains(app_data_dir, item.name.as_deref(), Some(&trimmed_url))
+      {
         continue;
       }
       let mut fetched_mime = item.mime_type.clone();
@@ -1448,6 +1498,13 @@ impl SessionManager {
           if std::fs::write(cache_dir.join(&name), &bytes).is_ok() { Some(name) } else { None }
         };
         if let Some(cache_name) = cache_name_opt {
+          // V1.1.19（第 8 / 9 项）：内容寻址文件名也命中黑名单（同图换了签名 URL 或原名）→ 丢弃该媒体项。
+          if !ignore_blacklist
+            && crate::cache_guard::media_blacklist_contains(app_data_dir, Some(cache_name.as_str()), Some(&trimmed_url))
+          {
+            let _ = std::fs::remove_file(cache_dir.join(&cache_name));
+            continue;
+          }
           wrote_file = true;
           item.local_path = Some(cache_name);
           item.size_bytes = Some(bytes.len() as u64);

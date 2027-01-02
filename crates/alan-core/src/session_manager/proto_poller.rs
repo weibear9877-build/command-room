@@ -306,6 +306,8 @@ impl SessionManager {
       alias: String,
       /// V1.1.16（第 11 项）：本会话 cleared_at_ms 清空水位线
       cleared_at_ms: u64,
+      /// V1.1.19（第 5 项）：本机删除墓碑（消息 id / rid:<remote_id>），自动轮询与默认同步跳过，绝不复活
+      tombstones: HashSet<String>,
     }
     let ctx = {
       let locked = self.inner.lock().await;
@@ -380,6 +382,7 @@ impl SessionManager {
         &locked.app_data_dir,
         &crate::cache_guard::direct_watermark_key(key.provider_id.as_str(), &key.uuid),
       );
+      let tombstones: HashSet<String> = locked.local_deleted_message_ids.iter().cloned().collect();
       Ctx {
         proxy_url,
         timezone,
@@ -390,6 +393,7 @@ impl SessionManager {
         last_remote_id,
         alias: acc.alias.clone(),
         cleared_at_ms,
+        tombstones,
       }
     };
     let _ = &ctx.dot_profile_dir;
@@ -480,7 +484,14 @@ impl SessionManager {
         c.text = crate::protocol_client::strip_internal_widget_tags(&c.text);
       } else {
         let (clean_text, cached_media) = self
-          .process_reply_text_and_media(c.text.clone(), c.media.clone(), &key.provider_id, ctx.proxy_url.as_ref(), &cookie_header)
+          .process_reply_text_and_media_ex(
+            c.text.clone(),
+            c.media.clone(),
+            &key.provider_id,
+            ctx.proxy_url.as_ref(),
+            &cookie_header,
+            window_override_ms.is_some(),
+          )
           .await;
         c.text = clean_text;
         c.media = cached_media;
@@ -597,7 +608,9 @@ impl SessionManager {
               .get(&ck)
               .is_some_and(|b| b.seen_ids.iter().any(|x| x == r))
           };
-          if in_msgs || in_seen {
+          // V1.1.19（第 8 项）：用户手动「从当前网页拉取」允许补回已删/已清空消息 —— 此时忽略内存里的 seen_ids 拦截
+          let block_by_seen = in_seen && window_override_ms.is_none();
+          if in_msgs || block_by_seen {
             // 若本机该 remote_id 的消息正文比远端短（被打断的半截 / 兜底）→ 原地补全为远端全文
             if !is_user && !norm_cand.is_empty() {
               if let Some(m) = live_msgs.iter_mut().find(|m| m.remote_id.as_deref() == Some(r.as_str())) {
@@ -735,6 +748,12 @@ impl SessionManager {
           ),
         };
         if live_msgs.iter().any(|m| m.id == msg_id) {
+          continue;
+        }
+        // V1.1.19（第 5 项）：自动轮询 / 默认同步遵守本机删除墓碑；仅用户手动「从当前网页拉取」允许补回
+        if window_override_ms.is_none()
+          && crate::session_manager::tombstone_contains(&ctx.tombstones, &msg_id, rid.as_deref())
+        {
           continue;
         }
         // 红线 2：真实时间戳（远端给 0 时才用 now）+ 因果顺序插入
@@ -1214,7 +1233,7 @@ impl SessionManager {
       }
     }
     // 收集群成员绑定与上次时间戳（有成员正在输出时跳过，避免与流式写入冲突）
-    let (bindings, last_ts, last_remote_by_member, group_alive, cleared_at_ms) = {
+    let (bindings, last_ts, last_remote_by_member, group_alive, cleared_at_ms, tombstones) = {
       let locked = self.inner.lock().await;
       let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
         return PullStats::dead();
@@ -1253,7 +1272,8 @@ impl SessionManager {
         &locked.app_data_dir,
         &crate::cache_guard::group_watermark_key(group_id),
       );
-      (bindings, last_ts, by_member, true, cleared_at_ms)
+      let tombstones: HashSet<String> = locked.local_deleted_message_ids.iter().cloned().collect();
+      (bindings, last_ts, by_member, true, cleared_at_ms, tombstones)
     };
     if !group_alive || bindings.is_empty() {
       return PullStats {
@@ -1381,7 +1401,14 @@ impl SessionManager {
         c.text = crate::protocol_client::strip_internal_widget_tags(&c.text);
       } else {
         let (clean_text, cached) = self
-          .process_reply_text_and_media(c.text.clone(), c.media.clone(), &member.provider_id, None, "")
+          .process_reply_text_and_media_ex(
+            c.text.clone(),
+            c.media.clone(),
+            &member.provider_id,
+            None,
+            "",
+            window_override_ms.is_some(),
+          )
           .await;
         c.text = clean_text;
         c.media = cached;
@@ -1465,6 +1492,12 @@ impl SessionManager {
           None => format!("{}-gfu-{}", member.provider_id.as_str(), uuid::Uuid::new_v4().hyphenated()),
         };
         if g.messages.iter().any(|m| m.id == msg_id) {
+          continue;
+        }
+        // V1.1.19（第 5 项）：自动轮询 / 默认同步遵守删除墓碑；仅手动「从当前网页拉取」允许补回
+        if window_override_ms.is_none()
+          && crate::session_manager::tombstone_contains(&tombstones, &msg_id, c.remote_id.as_deref())
+        {
           continue;
         }
         let new_msg = GroupChatMessage {
