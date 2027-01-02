@@ -275,7 +275,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let ui = MainWindow::new()?;
   startup_mark("main_window_created");
   ui.set_process_name(SharedString::from(process_name()));
-  ui.set_version_label(SharedString::from("Alan Slint V1.1.21"));
+  ui.set_version_label(SharedString::from("Alan Slint V1.1.22"));
 
   // 6) 宿主回调：WindowOps / 主线程派发器
   #[cfg(windows)]

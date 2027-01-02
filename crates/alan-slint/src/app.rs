@@ -876,7 +876,8 @@ thread_local! {
 static MEDIA_URL_LOCAL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static MEDIA_FETCH_TRIED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// V1.1.18（E18）：两张全局缓存表上限 2000 条；data: URL 等超长 key 一律用哈希短 key，绝不让整张 base64 常驻。
-const MEDIA_URL_CACHE_CAP: usize = 2000;
+/// V1.1.22（第 3 项）：上限收紧到 1000 条，超限先淘汰一半旧项（长期挂机不再缓慢上涨）。
+const MEDIA_URL_CACHE_CAP: usize = 1000;
 
 fn media_url_key(url: &str) -> String {
   if url.starts_with("data:") || url.len() > 160 {
@@ -892,7 +893,7 @@ fn media_url_local_insert(url: &str, pstr: String) {
   if let Ok(mut g) = MEDIA_URL_LOCAL.lock() {
     let map = g.get_or_insert_with(HashMap::new);
     if map.len() >= MEDIA_URL_CACHE_CAP && !map.contains_key(&media_url_key(url)) {
-      let victims: Vec<String> = map.keys().take(MEDIA_URL_CACHE_CAP / 4).cloned().collect();
+      let victims: Vec<String> = map.keys().take(MEDIA_URL_CACHE_CAP / 2).cloned().collect();
       for k in victims {
         map.remove(&k);
       }
@@ -918,7 +919,10 @@ fn media_fetch_tried_insert(url: &str) -> bool {
     .map(|mut g| {
       let set = g.get_or_insert_with(HashSet::new);
       if set.len() >= MEDIA_URL_CACHE_CAP && !set.contains(&key) {
-        set.clear();
+        let victims: Vec<String> = set.iter().take(MEDIA_URL_CACHE_CAP / 2).cloned().collect();
+        for k in victims {
+          set.remove(&k);
+        }
       }
       set.insert(key)
     })
@@ -5280,6 +5284,39 @@ pub fn trim_working_set() {
 #[cfg(not(windows))]
 pub fn trim_working_set() {}
 
+/// V1.1.22（第 7 项）：用 Windows 系统默认播放器打开本地视频 / 音频文件（ShellExecuteW "open"）。
+/// 零额外依赖（复用已引入的 windows crate）、零常驻内存，不塞 ffmpeg / 解码器 / WebView2。
+/// 返回 true 表示系统已接受打开请求（ShellExecuteW 返回值 > 32）。
+#[cfg(windows)]
+fn open_with_default_player(path: &str) -> Result<(), String> {
+  use windows::core::HSTRING;
+  use windows::Win32::UI::Shell::ShellExecuteW;
+  use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+  let op = HSTRING::from("open");
+  let file = HSTRING::from(path);
+  let h = unsafe {
+    ShellExecuteW(
+      None,
+      &op,
+      &file,
+      windows::core::PCWSTR::null(),
+      windows::core::PCWSTR::null(),
+      SW_SHOWNORMAL,
+    )
+  };
+  let code = h.0 as isize;
+  if code > 32 {
+    Ok(())
+  } else {
+    Err(format!("ShellExecuteW 返回 {code}"))
+  }
+}
+
+#[cfg(not(windows))]
+fn open_with_default_player(_path: &str) -> Result<(), String> {
+  Err("仅 Windows 支持系统默认播放器打开".to_string())
+}
+
 static INLINE_DOC_FILES: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
 
 /// V1.1.19（第 12 项）：内联文本附件只落一次临时文件并记住路径 —— 每次 refresh / 切会话不再把整份 Word/文本正文
@@ -5314,8 +5351,12 @@ fn inline_doc_file_for_body(body: &str) -> Option<String> {
   let pstr = path.to_string_lossy().to_string();
   if let Ok(mut g) = INLINE_DOC_FILES.lock() {
     let m = g.get_or_insert_with(HashMap::new);
-    if m.len() > 600 {
-      m.clear();
+    // V1.1.22（第 3 项）：长期运行封顶 ≤ 200 条，超限先淘汰一半旧项
+    if m.len() >= 200 && !m.contains_key(&key) {
+      let victims: Vec<u64> = m.keys().take(100).cloned().collect();
+      for k in victims {
+        m.remove(&k);
+      }
     }
     m.insert(key, pstr.clone());
   }
@@ -6358,10 +6399,13 @@ fn build_drawer(st: &AppState, snap: &Value) -> (String, String, Vec<SetupRow>) 
         rows.push(mrow);
       }
       rows.push(srow(0, "sec_gops", "群操作", "", "", false, false));
-      rows.push(srow(4, &format!("grp:rename:{a}"), "编辑群名与成员…", "", "", false, false));
-      rows.push(srow(4, &format!("grp:workflow:{a}"), "切换工作流…", "", "", false, false));
-      rows.push(srow(6, &format!("grp:clear:{a}"), "清空群聊记录…", "", "", false, false));
-      rows.push(srow(6, &format!("grp:delete:{a}"), "删除群聊…", "", "", false, false));
+      // V1.1.22（第 9 项）：群详情面板 4 个操作 id 必须带 g: 前缀（group_key）—— handle_menu_item 用 split_slot_key
+      // 解析 g:<gid>；旧写法直接拼裸 gid 会被解析成空 gid 导致点按钮毫无反应。
+      let gk = group_key(&a);
+      rows.push(srow(4, &format!("grp:rename:{gk}"), "编辑群名与成员…", "", "", false, false));
+      rows.push(srow(4, &format!("grp:workflow:{gk}"), "切换工作流…", "", "", false, false));
+      rows.push(srow(6, &format!("grp:clear:{gk}"), "清空群聊记录…", "", "", false, false));
+      rows.push(srow(6, &format!("grp:delete:{gk}"), "删除群聊…", "", "", false, false));
       (name, "群聊详情".to_string(), rows)
     }
     'a' => {
@@ -9978,6 +10022,10 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
   ctx.state.lock().unwrap_or_else(|e| e.into_inner()).older_limit.remove(key);
   set_slot_key(ctx, slot, Some(key.to_string()));
   refresh_now(ctx);
+  // V1.1.22（第 4 项）：切完会话渲染完新页面后再回收 1 次空闲工作集（仅此处切会话 1 次；
+  // 滚动 / 打字 / 流式回复 / 悬停里绝不调用，确保流畅度）。之前 release_media_image_cache 里的 trim 在
+  // refresh_now 之前，新会话刚解析的临时页要等 Windows 2–3 秒才回收。
+  trim_working_set();
   mem_ledger(ctx, "switch-chat");
   match kind {
     'g' => {
@@ -10044,7 +10092,8 @@ pub fn open_key_in_slot(ctx: &Arc<AppCtx>, slot: usize, key: &str) {
         .map(|m| m == "协议")
         .unwrap_or(true);
       if is_proto {
-        handle_mail_refresh(ctx, false);
+        // V1.1.22（第 2 项）：切到邮箱槽位属于自动预热（已有本地摘要时瞬断不盖红条）
+        handle_mail_refresh_auto(ctx, false);
       }
     }
     _ => {}
@@ -11732,7 +11781,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         if !to_proto {
           launch_mail_web_login(&ctx, &pid);
         } else {
-          handle_mail_refresh(&ctx, false);
+          handle_mail_refresh_auto(&ctx, false);
         }
         refresh_now(&ctx);
         return;
@@ -11892,7 +11941,7 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
           st.mail_selected = 0;
         }
         refresh_now(&ctx);
-        handle_mail_refresh(&ctx, false);
+        handle_mail_refresh_auto(&ctx, false);
       }
     });
   }
@@ -12158,7 +12207,8 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
   {
     let ctx = Arc::clone(ctx);
     ui.on_media_preview(move |kind, name, local, _url| {
-      if kind != "image" && kind != "video" {
+      // V1.1.22（第 7 项）：视频 / 音频卡片也走这里 —— 点击直接用 Windows 系统默认播放器打开
+      if kind != "image" && kind != "video" && kind != "audio" {
         return;
       }
       let name_s = name.to_string();
@@ -12197,6 +12247,68 @@ pub fn wire(ui: &MainWindow, ctx: &Arc<AppCtx>) {
         if let Some(p) = inline_doc_to_file(&real_url) {
           path = p;
         }
+      }
+      // V1.1.22（第 7 项）：视频 / 音频卡片点击 → 直接调用 Windows 系统默认播放器（ShellExecuteW "open"，零依赖、零额外内存、
+      // 不塞任何解码器 / WebView2）：本地已有缓存或已下载文件直接打开；本地暂无则先触发下载，下载完成后自动拉起系统默认播放器。
+      if kind == "video" || kind == "audio" {
+        if !path.is_empty() && Path::new(&path).is_file() {
+          match open_with_default_player(&path) {
+            Ok(()) => {
+              click_log("media-open-default-player", &format!("{name_s} kind={kind} cached=1"));
+              toast_on_ui(&ctx, &format!("已用系统默认播放器打开：{name_s}"));
+            }
+            Err(e) => toast_on_ui(&ctx, &format!("打开失败：{e}")),
+          }
+          refresh_now(&ctx);
+          return;
+        }
+        if real_url.starts_with("http://") || real_url.starts_with("https://") {
+          toast_on_ui(&ctx, "尚未缓存到本机，正在下载…");
+          let name_s2 = name_s.clone();
+          let (pid, uuid) = {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let key = st.slots[st.active_slot].clone().unwrap_or_default();
+            let (k, pid, uuid) = split_slot_key(&key);
+            if k == 'a' { (pid, uuid) } else { (String::new(), String::new()) }
+          };
+          let sug = if name_s2.trim().is_empty() { Value::Null } else { Value::String(name_s2.clone()) };
+          let pid_v = if pid.is_empty() { Value::Null } else { Value::String(pid) };
+          let uuid_v = if uuid.is_empty() { Value::Null } else { Value::String(uuid) };
+          let real_url2 = real_url.clone();
+          run_cmd(
+            &ctx,
+            "download_media_url_to_downloads",
+            json!({ "url": real_url, "suggested_name": sug, "provider_id": pid_v, "account_uuid": uuid_v }),
+            move |ctx, res| match res {
+              Ok(v) => {
+                let saved = v.as_str().unwrap_or("").to_string();
+                if !saved.is_empty() && Path::new(&saved).is_file() {
+                  media_url_local_insert(&real_url2, saved.clone());
+                  match open_with_default_player(&saved) {
+                    Ok(()) => {
+                      click_log("media-open-default-player", &format!("{name_s2} kind={kind} afterDownload=1"));
+                      toast_on_ui(ctx, &format!("已下载并打开：{saved}"));
+                    }
+                    Err(e) => toast_on_ui(ctx, &format!("已下载到：{saved}，但打开失败：{e}")),
+                  }
+                } else {
+                  toast_on_ui(ctx, "下载完成，但未找到文件");
+                }
+                refresh_now(ctx);
+              }
+              Err(e) => {
+                let msg: String = e.chars().take(100).collect();
+                toast_on_ui(ctx, &format!("下载失败：{msg}"));
+                refresh_now(ctx);
+              }
+            },
+          );
+          refresh_now(&ctx);
+          return;
+        }
+        toast_on_ui(&ctx, "该视频/音频尚未缓存到本机，请稍候重试或右键下载");
+        refresh_now(&ctx);
+        return;
       }
       let Some(ui) = UI.with(|c| c.borrow().as_ref().and_then(|h| h.ui.upgrade())) else { return };
       let app = ui.global::<App>();
@@ -16341,7 +16453,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
             .mail_modes
             .insert(mid.clone(), "协议".to_string());
           refresh_now(ctx);
-          handle_mail_refresh(ctx, false);
+          handle_mail_refresh_auto(ctx, false);
         } else {
           ctx
             .state
@@ -16361,7 +16473,7 @@ fn handle_menu_item(ctx: &Arc<AppCtx>, value: &str) {
           st.mail_selected = 0;
           st.mail_status.clear();
         }
-        handle_mail_refresh(ctx, false);
+        handle_mail_refresh_auto(ctx, false);
       }
       "edit" => {
         let prov = mailbox::find_account(&mid).map(|a| a.provider).unwrap_or_else(|| "outlook".to_string());
@@ -19933,8 +20045,8 @@ fn settings_rows(st: &AppState, snap: &Value) -> Vec<SetupRow> {
   r.push(srow_g("cache", 28, "cache_inline_list", "", "", "", false, false));
 
   // ================= 关于（V1.1.5：并入常规栏底部，设置改回 v39.7.5 的 7 栏） =================
-  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.21", "", "", false, false));
-  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.21 · 原生桌面版（Slint 1.19.1）", false, false));
+  r.push(srow_g("general", 0, "grp_about", "关于 Alan Slint V1.1.22", "", "", false, false));
+  r.push(srow_g("general", 3, "about_ver", "版本", "", "Alan Slint V1.1.22 · 原生桌面版（Slint 1.19.1）", false, false));
   r.push(srow_g("general", 3, "about_ui", "界面引擎", "", "Slint 1.19.1（Royalty-free 授权）· 零 WebView2 / 零 Tauri 运行时", false, false));
   r.push(srow_g("general", 3, "about_data", "数据目录", "", "%APPDATA%\\com.commandroom.app（与旧版共用）", false, false));
   r.push(srow_g("general", 4, "about_slint", "查看 Slint Royalty-free 授权信息", "", "", false, false));
@@ -22339,11 +22451,16 @@ fn mail_notify_new(ctx: &Arc<AppCtx>, acc: &MailAccount, items: &[MailSummary]) 
 }
 
 fn handle_mail_refresh(ctx: &Arc<AppCtx>, only_new: bool) {
-  handle_mail_refresh_retry(ctx, only_new, 0);
+  handle_mail_refresh_retry(ctx, only_new, false, 0);
+}
+
+/// V1.1.22（第 2 项）：后台自动轮询 / 页面预热 —— 已有本地邮件摘要时瞬断只记日志，绝不盖成大红异常条。
+fn handle_mail_refresh_auto(ctx: &Arc<AppCtx>, only_new: bool) {
+  handle_mail_refresh_retry(ctx, only_new, true, 0);
 }
 
 /// V1.1.18（第 14 项）：启动期代理/ sing-box 端口未就绪时静默等待重试（最多 6 次，约 1.5s 一次），绝不弹红条。
-fn handle_mail_refresh_retry(ctx: &Arc<AppCtx>, only_new: bool, retry: u32) {
+fn handle_mail_refresh_retry(ctx: &Arc<AppCtx>, only_new: bool, background: bool, retry: u32) {
   let (acc_id, polling) = {
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.mail_busy {
@@ -22362,7 +22479,7 @@ fn handle_mail_refresh_retry(ctx: &Arc<AppCtx>, only_new: bool, retry: u32) {
   let rt = ctx.rt.clone();
   rt.spawn(async move {
     let acc = mailbox::find_account(&acc_id);
-    let res = mailbox::fetch_inbox(&acc_id, only_new).await;
+    let res = mailbox::fetch_inbox_with_mode(&acc_id, only_new, background).await;
     let _ = slint::invoke_from_event_loop(move || {
       {
         let mut st = ctx2.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -22401,7 +22518,7 @@ fn handle_mail_refresh_retry(ctx: &Arc<AppCtx>, only_new: bool, retry: u32) {
               std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(1500));
                 let _ = slint::invoke_from_event_loop(move || {
-                  handle_mail_refresh_retry(&ctx3, only_new, retry + 1);
+                  handle_mail_refresh_retry(&ctx3, only_new, background, retry + 1);
                 });
               });
               refresh_now(&ctx2);
@@ -22436,7 +22553,7 @@ fn mail_poll_tick(ctx: &Arc<AppCtx>) {
   rt.spawn(async move {
     let mut results: Vec<(String, Result<mailbox::FetchOutcome, String>)> = Vec::new();
     for id in accs {
-      let r = mailbox::fetch_inbox(&id, true).await;
+      let r = mailbox::fetch_inbox_with_mode(&id, true, true).await;
       results.push((id, r));
     }
     let _ = slint::invoke_from_event_loop(move || {
