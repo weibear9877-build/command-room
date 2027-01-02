@@ -239,6 +239,12 @@ const APP_COMMANDS: &[&str] = &[
   "read_clipboard_image",
   "convert_heic_to_jpeg",
   "get_desktop_queue_status",
+  "sync_from_phone_now",
+  "refresh_direct_chat_incremental",
+  "refresh_group_chat_incremental",
+  "save_protocol_poll_settings",
+  "set_onscreen_muse_accounts",
+  "alan_dispatch",
 ];
 
 fn inject_local_build_env() {

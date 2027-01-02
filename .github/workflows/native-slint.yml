@@ -10,6 +10,8 @@ on:
   push:
     branches:
       - native-slint-win
+      # V1.1.22 单源核心（Plan B）验证分支：同步构建 Windows Slint 桌面版，确认共享 alan-core 改动不破坏桌面端。
+      - ios-sync-v1122
     paths:
       - 'crates/**'
       - '.github/workflows/native-slint.yml'

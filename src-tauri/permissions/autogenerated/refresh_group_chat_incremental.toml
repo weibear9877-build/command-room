@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-refresh-group-chat-incremental"
+description = "Enables the refresh_group_chat_incremental command without any pre-configured scope."
+commands.allow = ["refresh_group_chat_incremental"]
+
+[[permission]]
+identifier = "deny-refresh-group-chat-incremental"
+description = "Denies the refresh_group_chat_incremental command without any pre-configured scope."
+commands.deny = ["refresh_group_chat_incremental"]

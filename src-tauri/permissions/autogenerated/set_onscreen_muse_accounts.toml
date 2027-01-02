@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-onscreen-muse-accounts"
+description = "Enables the set_onscreen_muse_accounts command without any pre-configured scope."
+commands.allow = ["set_onscreen_muse_accounts"]
+
+[[permission]]
+identifier = "deny-set-onscreen-muse-accounts"
+description = "Denies the set_onscreen_muse_accounts command without any pre-configured scope."
+commands.deny = ["set_onscreen_muse_accounts"]

@@ -2444,4 +2444,14 @@ export const english = {
   "群聊至少需要保留 1 个成员，不能继续移出": "A group needs at least 1 member; cannot remove this one",
   "移出该成员": "Remove this member",
   "已退出": "Signed out",
+
+  // v39.8 manual 3-day sync + Muse 429 cooldown notice
+  "与网页端同步": "Sync with web",
+  "正在同步中或刚刚已同步过，请稍后再试": "Syncing or just synced — please try again shortly",
+  "对方接口限流（HTTP 429），已自动退避，请稍后再试": "Rate limited by the service (HTTP 429); backing off — please try again later",
+  "拉取失败（登录态或网络异常），请检查账号状态后重试": "Sync failed (session or network issue). Check the account and try again",
+  "已同步，新增消息": "Synced — new messages added",
+  "未找到该群聊": "Group chat not found",
+  "未找到对应会话或账号未登录": "Chat not found or the account is signed out",
+  "已与网页端同步，无新消息": "Synced with web — no new messages",
 } as const;

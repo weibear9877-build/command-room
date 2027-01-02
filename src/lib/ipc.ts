@@ -64,7 +64,10 @@ import type {
   PickleInviteCheck,
 } from "../types";
 
-const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
+// V1.1.22（单源核心 alan-core）：全部命令统一经唯一 Tauri 命令 `alan_dispatch` 转发到
+// `alan_core::dispatch_with_host`（与 Windows Slint 壳 `alan_core::dispatch` 同一张 245 条命令表）。
+const call = <T>(cmd: string, args?: Record<string, unknown>) =>
+  invoke<T>("alan_dispatch", { cmd, args: args ?? {} });
 
 // ---------- snapshot / state ----------
 export const getManagerState = () => call<ManagerSnapshot>("get_manager_state");
@@ -623,6 +626,33 @@ export const exportCloudSyncConfigQr = (args: {
 }) => call<CloudSyncConfigQrResult>("export_cloud_sync_config_qr", args);
 export const importCloudSyncConfigUri = (configUri: string, pullNow?: boolean) =>
   call<ManagerSnapshot>("import_cloud_sync_config_uri", { configUri, pullNow: pullNow ?? true });
+
+// ---------- v39.8: 手动与网页端同步（PullReason::Manual 强制 3 天窗口）+ 主动轮询设置 ----------
+export type ChatPullSyncResult = {
+  added: number;
+  addedAssistant: number;
+  addedUser: number;
+  rateLimited: boolean;
+  failed: boolean;
+  skipped: boolean;
+  chatAlive: boolean;
+  message: string;
+};
+/** v39.8：手动「↻」立即与网页端同步拉取一个协议单聊（默认 3 天窗口，与后端 Unified Poller 同一套去重 / 因果排序）。 */
+export const refreshDirectChatIncremental = (providerId: string, uuid: string, windowMs?: number | null) =>
+  call<ChatPullSyncResult>("refresh_direct_chat_incremental", { providerId, uuid, windowMs: windowMs ?? null });
+/** v39.8：手动「↻」立即与网页端同步拉取一个协议群聊（默认 3 天窗口）。 */
+export const refreshGroupChatIncremental = (groupId: string, windowMs?: number | null) =>
+  call<ChatPullSyncResult>("refresh_group_chat_incremental", { groupId, windowMs: windowMs ?? null });
+/** v39.8：保存全协议主动消息轮询开关 / 间隔（秒，60–900，默认 150）。 */
+export const saveProtocolPollSettings = (enabled: boolean, intervalSecs?: number | null) =>
+  call<{ enabled: boolean; intervalSecs: number }>("save_protocol_poll_settings", {
+    enabled,
+    intervalSecs: intervalSecs ?? null,
+  });
+/** v39.8：同步当前屏幕可见的 Muse 账号（在屏账号的复用隧道持续保活，切走后恢复 150s 空闲回收）。 */
+export const setOnscreenMuseAccounts = (uuids: string[]) =>
+  call<{ onscreenMuseCount: number }>("set_onscreen_muse_accounts", { uuids });
 
 // ---------- events ----------
 type EventMap = {

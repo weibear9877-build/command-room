@@ -9,6 +9,12 @@ description = "Alan Slint compat facade: internal tauri-shaped API backed by the
 name = "tauri"
 path = "src/lib.rs"
 
+[features]
+# 与真实 tauri 对齐的空特性表：仅用于让从未在本 workspace 构建的移动端插件（tauri-plugin-account-session）
+# 在 Cargo 特性解析阶段能通过校验，不会把真实 tauri 运行时拉进 Slint 桌面构建。
+default = []
+wry = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

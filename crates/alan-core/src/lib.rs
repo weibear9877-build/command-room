@@ -2,6 +2,7 @@
 mod browser_bridge;
 pub mod cache_guard;
 mod desktop_tools;
+#[cfg(desktop)]
 mod display_monitor;
 mod doc_extract;
 mod extensions;
@@ -12,6 +13,7 @@ mod group_transport;
 mod im_channel;
 #[cfg(desktop)]
 mod mcp_bridge;
+#[cfg(feature = "compat-host")]
 pub mod mailbox;
 mod native_drag;
 mod note_agent;
@@ -5337,7 +5339,7 @@ pub fn bootstrap(app: &AppHandle) -> Result<Arc<SessionManager>, String> {
   {
     use tauri::Emitter;
     use tauri_plugin_notification::NotificationExt;
-    let app_notif = app.handle().clone();
+    let app_notif = app.clone();
     let mgr_notif = Arc::clone(&session_mgr);
     let _ = app.notification().on_action(move |performed| {
       if performed.action_id() == "dismiss" {
@@ -5356,13 +5358,13 @@ pub fn bootstrap(app: &AppHandle) -> Result<Arc<SessionManager>, String> {
     });
   }
 
-  let app_for_boot = app.handle().clone();
+  let app_for_boot = app.clone();
   let mgr_for_boot = Arc::clone(&session_mgr);
   if matches!(
     std::env::var("MAAM_PROTOCOL_SMOKE_TEST").as_deref(),
     Ok("1") | Ok("cue")
   ) {
-    let app_smoke = app.handle().clone();
+    let app_smoke = app.clone();
     let mgr_smoke = Arc::clone(&session_mgr);
     tauri::async_runtime::spawn(async move {
       mgr_smoke.run_protocol_smoke_test(&app_smoke).await;
@@ -5467,4 +5469,64 @@ pub fn save_window_state_on_exit(app: &AppHandle) {
 }
 
 mod dispatch;
+#[cfg(feature = "compat-host")]
 pub use dispatch::dispatch;
+pub use dispatch::dispatch_with_host;
+
+/// 真实 Tauri 移动壳（iOS / Android）启动 core：等价于旧版 `setup()` 里的业务部分 ——
+/// 创建并托管 `SessionManager`、注册通知点击回调、站点适配同步、可观测性循环、`run_startup_tasks`。
+/// （Slint 原生桌面壳走 `bootstrap`，两个宿主共用同一份 core 源码与命令实现。）
+#[cfg(mobile)]
+pub fn bootstrap_mobile(app: &AppHandle) -> Result<Arc<SessionManager>, String> {
+  let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+  let session_mgr = Arc::new(SessionManager::new(app_data_dir));
+  app.manage(Arc::clone(&session_mgr));
+
+  {
+    use tauri::Emitter;
+    use tauri_plugin_notification::NotificationExt;
+    let app_notif = app.clone();
+    let mgr_notif = Arc::clone(&session_mgr);
+    let _ = app.notification().on_action(move |performed| {
+      if performed.action_id() == "dismiss" {
+        return;
+      }
+      if let Some(notif_id) = performed.notification().map(|n| n.id()) {
+        if let Some(target) = mgr_notif.take_notification_target(notif_id) {
+          let _ = app_notif.emit("notification-open-target", &target);
+        }
+      }
+    });
+  }
+
+  let app_for_boot = app.clone();
+  let mgr_for_boot = Arc::clone(&session_mgr);
+  if site_adapters::has_server_configured() {
+    let adapters_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn(async move {
+      site_adapters::sync_remote_adapters(adapters_dir).await;
+    });
+  }
+  session_mgr.start_observability_loop();
+  tauri::async_runtime::spawn(async move {
+    mgr_for_boot.run_startup_tasks(&app_for_boot).await;
+  });
+
+  Ok(session_mgr)
+}
+
+/// 真实 Tauri 移动壳：App 回到前台（`RunEvent::Resumed`）时触发云同步拉取（与旧版一致）。
+#[cfg(mobile)]
+pub fn on_mobile_app_resumed(app: &AppHandle) {
+  if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
+    mgr.trigger_cloud_pull_on_resume(app, 60_000);
+  }
+}
+
+/// 真实 Tauri 移动壳：manager 窗口重新获得焦点时触发云同步拉取（与旧版 `on_window_event` 一致）。
+#[cfg(mobile)]
+pub fn on_mobile_window_focused(app: &AppHandle) {
+  if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
+    mgr.trigger_cloud_pull_on_resume(app, 60_000);
+  }
+}

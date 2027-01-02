@@ -10,6 +10,13 @@ description = "Alan Slint 原生版核心逻辑（与 v39.7.5 同源，228 个�
 name = "alan_core"
 path = "src/lib.rs"
 
+[features]
+# 供 Slint 原生桌面壳（alan-slint）启用：tauri-compat 宿主入口 dispatch() / mailbox 等桌面专有模块。
+# 真实 Tauri 移动壳（src-tauri iOS）不启用本特性，直接用真实 tauri API 与 dispatch_with_host。
+compat-host = []
+# 供真实 Tauri 移动壳（src-tauri iOS/Android）启用：只在移动端依赖里解析平台桥插件，Slint 桌面工作区完全不引入。
+mobile-host = ["dep:tauri-plugin-account-session"]
+
 [dependencies]
 # 注意：这里的 `tauri` / `tauri-plugin-*` 在 workspace 根 `[patch.crates-io]` 里全部指向
 # `crates/tauri-compat` 等内部兼容外观层（不是真 Tauri 运行时，不引入 WebView2）。
@@ -55,8 +62,14 @@ rustls-native-certs = "0.8"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# Android 版内置 sing-box 以动态库方式加载（singbox_mobile.rs）。
+libloading = "=0.7.4"
+
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+# 移动端原生平台桥（iOS WKWebView 隔离容器 / 语音听写 / 扫码等）：仅真实 Tauri 移动壳用到。
+tauri-plugin-account-session = { path = "../../src-tauri/plugins/account-session", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 tauri-runtime = "=2.12.3"

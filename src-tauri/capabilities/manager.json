@@ -251,6 +251,12 @@
     "allow-verify-pickle-invite",
     "allow-open-pickle-invite-window",
     "allow-set-provider-browser-env",
-    "allow-set-account-browser-env"
+    "allow-set-account-browser-env",
+    "allow-sync-from-phone-now",
+    "allow-refresh-direct-chat-incremental",
+    "allow-refresh-group-chat-incremental",
+    "allow-save-protocol-poll-settings",
+    "allow-set-onscreen-muse-accounts",
+    "allow-alan-dispatch"
   ]
 }

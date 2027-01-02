@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-alan-dispatch"
+description = "Enables the alan_dispatch command without any pre-configured scope."
+commands.allow = ["alan_dispatch"]
+
+[[permission]]
+identifier = "deny-alan-dispatch"
+description = "Denies the alan_dispatch command without any pre-configured scope."
+commands.deny = ["alan_dispatch"]

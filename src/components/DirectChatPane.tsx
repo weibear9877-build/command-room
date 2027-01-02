@@ -155,6 +155,26 @@ export function DirectChatPane({
   const [searchQuery, setSearchQuery] = useState("");
   const [topicsOpen, setTopicsOpen] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
+  // v39.8：会话页右上角「↻」——手动立即与网页端同步拉取（3 天窗口，统一轮询器去重 / 因果排序）。
+  const [syncBusy, setSyncBusy] = useState(false);
+  const canManualSync = acc.providerId !== "pickle";
+  const doManualSync = useCallback(async () => {
+    if (syncBusy || !canManualSync) return;
+    setSyncBusy(true);
+    try {
+      const res = await api.refreshDirectChatIncremental(acc.providerId, acc.uuid, null);
+      if (res?.message) notifyInlineError(res.message);
+    } catch (err) {
+      notifyInlineError(err);
+    } finally {
+      setSyncBusy(false);
+      try {
+        acceptSnapshot(await api.getManagerState());
+      } catch {
+        /* 快照事件仍会自动推送 */
+      }
+    }
+  }, [syncBusy, canManualSync, acc.providerId, acc.uuid]);
   // v35.2：按回车发送时先乐观上屏的用户气泡（id 以 optimistic- 开头），后端 acceptSnapshot
   // 返回正式消息后对齐正式 ID；发送失败则回滚移除。
   const [optimistic, setOptimistic] = useState<GroupChatMessage[]>([]);
@@ -740,17 +760,31 @@ export function DirectChatPane({
             <div className="ios-chat-name">{displayName}</div>
             <div className="ios-chat-sub">{iosChatSubtitle}</div>
           </div>
-          <button
-            type="button"
-            className="ios-chat-more"
-            onClick={() =>
-              void setModal({ kind: "account", mode: "rename", providerId: acc.providerId, account: acc })
-            }
-            aria-label={t("账号设置")}
-            title={t("账号设置")}
-          >
-            <Icon name="more" size={20} />
-          </button>
+          <div className="ios-chat-actions">
+            {canManualSync ? (
+              <button
+                type="button"
+                className={`ios-chat-sync${syncBusy ? " spinning" : ""}`}
+                disabled={syncBusy}
+                onClick={() => void doManualSync()}
+                aria-label={t("与网页端同步")}
+                title={t("与网页端同步")}
+              >
+                <Icon name="refresh" size={19} strokeWidth={2.1} />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ios-chat-more"
+              onClick={() =>
+                void setModal({ kind: "account", mode: "rename", providerId: acc.providerId, account: acc })
+              }
+              aria-label={t("账号设置")}
+              title={t("账号设置")}
+            >
+              <Icon name="more" size={20} />
+            </button>
+          </div>
         </header>
       ) : (
       <header className="pane-header">

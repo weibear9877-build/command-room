@@ -525,6 +525,7 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^指挥派单\s*·\s*R(\d+)$/, (_, r) => `Commander Dispatch · R${r}`],
   [/^已将\s*(\d+)\s*个账号切换为原生轻量模式$/, (_, n) => `Switched ${n} accounts to native lightweight mode`],
   [/^已将\s*(\d+)\s*个账号切回网页端模式$/, (_, n) => `Switched ${n} accounts back to web view mode`],
+  [/^Muse 限流冷却中（约 (\d+) 秒后可重试）$/, (_, secs) => `Muse rate limited — try again in ~${secs}s`],
   [/^已优化后台：\s*(\d+)\s*个账号转为协议模式，结束\s*(\d+)\s*个后台内核，关闭\s*(\d+)\s*个后台网页视图$/, (_, c, s, w) => `Background optimized: ${c} account(s) switched to protocol, ${s} background kernel(s) stopped, ${w} background webview(s) closed`],
 ];
 

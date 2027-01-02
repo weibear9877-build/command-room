@@ -1303,7 +1303,7 @@ export function SettingsModal() {
               <span>{item.label}</span>
             </button>
           ))}
-          <div className="settings-nav-footer">Alan v39.7.5</div>
+          <div className="settings-nav-footer">Alan v1.1.22</div>
         </aside>
         <section className="settings-content">
           <div className="settings-head">

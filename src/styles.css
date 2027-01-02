@@ -8011,6 +8011,28 @@ html[data-ios-kb="1"] .ios-tabbar { padding-bottom: 2px; }
   color: var(--text);
 }
 .ios-chat-more:active { opacity: 0.55; background: var(--bg-hover); }
+/* V1.1.22：iOS 会话页顶栏右侧「↻ 与网页端同步」+ 原有「⋯」按钮组（只新增，不改动原有按钮与栏位样式） */
+.ios-chat-actions {
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+}
+.ios-chat-sync {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+}
+.ios-chat-sync:active { opacity: 0.55; background: var(--bg-hover); }
+.ios-chat-sync:disabled { opacity: 0.45; }
+.ios-chat-sync.spinning .icon { animation: ios-spin 0.9s linear infinite; }
 .platform-ios .ios-chat-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: var(--bg-canvas); }
 .platform-ios .ios-chat-view .stage { background: var(--bg-canvas); }
 .platform-ios .ios-chat-view .msg-list { background: var(--bg-canvas); }

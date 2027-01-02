@@ -35,6 +35,25 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [approvalBusy, setApprovalBusy] = useState(false);
+  // v39.8：iOS 群聊页右上角「↻」——手动立即与网页端同步拉取（3 天窗口）。
+  const [groupSyncBusy, setGroupSyncBusy] = useState(false);
+  const doGroupManualSync = useCallback(async () => {
+    if (groupSyncBusy) return;
+    setGroupSyncBusy(true);
+    try {
+      const res = await api.refreshGroupChatIncremental(group.id, null);
+      if (res?.message) notifyInlineError(res.message);
+    } catch (err) {
+      notifyInlineError(err);
+    } finally {
+      setGroupSyncBusy(false);
+      try {
+        acceptSnapshot(await api.getManagerState());
+      } catch {
+        /* 快照事件仍会自动推送 */
+      }
+    }
+  }, [groupSyncBusy, group.id]);
   // v39.7.1：整个群聊会话窗口（含聊天区任意位置）拖入本地文件 → 交给本面板自己的 Composer 作为待发附件。
   const composerDropRef = useRef<((files: File[]) => void) | null>(null);
   const [dragFilesOver, setDragFilesOver] = useState(false);
@@ -397,7 +416,18 @@ export function GroupChatPane({ group, snapshot }: { group: GroupChatRecord; sna
             <div className="ios-chat-name">{group.name}</div>
             <div className="ios-chat-sub">{t("群聊 · {0} 人", group.members.length)}</div>
           </div>
-          <div className="ios-chat-spacer" />
+          <div className="ios-chat-actions">
+            <button
+              type="button"
+              className={`ios-chat-sync${groupSyncBusy ? " spinning" : ""}`}
+              disabled={groupSyncBusy}
+              onClick={() => void doGroupManualSync()}
+              aria-label={t("与网页端同步")}
+              title={t("与网页端同步")}
+            >
+              <Icon name="refresh" size={19} strokeWidth={2.1} />
+            </button>
+          </div>
         </header>
       ) : (
       <header className="pane-header">
