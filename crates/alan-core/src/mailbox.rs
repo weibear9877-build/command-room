@@ -180,6 +180,10 @@ fn secrets_dir() -> PathBuf {
 fn cache_path(id: &str) -> PathBuf {
   base_dir().join("cache").join(format!("{id}.json"))
 }
+/// V1.1.21（第 3 项）：本机已读 UID 记录文件（防后台同步把服务端仍报未读的邮件覆盖回未读）。
+fn read_uids_path(id: &str) -> PathBuf {
+  base_dir().join("cache").join(format!("{id}.read.json"))
+}
 fn key_path() -> PathBuf {
   base_dir().join("device.key")
 }
@@ -583,7 +587,57 @@ fn save_cache(id: &str, list: &[MailSummary]) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// V1.1.21（第 3 项）：本地已读 UID 记录（防同步覆盖回未读）
+// ---------------------------------------------------------------------------
+fn load_read_uids(id: &str) -> Vec<u32> {
+  std::fs::read_to_string(read_uids_path(id))
+    .ok()
+    .and_then(|raw| serde_json::from_str::<Vec<u32>>(&raw).ok())
+    .unwrap_or_default()
+}
+
+fn save_read_uids(id: &str, list: &[u32]) {
+  let _ = std::fs::create_dir_all(base_dir().join("cache"));
+  let trimmed: Vec<u32> = list.iter().copied().take(500).collect();
+  if let Ok(text) = serde_json::to_string(&trimmed) {
+    let _ = std::fs::write(read_uids_path(id), text);
+  }
+}
+
+/// 记录本机已读 UID（最新在前，上限 500 条）。
+pub fn record_local_read_uids(id: &str, uids: &[u32]) {
+  if uids.is_empty() {
+    return;
+  }
+  let mut list = load_read_uids(id);
+  for u in uids {
+    if !list.contains(u) {
+      list.insert(0, *u);
+    }
+  }
+  if list.len() > 500 {
+    list.truncate(500);
+  }
+  save_read_uids(id, &list);
+}
+
+/// 合并远端结果后统一套用本机已读记录：只要本机已读过的 UID，服务端即便仍报未读也一律按已读展示。
+fn apply_local_read_uids(id: &str, list: &mut [MailSummary]) {
+  let read = load_read_uids(id);
+  if read.is_empty() {
+    return;
+  }
+  for m in list.iter_mut() {
+    if m.unread && read.contains(&m.uid) {
+      m.unread = false;
+    }
+  }
+}
+
+/// V1.1.21（第 3 项）：标记已读 —— 同时更新本地缓存、记录本地已读 UID（防同步覆盖回未读）、刷新账号未读数。
 pub fn mark_read(id: &str, uid: u32) -> Vec<MailSummary> {
+  record_local_read_uids(id, &[uid]);
   let mut list = load_cache(id);
   let mut changed = false;
   for m in list.iter_mut() {
@@ -594,20 +648,92 @@ pub fn mark_read(id: &str, uid: u32) -> Vec<MailSummary> {
   }
   if changed {
     save_cache(id, &list);
-    let unread = list.iter().filter(|m| m.unread && m.folder != "sent").count() as i32;
-    update_account(id, |a| a.unread = unread);
   }
+  let unread = list.iter().filter(|m| m.unread && m.folder != "sent").count() as i32;
+  update_account(id, |a| a.unread = unread);
   list
 }
 
 pub fn set_all_read(id: &str) -> Vec<MailSummary> {
   let mut list = load_cache(id);
+  let uids: Vec<u32> = list.iter().filter(|m| m.folder != "sent").map(|m| m.uid).collect();
+  record_local_read_uids(id, &uids);
   for m in list.iter_mut() {
     m.unread = false;
   }
   save_cache(id, &list);
   update_account(id, |a| a.unread = 0);
   list
+}
+
+/// V1.1.21（第 3 项）：尽力把已读状态同步到服务端（不阻断 UI、不抛错）：
+/// - Outlook 网页 Cookie 模式：EWS `UpdateItem` 把 `IsRead` 置 true；
+/// - IMAP 模式：`UID STORE <uid> +FLAGS (\Seen)`；
+/// - Gmail 网页版 / 任意失败：只记日志，本地已读 UID 记录仍保证界面不再弹回未读。
+pub async fn mark_read_remote(id: &str, uid: u32) {
+  let Some(acc) = find_account(id) else { return };
+  if is_web_cookie_mode(&acc) {
+    if acc.provider == PROVIDER_OUTLOOK {
+      let iid = load_cache(id)
+        .into_iter()
+        .find(|m| m.uid == uid)
+        .map(|m| m.message_id)
+        .unwrap_or_default();
+      if iid.is_empty() {
+        return;
+      }
+      let Ok((specs, cookie, _source)) = outlook_web_cookie_context(&acc) else { return };
+      let Ok(client) = http_client(&acc, 30) else { return };
+      let Ok(mut session) = outlook_prepare_session(&client, &acc, specs, cookie).await else { return };
+      let body = serde_json::json!({
+        "__type": "UpdateItemJsonRequest:#Exchange",
+        "Header": owa_header_json(),
+        "Body": {
+          "__type": "UpdateItemRequest:#Exchange",
+          "ConflictResolution": "AutoResolve",
+          "ItemChanges": [{
+            "__type": "ItemChange:#Exchange",
+            "ItemId": { "__type": "ItemId:#Exchange", "Id": iid },
+            "Updates": [{
+              "__type": "SetItemField:#Exchange",
+              "Path": { "__type": "FieldURI:#Exchange", "FieldURI": "IsRead" },
+              "Item": { "__type": "Message:#Exchange", "IsRead": true }
+            }]
+          }]
+        }
+      });
+      match outlook_service_call(&client, &acc, &mut session, "UpdateItem", &body).await {
+        Ok(resp) => {
+          let class = owa_response_messages(&resp)
+            .first()
+            .and_then(|m| m.get("ResponseClass"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+          crate::observability::log_event(
+            "INFO",
+            "mail",
+            &format!(
+              "Outlook 已读同步 UID={uid} 结果={}",
+              if class.is_empty() { "未知" } else { class.as_str() }
+            ),
+          );
+        }
+        Err(e) => {
+          crate::observability::log_event(
+            "WARN",
+            "mail",
+            &format!("Outlook 已读同步失败（忽略）：{}", e.chars().take(120).collect::<String>()),
+          );
+        }
+      }
+    }
+    return;
+  }
+  if let Ok(mut imap) = Imap::open(&acc).await {
+    let _ = imap.cmd(&format!("UID STORE {uid} +FLAGS (\\Seen)")).await;
+    let _ = imap.cmd("LOGOUT").await;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -4829,6 +4955,8 @@ async fn fetch_summaries_web(acc: &MailAccount, _only_new: bool) -> Result<Vec<M
   let mut list: Vec<MailSummary> = merged.into_values().collect();
   list.sort_by(|a, b| b.date_ms.cmp(&a.date_ms).then_with(|| b.uid.cmp(&a.uid)));
   list.truncate(CACHE_MAX);
+  // V1.1.21（第 3 项）：服务端仍可能把已读过的邮件报成未读（IsRead=false）—— 用本机已读 UID 记录压回已读，绝不弹回未读。
+  apply_local_read_uids(&acc.id, &mut list);
   save_cache(&acc.id, &list);
   Ok(list)
 }
@@ -5051,6 +5179,8 @@ async fn fetch_summaries(acc: &MailAccount, only_new: bool) -> Result<Vec<MailSu
   let mut list: Vec<MailSummary> = merged.into_values().collect();
   list.sort_by(|a, b| b.uid.cmp(&a.uid));
   list.truncate(CACHE_MAX);
+  // V1.1.21（第 3 项）：套用本机已读 UID 记录，防 IMAP 同步把已读邮件覆盖回未读。
+  apply_local_read_uids(&acc.id, &mut list);
   save_cache(&acc.id, &list);
   let _ = cached_max;
   Ok(list)
